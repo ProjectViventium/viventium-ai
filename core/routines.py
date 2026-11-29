@@ -1001,11 +1001,13 @@ def beat(queen, item: dict) -> asyncio.Task:
                     if _first_after_night(night) and how_night:
                         morning = f"\nLast night: {how_night}."
                         extra["night_seen"] = night
-                    deciding, aside = _decides()
+                    # (while her online mind is set aside, its backup on this Mac answers for her, and a beat is this Mac's
+                    # model's beat: decided through her chain, where LiveKit asks her chosen mind again in the background
+                    # and takes it back when it answers. Before, a beat while it was set aside failed, and since nothing
+                    # else asked it, one check-in on the backup set it aside until a turn of his or a restart)
+                    deciding = _decides()[0]
                     note = nights.morning_note() if _quiet_moment() else {}  # (it waits for a quiet moment, on both minds)
-                    if aside:
-                        outcome, note = {"how": "failed", "why": "the mind was set aside for its backup"}, {}
-                    elif deciding:  # (her own turn: the note in her context, said as she chooses)
+                    if deciding:  # (her own turn: the note in her context, said as she chooses)
                         sees = facts(queen) + morning
                         if note and nights.presenting(note):
                             await _note_into_context(queen, note)

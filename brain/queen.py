@@ -2305,8 +2305,11 @@ def other_work(job: str) -> str:
     """What a Worker's brief says of the other work open now (brain/worker.md, {others}): each other job's request, from
     the job records, so a conversation that also asks for them is never read as this job's to do too. (Before, a second
     job's brief ended with the first ask, still running in its own job, and its Worker made both files: the first
-    result's file reached them twice.)"""
-    others = [o.get("request") for o in jobs.open_jobs() if o.get("job_id", "") != job and o.get("request")]
+    result's file reached them twice.) A job whose result was told, verified or not, is done and never named (a telling
+    left "unverified" is never finished, so open_jobs() keeps it: a new Worker's brief said its own Worker was doing it
+    now); a job waiting on their answer is still its own job, and still named."""
+    others = [o.get("request") for o in jobs.open_jobs() if o.get("job_id", "") != job and o.get("request")
+              and not (o.get("told") and o.get("state") != "needs_input")]
     if not others:
         return ""
     return ("\n## Other work already handed off\nEach of these asks from the conversation is its own job, with its own "

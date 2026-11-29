@@ -2,6 +2,17 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.0 experimental · release 62 · 29 November 2026
+
+- Check-ins keep coming while the backup on your Mac answers for the mind you chose. Before, once one check-in had
+  been decided by the backup, the ones after it failed until you wrote to Viventium or it restarted, even after the
+  chosen mind could answer again. Now each is decided by the backup, the chosen mind is tried again behind it, and it
+  takes over as soon as it answers. Checked with stand-in minds: a check-in after one the backup decided failed before
+  and is now sent; once the chosen mind answers, the next check-in is its own decision again.
+- A new background job's instructions no longer list, as still under way, an earlier job whose result was already
+  given when the delivery of that result could not be confirmed. A job waiting for your answer is still listed, so its
+  ask is still left to its own job. Checked with stand-in jobs.
+
 ## 0.5.0 experimental · release 61 · 28 November 2026
 
 - A background result whose file went with Viventium's reply is no longer told a second time. Before, a result saying a
