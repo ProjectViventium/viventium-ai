@@ -18,6 +18,7 @@ import zoneinfo
 from pathlib import Path
 
 import httpx
+from core.update_http import Client
 
 from core.state import STATE_ROOT
 
@@ -38,7 +39,7 @@ def on() -> bool:
 
 def _api() -> httpx.Client:
     token = json.loads((Path(os.environ["XPERFECT_STATE"]) / "secrets.json").read_text())["api_token"]
-    return httpx.Client(base_url=os.environ["XPERFECT_API"], headers={"Authorization": f"Bearer {token}"}, timeout=5)
+    return Client(base_url=os.environ["XPERFECT_API"], headers={"Authorization": f"Bearer {token}"}, timeout=5)
 
 
 def _call(api: httpx.Client, method: str, path: str, body: dict | None = None):

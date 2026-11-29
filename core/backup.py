@@ -18,14 +18,15 @@ an interrupted restore, or rolls back to that safety copy. vx refuses to restore
 """
 import datetime as dt
 import fcntl
-import functools
 import hashlib
 import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
+from core.paths import data, home as data_home
 
 ROOT = Path(__file__).resolve().parents[1]
 HOME = Path.home() / "Library" / "Application Support" / "Viventium Light" / "backups"
@@ -45,12 +46,14 @@ RESTORING = "restore-in-progress.json"  # in logs/, outside the files a backup c
 
 
 def home() -> Path:
-    return Path(os.environ.get("VX_BACKUPS") or HOME)
+    return Path(os.environ.get("VX_BACKUPS") or (data_home() / "backups" if os.environ.get("VX_HOME") else HOME))
 
 
 def _base(root: Path, top: str) -> Path:
-    if root.resolve() == ROOT.resolve() and top in ("state", "logs"):
-        return Path(os.environ.get("VX_" + top.upper()) or root / top).absolute()
+    if os.environ.get("VX_HOME") or root.resolve() == ROOT.resolve():
+        if top == "logs" and os.environ.get("VX_LOGS") and root.resolve() == ROOT.resolve():
+            return Path(os.environ["VX_LOGS"]).absolute()  # (this instance's own logs, as in release 51)
+        return data(top, root).absolute()
     return (root / top).absolute()
 
 
@@ -207,19 +210,8 @@ def _undo(folder: Path) -> bool:
     return folder.name.endswith(UNDO) or UNDO + "_" in folder.name
 
 
-def _exclusive(action):
-    """Serialize save, restore and startup recovery within this instance (not a shared backup bank)."""
-    @functools.wraps(action)
-    def run(root: Path = ROOT, *args, **kwargs):
-        from core.state import closed_file
-        lock = _path(_base(root, "logs"), RESTORING + ".lock")
-        with closed_file(lock, "a") as held:
-            fcntl.flock(held, fcntl.LOCK_EX)
-            return action(root, *args, **kwargs)
-    return run
 
 
-@_exclusive
 def save(root: Path = ROOT, tag: str = "", *, protect: tuple[Path, ...] = ()) -> Path:
     """A new backup. Each file is read once, written, and read back: the copy must be what was read."""
     from core.state import closed_file
@@ -263,16 +255,35 @@ def save(root: Path = ROOT, tag: str = "", *, protect: tuple[Path, ...] = ()) ->
     final = base / name
     work.rename(final)  # (whole, or not there)
     _sync(base)
-    protected = {p.resolve() for p in (*protect, final)}
-    for safety in (False, True):  # a safety copy never evicts a user's good backup
-        pool = [p for p in backups() if _undo(p) == safety]
+    retain((*protect, final))
+    return final
+
+
+def retain(protect=()):
+    """Update snapshots share the ordinary backup budget; never prune a live transaction's copies."""
+    from core.updates import mutate
+    base = home()
+    if not base.exists():
+        return
+    protected = {p.resolve() for p in protect}
+    # Journals are next to their installation, named by snapshot provenance.
+    snapshots = [p for p in base.iterdir() if p.is_dir() and (p / 'update-manifest.json').is_file()]
+    for snapshot in snapshots:
+        record = json.loads((snapshot / 'update-manifest.json').read_text())
+        root = record.get('root')
+        if root:
+            journal = Path(root).with_name(Path(root).name + '-update.json')
+            if journal.exists():
+                pending = json.loads(journal.read_text())
+                protected.update(Path(pending[k]).resolve() for k in ('snapshot', 'backup') if pending.get(k))
+    for safety in (False, True):
+        pool = sorted([p for p in [*backups(), *snapshots] if _undo(p) == safety], reverse=True)
         eligible = [p for p in reversed(pool) if p.resolve() not in protected]
         for old in eligible[:max(0, len(pool) - KEEP)]:
-            shutil.rmtree(old, ignore_errors=True)
-    for left in base.glob("*.partial"):  # (a backup that was interrupted)
+            mutate('remove', old)
+    for left in base.glob('*.partial'):
         if left.resolve() not in protected:
-            shutil.rmtree(left, ignore_errors=True)
-    return final
+            mutate('remove', left)
 
 
 def backups() -> list[Path]:
@@ -393,7 +404,6 @@ def _complete(root: Path) -> None:
         _sync(marker.parent)
 
 
-@_exclusive
 def recover(root: Path = ROOT) -> str:
     """Before startup: finish the selected copy, or durably choose the safety copy if the source was lost."""
     marker = _marker(root)
@@ -418,7 +428,6 @@ def recover(root: Path = ROOT) -> str:
     return f"Recovered interrupted restore from {folder.name}."
 
 
-@_exclusive
 def restore(root: Path, folder: Path) -> Path:
     """Validate first, keep the selected backup and safety copy, then mark the restore until it is whole."""
     if bad := damaged(folder):
@@ -426,7 +435,7 @@ def restore(root: Path, folder: Path) -> Path:
     if _incomplete(folder):
         raise OSError("This copy keeps incomplete files. Choose a complete backup to restart Viventium")
     plan(root, folder)
-    before = save.__wrapped__(root, tag=UNDO, protect=(folder,))  # already under the same lock
+    before = save(root, tag=UNDO, protect=(folder,))
     _record(root, {"source": str(folder.absolute()), "before": str(before.absolute()), "roots": _roots(root)})
     try:
         _apply(root, folder)
@@ -444,6 +453,107 @@ def _when(folder: Path) -> str:
     except (OSError, ValueError, KeyError, TypeError):
         return folder.name
 
+
+
+def _update_scopes(data_root: Path) -> list[Path]:
+    return [data_root / "state", *sorted((data_root / "brain").glob("state-*")),
+            *sorted((data_root / "profiles").glob("*.local.env")), data_root / "logs/profile"]
+
+
+def _update_sources(data_root: Path):
+    """Each file an update's backup keeps (DATA_ROOT is her data's home): its path, its name in the backup, and whether it is
+    a SQLite database (copied whole through SQLite; every other file is an APFS clone)."""
+    for scope in _update_scopes(data_root):
+        for source in scope.rglob("*") if scope.is_dir() else ([scope] if scope.is_file() else []):
+            relative = source.relative_to(scope)
+            if any(part in {"downloads", "venvs", "__pycache__"} or part.startswith("downloads.before-update") for part in relative.parts):
+                continue
+            if source.is_symlink() or not source.is_file() or source.name.endswith((".lock", "-wal", "-shm")):
+                continue
+            with source.open("rb") as f:
+                database = f.read(16) == b"SQLite format 3\0"
+            yield source, source.relative_to(data_root).as_posix(), database
+
+
+def update_bytes(root: Path) -> int:
+    """The space an update's backup of this install takes: each database written whole (a clone takes none)."""
+    return sum(source.stat().st_size for source, _, database in _update_sources(data_home(root)) if database)
+
+
+def save_bytes(root: Path) -> int:
+    """The space a backup (save) of the data in ROOT takes: every file it keeps, written whole."""
+    return sum(place(root, rel).stat().st_size for rel in files(root))
+
+
+def save_update(root: Path) -> Path:
+    """Required pre-switch safety backup, including SQLite WAL and private profiles.
+
+    This is the sole update backup. Plain rollback never restores it.
+    Models/environments are immutable caches; logs stay with carried data.
+    """
+    from core.updates import mutate, atomic
+    target = home() / (dt.datetime.now().strftime("%Y-%m-%d_%H%M%S_%f") + "_update")
+    work = target.with_name(target.name + ".partial")
+    mutate('mkdir', work)
+    install = root
+    root = data_home(root)
+    listed = {}
+    for source, rel, database in _update_sources(root):
+        copy = work / rel
+        mutate('mkdir', copy.parent)
+        if database:
+            mutate('sqlite', copy, source)
+        else:
+            mutate('copy', copy, source)
+            if digest(copy.read_bytes()) != digest(source.read_bytes()):
+                raise OSError(f"Data changed during update backup: {rel}")
+        mutate('chmod', copy, value=0o600)
+        with copy.open('rb') as f: os.fsync(f.fileno())
+        listed[rel] = digest(copy.read_bytes())
+    atomic(work / 'update-manifest.json', {"root": str(install.absolute()), "files": listed,
+           "scopes": [p.relative_to(root).as_posix() for p in _update_scopes(root)]})
+    mutate('rename', work, target)
+    retain((target,))
+    return target
+
+
+def restore_update(root: Path, folder: Path) -> None:
+    """Restore only the fixed mutable scopes; keep caches, environments and logs in place."""
+    from core.updates import mutate
+    root = data_home(root)
+    record = json.loads((folder / "update-manifest.json").read_text())
+    scopes = record["scopes"]
+    if any(s != 'state' and s != 'logs/profile' and not (
+            len(Path(s).parts) == 2 and (s.startswith('brain/state-') or
+            (s.startswith('profiles/') and s.endswith('.local.env')))) for s in scopes):
+        raise OSError('Unsafe update backup scope')
+    for rel, expected in record['files'].items():
+        parts = Path(rel).parts
+        if Path(rel).is_absolute() or '..' in parts or not any(rel == s or rel.startswith(s + '/') for s in scopes):
+            raise OSError('Unsafe update backup path')
+        if digest((folder / rel).read_bytes()) != expected:
+            raise OSError(f'Update backup is damaged: {rel}')
+    for path in (root / 'profiles').glob('*.local.env'):
+        if path.is_file() and not path.is_symlink() and path.relative_to(root).as_posix() not in record['files']:
+            mutate('unlink', path)
+    if 'logs/profile' not in record['files']:
+        mutate('unlink', root / 'logs/profile')
+    for scope in scopes:
+        base = root / scope
+        for path in base.rglob('*') if base.is_dir() else []:
+            rel = path.relative_to(root).as_posix()
+            if any(p in {'downloads', 'venvs', '__pycache__'} or p.startswith('downloads.before-update') for p in path.relative_to(base).parts):
+                continue
+            if path.is_file() and not path.is_symlink() and rel not in record['files']:
+                mutate('unlink', path)
+    for rel in record['files']:
+        destination = root / rel
+        _path(root, rel)
+        mutate('mkdir', destination.parent)
+        tmp = destination.with_name(destination.name + '.update-restore')
+        mutate('copy', tmp, folder / rel)
+        mutate('rename', tmp, destination)
+        _sync(destination.parent)
 
 def main(argv: list[str]) -> int:
     action = argv[0] if argv else ""

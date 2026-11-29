@@ -7,6 +7,11 @@ out=${1:?Usage: build.sh NEW_OUTPUT_DIR VERSION BUILD_NUMBER}
 version=${2:?Supply a version such as 0.1.0}
 build=${3:?Supply an increasing build number}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[0-9]+$ ]]
+# VX_SIGN_STANDIN=1: a dry run of the signed build with no Apple account (ad-hoc, with hardened runtime). It is never
+# combined with a real identity, so its test-only library exception can never reach a release.
+if [ -n "${VX_SIGN_STANDIN:-}" ] && [ "${VX_SIGN_IDENTITY:--}" != - ]; then
+  echo "VX_SIGN_STANDIN is a dry run: it signs ad-hoc only, never with $VX_SIGN_IDENTITY" >&2; exit 1
+fi
 mkdir "$out"
 out=$(cd "$out" && pwd)
 tmp=$(mktemp -d "$out/.build.XXXXXXXX")
@@ -28,9 +33,28 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$tmp/AppIcon.iconset" 
 python3 "$root/tools/package/export.py" --payload "$app/Contents/Resources/Light"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$root" python3 -c 'import json; from settings.catalog import setup_accounts; print(json.dumps(setup_accounts()))' \
   > "$app/Contents/Resources/SetupAccounts.json"
+sparkle=
+flags=()
+if [ -n "${VX_UPDATE_FEED:-}${VX_UPDATE_PUBLIC_KEY:-}" ]; then
+  : "${VX_UPDATE_FEED:?Both the feed URL and EdDSA public key are required}"
+  : "${VX_UPDATE_PUBLIC_KEY:?Both the feed URL and EdDSA public key are required}"
+  sparkle=$(python3 "$root/tools/package/sparkle.py" "${VX_SPARKLE_CACHE:-$out/.sparkle}")
+  mkdir -p "$app/Contents/Frameworks"
+  ditto "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
+  cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"
+  flags=(-F "$sparkle" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks)
+fi
+printf '%s\n' "$version" > "$app/Contents/Resources/Light/.vx-version"
+python3 - "$app/Contents/Resources/Light" <<'IDENTITY'
+import hashlib, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+file = root / '.vx-release'
+file.write_text(hashlib.sha256((file.read_text() + (root / '.vx-version').read_text()).encode()).hexdigest() + ' packaged\n')
+IDENTITY
 source=$(cat "$app/Contents/Resources/Light/.vx-release")
 swiftc -target arm64-apple-macos15.0 -O -module-cache-path "$tmp/modules" \
-  -o "$bin" "$root/tools/menubar/main.swift"
+  -o "$bin" "$root/tools/menubar/main.swift" ${flags[@]+"${flags[@]}"}
 for side in 16 32 128 256 512; do
   "$bin" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}.png" "$side"
   "$bin" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}@2x.png" "$((side * 2))"
@@ -56,10 +80,54 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>
 EOF
+if [ -n "$sparkle" ]; then
+  python3 - "$app/Contents/Info.plist" <<'PYLIST'
+import base64, os, plistlib, sys
+from urllib.parse import urlparse
+url = os.environ['VX_UPDATE_FEED']
+if urlparse(url).scheme not in ('https', 'http') or (urlparse(url).scheme == 'http' and urlparse(url).hostname not in ('localhost', '127.0.0.1')):
+    raise SystemExit('The update feed must use HTTPS (loopback HTTP is allowed for local QA)')
+key = os.environ['VX_UPDATE_PUBLIC_KEY']
+if len(base64.b64decode(key, validate=True)) != 32:
+    raise SystemExit('The update public key must be a base64 Ed25519 public key')
+with open(sys.argv[1], 'rb') as f: info = plistlib.load(f)
+info.update(SUFeedURL=url, SUPublicEDKey=key, SUEnableAutomaticChecks=True,
+            SUAutomaticallyUpdate=True, SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
+with open(sys.argv[1], 'wb') as f: plistlib.dump(info, f)
+PYLIST
+fi
 plutil -lint "$app/Contents/Info.plist"
 ln -s /Applications "$layout/Applications"
-# The launcher is the only executable code in the bundle. Sign any future nested code before sealing the app.
-codesign --force --sign - "$app"
+# Sign real nested bundles inside-out. Never use --deep for signing.
+# A real identity: hardened runtime and a secure timestamp on every part (the notary service requires both).
+# The stand-in: hardened runtime, ad-hoc; with Sparkle in, the launcher may load Sparkle's ad-hoc framework only through
+# the test-only library exception (a Developer ID build loads it as its own team's code).
+identity=${VX_SIGN_IDENTITY:--}
+sign_options=()
+app_options=()
+if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
+elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
+  sign_options=(--options runtime)
+  if [ -n "$sparkle" ]; then
+    cat >"$tmp/standin.entitlements" <<'STANDIN'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+STANDIN
+    app_options=(--entitlements "$tmp/standin.entitlements")
+  fi
+fi
+if [ -n "$sparkle" ]; then
+  framework="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
+  # (Sparkle's own order and commands; its Downloader keeps the entitlements it ships with)
+  codesign --force ${sign_options[@]+"${sign_options[@]}"} --sign "$identity" "$framework/XPCServices/Installer.xpc"
+  codesign --force ${sign_options[@]+"${sign_options[@]}"} --preserve-metadata=entitlements --sign "$identity" \
+    "$framework/XPCServices/Downloader.xpc"
+  for code in "$framework/Autoupdate" "$framework/Updater.app" "$app/Contents/Frameworks/Sparkle.framework"; do
+    codesign --force ${sign_options[@]+"${sign_options[@]}"} --sign "$identity" "$code"
+  done
+fi
+codesign --force ${sign_options[@]+"${sign_options[@]}"} ${app_options[@]+"${app_options[@]}"} --sign "$identity" "$app"
 hdiutil create -volname "Viventium AI" -srcfolder "$layout" -fs HFS+ -format UDZO "$image"
 hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
 mounted=1
@@ -68,5 +136,6 @@ ditto "$volume/$app_name" "$tmp/Applications/$app_name"
 hdiutil detach "$volume"
 mounted=
 codesign --verify --deep --strict --verbose=2 "$tmp/Applications/$app_name"
+bash "$root/tools/package/check-launch.sh" "$tmp/Applications/$app_name"
 mv "$layout" "$out/DMG layout"
 mv "$image" "$out/Viventium AI.dmg"

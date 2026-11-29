@@ -9,6 +9,7 @@ Nothing half-done ever looks ready: a model counts as installed only when every 
 the program that runs it is there. Before anything is downloaded, this Mac's free space and memory are
 checked, and a refusal says why in plain words.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -22,13 +23,16 @@ import time
 import urllib.request
 from pathlib import Path
 
+from core.paths import data
+
+
 from settings import catalog
 from settings.store import ROOT, clean_env, private_open, private_write, state_file
 
 CODE = Path(__file__).resolve().parents[1]
 OFFLINE = os.environ.get("VX_SETTINGS_OFFLINE") == "1"  # tests: nothing is downloaded, nothing is run
 MARGIN = 20e9  # bytes left free after an install (a full disk can corrupt things)
-PASSED_ON = ("VX_SETTINGS_ROOT", "VX_SETTINGS_OFFLINE", "VX_STATE", "VX_MEDIA_HOME", "VX_SETTINGS_MEDIA", "VX_SETTINGS_MODELS",
+PASSED_ON = ("VX_UPDATE_ROOT", "PYTHONDONTWRITEBYTECODE", "VX_SETTINGS_ROOT", "VX_SETTINGS_OFFLINE", "VX_STATE", "VX_MEDIA_HOME", "VX_SETTINGS_MEDIA", "VX_SETTINGS_MODELS",
              "VX_SETTINGS_NOT_INSTALLED", "VX_SETTINGS_FREE_GB", "VX_SOULFACE_PACKAGE", "VX_SOULFACE_SHA256", "VX_SETTINGS_INSTALL_FAILS", "VX_SETTINGS_INSTALL_STEP", "OLLAMA_MODELS")
 
 # Photo and video models: main Viventium's qualified sources (viventium-media 0.1.3), at exact revisions.
@@ -73,9 +77,15 @@ TOOLS = {
 
 # -- Where things are --
 
+
+
 def media_home() -> Path:
     """The folder that holds the media runtime (.venv, sdcpp) and the weights (models/)."""
-    return Path(os.environ.get("VX_MEDIA_HOME") or CODE / "tools" / "media")
+    return Path(os.environ.get("VX_MEDIA_HOME") or data("tools/media", CODE))
+
+
+def media_env():
+    return (CODE / "tools/media/.venv") if os.environ.get('VX_HOME') else media_home() / '.venv'
 
 
 def whole(model: str, folder: Path) -> bool:
@@ -212,7 +222,7 @@ def weights(model: str) -> Path | None:
 
 
 def runtime_bin(model: str) -> Path:
-    return media_home() / (".venv/bin" if MEDIA[model]["runtime"] == "mflux" else "sdcpp")
+    return media_env() / "bin" if MEDIA[model]["runtime"] == "mflux" else media_home() / "sdcpp"
 
 
 def runtime_ready(model: str) -> bool:
@@ -239,8 +249,8 @@ def media_ready(model: str) -> bool:
 def tool_ready(name: str) -> bool:
     """Whether a provider's own command-line tool is on this Mac."""
     if OFFLINE:  # (tests say what is missing in the environment, or in a file so it can change while the page is open)
-        missing = os.environ.get("VX_SETTINGS_NOT_INSTALLED", "").split() + ((ROOT / "logs" / "not-installed").read_text().split()
-                                                                           if (ROOT / "logs" / "not-installed").exists() else [])
+        missing = os.environ.get("VX_SETTINGS_NOT_INSTALLED", "").split() + ((data("logs", ROOT) / "not-installed").read_text().split()
+                                                                           if (data("logs", ROOT) / "not-installed").exists() else [])
         return name not in missing or done(name)
     return bool(tool_path(name))
 
@@ -493,12 +503,13 @@ def start(item: str) -> str:
         return ""
     if why := refuse(item):
         return why
-    logs = ROOT / "logs"
+    logs = data("logs", ROOT)
     env = {**clean_env(), **{k: os.environ[k] for k in PASSED_ON if k in os.environ}}
     write(item, state="running", percent=0, words="Starting")  # (with this process's pid, until the helper writes its own)
     with private_open(logs / f"install-{note(item).stem}.log") as log:
-        child = subprocess.Popen([sys.executable, "-m", "settings", "install", item], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
-                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        command = [sys.executable, str(CODE / "core/processes.py"), "launch", str(logs), "install", sys.executable, "-B", "-m", "settings", "install", item]
+        child = subprocess.Popen(command, cwd=CODE, env=env, stdin=subprocess.DEVNULL,
+                                 stdout=log, stderr=subprocess.STDOUT)
     if read(item).get("pid") == os.getpid():
         write(item, state="running", percent=0, words="Starting", pid=child.pid)
     return ""
@@ -534,18 +545,19 @@ def media_runtime(item: str) -> None:
     if not shutil.which("uv"):
         raise missing("uv")
     home.mkdir(parents=True, exist_ok=True)
-    if not (home / ".venv" / "bin" / "python").exists():
-        run_step(["uv", "venv", "-q", "--python", "3.12", str(home / ".venv")], "Python for the picture tools could not be set up.")
-    if kind_ == "mflux" or not (home / ".venv" / "bin" / "hf").exists():  # (hf, the downloader, comes with MFLUX)
-        run_step(["uv", "pip", "install", "-q", "--python", str(home / ".venv" / "bin" / "python"), "-r", str(CODE / "tools" / "media" / "requirements.txt")],
+    if not (media_env() / "bin" / "python").exists():
+        run_step(["uv", "venv", "-q", "--python", "3.12", str(media_env())], "Python for the picture tools could not be set up.")
+    if kind_ == "mflux" or not (media_env() / "bin" / "hf").exists():  # (hf, the downloader, comes with MFLUX)
+        run_step(["uv", "pip", "install", "-q", "--python", str(media_env() / "bin" / "python"), "-r", str(CODE / "tools/media/requirements.txt")],
                  "The picture tools could not be downloaded. Is this Mac online?")
     if kind_ == "sdcpp" and not runtime_ready(item):
-        spec, source = RUNTIMES["sdcpp"], home / "sdcpp-source"
+        spec = RUNTIMES["sdcpp"]
+        source = CODE / "tools/media/sdcpp-source" if os.environ.get("VX_HOME") else home / "sdcpp-source"
         for tool in ("git", "ffmpeg", "ffprobe", "cc"):
             if not shutil.which(tool):
                 raise missing(tool)
-        run_step(["uv", "pip", "install", "-q", "--python", str(home / ".venv" / "bin" / "python"), "cmake"], "The build tool could not be downloaded.")
-        cmake = str(home / ".venv" / "bin" / "cmake")
+        run_step(["uv", "pip", "install", "-q", "--python", str(media_env() / "bin" / "python"), "cmake"], "The build tool could not be downloaded.")
+        cmake = str(media_env() / "bin" / "cmake")
         if not (source / ".git").exists():
             run_step(["git", "clone", "-q", spec["source"], str(source)], "The video program's source could not be downloaded.")
         run_step(["git", "-C", str(source), "checkout", "-q", spec["commit"]], "The video program's qualified version was not found.")
@@ -582,7 +594,7 @@ def media(item: str) -> None:
         watcher = threading.Thread(target=watch, daemon=True)
         watcher.start()
         try:  # the documented way: the Hugging Face downloader, an exact revision, into the model's own folder
-            run_step([str(media_home() / ".venv" / "bin" / "hf"), "download", spec["repo"], *(spec["files"] or []), "--revision", spec["revision"],
+            run_step([str(media_env() / "bin" / "hf"), "download", spec["repo"], *(spec["files"] or []), "--revision", spec["revision"],
                       "--local-dir", str(folder)], "The download stopped. Is this Mac online? Try again: it continues where it left off.",
                      env={**clean_env(), "HF_HUB_DISABLE_TELEMETRY": "1", "HF_HUB_DISABLE_IMPLICIT_TOKEN": "1", "HF_HUB_DISABLE_PROGRESS_BARS": "1"})
         finally:
@@ -624,7 +636,7 @@ def model(item: str) -> None:
             raise Stop("Ollama, which runs models on this Mac, is not set up yet, so nothing was downloaded.")
         port = 11438
         server = subprocess.Popen([str(ollama[-1]), "serve"], env={**clean_env(), "OLLAMA_HOST": f"127.0.0.1:{port}", "OLLAMA_NOPRUNE": "1"},
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(40):
             if port_open(port):
                 break
@@ -647,6 +659,7 @@ def model(item: str) -> None:
     finally:
         if server:
             server.terminate()
+            server.wait(timeout=5)
     if item not in local_models():
         raise Stop("The model did not arrive whole. Try again.")
 

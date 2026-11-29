@@ -29,6 +29,8 @@ import httpx
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from core.paths import data
+
 from livekit.agents import AgentSession  # noqa: E402
 
 from brain import feelings  # noqa: E402
@@ -52,7 +54,7 @@ INBOX = STATE_ROOT / "core" / "telegram-inbox.json"  # messages taken from Teleg
 OUTBOX = STATE_ROOT / "core" / "telegram-outbox.json"  # each message she sends, until Telegram has it (or refused it)
 RETRY_FOR = 900.0  # s a message that cannot have reached Telegram is tried again, with the same words
 BACKOFF = (2.0, 60.0)  # s before the next try of such a message: the first wait, doubling, and the longest
-TURNS = Path(os.environ.get("VX_TURNS") or ROOT / "logs" / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
+TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
 GATHER = 1.5  # s: messages that arrive this close together are answered as one turn
 ANSWER_WAIT, ANSWER_LATE, ANSWER_RETRY = 300, 30, 5
 ANSWER_INTERRUPT = 6  # the LiveKit handle normally ends within five seconds of a forced interrupt
@@ -1103,17 +1105,21 @@ class Telegram:
                 await asyncio.wait_for(self.wake.wait(), 1.0)
             self.wake.clear()
             while (entry := self._due()) is not None:
-                if entry["part"]:  # ("typing…" before the next message: only a courtesy, an outage page's answer too)
-                    with contextlib.suppress(httpx.HTTPError, RuntimeError, ValueError):
-                        await self.bot.call("sendChatAction", chat_id=entry["chat"], action="typing")
-                    await asyncio.sleep(min(2.5, 0.5 + len(entry["text"]) / 120))
-                # (the files she offered, read before it is marked as being sent: a stop now leaves it to send)
-                links = await _file_links(entry["text"]) if entry["kind"] != "plain" else None
-                self._sending(entry)
-                state, sent, why = await self._send(entry, links)
-                if state == "again" and time.time() - entry["first"] > RETRY_FOR:
-                    state = "failed"
-                self._mark(entry, state, sent, why)
+                await self._deliver_outgoing(entry)
+
+    async def _deliver_outgoing(self, entry):
+        """Drain through the durable receipt; pending messages stay on current data."""
+        if entry["part"]:  # ("typing…" before the next message: only a courtesy, an outage page's answer too)
+            with contextlib.suppress(httpx.HTTPError, RuntimeError, ValueError):
+                await self.bot.call("sendChatAction", chat_id=entry["chat"], action="typing")
+            await asyncio.sleep(min(2.5, 0.5 + len(entry["text"]) / 120))
+        # (the files she offered, read before it is marked as being sent: a stop now leaves it to send)
+        links = await _file_links(entry["text"]) if entry["kind"] != "plain" else None
+        self._sending(entry)
+        state, sent, why = await self._send(entry, links)
+        if state == "again" and time.time() - entry["first"] > RETRY_FOR:
+            state = "failed"
+        self._mark(entry, state, sent, why)
 
     def _due(self) -> dict | None:
         """The first message still to go, and only when its time has come: never one behind it (a message waiting out a

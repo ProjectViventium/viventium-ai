@@ -18,6 +18,7 @@ whole (atomic writes) and changed under a file lock. Settings (profiles/*.env):
   FEELINGS_TIMEOUT         seconds per appraisal attempt (default 30)
   FEELINGS_REACTION        always (default) | classified (a classifier decides first) | disabled (hold)
 """
+
 import asyncio
 import datetime as dt
 import fcntl
@@ -510,7 +511,7 @@ def _start_reactor() -> None:
     env = _reactor_env()
     with closed_file(LOG, "a") as out:  # (his alone from the start: core/state.py)
         subprocess.Popen([sys.executable, "-m", "brain.feelings", "react", str(STATE)], cwd=ROOT, env=env,
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out)
 
 
 def _reactor(appraise=None) -> None:

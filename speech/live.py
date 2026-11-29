@@ -7,6 +7,7 @@ import asyncio
 import os
 import subprocess
 from pathlib import Path
+from core.paths import data
 
 ROOT = Path(__file__).resolve().parents[1]
 KEYS = ("TTS", "TTS_VOICE", "TTS_FALLBACK", "TTS_FALLBACK_VOICE", "TTS_MODEL", "TTS_URL", "TTS_STREAM",
@@ -23,16 +24,16 @@ def home() -> Path:
 def files(root: Path | None = None) -> list[Path]:
     """The profile's three files, in the order ./vx reads them (load_profile): later ones win."""
     root = root or home()
-    marker = root / "logs" / "profile"
+    marker = data("logs/profile", root)
     profile = (marker.read_text().strip() if marker.exists() else "") or os.environ.get("PROFILE", "local")
     folder = root / "profiles"
-    return [folder / f"{profile}.env", folder / "machine.local.env", folder / f"{profile}.local.env"]
+    return [folder / f"{profile}.env", data("profiles/machine.local.env", root), data(f"profiles/{profile}.local.env", root)]
 
 
 def stamp(root: Path | None = None) -> tuple:
     """What the voice was last read from: a change to any of the files (or to the profile) is a new stamp."""
     root = root or home()
-    marker = root / "logs" / "profile"
+    marker = data("logs/profile", root)
     from core.downloads import home as downloads_home
     return tuple((str(f), f.stat().st_mtime_ns if f.exists() else 0)
                  for f in [marker, *files(root), downloads_home() / "voice.json"])

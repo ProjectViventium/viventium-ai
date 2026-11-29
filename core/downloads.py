@@ -15,11 +15,13 @@ import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from core.paths import data
 MANIFEST = json.loads((ROOT / "core/downloads.json").read_text())
 
 
 def home():
-    return Path(os.environ.get("VX_STATE") or ROOT / "state") / "downloads"
+    return data("state", ROOT) / "downloads"
 
 
 def digest(path, kind="sha256"):

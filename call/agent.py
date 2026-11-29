@@ -16,6 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from core.paths import data
+
 from livekit import rtc  # noqa: E402
 from livekit.agents import AgentServer, AgentSession, JobContext, JobProcess, JobRequest, RunContext, cli, function_tool, inference  # noqa: E402,E501
 from livekit.agents.llm import ChatMessage, ToolError, ToolResult  # noqa: E402
@@ -48,7 +50,7 @@ from speech import live as live_voice  # noqa: E402
 from speech import sounds  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
 
-TURNS = Path(os.environ.get("VX_TURNS") or ROOT / "logs" / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
+TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
 disk = OrderedIO()
 
 
@@ -665,7 +667,7 @@ async def call(ctx: JobContext) -> None:
         if helpers.available() and os.environ.get("LIFE"):
             with state.log_file("memory.log") as log:
                 subprocess.Popen([sys.executable, "-m", "core.life", "summary", ctx.room.name], cwd=ROOT,
-                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL, start_new_session=True)
+                                 stdout=log, stderr=log, stdin=subprocess.DEVNULL)
 
     ctx.add_shutdown_callback(remember_call)
     note("call_start", one_path=True, timing={**TIMING, "turn_model": os.environ.get("TURN_MODEL", "english"),
@@ -714,7 +716,17 @@ async def call(ctx: JobContext) -> None:
     # (Its connection quality goes LOST within seconds of a closed browser; the participant only
     # leaves the room when LiveKit's reconnect window ends, about 20 s later.)
     earlier = await asyncio.to_thread(relationship.recent)
+
+    async def notice(words: str) -> None:
+        """Light's notice of who answers for her mind (Queen._mind_answering), once in this room: said in her voice
+        while he talks, its words shown as she says them (a notice only shown is never heard on a call); shown while
+        he types. Her history keeps it once, as Light's (the Queen's own row)."""
+        if voice["on"]:
+            session.say(words, add_to_chat_ctx=False)
+        else:
+            await show(words)
     queen = Queen(history=earlier, call_id=ctx.room.name, record=note, show=show, show_approval=show_approval,
+                  show_notice=notice,
                   extra_tools=file_tools(ctx.room.name, channel_now, files, show, note), files=files.named,
                   offer_worker_file=offer_worker_file,
                   lookup_worker_files=workers.lookup_worker_files, workers=workers,

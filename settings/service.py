@@ -11,6 +11,7 @@ Every change saves by itself; there is nothing to confirm. What a change touches
 A profile (Local, Hybrid, Cloud) says where each part runs: on this Mac or online. The option itself is the
 one you last chose for that place, never a default we fixed; your choices are remembered per place.
 """
+
 import os
 import re
 import time

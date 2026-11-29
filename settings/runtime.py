@@ -26,6 +26,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+from core.paths import data
+
 from core.harness_status import Connection, connection
 from settings import catalog, install, store
 from settings.store import ROOT, clean_env, private_open, private_write, read
@@ -34,7 +36,7 @@ OFFLINE = os.environ.get("VX_SETTINGS_OFFLINE") == "1"  # tests: no Keychain, no
 # The test bench's page (tools/bench/bench.py): the menu bar, starting with this Mac and the app are this Mac's own and
 # his Light's; the bench never changes them, and says so.
 BENCH = os.environ.get("VX_SETTINGS_BENCH") == "1"
-LOGS = ROOT / "logs"
+LOGS = data("logs", ROOT)
 CODE = Path(__file__).resolve().parents[1]  # (this checkout's code: her state is read from here, whatever the settings root)
 SETTLE = float(os.environ.get("VX_SETTINGS_SETTLE", "4"))  # s: choices made in a row are applied together
 
@@ -42,8 +44,9 @@ SETTLE = float(os.environ.get("VX_SETTINGS_SETTLE", "4"))  # s: choices made in 
 def vx(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
     """One call to the vx at the settings root. Never raises: a vx that cannot be run, or that does not finish in time,
     comes back as a failed run whose own words say why (for her settings log, never for the page)."""
+    env = clean_env()
     try:
-        return subprocess.run(["/bin/bash", str(ROOT / "vx"), *args], cwd=ROOT, env=clean_env(), stdin=subprocess.DEVNULL,
+        return subprocess.run(["/bin/bash", str(ROOT / "vx"), *args], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                               capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as e:
         said = "\n".join(x.decode(errors="replace") if isinstance(x, bytes) else x for x in (e.stdout, e.stderr) if x)
@@ -155,7 +158,7 @@ def xperfect(method: str, path: str, body: dict | None = None, timeout: float = 
         return _xperfect_stand_in(method, path, body)
     import urllib.error
     try:
-        state = Path(os.environ["XPERFECT_STATE"]) if BENCH else ROOT / "brain" / "state-cloud"
+        state = Path(os.environ["XPERFECT_STATE"]) if BENCH else data("brain/state-cloud", ROOT)
         api = os.environ["XPERFECT_API"] if BENCH else XP_API
         token = json.loads((state / "secrets.json").read_text())["api_token"]
         request = urllib.request.Request(api + path, method=method, data=None if body is None else json.dumps(body).encode(),
@@ -317,7 +320,7 @@ def signed_in_as(name: str, account_id: str = "") -> str:
         return known[key]["who"]
     home = None
     if account_id:  # (xPerfect keeps each account's home under its own state: data/provider_accounts/<tenant>/<owner>/<id>)
-        home = next(iter(sorted((ROOT / "brain" / "state-cloud" / "data" / "provider_accounts").glob(f"*/*/{account_id}"))), None)
+        home = next(iter(sorted((data("brain/state-cloud", ROOT) / "data" / "provider_accounts").glob(f"*/*/{account_id}"))), None)
     who = "" if account_id and home is None else _who(name, home)
     known[key] = {"who": who, "t": time.time()}
     private_write(cache, json.dumps(known))
@@ -471,7 +474,7 @@ def connect_chatgpt(account: str | None) -> str:
     if BENCH and (path := os.environ.get("VX_SIWC_CONSENT_FILE")):
         env["VX_SIWC_CONSENT_FILE"] = path
     subprocess.Popen([sys.executable, "-m", "settings", "chatgpt-connect", account or ""], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     for _ in range(30):
         status = chatgpt_sign_in.connection.status()
         if status["pending"] or status.get("account") and status["state"] == "connected":
@@ -548,7 +551,7 @@ def sign_in(name: str) -> str:
         # (a test's stand-ins of xAI, loopback only, go with it: core/grok_sign_in never sends anything else there)
         env = {**clean_env(), **{k: os.environ[k] for k in ("VX_STATE", "GROK_AUTH_ISSUER", "GROK_PLAN_URL") if os.environ.get(k)}}
         subprocess.Popen([sys.executable, "-m", "settings", "own-sign-in", name], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):  # (its code, on the page as soon as xAI gives it; a result older than this start is not its)
             _own_now.pop(name, None)
             now = own_sign_in(name)
@@ -565,7 +568,7 @@ def sign_in(name: str) -> str:
         return f"Install {install.name(name)} first."
     if not OFFLINE:
         subprocess.Popen([install.tool_path(name), *spec["login"][1:]], cwd=ROOT, env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
+                         stderr=subprocess.DEVNULL)
         (LOGS / "settings-signins.json").unlink(missing_ok=True)  # asked again next time
     return ""
 
@@ -598,7 +601,9 @@ def system() -> dict:
             blocked = bool(json.loads(KEEPER_NOTE.read_text()).get("blocked"))
         except (OSError, ValueError):
             blocked = False
-    return {"login": login, "menubar": "menubar: on" in vx("menubar").stdout, "blocked": login and blocked}
+    from core.updates import status
+    return {"login": login, "menubar": "menubar: on" in vx("menubar").stdout, "blocked": login and blocked,
+            "update": status(ROOT)}
 
 
 def show_privacy() -> None:
@@ -734,7 +739,7 @@ def phone_address() -> dict:
 
 def phone_state() -> Path:
     """Her folder for the phone (call/phone.py's HOME): the doors' certificate, the round of pairings."""
-    return Path(os.environ.get("VX_STATE") or ROOT / "state") / "core" / "phone"
+    return data("state", ROOT) / "core" / "phone"
 
 
 def phone_fingerprint() -> str:
@@ -858,7 +863,7 @@ def apply_when_idle(profile: str) -> None:
     env = {**clean_env(), **{k: os.environ[k] for k in ("VX_SETTINGS_ROOT", "VX_SETTINGS_OFFLINE", "VX_SETTINGS_SETTLE",
                                                          "VX_STATE") if k in os.environ}}
     child = subprocess.Popen([sys.executable, "-m", "settings", "applier"], cwd=Path(__file__).resolve().parents[1], env=env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     private_write(LOGS / "settings-apply.pid", str(child.pid))
 
 
@@ -877,15 +882,20 @@ def applier() -> None:
                 private_write(pending_file, json.dumps({**pending, "state": "waiting", "for": wait}))
             time.sleep(0.5 if wait == "settling" else 3)
             continue
-        private_write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
-        # The call page marks a call as it starts and then reads this state (call/ui/app/api/token); looking once
-        # more after saying "restarting" means a call that began in between is seen by one side or the other.
-        if busy():
-            continue
-        with private_open(LOGS / "settings-restart.log") as log:
-            code = subprocess.run(["/bin/bash", str(ROOT / "vx"), "restart", pending["profile"]], cwd=ROOT,
-                                  env={**clean_env(), "VX_NO_OPEN": "1", "VX_KEEP_UI": "1"}, stdin=subprocess.DEVNULL,
-                                  stdout=log, stderr=subprocess.STDOUT).returncode
+        from core.update_gate import closed, descriptor
+        from core.updates import GUARDIAN
+        with closed(ROOT):
+            # The final quiet check and restart share one kernel boundary with call claims.
+            if busy():
+                continue
+            private_write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
+            with private_open(LOGS / "settings-restart.log") as log:
+                command = [sys.executable, '-c', GUARDIAN, str(os.getpid()), '180', '1',
+                           '/bin/bash', str(ROOT / 'vx'), 'restart', pending['profile']]
+                code = subprocess.run(command, cwd=ROOT, pass_fds=(descriptor(ROOT),),
+                                      env={**clean_env(), "VX_NO_OPEN": "1", "VX_KEEP_UI": "1",
+                                           "VX_START_ADMITTED": "1", "VX_UPDATE_ROOT": str(ROOT)},
+                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
         try:
             newer = json.loads(pending_file.read_text())
         except (OSError, ValueError):

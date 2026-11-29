@@ -23,3 +23,10 @@ A part set to run on this Mac processes its input here. The Local profile uses o
 Hybrid and Cloud can send inputs to the services selected in Settings. For example, an online mind receives your words and relevant conversation or memory context. Online transcription receives your audio. An online voice service receives the text it speaks. Each service handles its input under its own policies.
 
 An online Worker can receive the task and the context or files it needs. A connected service receives the data needed for the action it performs. Telegram conversations also pass through Telegram.
+
+## What is new
+
+Signed release builds can update in the background. Preparation keeps the current version running. The runtime
+waits for calls and work to finish, keeps a checked backup and checks its parts and mind after the switch. A failed
+update returns to the previous version. Settings → System shows the version and a reason when an update must wait.
+The release's short change notes are in `brain/whats-new.md`.

@@ -11,6 +11,9 @@ importers:
       '@livekit/components-react':
         specifier: ^2.9.24
         version: 2.9.24(@livekit/krisp-noise-filter@0.2.16(livekit-client@2.22.2(@types/dom-mediacapture-record@1.0.22)))(livekit-client@2.22.2(@types/dom-mediacapture-record@1.0.22))(react-dom@19.1.1(react@19.1.1))(react@19.1.1)(tslib@2.8.1)
+      '@next/env':
+        specifier: 15.5.27
+        version: 15.5.27
       '@paper-design/shaders-react':
         specifier: 0.0.82
         version: 0.0.82(@types/react@19.1.12)(react@19.1.1)

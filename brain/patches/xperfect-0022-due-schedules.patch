@@ -1,0 +1,40 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -15625,6 +15625,17 @@
+             callback_dead_lettered = conn.execute(callback_dead_lettered_query, dead_lettered_params).fetchone()[0]
+             callback_max_attempts = conn.execute(callback_max_attempts_query, max_attempts_params).fetchone()[0]
+             oldest_pending = conn.execute(callback_oldest_pending_query, pending_params).fetchone()[0]
++            due_schedules = 0
++            for table, condition in (
++                ('scheduled_runs', "state IN ('pending', 'claimed') AND run_at <= ?"),
++                ('recurring_schedule_definitions', 'active = 1 AND next_run_at <= ?')):
++                conditions, params = [condition], [utc_now()]
++                for key, value in (('tenant_id', tenant_id), ('owner_id', owner_id)):
++                    if value:
++                        conditions.append(key + ' = ?'); params.append(value)
++                due_schedules += conn.execute('SELECT COUNT(*) FROM ' + table + ' WHERE ' +
++                                              ' AND '.join(conditions), params).fetchone()[0]
++
+         callback_oldest_pending_age_seconds = 0
+         if oldest_pending:
+             try:
+@@ -15645,6 +15656,7 @@
+             "queued_runs": queued_runs,
+             "active_runs": active_runs,
+             "events": events,
++            "due_schedules": due_schedules,
+             "callback_pending": callback_pending,
+             "callback_delivering": callback_delivering,
+             "callback_dead_lettered": callback_dead_lettered,
+diff --git a/runtime_phase1/src/workers_projects_runtime/models.py b/runtime_phase1/src/workers_projects_runtime/models.py
+--- a/runtime_phase1/src/workers_projects_runtime/models.py
++++ b/runtime_phase1/src/workers_projects_runtime/models.py
+@@ -1068,6 +1068,7 @@
+     queued_runs: int
+     active_runs: int
+     events: int
++    due_schedules: int = 0
+     callback_pending: int = 0
+     callback_delivering: int = 0
+     callback_dead_lettered: int = 0

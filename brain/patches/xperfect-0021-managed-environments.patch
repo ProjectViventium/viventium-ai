@@ -1,0 +1,16 @@
+diff --git a/scripts/host.py b/scripts/host.py
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -322,6 +322,12 @@
+ 
+ 
+ def install(state: Path) -> None:
++    # A deployment can supply immutable, pre-built environments. Never resync those in place.
++    if configuration(state).get("managed_environments", False):
++        for name in PROJECTS:
++            if not (state / "venvs" / name / "bin/python").is_file():
++                raise RuntimeError("A managed environment is missing; prepare it before starting")
++        return
+     uv = shutil.which("uv")
+     if not uv:
+         raise RuntimeError("Install uv from https://docs.astral.sh/uv/getting-started/installation/ and run again")

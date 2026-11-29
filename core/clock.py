@@ -34,13 +34,15 @@ import sys
 import time
 from pathlib import Path
 
+from core.paths import data
+
 from core import life, schedules, shared
 from core.state import call_live
 
 ROOT = Path(__file__).resolve().parents[1]
 
 TICK = 20  # s (as Telegram's clock)
-LOCK = ROOT / "logs" / "tests.lock"  # held by a live ./vx test run (vx: tests_running)
+LOCK = data("logs", ROOT) / "tests.lock"  # held by a live ./vx test run (vx: tests_running)
 log = logging.getLogger("clock")
 
 

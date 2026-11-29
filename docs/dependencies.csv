@@ -900,3 +900,5 @@ vendored: font,Inter Tight,variable,SIL OFL 1.1 (licence file beside it)
 vendored: font,Public Sans,variable,SIL OFL 1.1 (licence file beside it)
 vendored: font,Commit Mono,otf,SIL OFL 1.1 (font licence beside the assets)
 copied: main Viventium,Feelings kernel and prompts; character prompts; Life template; viventium-media,the owner's project,main Viventium's licence (not read here)
+
+build-only framework,Sparkle,2.10.1,MIT (licence included in the official distribution)

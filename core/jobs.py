@@ -18,6 +18,7 @@ asked to be told somewhere goes only there. A job leaves only when told (or canc
 question waiting for his answer, a quiet result and an unknown delivery stay, visible to her, never told again by
 themselves.
 """
+
 import fcntl
 import json
 import logging

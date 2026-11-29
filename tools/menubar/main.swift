@@ -16,6 +16,7 @@
 // until you allow that program by name. launchd running /bin/bash on ./vx there just fails ("Operation not
 // permitted") and nobody is asked; an app is asked for properly, once, and everything it starts is allowed with it.
 import AppKit
+import Darwin
 
 let given = CommandLine.arguments.count > 1 && !CommandLine.arguments[1].hasPrefix("-") ? CommandLine.arguments[1] : nil
 let built = Bundle.main.object(forInfoDictionaryKey: "ViventiumRoot") as? String
@@ -55,13 +56,59 @@ let parts = instance == "dev" ? instanceParts(file: Bundle.main.object(forInfoDi
 let openNoteObject: String? = parts?.folder ?? root  // (this installation's own: another Viventium's app is never asked)
 let page = parts?.page ?? (instance == "dev" ? "http://127.0.0.1:3700"  // (the dev copy never opens his page, even unset)
     : "http://localhost:\(ProcessInfo.processInfo.environment["UI_PORT"] ?? "3400")")
-let keeping = CommandLine.arguments.contains("--keep")
+let keepArgument = CommandLine.arguments.contains("--keep")
 let privacy = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders")!
 // Whether macOS let the keeper in, for the settings page to say (outside the project: it must be writable when blocked).
 let keptFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(
     instance == "dev" ? "Library/Application Support/Viventium Light Dev/keep.json" : "Library/Application Support/Viventium Light/keep.json")
-let logs = parts?.logs ?? "\(root)/logs"
-let stateRoot = parts?.folder ?? root  // (where its own state is: the dev folder's, or this checkout's)
+let updateMarker = CommandLine.arguments.contains("--update-dry")
+    ? URL(fileURLWithPath: root).appendingPathComponent("update-relaunch")
+    : keptFile.deletingLastPathComponent().appendingPathComponent("update-relaunch")
+// Static values initialize on first use: --icon never reads the home marker. The mark is read once, whole, on the
+// first use of any of them, so a value first used after the relaunch has taken the mark still says what it said.
+enum UpdateLaunch {
+    private static let said: [Substring] = packaged || CommandLine.arguments.contains("--update-dry")
+        ? (try? String(contentsOf: updateMarker, encoding: .utf8))?.split(whereSeparator: \.isNewline) ?? [] : []
+    static let relaunch = said.first == "relaunch"
+    static let keep = keepArgument || (relaunch && said.contains("keep"))
+    // A window a person had open (Connect, while not signed in yet) comes back after the relaunch.
+    static let open = relaunch && said.contains("open")
+}
+/// The mark an install leaves for the relaunched copy: its role, and whether a person's window was open.
+func relaunchMarker(keep: Bool, window: Bool) -> String { "relaunch\n" + (keep ? "keep\n" : "") + (window ? "open\n" : "") }
+/// A relaunch takes its mark once, as it starts: what it said, then the mark goes (a later open is an ordinary one).
+func takeRelaunchMark() -> (relaunch: Bool, open: Bool) {
+    let mark = (relaunch: UpdateLaunch.relaunch, open: UpdateLaunch.open)
+    if mark.relaunch { try? FileManager.default.removeItem(at: updateMarker) }
+    return mark
+}
+func noteRelaunch(window: Bool) { note(window ? "update relaunch: her window comes back" : "update relaunch: no window was open") }
+var updateRelaunch: Bool { UpdateLaunch.relaunch }
+var keeping: Bool { UpdateLaunch.keep }
+/// What this app shows a person right now, for an update relaunch to bring back (set by the menu bar).
+var windowShown: () -> Bool = { false }
+/// Whether an install must wait: a start this app made, or a sign-in, is under way (set by the menu bar).
+var installWaits: () -> Bool = { false }
+func updateRelaunchData() -> Data {
+    let keepRole = keeping || vx(["autostart"]).said.contains("autostart: on")
+    let shown = windowShown()
+    note(shown ? "update installs: her window is open" : "update installs: no window open")
+    return Data(relaunchMarker(keep: keepRole, window: shown).utf8)
+}
+var installingApp = false
+let adoptingOpen = CommandLine.arguments.contains("--adopt-open")
+let updatesOnOpen = CommandLine.arguments.contains("--update-on-open")
+let dataHome = packaged ? root + "-home" : URL(fileURLWithPath: ProcessInfo.processInfo.environment["VX_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? root).path
+// Native adapter for core.paths; bootstrap must work before Python is installed.
+func dataPath(_ relative: String) -> String {
+    let pieces = relative.split(separator: "/", maxSplits: 1).map(String.init)
+    let key = ["state": "VX_STATE"][pieces[0]]  // (never VX_LOGS: a run's own log lines, core/paths.py)
+    let base = key.flatMap { packaged ? nil : ProcessInfo.processInfo.environment[$0] }.flatMap { $0.isEmpty ? nil : $0 } ?? "\(dataHome)/\(pieces[0])"
+    return base + (pieces.count > 1 ? "/" + pieces[1] : "")
+}
+// The dev copy's own folder holds its state and logs; otherwise her fixed data home (core.paths).
+func ownPath(_ relative: String) -> String { parts.map { "\($0.folder)/\(relative)" } ?? dataPath(relative) }
+let logs = parts?.logs ?? dataPath("logs")
 func here(_ name: String) -> Bool { FileManager.default.fileExists(atPath: "\(logs)/\(name)") }
 // (--act: a click done without a screen; what it would open is printed, and its change is made at once)
 let dry = CommandLine.arguments.contains("--act")
@@ -72,19 +119,216 @@ func go(_ url: URL) {
 // -- vx, run as you would run it --
 
 func environment() -> [String: String] {
-    var env = ProcessInfo.processInfo.environment.filter { ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "PATH"].contains($0.key) }
+    var env = ProcessInfo.processInfo.environment.filter { ["HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "PATH", "VX_HOME", "VX_STATE", "VX_LOGS"].contains($0.key) }
     env["VX_NO_OPEN"] = "1"  // (this app opens the page itself, once she is ready)
     env["VX_FROM_APP"] = "1"  // (vx never restarts this app from under its own start, and says what to do in the app's words)
     if packaged {
+        env.removeValue(forKey: "VX_STATE"); env.removeValue(forKey: "VX_LOGS")
+        env["VX_HOME"] = dataHome
         env["HOME"] = home.path
         env["PATH"] = "\(home.path)/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     }
     return env
 }
 
+// Sparkle is linked only into builds with a feed and key. No standard driver: it can never open a window.
+#if canImport(Sparkle)
+import Sparkle
+
+final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
+    var updater: SPUUpdater?
+    var lock: Int32 = -1
+    var finished: (() -> Void)?
+    func start(onFinished: (() -> Void)? = nil) {
+        guard packaged,
+              let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String, !feed.isEmpty,
+              let key = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String, !key.isEmpty else { return }
+        try? FileManager.default.createDirectory(at: updateMarker.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard updater == nil else { return }
+        lock = open(updateMarker.deletingLastPathComponent().appendingPathComponent("updater.lock").path, O_CREAT | O_RDWR, 0o600)
+        guard lock >= 0, flock(lock, LOCK_EX | LOCK_NB) == 0 else {
+            if lock >= 0 { close(lock); lock = -1 }  // (another copy hosts it; tried again later)
+            if onFinished != nil { onFinished?() }
+            return
+        }
+        finished = onFinished
+        let made = SPUUpdater(hostBundle: .main, applicationBundle: .main, userDriver: self, delegate: self)
+        updater = made
+        do {
+            try made.start()
+            if onFinished != nil { made.checkForUpdatesInBackground() }
+        } catch { note("Update check paused: \(error.localizedDescription)"); finished?(); finished = nil }
+    }
+    /// Runs `go` once nothing a person started is under way (checked again every 10 s).
+    func whenFree(_ go: @escaping () -> Void) {
+        if installWaits() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) { self.whenFree(go) }
+        } else { go() }
+    }
+    func install(_ block: @escaping () -> Void) { whenFree { self.installNow(block) } }
+    func installNow(_ block: @escaping () -> Void) {
+        do {
+            try updateRelaunchData().write(to: updateMarker, options: .atomic)
+            installingApp = true  // replacing the app must not stop the separately installed runtime
+            DispatchQueue.main.async { block() }
+        } catch { note("Update waits: could not keep the relaunch marker") }
+    }
+    func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                 immediateInstallationBlock block: @escaping () -> Void) -> Bool {
+        install(block)
+        return true
+    }
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        if error != nil {
+            installingApp = false
+            try? FileManager.default.removeItem(at: updateMarker)
+        }
+        if !installingApp { finished?(); finished = nil }
+    }
+    func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
+        reply(SUUpdatePermissionResponse(automaticUpdateChecks: true, automaticUpdateDownloading: true, sendSystemProfile: false))
+    }
+    func showUserInitiatedUpdateCheck(cancellation: @escaping () -> Void) {}
+    func showUpdateFound(with appcastItem: SUAppcastItem, state: SPUUserUpdateState, reply: @escaping (SPUUserUpdateChoice) -> Void) { reply(.install) }
+    func showUpdateReleaseNotes(with downloadData: SPUDownloadData) {}
+    func showUpdateReleaseNotesFailedToDownloadWithError(_ error: Error) {}
+    func showUpdateNotFoundWithError(_ error: Error, acknowledgement: @escaping () -> Void) { acknowledgement() }
+    func showUpdaterError(_ error: Error, acknowledgement: @escaping () -> Void) { note("Update waits: \(error.localizedDescription)"); acknowledgement() }
+    func showDownloadInitiated(cancellation: @escaping () -> Void) {}
+    func showDownloadDidReceiveExpectedContentLength(_ expectedContentLength: UInt64) {}
+    func showDownloadDidReceiveData(ofLength length: UInt64) {}
+    func showDownloadDidStartExtractingUpdate() {}
+    func showExtractionReceivedProgress(_ progress: Double) {}
+    func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
+        whenFree {
+            do {
+                try updateRelaunchData().write(to: updateMarker, options: .atomic)
+                installingApp = true
+                reply(.install)
+            } catch { reply(.dismiss) }
+        }
+    }
+    func showInstallingUpdate(withApplicationTerminated applicationTerminated: Bool, retryTerminatingApplication: @escaping () -> Void) {}
+    func showUpdateInstalledAndRelaunched(_ relaunched: Bool, acknowledgement: @escaping () -> Void) { acknowledgement() }
+    func dismissUpdateInstallation() {}
+}
+let silentUpdates = SilentUpdates()
+#endif
+
+// This is the runtime's one lock, also used by vx and the coordinator. No
+// descriptor reaches a service. Display markers never grant or deny entry.
+func installLock(_ exclusive: Bool = false) throws -> Int32 {
+    let file = installed.deletingLastPathComponent().appendingPathComponent(installed.lastPathComponent + "-admission.lock")
+    let fd = open(file.path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
+    guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+    guard flock(fd, exclusive ? LOCK_EX : LOCK_SH) == 0 else {
+        close(fd); throw CocoaError(.fileWriteUnknown)
+    }
+    return fd
+}
+
+
+func requiresManualInstall(at folder: URL) -> Bool {
+    FileManager.default.fileExists(atPath: folder.path) &&
+        !FileManager.default.fileExists(atPath: folder.appendingPathComponent("core/update_gate.py").path) &&
+        !olderInstall(at: folder)
+}
+
+/// A packaged release from before the lifecycle gate (releases 45 to 62: her data inside its folder): stamped, no gate,
+/// no checkout. The new payload adopts it once (core/updates.py: her data moves beside it, checked; any failure puts it
+/// back). Until then nothing here runs it: its `vx` would read this app's home paths and start her empty.
+func olderInstall(at folder: URL) -> Bool {
+    let fm = FileManager.default
+    let stamp = folder.appendingPathComponent(".vx-release")
+    return (try? folder.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false &&
+        ((try? fm.attributesOfItem(atPath: stamp.path)[.size] as? NSNumber)?.intValue ?? 0) > 0 &&
+        !fm.fileExists(atPath: folder.appendingPathComponent("core/update_gate.py").path) &&
+        !fm.fileExists(atPath: folder.appendingPathComponent(".git").path)
+}
+
+/// What the window says while an older install moves to this version: the updater's own last word, or that it is moving.
+func movingNote() -> String {
+    let notice = installed.deletingLastPathComponent().appendingPathComponent(installed.lastPathComponent + "-update-status.json")
+    let said = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: notice))) as? [String: Any])?["reason"] as? String
+    return said ?? ""
+}
+
+func needsRuntimeAdoption(at folder: URL, source: String) -> Bool {
+    if requiresManualInstall(at: folder) { return false }
+    if olderInstall(at: folder) { return true }
+    let journal = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent + "-update.json")
+    if FileManager.default.fileExists(atPath: journal.path) { return true }
+    let stamp = try? String(contentsOf: folder.appendingPathComponent(".vx-release"), encoding: .utf8)
+    return stamp != nil && stamp != source + "\n"
+}
+
+/// Native counterpart of core.updates.mutate, using the same checkpoint protocol.
+/// Bootstrap has no managed Python yet. Keep the native filesystem boundary here.
+func mutate(_ operation: String, _ file: URL, _ other: URL? = nil, data: Data? = nil) throws {
+    let fm = FileManager.default
+    switch operation {
+    case "mkdir": try fm.createDirectory(at: file, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    case "remove": if fm.fileExists(atPath: file.path) { try fm.removeItem(at: file) }
+    case "tree": try fm.copyItem(at: other!, to: file)
+    case "rename":
+        guard rename(file.path, other!.path) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    case "chmod":
+        guard chmod(file.path, 0o700) == 0 else { throw CocoaError(.fileWriteUnknown) }
+    case "atomic":
+        let temporary = file.appendingPathExtension("tmp")
+        try mutate("write", temporary, data: data)
+        try mutate("rename", temporary, file)
+        return
+    case "write":
+        let fd = open(file.path, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+        guard fd >= 0 else { throw CocoaError(.fileWriteUnknown) }
+        _ = fchmod(fd, 0o600)
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        try handle.write(contentsOf: data!)
+        try handle.synchronize()
+        try handle.close()
+    default: throw CocoaError(.fileWriteUnknown)
+    }
+    // The payload copy is closed before its directory is made visible.
+    for path in [file, file.deletingLastPathComponent(), other?.deletingLastPathComponent()].compactMap({ $0 }) {
+        let fd = open(path.path, O_RDONLY)
+        if fd >= 0 { _ = fsync(fd); close(fd) }
+    }
+
+}
+
+func reclaimInterruptedCopies(in home: URL) throws {
+    let fm = FileManager.default
+    for folder in try fm.contentsOfDirectory(at: home, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]) {
+        guard folder.lastPathComponent.hasPrefix(".viventium-light-copy-") || folder.lastPathComponent.hasPrefix(".viventium-light-install-") else { continue }
+        let kind = try folder.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        if kind.isDirectory == true && kind.isSymbolicLink != true { try mutate("remove", folder) }
+    }
+}
+
 /// Copy the release payload once, without writing into the app bundle or replacing a user's runtime.
 func installPackagedRuntime() throws {
+    guard !requiresManualInstall(at: installed) else { throw CocoaError(.fileWriteFileExists) }
+    var held = try installLock(true)
+    defer { if held >= 0 { flock(held, LOCK_UN); close(held) } }
+    func release() { flock(held, LOCK_UN); close(held); held = -1 }
     let fm = FileManager.default
+    if fm.fileExists(atPath: home.appendingPathComponent(".viventium-light-update.json").path),
+       let payload = Bundle.main.url(forResource: "Light", withExtension: nil) {
+        let recover = Process()
+        recover.executableURL = URL(fileURLWithPath: "/bin/bash")
+        recover.arguments = [payload.appendingPathComponent("vx").path, "update-recover", installed.path]
+        recover.currentDirectoryURL = payload
+        recover.environment = environment()
+        recover.standardInput = FileHandle.nullDevice
+        recover.standardOutput = FileHandle.nullDevice
+        recover.standardError = FileHandle.nullDevice
+        release()
+        try recover.run(); recover.waitUntilExit()
+        held = try installLock(true)
+        guard recover.terminationStatus == 0 else { throw CocoaError(.fileWriteUnknown) }
+    }
+    try reclaimInterruptedCopies(in: home)
     let stamp = installed.appendingPathComponent(".vx-release")
     func matches() -> Bool {
         (try? installed.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false &&
@@ -92,23 +336,72 @@ func installPackagedRuntime() throws {
             fm.isExecutableFile(atPath: "\(installed.path)/vx")
     }
     if !matches() {
-        guard !fm.fileExists(atPath: installed.path),
-              let payload = Bundle.main.url(forResource: "Light", withExtension: nil) else {
+        guard let payload = Bundle.main.url(forResource: "Light", withExtension: nil),
+              (try? installed.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else {
             throw CocoaError(.fileWriteFileExists)
         }
+        if fm.fileExists(atPath: installed.path) {
+            // The new payload owns preparation, recovery and switching. No part knowledge in Swift.
+            try reclaimInterruptedCopies(in: home)
+            if matches() { return }
+            let next = home.appendingPathComponent(".viventium-light-next", isDirectory: true)
+            let nextStamp = try? String(contentsOf: next.appendingPathComponent(".vx-release"), encoding: .utf8)
+            if nextStamp != appSource + "\n" {
+                if fm.fileExists(atPath: next.path) { try mutate("remove", next) }
+                // copyItem uses APFS clones. Check measured free space, not apparent bytes.
+                let floor: Int64 = 3_500_000_000
+                let free = (try fm.attributesOfFileSystem(forPath: home.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+                if free <= floor {
+                    // (merged into the notice: its count of a build's failures stays, core/updates.py)
+                    let notice = home.appendingPathComponent(".viventium-light-update-status.json")
+                    var reason = ((try? JSONSerialization.jsonObject(with: Data(contentsOf: notice))) as? [String: Any]) ?? [:]
+                    reason["reason"] = String(format: "Update waits · Needs %.2f GB more free (3.5 GB kept free).", Double(floor - free + 1) / 1_000_000_000)
+                    try mutate("atomic", notice, data: JSONSerialization.data(withJSONObject: reason))
+                    return
+                }
+                let copying = home.appendingPathComponent(".viventium-light-copy-\(UUID().uuidString)")
+                defer { try? mutate("remove", copying) }
+                try mutate("tree", copying, payload)
+                let after = (try fm.attributesOfFileSystem(forPath: home.path)[.systemFreeSize] as? NSNumber)?.int64Value ?? 0
+                guard after > floor else { return }
+                try mutate("rename", copying, next)
+            }
+            let run = Process()
+            run.executableURL = URL(fileURLWithPath: "/usr/bin/nice")
+            run.arguments = ["-n", "15", "/bin/bash", next.appendingPathComponent("vx").path, "update-adopt", installed.path]
+            run.currentDirectoryURL = next
+            run.environment = environment()
+            let log = URL(fileURLWithPath: logs).appendingPathComponent("update-prepare.log")
+            try mutate("mkdir", log.deletingLastPathComponent())
+            try mutate("write", log, data: Data())
+            let output = try FileHandle(forWritingTo: log)
+            run.standardOutput = output; run.standardError = output
+            run.standardInput = FileHandle.nullDevice
+            release()
+            try run.run()
+            run.waitUntilExit()
+            if run.terminationStatus != 0 { throw CocoaError(.fileWriteUnknown) }
+            return
+        }
         let staging = home.appendingPathComponent(".viventium-light-install-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: staging, withIntermediateDirectories: false,
-                               attributes: [.posixPermissions: 0o700])
-        defer { try? fm.removeItem(at: staging) }
+        try mutate("mkdir", staging)
+        defer { try? mutate("remove", staging) }
         let copy = staging.appendingPathComponent("Light", isDirectory: true)
-        try fm.copyItem(at: payload, to: copy)
-        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: copy.path)
-        do { try fm.moveItem(at: copy, to: installed) } catch {
+        try mutate("tree", copy, payload)
+        try mutate("chmod", copy)
+        if let address = ProcessInfo.processInfo.environment["VX_FIRST_INSTALL_CHECKPOINT"] {
+            let hook = Process()
+            hook.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+            hook.arguments = ["-MIO::Socket::INET", "-e", "my $s=IO::Socket::INET->new(PeerAddr=>$ARGV[0],Proto=>'tcp') or die $!; print $s qq(first_install\\n); my $ok; read($s,$ok,1);", address]
+            try hook.run(); hook.waitUntilExit()
+        }
+        do { try mutate("rename", copy, installed) } catch {
             if !matches() { throw error }
         }
     }
-    try (Bundle.main.bundleURL.path + "\n").write(
-        to: installed.appendingPathComponent(".vx-app"), atomically: true, encoding: .utf8)
+    let persistent = URL(fileURLWithPath: dataHome)
+    try mutate("mkdir", persistent)
+    try mutate("atomic", persistent.appendingPathComponent(".vx-app"), data: Data((Bundle.main.bundleURL.path + "\n").utf8))
 }
 
 /// One run of `./vx ARGS` (its answer, and whether it could run at all: 126, or "Operation not permitted", is macOS
@@ -116,6 +409,7 @@ func installPackagedRuntime() throws {
 /// The program and arguments for `vx ARGS`: this checkout's vx; for the dev copy, its own vx (its stop for `down`, its
 /// start for `up`). nil: the dev copy without its parts, which runs nothing at all.
 func vxCommand(_ args: [String], dev: Bool = instance == "dev", parts: InstanceParts? = parts) -> (program: String, args: [String], folder: String)? {
+    if packaged && olderInstall(at: installed) { return nil }  // (adopted first: its vx never sees this app's home)
     guard dev else { return ("/bin/bash", ["\(root)/vx"] + args, root) }
     guard let parts else { return nil }
     if args == ["down"], let stop = parts.stop { return (stop[0], Array(stop.dropFirst()), parts.folder) }
@@ -259,6 +553,7 @@ func plain(_ said: String) -> String {
 
 /// One line of what the app did, in plain words, in logs/app.log (what it opened, started, said; never anything of his).
 func note(_ what: String) {
+    do {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(what)\n"
     let file = URL(fileURLWithPath: "\(logs)/app.log")
     if let handle = try? FileHandle(forWritingTo: file) {
@@ -267,6 +562,7 @@ func note(_ what: String) {
         try? handle.close()
     } else {
         try? line.write(to: file, atomically: true, encoding: .utf8)
+    }
     }
 }
 
@@ -634,6 +930,27 @@ struct Copy: Equatable {
     let root: String?  // its Viventium folder (nil: not known, and then never touched)
     let keeper: Bool  // started with --keep (by launchd)
     let started: Date
+    var otherProgram = false  // it runs a program file that is no longer this app's (see runsOtherProgram)
+}
+
+/// Whether a process runs a program file other than this app's own: the app was replaced under it (a newer download
+/// dragged over a running one), so it is an older build however recently it started. Its mapped program files by
+/// inode, as lsof lists them; unknown is no.
+func runsOtherProgram(_ pid: pid_t) -> Bool {
+    var own = stat()
+    guard let mine = Bundle.main.executablePath, stat(mine, &own) == 0 else { return false }
+    let run = Process()
+    run.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+    run.arguments = ["-nP", "-a", "-p", String(pid), "-d", "txt", "-Fi"]
+    let out = Pipe()
+    run.standardOutput = out
+    run.standardError = FileHandle.nullDevice
+    run.standardInput = FileHandle.nullDevice
+    guard (try? run.run()) != nil else { return false }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    run.waitUntilExit()
+    let inodes = String(decoding: data, as: UTF8.self).split(separator: "\n").filter { $0.hasPrefix("i") }.map { String($0.dropFirst()) }
+    return !inodes.isEmpty && !inodes.contains(String(own.st_ino))
 }
 
 /// A process's arguments, as it was started (KERN_PROCARGS2; this user's own processes only).
@@ -696,14 +1013,16 @@ func copy(_ pid: pid_t, bundle: URL? = nil) -> Copy? {
     return Copy(pid: pid, root: found.map(standardRoot), keeper: args.contains("--keep"), started: started)
 }
 
-/// The other copies of this app that run for this installation (never this process).
-func otherCopies() -> [Copy] {
+/// The other copies of this app that run for this installation (never this process); with `programs`, each marked when
+/// it runs a program file this app's has replaced.
+func otherCopies(programs: Bool = false) -> [Copy] {
     let mine = ProcessInfo.processInfo.processIdentifier
     let here = standardRoot(root)
     return NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "ai.viventium.light")
         .filter { $0.processIdentifier != mine && !$0.isTerminated }
         .compactMap { copy($0.processIdentifier, bundle: $0.bundleURL) }
         .filter { $0.root == here }
+        .map { found in var marked = found; marked.otherProgram = programs && runsOtherProgram(found.pid); return marked }
 }
 
 /// When this app's program was built (its file's last change): a copy that started before it runs an older build.
@@ -713,13 +1032,14 @@ func builtAt() -> Date {
 }
 
 /// What a copy starting now does about the others of its installation:
-/// - one that started before this build (an update, a rename) is an old build: it is ended;
+/// - one that started before this build (an update, a rename), or runs a program file this one replaced (a newer
+///   download dragged over it), is an old build: it is ended;
 /// - a person opening it while a copy runs: that copy is asked to open her, and this one goes;
 /// - the keeper starts beside a copy that is not one: it stays, and that copy gives the mark to it at its next look
 ///   (handsOver), once no start or setup window of its own is open;
 /// - otherwise (a second keeper, or vx starting one while one runs): this one goes.
 func oneApp(keeper: Bool, built: Date, others: [Copy]) -> (end: [pid_t], stay: Bool) {
-    let old = others.filter { $0.started < built.addingTimeInterval(-0.5) }
+    let old = others.filter { $0.otherProgram || $0.started < built.addingTimeInterval(-0.5) }
     let current = others.filter { !old.contains($0) }
     let stay = current.isEmpty || (keeper && !current.contains { $0.keeper })
     return (old.map(\.pid), stay)
@@ -952,6 +1272,8 @@ enum Moment: Equatable {
     case offline(left: Int)
     case downloadPaused
     case mind(said: String, again: Bool)
+    case manualUpdate
+    case moving(said: String)
     case failed(said: String)
     case recovery(said: String)
     case recoverySettings(said: String, copies: [RestoreCopy])
@@ -975,6 +1297,9 @@ func words(_ moment: Moment) -> (title: String, detail: String?) {
     case .offline: return ("This Mac is not online", "Viventium goes on by itself once it is.")
     case .downloadPaused: return ("Download paused. Retrying…", nil)
     case .mind(let said, _): return ("Viventium’s mind did not answer", said.isEmpty ? nil : said)
+    case .manualUpdate: return ("", "Install the new version from its download.")
+    case .moving(let said): return ("Moving to this version",
+                                    said.isEmpty ? "Your conversations and settings stay on this Mac. This takes a few minutes." : said)
     case .failed(let said): return ("Viventium did not start", said.isEmpty ? "Setup could not finish. Try again." : said)
     case .recovery(let said): return ("Restore needs help", said)
     case .recoverySettings(let said, _): return ("Settings · Backups", said)
@@ -1352,12 +1677,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             return place
         }
         set {
+            do {
             let file = "\(logs)/menubar.asked"
             if let place = newValue {
                 let json = try! JSONSerialization.data(withJSONObject: ["place": place, "at": Date().timeIntervalSince1970])
                 FileManager.default.createFile(atPath: file, contents: json)
             } else {
                 try? FileManager.default.removeItem(atPath: file)
+            }
             }
         }
     }
@@ -1396,6 +1723,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     func applicationDidFinishLaunching(_ note: Notification) {
         applicationMenu()
+        if packaged && requiresManualInstall(at: installed) {
+            NSApp.setActivationPolicy(.regular)
+            say(.manualUpdate)
+            return
+        }
         panel.act = { [weak self] in self?.act($0) }
         face.act = { [weak self] in self?.act($0) }
         let holder = NSViewController()
@@ -1408,7 +1740,45 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             if note.object as? String == openNoteObject { self.openAsked() }
         }
         place()
-        if opened { opening() } else { refresh() }
+        if packaged && (!opened || updateRelaunch) {
+            if adoptingOpen && olderInstall(at: installed) { opening() }  // (her window says so while it moves)
+            DispatchQueue.global().async {
+                try? installPackagedRuntime()
+                if adoptingOpen { DispatchQueue.main.async { self.opening() } }
+            }
+            Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in
+                DispatchQueue.global().async {
+                    try? installPackagedRuntime()
+                    DispatchQueue.main.async {
+                        // (a window still saying it moves: the updater's new word, or her start once it has moved)
+                        guard case .moving = self.moment, self.window?.isVisible == true else { return }
+                        if olderInstall(at: installed) { self.say(.moving(said: movingNote())) } else { self.opening() }
+                    }
+                }
+            }
+        }
+        windowShown = { [weak self] in self?.window?.isVisible == true }
+        installWaits = { [weak self] in
+            guard let self else { return false }
+            return self.starter != nil || self.accounts.contains { $0.signingIn == true }
+        }
+        #if canImport(Sparkle)
+        // Whichever copy runs hosts the updater, from the first open (Connect, before any sign-in) to the keeper; the
+        // updater's lock keeps it to one. A copy that found it taken tries again each minute (the window's copy goes).
+        silentUpdates.start(onFinished: updatesOnOpen ? { self.opening() } : nil)
+        Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
+            if silentUpdates.updater == nil { silentUpdates.start() }
+        }
+        #endif
+        if updateRelaunch {
+            let mark = takeRelaunchMark()
+            noteRelaunch(window: mark.open)
+            refresh()
+            if mark.open {
+                NSApp.setActivationPolicy(.regular)
+                opening()
+            }
+        } else if opened { opening() } else if !updatesOnOpen && !adoptingOpen { refresh() }
         Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { _ in
             if self.firstWindow { self.readAccounts() }
         }
@@ -1420,6 +1790,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         guard keeping else { return }
         let round = {
             DispatchQueue.global().async {
+                if packaged, (try? String(contentsOf: installed.appendingPathComponent(".vx-release"), encoding: .utf8)) != appSource + "\n" { return }
                 let allowed = keep()
                 DispatchQueue.main.async { self.blocked = !allowed; self.refresh() }
             }
@@ -1488,7 +1859,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     func followTour() {
         let now = Date().timeIntervalSince1970
-        let data = FileManager.default.contents(atPath: "\(stateRoot)/state/core/asks/control.json")
+        let data = FileManager.default.contents(atPath: ownPath("state/core/asks/control.json"))
         if up, item != nil,
            let data,
            let cue = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -1869,6 +2240,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func trackFirstWindow() {
+        do {
         let pending = ".first-conversation-pending"
         firstWindow = !here(".first-ready") && (!here(".setup-done") || here(".first-run") || here(pending))
         if firstWindow, let facts = try? JSONSerialization.data(withJSONObject: firstContext) {
@@ -1879,6 +2251,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 fm.createFile(atPath: path, contents: facts, attributes: [.posixPermissions: 0o600])
             }
         }
+        }
     }
 
     var firstContext: [String: Any] {
@@ -1886,6 +2259,19 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func opening() {
+        if packaged && requiresManualInstall(at: installed) {
+            say(.manualUpdate)
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if packaged && olderInstall(at: installed) {
+            NSApp.setActivationPolicy(.regular)
+            say(.moving(said: movingNote()))
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         trackFirstWindow()
         if firstWindow { say(.opening) }
         DispatchQueue.global().async {
@@ -1902,6 +2288,22 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func openAsked() {
+        if packaged && requiresManualInstall(at: installed) {
+            say(.manualUpdate)
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if packaged && olderInstall(at: installed) {
+            NSApp.setActivationPolicy(.regular)
+            say(.moving(said: movingNote()))
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        #if canImport(Sparkle)
+        if packaged { silentUpdates.updater?.checkForUpdatesInBackground() }
+        #endif
         if !firstWindow && here(".first-conversation-pending") && !here(".first-ready") {
             trackFirstWindow()
         }
@@ -1929,17 +2331,41 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             }
             var context = firstContext
             context["connected"] = connected
+            do {
             if !here(".first-ready"), let data = try? JSONSerialization.data(withJSONObject: context) {
                 FileManager.default.createFile(atPath: "\(logs)/.first-ready", contents: data, attributes: [.posixPermissions: 0o600])
             }
             if here(".first-ready") { try? FileManager.default.removeItem(atPath: "\(logs)/.first-conversation-pending") }
+            }
             firstWindow = false
         }
         window?.orderOut(nil)
         go(URL(string: page)!)
+        if packaged && (opened || updatesOnOpen || adoptingOpen) && !dry {
+            if !here("menubar.off") {
+                let host = Process()
+                host.executableURL = Bundle.main.executableURL
+                host.arguments = [root]
+                try? host.run()
+            }
+            exit(0)
+        }
     }
 
     func begin(place: String? = nil) {
+        if packaged && requiresManualInstall(at: installed) {
+            say(.manualUpdate)
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        if packaged && olderInstall(at: installed) {
+            NSApp.setActivationPolicy(.regular)
+            say(.moving(said: movingNote()))
+            window?.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
         if dry { return print("start" + (place.map { " \($0)" } ?? "")) }
         if starter != nil || installer != nil {
             window?.makeKeyAndOrderFront(nil)
@@ -2052,7 +2478,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func say(_ moment: Moment) {
         if quietForCheck { self.moment = moment; return }
         let changed = moment != self.moment
-        if changed { note("window: \(words(moment).title)") }
+        let before = self.moment
+        if changed && moment != .manualUpdate { note("window: \(words(moment).title)") }
         self.moment = moment
         face.show(moment, accounts: accounts, local: canRunLocal, pending: pendingAccounts,
                   errors: accountErrors, key: editingKey, chatgptConsent: chatgptConsent,
@@ -2086,6 +2513,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     animation.duration = 0.18
                     window.animator().alphaValue = 1
                 }
+            }
+        }
+        // While macOS Installer is open it stands in the middle of the screen, in front, where this window stands: the
+        // window steps to the screen's left edge for that moment, so what it says stays in sight beside the Installer,
+        // and comes back to the middle after.
+        if changed, let window, let screen = window.screen ?? NSScreen.main {
+            if case .installing(_, retry: false) = moment {
+                let shown = screen.visibleFrame
+                window.setFrameOrigin(NSPoint(x: shown.minX + 16, y: shown.midY - window.frame.height / 2))
+            } else if case .installing(_, retry: false) = before {
+                window.center()
             }
         }
         if new || changed {
@@ -2128,6 +2566,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     // The same app owns setup and the running menu bar, including when the Dock or Command-Q quits it.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if installingApp || (packaged && requiresManualInstall(at: installed)) { return .terminateNow }
         DispatchQueue.global().async {
             self.rest()
             DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
@@ -2244,7 +2683,7 @@ if let at = flag("--render"), CommandLine.arguments.count > at + 2 {
         let moments: [String: Moment] = [
             "opening": .opening, "setup": .accounts, "starting": .starting,
             "disk": .disk(need: Int(rest) ?? 0), "chip": .chip, "small-signin": .accounts, "signin": .accounts,
-            "failed": .failed(said: rest), "privacy": .privacy, "tools": .installing(.tools, retry: rest == "retry"),
+            "manual-update": .manualUpdate, "moving": .moving(said: rest), "failed": .failed(said: rest), "privacy": .privacy, "tools": .installing(.tools, retry: rest == "retry"),
             "restore": .recovery(said: rest),
             "restore-settings": .recoverySettings(said: rest, copies: [RestoreCopy(name: "synthetic", made: "2026-01-01 12:00:00")]),
             "restore-doctor": .recoveryDoctor(said: rest),
@@ -2366,6 +2805,28 @@ if flag("--open-dry") != nil {
     exit(0)
 }
 
+if let check = flag("--adoption-dry"), check + 1 < CommandLine.arguments.count {
+    let folder = URL(fileURLWithPath: root)
+    print(requiresManualInstall(at: folder) ? "install from its download"
+          : needsRuntimeAdoption(at: folder, source: CommandLine.arguments[check + 1]) ? "adopt before start" : "normal start")
+    exit(0)
+}
+
+if let at = flag("--update-dry") {
+    // (`--write [keep] [window]`: first leave the mark an install writes, through the install's own writer)
+    let rest = CommandLine.arguments.dropFirst(at + 1)
+    if rest.first == "--write" {
+        try? relaunchMarker(keep: rest.contains("keep"), window: rest.contains("window"))
+            .write(to: updateMarker, atomically: true, encoding: .utf8)
+    }
+    // (the real relaunch's own taking of the mark: what it said, read before the mark goes)
+    let mark = takeRelaunchMark()
+    print(!mark.relaunch ? "ordinary open"
+        : mark.open ? "relaunch: her window back, no page; adopt runtime; host mark"
+        : "relaunch: no window, no page; adopt runtime; host mark")
+    exit(0)
+}
+
 let app = NSApplication.shared
 // The dev copy without its parts runs nothing: it says so when opened, and goes (never his live Light instead).
 if instance == "dev" && parts == nil {
@@ -2380,15 +2841,24 @@ if instance == "dev" && parts == nil {
     exit(78)
 }
 let bar = Bar()
-if opened {
+if opened && !updateRelaunch && !(packaged && requiresManualInstall(at: installed)) {
+    if packaged && needsRuntimeAdoption(at: installed, source: appSource) {
+        let host = Process()
+        host.executableURL = Bundle.main.executableURL
+        host.arguments = [root, "--adopt-open"]
+        try? host.run()
+        exit(0)
+    }
     if packaged {
-        do { try installPackagedRuntime() } catch {
+        do {
+            try installPackagedRuntime()
+        } catch {
             app.setActivationPolicy(.regular)
             app.activate(ignoringOtherApps: true)
             let alert = NSAlert()
             alert.messageText = "Viventium could not set up its folder"
             alert.informativeText = (error as? CocoaError)?.code == .fileWriteFileExists
-                ? "This home folder already has a different Viventium AI installation. Open its matching app."
+                ? "This folder cannot be used safely. Your existing files have been kept."
                 : "Check the free space on this Mac and open Viventium AI again."
             alert.runModal()
             exit(1)
@@ -2397,7 +2867,9 @@ if opened {
 }
 // One app, one mark, for this installation (oneApp): old builds end; otherwise the one running stays, and a person's
 // open asks it to open her.
-let (ending, staying) = oneApp(keeper: keeping, built: builtAt(), others: otherCopies())
+// An update or adoption host started by an open waits for that open to go, so the two are never counted as two copies.
+if updatesOnOpen || adoptingOpen { for _ in 0..<50 where getppid() != 1 { usleep(100_000) } }
+let (ending, staying) = oneApp(keeper: keeping, built: builtAt(), others: otherCopies(programs: true))
 for pid in ending {
     note("ended an older build of this app (\(pid))")
     endCopy(pid)
@@ -2408,7 +2880,19 @@ if !staying {
     }
     exit(0)
 }
+// A person's open: the window opens her. An update relaunch or a copy outside Applications opens nothing.
+let personOpen = opened && !updateRelaunch && !(packaged && requiresManualInstall(at: installed))
+#if canImport(Sparkle)
+// With her mark turned off nothing hosts the updater, so an open checks for an update in a host of its own.
+if personOpen, here("menubar.off"), Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil {
+    let host = Process()
+    host.executableURL = Bundle.main.executableURL
+    host.arguments = [root, "--update-on-open"]
+    try? host.run()
+    exit(0)
+}
+#endif
 app.delegate = bar
 // (opened by a person: its window and its Dock icon while it opens her; else no Dock icon, no window)
-app.setActivationPolicy(opened ? .regular : .accessory)
+app.setActivationPolicy(personOpen ? .regular : .accessory)
 app.run()

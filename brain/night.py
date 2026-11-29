@@ -204,7 +204,7 @@ def start(item: dict) -> bool:
     try:
         out = log_file("night.log")  # (this run's own logs, his alone: core/state.py)
         subprocess.Popen([sys.executable, "-m", "brain.night", "run", routine, occurrence], cwd=ROOT,
-                         stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+                         stdin=subprocess.DEVNULL, stdout=out, stderr=out)
     except OSError:
         (HOME / routine / "claim.json").unlink(missing_ok=True)
         return False
@@ -1003,7 +1003,7 @@ def _caffeinate() -> None:
     if shutil.which("caffeinate"):
         try:
             subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except OSError:
             pass
 
@@ -1264,7 +1264,7 @@ def resume() -> list[str]:
         try:
             out = log_file("night.log")
             subprocess.Popen([sys.executable, "-m", "brain.night", "run", routine, held["occurrence"]], cwd=ROOT,
-                             stdin=subprocess.DEVNULL, stdout=out, stderr=out, start_new_session=True)
+                             stdin=subprocess.DEVNULL, stdout=out, stderr=out)
             taken.append(routine)
         except OSError:
             (HOME / routine / "claim.json").unlink(missing_ok=True)
@@ -1411,7 +1411,8 @@ async def _still_running(held: dict) -> tuple[list[str], list[str]]:
     worker, named = held["worker"], held.get("api") or ""
     seen, going, unknown = set(), [], []
     for name, api_env, state_env, api, state in PLACES:
-        for where, home in ((os.environ.get(api_env), os.environ.get(state_env)), (api, str(ROOT / "brain" / state))):
+        from core.paths import data
+        for where, home in ((os.environ.get(api_env), os.environ.get(state_env)), (api, str(data(f"brain/{state}", ROOT)))):
             if not where or where in seen:
                 continue
             seen.add(where)

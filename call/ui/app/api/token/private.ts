@@ -1,6 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { constants, promises as fs, readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
+import { dataPath } from '../../../lib/paths';
 import { ROOT } from '../settings/carry';
 
 // Her state folder (VX_STATE, as the rest of Light reads it), and how this page writes a file in it: his alone from
@@ -8,7 +9,7 @@ import { ROOT } from '../settings/carry';
 // core/state.py private_file() does for her Python parts; never in a folder core/state.py refuses (his home or a
 // folder above it, this checkout or a folder above it, a folder that holds his Life or lies inside it, wherever his
 // settings put it); never on a disk that will not keep it closed. A refused write throws: it does not happen.
-export const STATE = process.env.VX_STATE ?? path.join(ROOT, 'state');
+export const STATE = dataPath('state', ROOT);
 
 // Whether her state folder may be written at all, asked once of core/state.py itself, the one owner of that rule. It
 // runs as this checkout's own interpreter, isolated (-I: no PYTHONPATH, no user site, not the working folder), on the
@@ -52,9 +53,12 @@ function checkouts(): string[] {
 
 // Null when a private settings file of either checkout cannot be read: it could name his Life, so nothing is written.
 function askEnv(): NodeJS.ProcessEnv | null {
-  const names = new Set(['HOME', 'PATH', 'LIFE']);
-  for (const checkout of checkouts()) {
-    const folder = path.join(checkout, 'profiles');
+  const names = new Set(['HOME', 'PATH', 'LIFE', 'VX_HOME']);
+  const folders = new Set([
+    dataPath('profiles'),
+    ...checkouts().map((checkout) => dataPath('profiles', checkout, true)),
+  ]);
+  for (const folder of folders) {
     let files: string[];
     try {
       files = readdirSync(folder).filter((name) => name.endsWith('.local.env'));

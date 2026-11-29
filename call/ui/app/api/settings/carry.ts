@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
+import { dataPath } from '../../../lib/paths';
 
 // What every route of this page shares: who may call it, and how it asks the settings package (the one owner of
 // what a choice means). A route only carries JSON.
@@ -40,12 +41,7 @@ function sameOrigin(req: Request, origin: string, writing: boolean): boolean {
 // door's own start (kept in her state, his alone: read at every request, so a new start of the door is known at once).
 // A request with the mark came from the network, whatever its Host says: never this computer.
 const DOOR = 'x-viventium-door';
-const PASS = path.join(
-  process.env.VX_STATE ?? path.join(ROOT, 'state'),
-  'core',
-  'phone',
-  'door-pass'
-);
+const PASS = path.join(dataPath('state', ROOT), 'core', 'phone', 'door-pass');
 function throughDoor(req: Request): boolean {
   const said = req.headers.get(DOOR);
   let pass = '';

@@ -2,28 +2,22 @@
 
 Your first conversation, with a picture of each step.
 
-**Today, install from source** with the one command in the [README](../README.md#install): it does everything from
-step 2 on by itself, in a terminal, and asks for your Mac password and your AI account there.
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.63/Viventium-AI-0.5.0-63.dmg)**
 
-**The Mac app** shown below is built and not yet signed with an Apple Developer ID, so there is no download of it yet.
-These are its steps as recorded on a clean Mac; they will be the way to install once it is signed.
+## 1. Download and open
 
-## 1. Download and open (the Mac app, once it is signed)
-
-Open the download and drag **Viventium AI** onto **Applications**.
+Drag Viventium AI into Applications.
 
 ![The download window: Viventium AI and the Applications folder](images/install-1-download.jpg)
 
-Open **Viventium AI** from Applications, Launchpad or Spotlight. macOS asks once whether to open an app downloaded from
-the internet: choose **Open**.
+Open it. In System Settings › Privacy & Security, click Open Anyway and enter your Mac password.
 
 ![Viventium AI in the Applications folder](images/install-2-applications.jpg)
 
 ## 2. Let the Mac get ready
 
-Viventium checks this Mac and installs the tools it needs. macOS opens Homebrew's installer: choose **Continue**,
-**Agree** and **Install**, then type your Mac password when macOS asks. Homebrew is a common, signed tool installer;
-Viventium uses it for the pieces every Mac lacks.
+It adds a few free system tools: click Continue, Agree and Install, and enter your password. Homebrew is a common,
+signed tool installer; Viventium uses it for the pieces every Mac lacks.
 
 | Homebrew's installer | Your Mac password |
 | --- | --- |
@@ -53,6 +47,11 @@ into silence.
 For that first question, Viventium uses your name on the Mac (or your connected account's name), with the time, the
 time zone and the region your Mac is set to. It asks for no permission and opens no file. These go to the mind
 Viventium runs on (the one you connected, or the model on this Mac).
+
+## Install from source
+
+The one command in the [README](../README.md#install-from-source) does everything from step 2 on by itself, in a
+terminal, and asks for your Mac password and your AI account there.
 
 ## The V in the menu bar
 

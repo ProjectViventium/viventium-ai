@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { dataPath } from '../../../lib/paths';
 import { ROOT, allowed, headers } from '../settings/carry';
 
 // What her brain did, turn by turn, read only from what Light records: logs/turns.jsonl (each turn's hearing, the
@@ -10,8 +11,8 @@ export const dynamic = 'force-dynamic';
 
 // Where Light keeps them: its state (VX_STATE, as the rest of Light reads it) and logs/ in its root (VX_LOGS: a
 // test's own folder).
-const STATE = process.env.VX_STATE ?? path.join(ROOT, 'state');
-const LOGS = process.env.VX_LOGS ?? path.join(ROOT, 'logs');
+const STATE = dataPath('state', ROOT);
+const LOGS = process.env.VX_LOGS ?? dataPath('logs', ROOT);
 
 type Step = {
   region: string; // ears | gate | memory | feelings | mind | voice | hands | clock | subconscious | cortex:<id>

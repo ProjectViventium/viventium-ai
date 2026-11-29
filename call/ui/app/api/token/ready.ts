@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { dataPath } from '../../../lib/paths';
 import { STATE, writePrivate } from './private';
 
 // Can she take a call this second? A room only gets her if she was registered with LiveKit before it opened,
@@ -11,7 +12,7 @@ const cwd = process.cwd();
 const ROOT =
   process.env.VX_ROOT ??
   (cwd.endsWith(path.join('call', 'ui')) ? path.resolve(cwd, '..', '..') : cwd);
-const LOGS = path.join(process.env.VX_SETTINGS_ROOT ?? ROOT, 'logs');
+const LOGS = dataPath('logs', process.env.VX_SETTINGS_ROOT ?? ROOT);
 const LIVE = path.join(STATE, 'core', 'call-live');
 // (and the page's own mark among those who hold it, so a room that ends meanwhile leaves it: core/state.py)
 const HOLDS = path.join(STATE, 'core', 'call-live.d', 'page');
@@ -20,7 +21,11 @@ const HEALTH = `http://127.0.0.1:${process.env.AGENT_PORT ?? '8870'}/`;
 async function restarting(): Promise<boolean> {
   try {
     const pending = JSON.parse(await fs.readFile(path.join(LOGS, 'settings-pending.json'), 'utf8'));
-    return pending?.state === 'restarting';
+    if (pending?.state !== 'restarting') return false;
+    const pid = Number(await fs.readFile(path.join(LOGS, 'settings-apply.pid'), 'utf8'));
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    process.kill(pid, 0);
+    return true;
   } catch {
     return false;
   }

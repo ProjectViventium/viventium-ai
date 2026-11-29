@@ -623,6 +623,12 @@ export function System({ settings, save }: { settings: Settings; save: Save }) {
           <div className="vs-col-head">
             <span className="vs-h3">This Mac</span>
           </div>
+          {settings.system.update && (
+            <div role="status">
+              <p>Viventium AI · {settings.system.update.version}</p>
+              {settings.system.update.reason && <p>{settings.system.update.reason}</p>}
+            </div>
+          )}
           <div className="vs-toggles">
             {row('menubar', 'Show in the menu bar')}
             {row('login', 'Start when this Mac starts')}

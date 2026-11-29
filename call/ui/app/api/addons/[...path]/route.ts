@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createHash } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
+import { dataPath } from '../../../../lib/paths';
 import { ROOT, allowed } from '../../settings/carry';
 
 // An add-on's own files (Soulface: settings/install.py ADDONS), for this page only. An add-on is never part of Light:
@@ -10,7 +11,7 @@ import { ROOT, allowed } from '../../settings/carry';
 // changed or stray file never runs in the page.
 export const dynamic = 'force-dynamic';
 
-const STATE = process.env.VX_STATE ?? path.join(ROOT, 'state');
+const STATE = dataPath('state', ROOT);
 const TYPES: Record<string, string> = {
   '.js': 'text/javascript; charset=utf-8',
   '.mjs': 'text/javascript; charset=utf-8',

@@ -390,6 +390,24 @@ async def _claude_process(args: list[str], env: dict, folder: str, prompt: str =
     return proc.returncode, result if isinstance(result, dict) else {}
 
 
+SIGNED_IN_FOR, SIGNED_OUT_FOR = 600.0, 60.0  # (how long a Claude Code sign-in check holds: found in; found out)
+_signed_in: dict = {"tool": "", "ok": False, "at": -1e9}
+
+
+async def _claude_signed_in(tool: str, env: dict, folder: str) -> bool:
+    """Whether the Claude Code sign-in is there, checked once for a while in this process (SIGNED_IN_FOR), never before
+    each question: each check was a cold process of its own beside the question's. Found signed out, it is checked
+    again sooner (SIGNED_OUT_FOR), so a sign-in made meanwhile is used within a minute; a question it refuses for its
+    sign-in (401, 403) checks again at the next."""
+    now = time.monotonic()
+    if _signed_in["tool"] == tool and now - _signed_in["at"] < (SIGNED_IN_FOR if _signed_in["ok"] else SIGNED_OUT_FOR):
+        return _signed_in["ok"]
+    _, auth = await _claude_process([tool, "auth", "status", "--json"], env, folder)
+    ok = bool(auth.get("loggedIn")) and auth.get("authMethod") == "claude.ai"
+    _signed_in.update(tool=tool, ok=ok, at=now)
+    return ok
+
+
 async def _claude_plan(model, messages, max_tokens, wait, json_out, think, effort) -> str:
     """Use the owner's Claude Code sign-in through its own CLI, with no tools or saved session."""
     from settings.install import tool_path
@@ -407,8 +425,7 @@ async def _claude_plan(model, messages, max_tokens, wait, json_out, think, effor
     try:
         async with asyncio.timeout(wait):
             with tempfile.TemporaryDirectory(prefix="vx-claude-") as folder:
-                _, auth = await _claude_process([tool, "auth", "status", "--json"], env, folder)
-                if not auth.get("loggedIn") or auth.get("authMethod") != "claude.ai":
+                if not await _claude_signed_in(tool, env, folder):
                     raise Unavailable("no_key")
                 args = [tool, "--print", "--model", model, "--effort", claude_effort(think, effort),
                         "--output-format", "json", "--max-turns", "1", "--no-session-persistence", "--safe-mode",
@@ -424,6 +441,8 @@ async def _claude_plan(model, messages, max_tokens, wait, json_out, think, effor
         raise Unavailable("unreachable") from None
     if code or result.get("is_error"):
         status = result.get("api_error_status")
+        if status in (401, 403):  # (refused for its sign-in: checked again at the next question)
+            _signed_in["at"] = -1e9
         if status is not None:
             raise _unavailable(status_code=status)
         raise Unavailable("unreachable")

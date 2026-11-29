@@ -15,9 +15,12 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.paths import data
+
 ROOT = Path(__file__).resolve().parents[1]
-RECORD = ROOT / "logs" / "shared-programs.txt"
-LOG = ROOT / "logs" / "shared.log"
+RECORD = data("logs", ROOT) / "shared-programs.txt"
+LOG = data("logs", ROOT) / "shared.log"
 NAMES = ("codex", "claude")
 _seen: set[str] = set()
 

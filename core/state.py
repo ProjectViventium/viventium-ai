@@ -21,6 +21,7 @@ was given) is stopped.
 LIVE_PORTS and live_places() name his live Light's own ports and folders in one place, for what must keep off them
 (tests/sandbox.py: every test's guard).
 """
+
 import fcntl
 import functools
 import json
@@ -32,8 +33,12 @@ import subprocess
 import time
 from pathlib import Path
 
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from core.paths import data, checkout_data
+
 ROOT = Path(__file__).resolve().parents[1]
-STATE_ROOT = Path(os.environ.get("VX_STATE") or ROOT / "state")
+STATE_ROOT = data("state", ROOT)
 HOME = Path.home()
 OWNER_LIFE = HOME / "Documents" / "Viventium" / "Life"  # where ./vx finds his Life unless told otherwise
 
@@ -143,7 +148,7 @@ def setting_all() -> dict:
 
 def _checkouts() -> list[Path]:
     """This checkout, and the one it is a git worktree of (where his own Light runs), if it is one."""
-    found = [ROOT]
+    found = [ROOT, HOME / ".viventium-light", HOME / ".viventium-light-home"]
     try:
         common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, timeout=10).stdout.strip()
@@ -158,13 +163,14 @@ def _lives(checkouts: list[Path]) -> list[Path]:
     """His real Life: the default, and any LIFE a checkout's private settings name (profiles/*.local.env, as ./vx
     reads them). Private settings that cannot be read could name it: OSError, and the callers refuse."""
     found = [OWNER_LIFE]
-    for checkout in checkouts:
+    folders = {data("profiles", ROOT), *(checkout_data("profiles", c) for c in checkouts)}
+    for folder in folders:
         try:
-            names = sorted(n for n in os.listdir(checkout / "profiles") if n.endswith(".local.env"))
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".local.env"))
         except FileNotFoundError:
             continue  # (no private settings there)
         for name in names:
-            lines = (checkout / "profiles" / name).read_text().splitlines()
+            lines = (folder / name).read_text().splitlines()
             for line in lines:
                 try:
                     words = shlex.split(line, comments=True)
@@ -206,7 +212,7 @@ def live_reason() -> str:
     except OSError as error:
         return f"his private settings could not be read ({error.filename}), so his Life cannot be told apart"
     for state in {STATE_ROOT, Path(os.environ.get("VX_STATE") or STATE_ROOT)}:
-        if _within(state, [c / "state" for c in checkouts]):
+        if _within(state, [checkout_data("state", c) for c in checkouts]):
             return f"its state would be his live state ({state}); set VX_STATE to a folder of its own"
         if _touches(state, lives):
             return f"its state folder is his real Life, lies in it or holds it ({state}); set VX_STATE to a folder of its own"
@@ -274,10 +280,10 @@ def live_places() -> tuple[list[Path], list[Path]]:
     checkouts = _checkouts()
     closed = _lives(checkouts) + [HOME / "Library" / "Application Support" / "Viventium Light"]
     for checkout in checkouts:
-        closed += [checkout / "state", checkout / "profiles", checkout / "brain" / "state-cloud", checkout / "brain" / "state-local"]
-        closed += sorted((checkout / "brain").glob("state-*"))
-    closed += [checkout / "logs" for checkout in checkouts[1:]]
-    return closed, [checkouts[0] / "logs"]
+        closed += [*(checkout_data(rel, checkout) for rel in ("state", "profiles", "brain/state-cloud", "brain/state-local"))]
+        closed += sorted(checkout_data("brain", checkout).glob("state-*"))
+    closed += [checkout_data("logs", checkout) for checkout in checkouts[1:]]
+    return closed, [checkout_data("logs", checkouts[0])]
 
 
 @functools.lru_cache(maxsize=32)
@@ -306,11 +312,11 @@ _NOFOLLOW = {"follow_symlinks": False} if os.chmod in os.supports_follow_symlink
 
 def _roots() -> list[Path]:
     """Her own folders: her state, this checkout's logs, and the logs a run names for itself (the bench's, a test's)."""
-    found = [STATE_ROOT, ROOT / "logs"]
+    found = [STATE_ROOT, data("logs", ROOT)]
     if os.environ.get("VX_LOGS"):
         found.append(Path(os.environ["VX_LOGS"]))
     if os.environ.get("VX_SETTINGS_ROOT"):
-        found.append(Path(os.environ["VX_SETTINGS_ROOT"]) / "logs")
+        found.append(data("logs", Path(os.environ["VX_SETTINGS_ROOT"])))
     return [Path(os.path.abspath(p)) for p in found]
 
 
@@ -321,7 +327,7 @@ def _own_folders() -> list[Path]:
     if os.environ.get("VX_LOGS"):
         folders.append(Path(os.environ["VX_LOGS"]))
     elif not os.environ.get("VX_STATE"):
-        folders.append(ROOT / "logs")
+        folders.append(data("logs", ROOT))
     return folders
 
 
@@ -432,9 +438,11 @@ def logs() -> Path:
     test's own state (VX_STATE), else this checkout's logs/ (his live Light's). Never his logs for a state that is
     not his (a bench's Feelings reactor once wrote its lines into his; her greeting, night and memory lines
     did too)."""
+    if os.environ.get("VX_HOME"):
+        return data("logs", ROOT)
     if os.environ.get("VX_LOGS"):
         return Path(os.environ["VX_LOGS"])
-    return STATE_ROOT / "logs" if os.environ.get("VX_STATE") else ROOT / "logs"
+    return STATE_ROOT / "logs" if os.environ.get("VX_STATE") else data("logs", ROOT)
 
 
 def log_file(name: str):

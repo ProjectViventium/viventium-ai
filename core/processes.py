@@ -1,0 +1,176 @@
+"""Recorded sessions. Helpers keep the session; its leader stays until its children end."""
+import ctypes
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+
+def using_release(root, *others):
+    """Read the kernel's paths, independent of our session records. Never match process names."""
+    roots = [str(Path(p).resolve()) for p in (root, *others)]
+    found, pid = set(), None
+    result = subprocess.run(['/usr/sbin/lsof', '-nP', '-Fpn'], capture_output=True, text=True, timeout=15)
+    if result.returncode or result.stderr.strip():
+        raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
+    for line in result.stdout.splitlines():
+        if line.startswith('p'):
+            pid = int(line[1:])
+        elif line.startswith('n/') and pid is not None:
+            # lsof includes cwd, executable text, mapped libraries and every open file.
+            if any(line[1:] == root or line.startswith('n' + root + '/') for root in roots):
+                found.add(pid)
+    return sorted(found)
+
+
+class _BSDInfo(ctypes.Structure):  # struct proc_bsdinfo, <sys/proc_info.h>
+    _fields_ = [('flags', ctypes.c_uint32), ('status', ctypes.c_uint32), ('xstatus', ctypes.c_uint32),
+                ('pid', ctypes.c_uint32), ('ppid', ctypes.c_uint32), ('ids', ctypes.c_uint32 * 7),
+                ('comm', ctypes.c_char * 16), ('name', ctypes.c_char * 32), ('nfiles', ctypes.c_uint32),
+                ('pgid', ctypes.c_uint32), ('pjobc', ctypes.c_uint32), ('tdev', ctypes.c_uint32),
+                ('tpgid', ctypes.c_uint32), ('nice', ctypes.c_int32), ('start_sec', ctypes.c_uint64),
+                ('start_usec', ctypes.c_uint64)]
+
+
+def table():
+    """pid -> (pgid, state, start) from the kernel (libproc), as ps prints them, without running ps: /bin/ps is
+    setuid root, and a sandboxed caller (the settings page under test) may not start it."""
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    count = libproc.proc_listallpids(None, 0) + 64
+    pids = (ctypes.c_int * count)()
+    pids = pids[:libproc.proc_listallpids(pids, ctypes.sizeof(pids))]
+    rows, info = {}, _BSDInfo()
+    for pid in pids:
+        # 3 = PROC_PIDTBSDINFO; a process gone (or a zombie without its task) returns less and is left out.
+        if pid and libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(info), ctypes.sizeof(info)) == ctypes.sizeof(info):
+            started = time.strftime('%a %b %e %H:%M:%S %Y', time.localtime(info.start_sec))  # (ps's lstart)
+            rows[pid] = (info.pgid, 'Z' if info.status == 5 else 'S', started)  # 5 = SZOMB
+    return rows
+
+
+def members(session, rows=None):
+    found = []
+    for pid, (_, state, _) in (rows or table()).items():
+        if state.startswith('Z'):
+            continue
+        try:
+            if os.getsid(pid) == session:
+                found.append(pid)
+        except ProcessLookupError:
+            pass
+    return found
+
+
+def groups(logs, exclude=()):
+    rows = table()
+    found = []
+    for file in (Path(logs) / 'processes').glob('*.json'):
+        try:
+            item = json.loads(file.read_text())
+        except FileNotFoundError:
+            continue  # A session can finish between listing and reading its record.
+        pid = item['pid']
+        row = rows.get(pid)
+        if item['name'] in exclude:
+            continue
+        if row and row[2] != item['born']:
+            file.unlink(missing_ok=True)
+            continue
+        if row and row[0] == pid and not row[1].startswith('Z'):
+            found.append(pid)
+        elif members(pid, rows):
+            # A group with a dead leader still belongs to that leader until its last member exits.
+            found.append(pid)
+        else:
+            file.unlink(missing_ok=True)
+    return found
+
+
+def stop(logs, exclude=()):
+    targets = groups(logs, exclude)
+    for sig, seconds in ((signal.SIGTERM, 3), (signal.SIGKILL, 3)):
+        for pid in targets:
+            try:
+                for member in members(pid):
+                    os.kill(member, sig)
+            except ProcessLookupError:
+                pass
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            targets = groups(logs, exclude)
+            if not targets:
+                return
+            time.sleep(.05)
+    raise RuntimeError('Viventium processes did not stop: ' + ', '.join(map(str, targets)))
+
+
+def launch(logs, name, command):
+    pid = os.getpid()
+    inherited = os.environ.get('VX_PROCESS_SESSION') == str(os.getsid(0))
+    if inherited:
+        # Helpers keep their parent's recorded session, including the interval before exec.
+        os.setpgid(0, 0)
+    elif os.getsid(0) != pid:
+        os.setsid()
+    directory = Path(logs) / 'processes'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    file = directory / f'{pid}.json'
+    if not inherited:
+        pending = file.with_suffix('.pending')
+        pending.write_text(json.dumps({'pid': pid, 'born': table()[pid][2], 'name': name}))
+        pending.chmod(0o600)
+        pending.replace(file)
+        os.environ['VX_PROCESS_SESSION'] = str(pid)
+    if os.environ.pop('VX_PROCESS_NOTIFY', ''):
+        ready = Path(logs) / 'process-ready'
+        ready.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (ready / str(pid)).touch(mode=0o600)
+    if inherited:
+        os.execvp(command[0], command)
+    child = subprocess.Popen(command)
+    stopping = False
+    def terminate(*_):
+        nonlocal stopping
+        stopping = True
+    signal.signal(signal.SIGTERM, terminate)
+    signal.signal(signal.SIGINT, terminate)
+    while not stopping:
+        result = child.poll()
+        if result is not None:
+            if result or not [p for p in members(pid) if p != pid]:
+                break
+        time.sleep(1 if result is not None else .1)
+    # Natural helper exit leaves its descendants supervised until they finish or down stops them.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for member in members(pid):
+        if member != pid:
+            try: os.kill(member, signal.SIGTERM)
+            except ProcessLookupError: pass
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        child.poll()
+        remaining = [p for p in members(pid) if p != pid]
+        if not remaining:
+            file.unlink(missing_ok=True)
+            return child.returncode or 0
+        time.sleep(.05)
+    for member in members(pid):
+        if member != pid:
+            try: os.kill(member, signal.SIGKILL)
+            except ProcessLookupError: pass
+    child.wait()
+    file.unlink(missing_ok=True)
+    return child.returncode or 0
+
+
+if __name__ == '__main__':
+    if sys.argv[1] == 'stop':
+        stop(sys.argv[2], sys.argv[3:])
+    elif sys.argv[1] == 'check':
+        if live := groups(sys.argv[2], sys.argv[3:]):
+            raise RuntimeError('Viventium processes are still alive: ' + str(live))
+    else:
+        sys.exit(launch(sys.argv[2], sys.argv[3], sys.argv[4:]))

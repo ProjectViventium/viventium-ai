@@ -12,10 +12,12 @@ import sys
 import wave
 from pathlib import Path
 
+from core.paths import data
+
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-LIBRARY = HERE / "sounds"
+LIBRARY = data("speech/sounds", HERE.parent)
 ROOT = HERE.parent
 CHECK = [str(ROOT / "tools" / "soundcheck" / ".venv" / "bin" / "python"), str(ROOT / "tools" / "soundcheck" / "soundcheck.py")]
 BEFORE, AFTER = 0.08, 0.12  # seconds of quiet around a sound, as between spoken phrases
@@ -51,7 +53,9 @@ def clips() -> dict[str, list[tuple[np.ndarray, int]]]:
     name = voice()
     if name not in _cache:
         found: dict[str, list[tuple[np.ndarray, int]]] = {}
-        for f in sorted((LIBRARY / name).glob("*.wav")):
+        folder = LIBRARY / name
+        if not folder.exists(): folder = HERE / "sounds" / name
+        for f in sorted(folder.glob("*.wav")):
             with wave.open(str(f)) as w:
                 audio = np.frombuffer(w.readframes(w.getnframes()), np.int16)
                 found.setdefault(f.stem.rsplit("-", 1)[0], []).append((audio, w.getframerate()))
@@ -279,7 +283,7 @@ async def build(tries: int = 36, keep: int = 6, only: list[str] | None = None, r
     tags = [t for t in documented() if t in SOUND_OF and (not only or t in only) and (replace or t not in have)]
     for tag in [t for t in documented() if t in SOUND_OF and (not only or t in only) and t not in tags]:
         print(f"  {tag}: kept its clips (build --replace {tag} to make new ones)")
-    work = ROOT / "logs" / "sound" / "build" / voice()
+    work = data("logs", ROOT) / "sound" / "build" / voice()
     work.mkdir(parents=True, exist_ok=True)
     files: dict[str, list[Path]] = {}
     if tags:

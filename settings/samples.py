@@ -14,8 +14,9 @@ import wave
 from pathlib import Path
 
 from settings import catalog
+from core.paths import data
 
-FOLDER = Path(__file__).resolve().parents[1] / "call" / "ui" / "public" / "samples"
+FOLDER = data("speech/tts/samples") if os.environ.get("VX_HOME") else Path(__file__).resolve().parents[1] / "call" / "ui" / "public" / "samples"
 
 
 def path(sample: str) -> Path:

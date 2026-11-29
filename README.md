@@ -6,8 +6,6 @@ conversation goes on.
 
 By **xPerfect.ai** · Light 0.5, experimental · [Fair Source](#licence-and-security) · [Changelog](CHANGELOG.md)
 
-Light is Viventium 0.5: a lightweight rebuild that runs on your Mac.
-
 ![The brain view: each light is a recorded step](docs/images/brain.jpg)
 
 ## What it does
@@ -31,8 +29,18 @@ you address it, so it can listen in while you talk with others.
 
 ## Install
 
-Viventium AI is experimental. Today it installs from source with one command; the Mac app you drag into Applications
-is built and waits for its signature. Open Terminal (in Applications, Utilities) and paste:
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.63/Viventium-AI-0.5.0-63.dmg)**
+
+1. Drag Viventium AI into Applications.
+2. Open it. In System Settings › Privacy & Security, click Open Anyway and enter your Mac password.
+3. It adds a few free system tools: click Continue, Agree and Install, and enter your password.
+
+- **Connect one AI account.** A Grok subscription is the route proven on a fresh Mac today. ChatGPT and Claude
+  sign-ins and API keys are in the app and less tested.
+
+### Install from source
+
+Open Terminal (in Applications, Utilities) and paste:
 
 ```bash
 curl -L https://github.com/ProjectViventium/viventium-ai/archive/refs/heads/main.tar.gz | tar xz
@@ -42,13 +50,6 @@ cd viventium-ai-main && ./vx up
 `./vx up` gets the Mac ready (Homebrew and its tools, with one Mac password), downloads its parts, asks you to connect
 one AI account and opens the conversation. Apple's developer tools are not needed. On a stock 8 GB Mac it reached the
 sign-in in under three minutes; a Mac that also downloads local models and a local voice takes longer.
-
-- **Connect one AI account.** A Grok subscription is the route proven on a fresh Mac today. ChatGPT and Claude
-  sign-ins and API keys are in the app and less tested.
-- **The Mac app.** A download you drag into Applications exists and is not yet signed with an Apple Developer ID, so
-  macOS blocks it on other people's Macs. It will be on the
-  [releases page](https://github.com/ProjectViventium/viventium-ai/releases) once it is signed.
-  [What its first run looks like, step by step](docs/install.md).
 
 ### Updating a source install
 
@@ -96,7 +97,8 @@ release changed, and what is still open, is in the [changelog](CHANGELOG.md).
 - Something broke or is unclear: [open an issue](https://github.com/ProjectViventium/viventium-ai/issues).
 - A security problem: report it privately, see [SECURITY.md](SECURITY.md).
 
-[Build, sign and package](docs/distribution.md) · [Third-party licences](docs/licences.md) ·
+[What its first run looks like, step by step](docs/install.md) · [Build, sign and package](docs/distribution.md) ·
+[Third-party licences](docs/licences.md) ·
 [Downloads and how they are checked](docs/downloads.md)
 
 ## Licence and security

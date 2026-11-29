@@ -421,7 +421,9 @@ def key(history: list[dict]) -> str:
 def notes(history: list[dict], running: list[str]) -> str:
     """What a greeting knows besides the conversation: the time, when and where you last talked, what is running."""
     from brain.queen import PLACES, _now
-    lines = [f"Now: {_now()}."]
+    from core.updates import greeting as update_fact
+    fact = update_fact()
+    lines = [f"Now: {_now()}."] + ([fact] if fact else [])
     if history:
         last = history[-1]
         lines.append(f"You last talked {_ago(time.time() - float(last.get('t', 0)))} ago, {PLACES.get(last.get('channel'), 'elsewhere')}.")
@@ -475,7 +477,7 @@ def soon() -> None:
     root = Path(__file__).resolve().parents[1]
     with log_file("greeting.log") as log:  # (this run's own logs, his alone: core/state.py)
         subprocess.Popen([sys.executable, "-m", "brain.greeting", "write"], cwd=root, stdout=log, stderr=log,
-                         stdin=subprocess.DEVNULL, start_new_session=True)
+                         stdin=subprocess.DEVNULL)
 
 
 def _context(history: list[dict]):

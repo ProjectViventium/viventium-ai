@@ -30,6 +30,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import httpx
+from core.update_http import AsyncClient as MaintenanceClient
 
 from core import attachments
 
@@ -655,7 +656,8 @@ def _private_states(state: Path) -> None:
     """His Workers' records and xPerfect's secrets stay his: this xPerfect's state, and the Codex home the Workers on
     this Mac use (its sessions are their conversations)."""
     _owner_only(state, files=("secrets.json", "unlock-password", "config.json"))
-    codex = Path(__file__).resolve().parent / "codex-home-local"
+    from core.paths import data
+    codex = data("brain/codex-home-local")
     _owner_only(codex, files=("config.toml",))
     _owner_only(codex / "sessions", tree=True)
 
@@ -789,7 +791,7 @@ class XPerfect:
         _refuse_live_for_tests(api, state)  # (before any permission change, secret read or request)
         _private_states(state)
         token = json.loads((state / "secrets.json").read_text())["api_token"]
-        self.http = httpx.AsyncClient(base_url=api, timeout=30, headers={"Authorization": f"Bearer {token}"})
+        self.http = MaintenanceClient(base_url=api, timeout=30, headers={"Authorization": f"Bearer {token}"})
         self.owner = ""
         self.project = ""
         self._accounts: tuple[float, list[dict] | None] | None = None

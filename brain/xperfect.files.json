@@ -1434,7 +1434,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/docker_sandbox.py": {
       "executable": false,
-      "sha256": "fcedafe25b74816d414886c5e1783a202f32b0233b5ecc038ed66f58ca675570"
+      "sha256": "9456f7951b2dc5bd44fed329fb4c96244d9594a04f67833df40b49747605e780"
     },
     "runtime_phase1/src/workers_projects_runtime/durable_capture.py": {
       "executable": false,
@@ -1530,7 +1530,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/models.py": {
       "executable": false,
-      "sha256": "7ab17658f92afe7f9b5fe5ebd2abf08e52d3cdf5349772c8bd3ed31365a91d0b"
+      "sha256": "40a746dd49f46f44474ee011a168de4fb4038e22b1994848f6bbb0868533178b"
     },
     "runtime_phase1/src/workers_projects_runtime/native_api_keys.py": {
       "executable": false,
@@ -1566,7 +1566,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_mcp_tool_filter.py": {
       "executable": false,
-      "sha256": "0892f4dc1d5131614b12e487be21174d4ed8a183b7e0b1ea91930da3c5928e30"
+      "sha256": "2e2ead130d49e195bc48a23636574a52c34568f7480a905b98d14efb0b528964"
     },
     "runtime_phase1/src/workers_projects_runtime/native_model_selection.py": {
       "executable": false,
@@ -1586,7 +1586,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_warm_pool.py": {
       "executable": false,
-      "sha256": "10630a00556136bd3574dea363f8922dc9520d704eced68f1f8bdbbec2678bb1"
+      "sha256": "eef06bd8b22194646b18dc89e2dfad25732d620587dbede0709fb955597980b3"
     },
     "runtime_phase1/src/workers_projects_runtime/openclaw_release.py": {
       "executable": false,
@@ -1650,7 +1650,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "16a4a1738fee66894947482efda4fec76b18f3de137b8eb5082ef2bfc99feb81"
+      "sha256": "4edabdab668c62576c663e9b94ce4fc7e8f86bb6cb739be406b429fc877aba45"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -1682,7 +1682,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/provider_accounts.py": {
       "executable": false,
-      "sha256": "08ac3b47900dc5b0bc7adebd23ba14b033dd8b08a21da1b87ebb35aa860776f7"
+      "sha256": "078ebd868b70a18603a5f48ef7af5b16158f8198e2b735e1f6c2f6cfed4ee07d"
     },
     "runtime_phase1/src/workers_projects_runtime/provider_credential_artifacts.py": {
       "executable": false,
@@ -1762,7 +1762,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/service.py": {
       "executable": false,
-      "sha256": "06d5ee3525e5471c93f530b036812fc28a53223d3b673d1ddce06c089e3dd013"
+      "sha256": "26c69c329d8c22953c2ffd8a01231f13259753dbbd6545f6cd2073f423f12e13"
     },
     "runtime_phase1/src/workers_projects_runtime/service_assertions.py": {
       "executable": false,
@@ -2122,11 +2122,11 @@
     },
     "runtime_phase1/src/workers_projects_runtime/store.py": {
       "executable": false,
-      "sha256": "aed3a5d7657b6a576d2eb6f7d4107ae54fa9f88b1941750c88330bac7b9e997a"
+      "sha256": "7f8e7e6dbc84ac64180ae2385a8a767934bf0a8a77c6ccf2a5b1b6aa68b65c56"
     },
     "runtime_phase1/src/workers_projects_runtime/terminal_takeover.py": {
       "executable": false,
-      "sha256": "4912151f4a83bd4368a14a61e0b1ead486bf70566d137a10676eebbee2f18860"
+      "sha256": "87786b38f26f559ccc9de4d2f17e7e48fec4c9d04e9e4d82e369fbcab937c172"
     },
     "runtime_phase1/src/workers_projects_runtime/upload_projection.py": {
       "executable": false,
@@ -3306,7 +3306,7 @@
     },
     "scripts/host.py": {
       "executable": false,
-      "sha256": "84ed91a344a7c61365dd74d685af60c15cb34d43eae4019785881a116e80c485"
+      "sha256": "4e8201302ce963363bd834576eacb558fadcf8530880a9e214e31de75ed5d12f"
     },
     "scripts/render-capability-comparison.py": {
       "executable": false,
@@ -3398,6 +3398,15 @@
     },
     "xperfect-0020-gpt-6-2-sol-catalog.patch": {
       "sha256": "0985c6351904f81023e486fddc527043f4b18bebd71a86edaaa94076a348a662"
+    },
+    "xperfect-0021-managed-environments.patch": {
+      "sha256": "032336db98016f67fbcaa15ee16201d8c6ba77e4dc941c1b1c6e6411c0f2a934"
+    },
+    "xperfect-0022-due-schedules.patch": {
+      "sha256": "8212da9d2e9c7b45b21a9d419d2be1703d0c800a1dd7ac6dbbab5a9163ab6711"
+    },
+    "xperfect-0023-inherited-sessions.patch": {
+      "sha256": "54400665d8317bc0459bcc2e1e83805654860ebb589876fcb1ac8e61b5cd0614"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

@@ -147,6 +147,8 @@ def export(destination, *, payload):
         if not payload:
             (tree / manifest.name).write_bytes(b"\0".join(included) + b"\0")
         if payload:
+            (tree / ".vx-owned-files").write_text("\n".join(sorted(
+                str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file())) + "\n")
             digest = hashlib.sha256()
             for file in sorted(tree.rglob("*")):
                 if file.is_file():

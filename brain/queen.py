@@ -582,6 +582,8 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
             if not finished:
                 finished = True
                 row["outcome"] = outcome
+                if outcome == "cancelled":
+                    given_up(row)
                 task = asyncio.create_task(keep())
                 pending.add(task)
                 task.add_done_callback(pending.discard)
@@ -1417,32 +1419,57 @@ def _chosen_now() -> list[str]:
     return [os.environ.get("QUEEN", "ollama"), os.environ.get("QUEEN_MODEL", "")]
 
 
-def chosen_since_told(by: str) -> bool:
+ROOMS_KEPT = 30  # (the newest rooms' own notice records are kept)
+
+
+def _told(where: str = "") -> dict:
+    """The last notice of who answers, as told where the person is. A room of the call page (a call, or its typed
+    chat) keeps its own: a notice told on Telegram or in another room is never heard there, so each room is told once
+    itself. Every other channel shares one record, as before."""
+    try:
+        saved = json.loads(TOLD.read_text())
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict):
+        return {}
+    if where:
+        room = (saved.get("rooms") or {}).get(where)
+        return room if isinstance(room, dict) else {}
+    return {key: value for key, value in saved.items() if key != "rooms"}
+
+
+def chosen_since_told(by: str, where: str = "") -> bool:
     """Her chosen mind answers, and the last notice was about another mind chosen then: the person chose this one since,
     so there is nothing to tell, and the record moves to it quietly (Queen._mind_answering)."""
-    try:
-        said = json.loads(TOLD.read_text())
-        told, about = said.get("told", "chosen"), said.get("mind")
-    except (OSError, ValueError, AttributeError):
-        return False
+    said = _told(where)
+    told, about = said.get("told", "chosen"), said.get("mind")
     return by == "chosen" and told != "chosen" and about is not None and about != _chosen_now()
 
 
-def mind_notice(by: str, why: str) -> str:
+def given_up(row: dict) -> dict:
+    """A reply given up before its mind ended (his next words, most often): a mind still waiting for its first word then
+    is recorded as cancelled, never as an empty answer. An empty answer ends with its own time (EmptyFinish); a stream
+    given up is recorded before its mind hears of it, so it would keep the "empty" it starts with."""
+    for slot in ("primary", "sibling", "backup", "fresh"):
+        data = row.get(slot)
+        if isinstance(data, dict) and data.get("outcome") == "empty" and "elapsed_seconds" not in data:
+            data["outcome"] = "cancelled"
+    return row
+
+
+def mind_notice(by: str, why: str, where: str = "") -> str:
     """What the person is told when the mind answering them changes, from facts only ("" when they already know). A
     notice that another mind answers is about the mind chosen then and the reason given then: once another mind is
-    chosen, or the reason it gives is another, they are told again."""
-    try:
-        said = json.loads(TOLD.read_text())
-        told, about, given = said.get("told", "chosen"), said.get("mind"), said.get("why")
-    except (OSError, ValueError, AttributeError):
-        told, about, given = "chosen", None, None
+    chosen, or the reason it gives is another, they are told again. `where`: a room of the call page, told on its own
+    (_told)."""
+    said = _told(where)
+    told, about, given = said.get("told", "chosen"), said.get("mind"), said.get("why")
     reason = WHY_NOW.get(why, WHY_NOW["down"])
     if by == told and (by == "chosen" or ((about is None or about == _chosen_now())
                                           and (not given or WHY_NOW.get(given, WHY_NOW["down"]) == reason))):
         return ""
-    if chosen_since_told(by):  # (the mind answering was chosen after that notice: it never stood aside, so nothing
-        return ""              # answers "again"; it once said "again" of a mind just chosen)
+    if chosen_since_told(by, where):  # (the mind answering was chosen after that notice: it never stood aside, so
+        return ""                     # nothing answers "again"; it once said "again" of a mind just chosen)
     chosen, backup = mind_names()
     if by == "chosen":
         return f"{chosen} is answering again."
@@ -1451,11 +1478,31 @@ def mind_notice(by: str, why: str) -> str:
     return f"{backup} is answering for now: {chosen} {WHY_NOW.get(why, WHY_NOW['down'])}."
 
 
-def mind_told(by: str, why: str = "") -> None:
+def notice_room(queen) -> str:
+    """Where a notice of who answers is heard: a room of the call page keeps its own record (its call, or its typed
+    chat, as one conversation); Telegram and the other channels share one, as before (_told)."""
+    room, channel = getattr(queen, "call_id", None), getattr(queen, "channel", "")
+    return f"room:{room}" if room and channel in ("call", "typed") else ""
+
+
+def mind_told(by: str, why: str = "", where: str = "") -> None:
+    """The notice told, kept where it was heard: a room's own record, or the one the other channels share (_told)."""
     with contextlib.suppress(OSError):
         TOLD.parent.mkdir(parents=True, exist_ok=True)
-        TOLD.write_text(json.dumps({"told": by, "mind": _chosen_now(), **({"why": why} if why else {}),
-                                    "at": round(time.time(), 1)}))
+        entry = {"told": by, "mind": _chosen_now(), **({"why": why} if why else {}), "at": round(time.time(), 1)}
+        try:
+            saved = json.loads(TOLD.read_text())
+        except (OSError, ValueError):
+            saved = {}
+        rooms = dict(saved.get("rooms") or {}) if isinstance(saved, dict) else {}
+        if where:
+            rooms[where] = entry
+            newest = sorted(rooms, key=lambda room: float((rooms[room] or {}).get("at") or 0))[-ROOMS_KEPT:]
+            rooms = {room: rooms[room] for room in newest}
+            entry = {key: value for key, value in saved.items() if key != "rooms"} if isinstance(saved, dict) else {}
+        tmp = TOLD.with_suffix(".tmp")
+        tmp.write_text(json.dumps({**entry, **({"rooms": rooms} if rooms else {})}))
+        tmp.replace(TOLD)
 
 
 # Minds measured to decide their own tools (her own hand_off_to on recorded asks), until the settings catalog says so per mind
@@ -4562,11 +4609,12 @@ class Queen(Agent):
             mine = False
         if not mine:
             return
-        if not (said := mind_notice(by, why)):
-            if chosen_since_told(by):
-                mind_told(by, why)  # (nothing to tell: the record follows the mind chosen since)
+        where = notice_room(self)
+        if not (said := mind_notice(by, why, where)):
+            if chosen_since_told(by, where):
+                mind_told(by, why, where)  # (nothing to tell: the record follows the mind chosen since)
             return
-        mind_told(by, why)
+        mind_told(by, why, where)
         self.record("mind_told", by=by, why=why)
 
         async def tell() -> None:

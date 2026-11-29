@@ -15,20 +15,22 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from core.paths import data
+
 ROOT = Path(os.environ.get("VX_SETTINGS_ROOT") or Path(__file__).resolve().parents[1])
 BEGIN = "# >>> settings page: her choices (managed; write your own lines above this one)"
 END = "# <<< settings page"
 
 
 def state_file() -> Path:
-    return Path(os.environ.get("VX_STATE") or ROOT / "state") / "settings.json"
+    return data("state", ROOT) / "settings.json"
 
 
 def clean_env() -> dict:
     """What a fresh terminal would have. The page's server was started by vx with a whole profile exported; a
     restart that inherited it would keep the old profile's lines the new one does not set."""
     keep = ("HOME", "USER", "LOGNAME", "SHELL", "TMPDIR", "LANG", "PATH")
-    return {k: os.environ[k] for k in keep if k in os.environ}
+    return {k: os.environ[k] for k in (*keep, "VX_HOME", "VX_STATE", "VX_LOGS") if k in os.environ}
 
 
 def private_open(path: Path, mode: str = "w"):
@@ -93,7 +95,7 @@ def join(head: str, block: dict) -> str:
 
 def files(profile: str) -> tuple[Path, Path, Path]:
     folder = ROOT / "profiles"
-    return folder / f"{profile}.env", folder / "machine.local.env", folder / f"{profile}.local.env"
+    return folder / f"{profile}.env", data("profiles", ROOT) / "machine.local.env", data("profiles", ROOT) / f"{profile}.local.env"
 
 
 def shell_values(texts: list[str], keys: list[str]) -> dict:

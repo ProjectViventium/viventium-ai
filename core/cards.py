@@ -43,7 +43,8 @@ def parts(body: str, names: tuple[str, ...]) -> dict:
 
 
 def state_file(page: str) -> Path:
-    return Path(os.environ.get("VX_STATE") or Path(__file__).resolve().parents[1] / "state") / f"{page}.json"
+    from core.paths import data
+    return data("state") / f"{page}.json"
 
 
 def kept(page: str) -> dict:

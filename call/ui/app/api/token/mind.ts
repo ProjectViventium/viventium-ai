@@ -1,5 +1,6 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { dataPath } from '../../../lib/paths';
 
 // Her mind as the last start found it, read as her channels read it (core/accounts.py mind_down, by the same rule: one
 // table of cases runs through both, tests/call_page_test.py). vx mind_answers keeps its verdict in logs/mind-answer:
@@ -18,8 +19,8 @@ function folders(): { logs: string; state: string } {
     process.env.VX_ROOT ??
     (cwd.endsWith(path.join('call', 'ui')) ? path.resolve(cwd, '..', '..') : cwd);
   return {
-    logs: path.join(process.env.VX_SETTINGS_ROOT ?? root, 'logs'),
-    state: process.env.VX_STATE ?? path.join(root, 'state'),
+    logs: dataPath('logs', process.env.VX_SETTINGS_ROOT ?? root),
+    state: dataPath('state', root),
   };
 }
 

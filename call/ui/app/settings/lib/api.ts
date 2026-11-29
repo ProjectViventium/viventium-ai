@@ -202,6 +202,7 @@ export type Settings = {
     login: boolean;
     menubar: boolean;
     blocked: boolean;
+    update?: { version: string; reason: string };
   };
   // the files you sent, kept on this Mac (settings/files.py): newest first, each with the day it goes ("" past its days,
   // still in use by a job or your notes)

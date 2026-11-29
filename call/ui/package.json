@@ -16,6 +16,7 @@
   },
   "dependencies": {
     "@livekit/components-react": "^2.9.24",
+    "@next/env": "15.5.27",
     "@paper-design/shaders-react": "0.0.82",
     "@phosphor-icons/react": "^2.1.8",
     "@radix-ui/react-collapsible": "^1.1.12",

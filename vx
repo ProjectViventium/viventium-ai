@@ -41,7 +41,86 @@ clean_start() {  # her parts start from what a fresh login gives them, whoever r
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then clean_start "$@"; fi  # (run as a command; a script that sources vx for its parts
 #  keeps its own environment)
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-LOGS="$ROOT/logs"; mkdir -p -m 700 "$LOGS"  # (her logs are his alone: core/state.py)
+update_python() {
+  local python base
+  for base in "$ROOT" "${VX_UPDATE_ROOT:-$ROOT}" "$ROOT-previous" "${VX_UPDATE_ROOT:-$ROOT}-previous"; do
+    python="$base/.venv/bin/python"
+    if [ -x "$python" ]; then
+      if [ "${VX_EXEC_PYTHON:-}" = 1 ]; then exec "$python" "$@"; fi
+      "$python" "$@"; return
+    fi
+  done
+  echo "Update waits: Light's Python is not installed yet." >&2
+  return 1
+}
+
+if [[ "${1:-}" =~ ^(update-(adopt|recover)|update)$ ]]; then
+  action=${1#update-}; [ "$action" != update ] || action=developer; shift
+  export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT" VX_UPDATE_ROOT="${1:-$ROOT}"
+  VX_EXEC_PYTHON=1 update_python -m core.updates "$action" "$@"
+  exit $?
+fi
+# Only lifecycle operations take the stable kernel lock. Data stays outside releases.
+case "${1:-}" in
+  up|down|keep|restart|restore|doors-off|agent-again|telegram|setup|setup-hearing|setup-memory)
+    if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${VX_START_ADMITTED:-}" != 1 ]; then
+      if [ -x "$ROOT/.venv/bin/python" ]; then
+        export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT" VX_UPDATE_ROOT="$ROOT"
+        VX_EXEC_PYTHON=1 update_python -m core.update_gate "$ROOT" "$@"
+        exit $?
+      fi
+      exec /usr/bin/perl -MFcntl=:flock -MPOSIX=setsid,WNOHANG -MTime::HiRes=sleep -e '
+        my $root = shift @ARGV;
+        open(my $lock, ">>", "$root-admission.lock") or die $!;
+        chmod 0600, "$root-admission.lock";
+        flock($lock, LOCK_EX) or die $!;
+        $ENV{VX_START_ADMITTED} = "1";
+        # A guardian keeps the lock until an orphaned first-start shell is gone.
+        my $owner = $$;
+        my $guard = fork(); defined($guard) or die $!;
+        if (!$guard) {
+          my $child = fork(); defined($child) or die $!;
+          if (!$child) { setsid() >= 0 or die $!; exec("/bin/bash", "$root/vx", @ARGV); die $!; }
+          my $cancelled = 0;
+          $SIG{TERM} = $SIG{INT} = sub { $cancelled = 1; };
+          while (waitpid($child, WNOHANG) == 0) {
+            if ($cancelled || getppid() != $owner) {
+              kill "TERM", -$child;
+              sleep .2;
+              kill "KILL", -$child;
+              waitpid($child, 0);
+              exit 1;
+            }
+            sleep .05;
+          }
+          exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+        }
+        waitpid($guard, 0);
+        exit($? & 127 ? 128 + ($? & 127) : $? >> 8);
+      ' "$ROOT" "$@"
+    fi ;;
+esac
+# These exemptions belong to this startup, never to the services it launches.
+START_ADMITTED=${VX_START_ADMITTED:-}; UPDATE_RECOVERING=${VX_UPDATE_RECOVERING:-}
+unset VX_START_ADMITTED VX_UPDATE_RECOVERING
+# Native adapter for core.paths: all private paths enter through data_path.
+data_path() {
+  local home="${VX_HOME:-$ROOT}"
+  case "$home" in /*) ;; *) home="$PWD/$home" ;; esac
+  case "$1" in
+    state|state/*) printf '%s\n' "${VX_STATE:-$home/state}${1#state}" ;;
+    logs|logs/*) printf '%s\n' "$home/logs${1#logs}" ;;  # (never VX_LOGS: a run's own log lines, core/paths.py)
+    *) printf '%s\n' "$home/$1" ;;
+  esac
+}
+# A packaged release keeps her data in its home beside it, also when ./vx is run by hand (core/paths.py): a ./vx run
+# without the app's VX_HOME would make a logs folder inside the release, and the next update would refuse it.
+if [ -z "${VX_HOME:-}" ] && [ -s "$ROOT/.vx-release" ] && [ -d "$ROOT-home" ]; then export VX_HOME="$ROOT-home"; fi
+DATA_HOME="${VX_HOME:-$ROOT}"
+LOGS="$(data_path logs)"; mkdir -p -m 700 "$LOGS"  # (her logs are the person's alone: core/state.py)
+if [ -n "${VX_HOME:-}" ]; then
+  export VX_STATE="$(data_path state)" VX_LOGS="$LOGS"
+fi
 RELEASE=""
 [ ! -s "$ROOT/.vx-release" ] || RELEASE=$(cat "$ROOT/.vx-release")
 unset LK_KEY LK_SECRET PHONE_SECRET  # (Light's own secrets: read from the Keychain by this run, never inherited)
@@ -49,6 +128,27 @@ export PATH="$ROOT/tools/grok-build:$ROOT/tools/harnesses/bin:$ROOT/tools/node_m
 # Keep established developer paths. A stock Mac must find Homebrew before Apple's installer stubs.
 if ! xcode-select -p >/dev/null 2>&1; then
   export PATH="$ROOT/tools/grok-build:$ROOT/tools/harnesses/bin:$ROOT/tools/node_modules/.bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"
+  # Apple's /usr/bin/python3 and xcrun here are only stubs that open the developer tools' install prompt, which setup
+  # raised twice on a clean Mac (release 62): uv, finding her Python 3.12, runs each python3 on the PATH to ask its
+  # version (Homebrew's is newer), so it uses only its own Pythons and downloads 3.12 the first time; and sharp's
+  # install script (her page's parts) asks Homebrew's environment for a libvips of this Mac's, which runs xcrun, so it
+  # takes its own prebuilt one without looking.
+  export UV_PYTHON_PREFERENCE=only-managed SHARP_IGNORE_GLOBAL_LIBVIPS=1
+  # A stub that is still called with nothing of Homebrew's in its place (63's first run on a clean Mac): uv, once it has
+  # downloaded its own Python, renames that Python's library with install_name_tool. A stand-in of vx's, first on the
+  # PATH, answers as Cancel on Apple's prompt does (uv says the tool is missing and goes on), without the prompt.
+  NO_DEVTOOLS="$HOME/.cache/viventium-light/no-devtools"
+  export PATH="$NO_DEVTOOLS:$PATH"
+  for stub in install_name_tool; do
+    [ -x "$NO_DEVTOOLS/$stub" ] && continue
+    { mkdir -p "$NO_DEVTOOLS" && cat > "$NO_DEVTOOLS/.$stub.$$" <<'SHIM' && chmod 755 "$NO_DEVTOOLS/.$stub.$$" &&
+#!/bin/sh
+# vx's stand-in for one of Apple's developer-tools stubs: it answers as Cancel on Apple's install prompt does.
+echo "${0##*/}: Apple's developer tools are not installed, so this was skipped (no install prompt)." >&2
+exit 1
+SHIM
+      mv -f "$NO_DEVTOOLS/.$stub.$$" "$NO_DEVTOOLS/$stub"; } 2>/dev/null || rm -f "$NO_DEVTOOLS/.$stub.$$"
+  done
 fi
 BOOT=$(sysctl -n kern.boottime | sed -E 's/^[{] sec = ([0-9]+).*/\1/')  # a pid or lock from before it is stale
 UI_PORT=3400
@@ -105,8 +205,8 @@ load_profile() {
   set -a; source "$ROOT/profiles/$profile.env"
   # Private, untracked: this Mac's settings for every profile (e.g. LIFE=/path/to/Life), then the
   # profile's own overrides (endpoints, key item names).
-  if [ -f "$ROOT/profiles/machine.local.env" ]; then source "$ROOT/profiles/machine.local.env"; fi
-  if [ -f "$ROOT/profiles/$profile.local.env" ]; then source "$ROOT/profiles/$profile.local.env"; fi
+  if [ -f "$(data_path "profiles/machine.local.env")" ]; then source "$(data_path "profiles/machine.local.env")"; fi
+  if [ -f "$(data_path "profiles/$profile.local.env")" ]; then source "$(data_path "profiles/$profile.local.env")"; fi
   # Calling from the phone turned off in Settings over a line of your own (VX_PHONE=off): off, whatever a file says.
   if [ "${VX_PHONE:-}" = off ]; then VX_LAN_ORIGIN="" VX_LAN_LIVEKIT_URL=""; fi
   # Her memory of you: your Viventium Life folder, read in place (where main Viventium keeps it too).
@@ -114,13 +214,15 @@ load_profile() {
   set +a
   PROFILE="$profile"; export PROFILE
   [ "${2:-}" = assess ] || stand_in
-  export XPERFECT_STATE="$ROOT/$XPERFECT_STATE"
+  case "$XPERFECT_STATE" in /*) ;; *) XPERFECT_STATE="$(data_path "$XPERFECT_STATE")" ;; esac
+  export XPERFECT_STATE
   export XPERFECT_API="http://127.0.0.1:$(xp_ports "$XPERFECT_STATE" api)"
+  if [ -n "${VX_HOME:-}" ]; then export WPR_SERVICE_SESSION=1; fi
   export XCLOCK=on  # xPerfect keeps the time of her reminders (core/xclock.py; never from a test's own state)
   # Workers on this Mac beside online ones (WORKERS_LOCAL=also|first, from the settings page): xPerfect runs a
   # harness one way per instance, so theirs is a second xPerfect, on its own ports (brain/xperfect.py).
   if [ "${WORKERS:-}" = signed-in ] && [ -n "${WORKERS_LOCAL:-}" ]; then
-    export XPERFECT_LOCAL_STATE="$ROOT/brain/state-local"
+    export XPERFECT_LOCAL_STATE="$(data_path "brain/state-local")"
     export XPERFECT_LOCAL_API="http://127.0.0.1:$(xp_ports "$XPERFECT_LOCAL_STATE" api)"
   fi
   case "${2:-}" in check|assess) ;; *) migrate_setup_marker; echo "$profile" > "$LOGS/profile" ;; esac
@@ -163,12 +265,12 @@ load_helper_key() {  # Keep an OpenAI helper's private endpoint and its key toge
   [ ! -e "$LOGS/OPENAI_API_KEY.off" ] || return 0
   if [ -z "${HELPERS_OPENAI_URL:-}${HELPERS_OPENAI_API_KEY_ITEM:-}" ] && [ "${QUEEN:-}" != openai ] &&
      { [ "${QUEEN_FALLBACK:-}" != openai ] || [ -z "${QUEEN_FALLBACK_URL:-}" ]; } &&
-     { [ -f "$ROOT/profiles/cloud.local.env" ] || [ -f "$ROOT/profiles/machine.local.env" ]; }; then
+     { [ -f "$(data_path "profiles/cloud.local.env")" ] || [ -f "$(data_path "profiles/machine.local.env")" ]; }; then
     while IFS= read -r -d '' line; do pair+=("$line"); done < <(
       unset QUEEN_URL OPENAI_API_KEY_ITEM
       source "$ROOT/profiles/cloud.env" >/dev/null
-      if [ -f "$ROOT/profiles/machine.local.env" ]; then source "$ROOT/profiles/machine.local.env" >/dev/null; fi
-      if [ -f "$ROOT/profiles/cloud.local.env" ]; then source "$ROOT/profiles/cloud.local.env" >/dev/null; fi
+      if [ -f "$(data_path "profiles/machine.local.env")" ]; then source "$(data_path "profiles/machine.local.env")" >/dev/null; fi
+      if [ -f "$(data_path "profiles/cloud.local.env")" ]; then source "$(data_path "profiles/cloud.local.env")" >/dev/null; fi
       if [ "${QUEEN:-}" = openai ] && [ -n "${QUEEN_URL:-}" ]; then
         printf '%s\0%s\0' "$QUEEN_URL" "$(key_item OPENAI_API_KEY)"
       fi
@@ -211,7 +313,7 @@ stand_in() {  # on a profile whose online parts may start on their declared back
   [ "${MISSING_KEY:-}" = backup ] && [ "${QUEEN_FALLBACK:-}" = local ] || return 0
   local key mind; key=$(mind_key) || return 0
   have_key "$key" && return 0
-  mind=$(set -a; for f in "$ROOT/profiles/local.env" "$ROOT/profiles/machine.local.env" "$ROOT/profiles/local.local.env"; do
+  mind=$(set -a; for f in "$ROOT/profiles/local.env" "$(data_path "profiles/machine.local.env")" "$(data_path "profiles/local.local.env")"; do
            if [ -f "$f" ]; then . "$f"; fi; done
          printf 'QUEEN=%q QUEEN_MODEL=%q QUEEN_URL=%q QUEEN_EFFORT=%q' "$QUEEN" "$QUEEN_MODEL" "${QUEEN_URL:-}" "${QUEEN_EFFORT:-}")
   eval "export $mind"
@@ -772,9 +874,17 @@ start() {  # start NAME PORT COMMAND...  (background, own process group, log + p
   esac
   # macOS has no setsid(1); a new session makes "down" stop the whole process tree.
   cd "$ROOT"
-  nohup python3 -c 'import os,sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@" \
+  nohup env VX_PROCESS_NOTIFY=1 python3 "$ROOT/core/processes.py" launch "$LOGS" "$name" "$@" \
     >"$LOGS/$name.log" 2>&1 </dev/null &
-  echo $! >"$LOGS/$name.pid"; disown; launched $! "$name" "$@"
+  local pid=$!
+  echo "$pid" >"$LOGS/$name.pid"; disown; launched "$pid" "$name" "$@"
+  # The child records its session before it can start work. A hint never blocks after its pid ends.
+  for _ in $(seq 1 500); do
+    [ ! -f "$LOGS/process-ready/$pid" ] && kill -0 "$pid" 2>/dev/null || break
+    sleep .01
+  done
+  [ -f "$LOGS/process-ready/$pid" ] || ! kill -0 "$pid" 2>/dev/null || return 1
+  rm -f "$LOGS/process-ready/$pid"
   echo "  $name: started"
 }
 
@@ -1056,15 +1166,60 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
   return 4
 }
 
+xperfect_env() {  # xperfect_env ENV PROJECT [FINAL_ROOT]: xPerfect reads files beside its own source (its lock, containers,
+  # prompts, its package record), so it is installed linked to its source in place. An update prepares it beside the
+  # install: its link then names the place the source has once the folders are exchanged (a copied
+  # install would not find workstation-requirements.lock, so xPerfect's API would not start and first use would fail).
+  UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --quiet || return 1
+  [ -n "${3:-}" ] || return 0
+  "$1/bin/python" - "$ROOT" "$3" <<'EOF'
+import os, pathlib, sys, sysconfig
+staged = {os.path.abspath(sys.argv[1]), str(pathlib.Path(sys.argv[1]).resolve())}  # (as written, and with links resolved)
+final = os.path.abspath(sys.argv[2])
+site = pathlib.Path(sysconfig.get_paths()["purelib"])
+for file in [*site.glob("__editable__*.pth"), *site.glob("*.dist-info/direct_url.json")]:
+    text = file.read_text()
+    for path in staged:
+        text = text.replace(path + "/", final + "/")
+    file.write_text(text)
+left = [str(f) for f in [*site.glob("*.pth"), *site.glob("*.dist-info/*")]
+        if f.is_file() and any(p + "/" in f.read_text(errors="ignore") for p in staged)]
+if left:
+    sys.exit("xPerfect's environment still names the staging folder: " + ", ".join(left))
+EOF
+}
+
 coordinator() {  # coordinator [STATE HARNESS local|signed-in]: an xPerfect state's coordinator settings and its own
   # ports (this profile's Workers by default); prints "changed" if updated
-  local state="${1:-$XPERFECT_STATE}"
+  local state="${1:-$XPERFECT_STATE}" kind project envs
+  if [ -n "${VX_HOME:-}" ] && [ -n "$RELEASE" ]; then
+    envs="$ROOT-envs/$(awk '{print $1}' "$ROOT/.vx-release")"
+    mkdir -p "$state/venvs"
+    for kind in runtime ui; do
+      [ "$kind" = runtime ] && project="$ROOT/brain/xperfect/runtime_phase1" || project="$ROOT/brain/xperfect/frontends/glass-drive-ui"
+      if [ ! -x "$envs/xperfect-$kind/bin/python" ]; then
+        xperfect_env "$envs/xperfect-$kind" "$project"
+      fi
+      if [ "$(readlink "$state/venvs/$kind" 2>/dev/null || true)" != "$envs/xperfect-$kind" ]; then
+        # (an earlier release's link goes; a folder here is never removed: set aside, named, beside it)
+        if [ -L "$state/venvs/$kind" ]; then rm -f "$state/venvs/$kind"
+        elif [ -e "$state/venvs/$kind" ]; then mv "$state/venvs/$kind" "$state/venvs/.$kind.set-aside-$(date +%s)"; fi
+        ln -s "$envs/xperfect-$kind" "$state/venvs/$kind"
+      fi
+    done
+  fi
   ONLINE_MODELS="$(online_models)" \
-    python3 - "$state/config.json" "${2:-${WORKER_PROFILE:-codex-cli}}" "${3:-${WORKERS:-signed-in}}" "$ROOT" "${LOGS:-$ROOT/logs}" $(xp_ports "$state") <<'EOF'
+    python3 - "$state/config.json" "${2:-${WORKER_PROFILE:-codex-cli}}" "${3:-${WORKERS:-signed-in}}" "$ROOT" "${LOGS:-$(data_path "logs")}" $(xp_ports "$state") <<'EOF'
 import json, os, platform, sys
 path, profile, workers, root, logs = sys.argv[1:6]
 ports = dict(zip(("api", "ui", "mcp"), map(int, sys.argv[6:9])))  # (xPerfect reads them when it starts)
-c = json.load(open(path)); env = dict(c["env"])
+c = json.load(open(path)); env = dict(c["env"]); was_managed = c.get("managed_environments", False)
+if os.path.isfile(os.path.join(root, '.vx-release')):
+    env.pop('WPR_MAINTENANCE_LOCK', None)
+    if os.environ.get('VX_HOME'):
+        env['WPR_SERVICE_SESSION'] = '1'
+        c['service_launcher'] = [os.path.realpath(sys.executable), root + '/core/processes.py', 'launch', logs, 'xperfect-' + os.path.basename(os.path.dirname(path))]
+    c['managed_environments'] = all(os.path.islink(os.path.join(os.path.dirname(path), 'venvs', kind)) for kind in ('runtime', 'ui'))
 if workers == "local":  # the local model is not in xPerfect's model catalog: a catalog id on the local route
     model = {"claude-code": "claude-code:opus", "codex-cli": "codex-cli:native-default"}[profile]
     env["WPR_CLAUDE_CODE_PROVIDER_MODEL"] = c["models"]["claude-code"]
@@ -1144,7 +1299,7 @@ effort = (workers != "local" and os.environ.get("MANAGER_EFFORT")) or (env[names
 wake = workers != "local" and not (manager == "grok-build" and "WPR_GROK_AUTH_PROVIDER_COMMAND" in env)
 env["GLASSHIVE_COORDINATOR_CONFIG_JSON"] = json.dumps({"model": model, "effort": effort,
                                                        "wake_on_results": wake, "developer_instructions": facts})
-if env != c["env"] or models != c["models"] or ports != c["ports"]:
+if env != c["env"] or models != c["models"] or ports != c["ports"] or c.get("managed_environments", False) != was_managed:
     c["env"], c["models"], c["ports"] = env, models, ports
     with open(path + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as h:
         json.dump(c, h, indent=2); h.write("\n")
@@ -1177,15 +1332,15 @@ app_first_choice() {
 }
 
 codex_home() {  # the local Workers' Codex home: the tracked template, with this Mac's paths
+  mkdir -p "$(data_path "brain/codex-home-local")"
   sed -e "s#{ROOT}#$ROOT#g" -e "s#{HOME}#$HOME#g" "$ROOT/brain/codex-home-local/config.template.toml" \
-    > "$ROOT/brain/codex-home-local/config.toml"
+    > "$(data_path "brain/codex-home-local/config.toml")"
 }
 
 draft_first_greeting() {
   [ -n "${VX_FROM_APP:-}" ] && [ -s "$LOGS/.first-conversation-pending" ] && [ ! -e "$LOGS/.first-ready" ] || return 0
   mine "$LOGS/first-greeting.log"
-  (load_keys; cd "$ROOT"; exec "$ROOT/.venv/bin/python" -m brain.greeting first) \
-    >"$LOGS/first-greeting.log" 2>&1 </dev/null &
+  load_keys; start first-greeting - "$ROOT/.venv/bin/python" -m brain.greeting first
 }
 
 start_agent() {  # start_agent [VAR=value ...]: the voice agent (cloud keys go to it only)
@@ -1241,7 +1396,7 @@ test_life() {  # test_life SCRIPT [ARGS]: the agent on a fresh copy of the synth
   fi
   # Never under a call of yours: the run swaps her agent for one on a test state, and your call would land there.
   # A call touches state/core/call-live every 20 s (call/agent.py).
-  local live="$ROOT/state/core/call-live"
+  local live="$(data_path "state/core/call-live")"
   if [ -f "$live" ] && [ $(( $(date +%s) - $(stat -f %m "$live") )) -lt 60 ]; then
     echo "A call is on right now; run the tests when it ends."; exit 1
   fi
@@ -1258,7 +1413,7 @@ test_life() {  # test_life SCRIPT [ARGS]: the agent on a fresh copy of the synth
   # Life and be "remembered" here (she took another test's files for work already running).
   for _ in $(seq 1 60); do pgrep -f "core.life summary" >/dev/null || break; sleep 2; done
   rm -rf "$life" "$state"; mkdir -p "$state/core"; cp -R "$ROOT/tests/fixtures/life" "$life"
-  cp "$ROOT/state/core/telegram.json" "$state/core/" 2>/dev/null || true  # the owner's chat, for test-telegram
+  cp "$(data_path "state/core/telegram.json")" "$state/core/" 2>/dev/null || true  # the paired chat, for test-telegram
   shared record
   trap 'shared check; stop agent; keep_log "$LOGS/agent.log"; VX_NO_OPEN=1 up "$PROFILE" | grep -E "agent|chat|Ready|!!|was:|now:|chmod"; rm -rf "$LOGS/tests.lock"' EXIT
   # (VX_TEST_ENV: a fault to test a backup, e.g. "XAI_API_KEY=broken" so her cloud voice cannot be reached)
@@ -1279,7 +1434,7 @@ test_life() {  # test_life SCRIPT [ARGS]: the agent on a fresh copy of the synth
 bench_test() {  # ./vx test: Light's call tests on the bench (tools/bench/bench.py once), a second Light beside this one
   # with its own LiveKit, page, agent, state and Workers' xPerfect, on this profile's mind and Workers. Your Light keeps
   # running (no agent swapped, Telegram not paused) and nothing of yours is touched; it starts and stops around the run.
-  local live="$ROOT/state/core/call-live"  # (never under a call of yours: the tests would share her models with it)
+  local live="$(data_path "state/core/call-live")"  # (never under a call of yours: the tests would share her models with it)
   if [ -f "$live" ] && [ $(( $(date +%s) - $(stat -f %m "$live") )) -lt 60 ]; then
     echo "A call is on right now; run the tests when it ends."; exit 1
   fi
@@ -1313,46 +1468,31 @@ door_ports() {  # the ports of the phone's two doors: the ones set now (or the u
 stop_doors() {  # the doors stopped, by their ports too; their pass goes with them (no door: nothing may claim one). Their
   # ports' record stays while anything still answers on one (the Phone tile says so), and goes once all are closed.
   local ports port left=""; ports=$(door_ports | sort -u | tr '\n' ' '); stop doors $ports
-  rm -f "$ROOT/state/core/phone/door-pass"
+  rm -f "$(data_path "state/core/phone/door-pass")"
   for port in $ports; do if lsof -nP -iTCP:"$port" -sTCP:LISTEN -t >/dev/null 2>&1; then left=1; fi; done
   [ -n "$left" ] || rm -f "$LOGS/doors.ports"
 }
 
 call_live() {  # a call is on right now (call/agent.py touches state/core/call-live every 20 s)
-  local live="$ROOT/state/core/call-live"
+  local live="$(data_path "state/core/call-live")"
   [ -f "$live" ] && [ $(( $(date +%s) - $(stat -f %m "$live") )) -lt 60 ]
 }
 
-starting() {  # another ./vx up is at work right now (its pid is alive, and its lock is from since this Mac started)
+starting() {  # another ./vx up is at work right now (its pid is alive, and its lock is from since this Mac started). Its
+  # lock says when that start began (started.PID): a live pid begun at another time is another program with a reused pid
+  # (a start that stopped, at a sign-in gate say, and left its lock), never that start; a lock without it is judged by its
+  # pid alone
   [ -d "$LOGS/up.lock" ] && [ "$(stat -f %m "$LOGS/up.lock")" -ge "$BOOT" ] || return 1
   local owner; owner=$(cat "$LOGS/up.lock/pid" 2>/dev/null || true)
-  [ -n "$owner" ] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null
+  [ -n "$owner" ] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null || return 1
+  [ ! -f "$LOGS/up.lock/started.$owner" ] || [ "$(started_at "$owner")" = "$(cat "$LOGS/up.lock/started.$owner")" ]
 }
 
-take_up_lock() {  # one start at a time (before: the keeper and a person each started her, and each build wiped the other's;
-  # after five minutes a second start took a live lock, and two first runs downloaded at once). The lock is
-  # another start's while its run lives: never stale by age alone, only when its run is gone (or from before this Mac
-  # started). Meanwhile this one says how far that one is (logs/up.progress), so the app's window shows its progress.
-  local owner said last="" told=""
-  until mkdir "$LOGS/up.lock" 2>/dev/null; do
-    owner=$(cat "$LOGS/up.lock/pid" 2>/dev/null || true)
-    if starting; then
-      [ -n "$told" ] || { echo "  another start is at work: this one goes on with it"; told=1; }
-      said=$(cat "$LOGS/up.progress" 2>/dev/null || true)
-      if [ -n "$said" ] && [ "$said" != "$last" ]; then echo "  $said"; last=$said; fi
-      sleep 1
-    elif [ -z "$owner" ] && [ "$(stat -f %m "$LOGS/up.lock" 2>/dev/null || echo 0)" -ge "$BOOT" ] \
-        && [ $(( $(date +%s) - $(stat -f %m "$LOGS/up.lock" 2>/dev/null || echo 0) )) -lt 5 ]; then
-      sleep 1  # (just made by another start: its pid comes next)
-    else
-      rm -rf "$LOGS/up.lock"  # (its run is gone: it stopped part-way, or this Mac restarted since)
-    fi
-  done
+take_up_lock() {  # Display only. The command's parent already owns the kernel lock.
+  rm -rf "$LOGS/up.lock"
+  mkdir -p "$LOGS/up.lock"
+  started_at $$ >"$LOGS/up.lock/started.$$"  # (when this start began, before its pid: a pid alone can be reused)
   echo $$ >"$LOGS/up.lock/pid"
-  # (two starts that both judged an old lock stale, after a restart, can each take one: whose it is now decides, and the
-  # other waits again)
-  sleep 0.3
-  if [ "$(cat "$LOGS/up.lock/pid" 2>/dev/null || true)" != "$$" ]; then take_up_lock; return 0; fi
   rm -f "$LOGS/up.progress"
 }
 
@@ -1385,8 +1525,16 @@ prepare_hearing() {
 }
 
 up() {
+  # Recover with the new coordinator before any normal writer or profile starts.
+  if [ -f "$ROOT-update.json" ] && [ "${UPDATE_RECOVERING:-}" != 1 ] && [ "${START_ADMITTED:-}" != 1 ]; then
+    VX_UPDATE_RECOVERING=1 update_python -m core.updates recover "$ROOT"
+  fi
+  if [ -f "$(data_path state)/schema.json" ]; then
+    update_python -m core.updates schema || return 1
+  fi
   take_up_lock  # (one start at a time: a second one waits for the first, saying how far it is, then looks again)
   recover_restore
+  [ -z "${RELEASE:-}" ] || export VX_UPDATE_ROOT="$ROOT"
   local was; was="$(cat "$LOGS/profile" 2>/dev/null || true)"
   rm -f "$LOGS/stopped" "$LOGS/blocked"  # (./vx down leaves the first, so the keeper lets her rest; the second is this run's)
   # No place chosen yet, ever: the first run. She starts on Local, or on Hybrid when one of your subscriptions is signed in
@@ -1418,6 +1566,7 @@ up() {
   else
     harnesses
   fi
+  VX_SCHEMA_WRITE=1 update_python -m core.updates schema || return 1
   app_first_choice
   require_small_mac_sign_in
   small_voice
@@ -1442,10 +1591,10 @@ up() {
   fi
   # Start only the local pieces this profile uses; their models download the first time.
   if [ "$STT" = whisper_local ]; then
-    start hearing-setup - "$ROOT/vx" setup-hearing "$PROFILE"
+    start hearing-setup - env VX_START_ADMITTED=1 "$ROOT/vx" setup-hearing "$PROFILE"
   fi
   export VX_SHARED_HF_CACHE="${VX_SHARED_HF_CACHE:-${HF_HUB_CACHE:-}}"
-  export HF_HUB_CACHE="${VX_STATE:-$ROOT/state}/downloads/hub"
+  export HF_HUB_CACHE="$(data_path state)/downloads/hub"
   if [ "$STT" != off ] || [ "${STT_AUTO:-}" = 1 ]; then
     start hearing-files - python3 "$ROOT/core/downloads.py" hearing
   fi
@@ -1461,7 +1610,7 @@ up() {
   # (the background one first: on the first run it downloads the model both use, before first_choice)
   if [ "${WORKERS:-}" = local ] || [ -n "${WORKERS_LOCAL:-}" ] || [[ "${FEELINGS_URL:-}${MEMORY_URL:-}" == *:11436* ]]; then  # Workers, Feelings, memory
     serve_model worker-model 11436 "$(if [ -n "${SMALL_MAC_TIER:-}" ]; then echo "$MEMORY_MODEL"
-      else grep -m1 '^model *=' "$ROOT/brain/codex-home-local/config.toml" | cut -d'"' -f2; fi)" 10m
+      else grep -m1 '^model *=' "$(data_path "brain/codex-home-local/config.toml")" | cut -d'"' -f2; fi)" 10m
   fi
   first_choice  # (the first run: Local or Hybrid, now that what both need is here and before anything that differs starts)
   if [ "$QUEEN" = ollama ]; then serve_model model 11435 "$QUEEN_MODEL" -1 2; fi
@@ -1477,7 +1626,7 @@ up() {
     livekit-server --config "${livekit_config:-call/livekit.yaml}" --bind 127.0.0.1
   # One xPerfect per place: this profile's Workers', and beside it the one of the Workers on this Mac when you
   # ticked them together with online ones (XPERFECT_LOCAL_STATE). Any other is stopped.
-  for state in "$ROOT"/brain/state-*; do
+  for state in "$(data_path brain)"/state-*; do
     [ "$state" = "$XPERFECT_STATE" ] || [ "$state" = "${XPERFECT_LOCAL_STATE:-}" ] || xp_stop "$state"
   done
   # Each job's background Queen is xPerfect's native coordinator, on this profile's Worker harness;
@@ -1524,14 +1673,14 @@ up() {
   # Her memory by meaning: the index of Life's text is brought up to date (only what changed), in the background.
   if [ -n "${LIFE:-}" ] && [ "${MEMORY_EMBED:-}" != off ]; then
     if [ -n "${VX_FROM_APP:-}" ] && [ ! -f "$LOGS/.first-ready" ]; then
-      start setup-memory - "$ROOT/vx" setup-memory "$PROFILE"
+      start setup-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-memory "$PROFILE"
     else
       serve_embed; start life-index - "$ROOT/.venv/bin/python" -m core.memory refresh
     fi
   fi
   # Photo and video models already on this Mac and whole, never proved (weights from before proofs were kept):
   # proved now, in the background, read exactly as Install reads them. Nothing is downloaded, removed or chosen.
-  start media-check - "$ROOT/.venv/bin/python" -m settings recognize
+  start media-check - "$ROOT/vx" settings recognize
   # The call page: a production build served on this computer only. No dev server, so no Next.js
   # version check; no telemetry; rebuilt only when its source changed.
   local ui="$ROOT/call/ui" next="$ROOT/call/ui/node_modules/.bin/next"
@@ -1584,7 +1733,10 @@ JS
 }
 
 build_page() {  # a production build and its source stamp are kept together
-  local ui=$1 next=$2 id identity pending="$LOGS/ui-build.pending"
+  local ui=$1 next=$2 id identity pending="$LOGS/ui-build.pending" log="$LOGS/ui-build.log"
+  # An update prepared beside her builds the next release's page while hers keeps serving her own release's build:
+  # her page is never stopped for it, and this build keeps its own markers in her shared logs.
+  [ "${VX_UPDATE_BUILD:-}" != 1 ] || { pending="$LOGS/update-ui-build.pending"; log="$LOGS/update-ui-build.log"; }
   id=$(cat "$ui/.next/BUILD_ID" 2>/dev/null || true)
   if [ -n "$id" ] && [ ! -e "$pending" ] && [ -z "$(find "$ui/app" "$ui/components" "$ui/hooks" "$ui/lib" "$ui/styles" "$ui/fonts" \
       "$ui/public" "$ui/next.config.ts" "$ui/package.json" "$ui/pnpm-lock.yaml" "$ui/postcss.config.mjs" \
@@ -1594,12 +1746,13 @@ build_page() {  # a production build and its source stamp are kept together
     return 0
   fi
   echo "  ui: building"
-  stop ui "$UI_PORT" || return 1  # a clean build; a running server must not write into it
+  # A clean build; a running server must not write into it (her running page serves another folder during an update).
+  [ "${VX_UPDATE_BUILD:-}" = 1 ] || stop ui "$UI_PORT" || return 1
   identity=$(source_identity)
   mine "$pending"  # Next can write BUILD_ID before finishing; it proves nothing if this build did not finish
   # (.next-test/types: a test build's generated types may refer to a page that was removed)
-  (cd "$ui" && rm -rf .next .next-test/types && NEXT_TELEMETRY_DISABLED=1 "$next" build >"$LOGS/ui-build.log" 2>&1) \
-    || { echo "  ui build failed; see logs/ui-build.log"; return 1; }
+  (cd "$ui" && rm -rf .next .next-test/types && NEXT_TELEMETRY_DISABLED=1 "$next" build >"$log" 2>&1) \
+    || { echo "  ui build failed; see logs/${log##*/}"; return 1; }
   rm -f "$pending"
   id=$(cat "$ui/.next/BUILD_ID" 2>/dev/null || true)
   if [ -n "$id" ]; then stamp_page "$ui/.next" "$id" "$identity"; else echo "  ui: could not record build source"; fi
@@ -1689,7 +1842,17 @@ xp_record() {  # xp_record STATE: the records that prove this state's xPerfect: 
       launch_holds "$sup" "xp:$name" || launched "$sup" "xp:$name" xperfect
     fi
     launch_build_source=""  # the supervisor's record holds the xPerfect build identity
-    for child in $(pgrep -P "$sup" 2>/dev/null); do
+    # (every process under it, each level in turn: xPerfect starts each service through vx's session launcher,
+    # core/processes.py launch, which waits on it, so what holds a port is the supervisor's grandchild)
+    local next="$sup" level kid family=""
+    while [ -n "$next" ]; do
+      level=""
+      for child in $next; do for kid in $(pgrep -P "$child" 2>/dev/null); do
+        case " $sup $family $level " in *" $kid "*) ;; *) level="$level $kid" ;; esac  # (each once)
+      done; done
+      family="$family$level"; next=$level
+    done
+    for child in $family; do
       if ! launch_holds "$child" "xp-service:$name" ||
           { [ -n "$launch_source" ] && [ -z "$(sed -n 4p "$LOGS/launched/$child")" ]; }; then
         launched "$child" "xp-service:$name" xperfect-service
@@ -1741,7 +1904,7 @@ restart() {  # restart [PROFILE]: checked first, once, before anything stops (wh
   # the reason (mind_answers, exit 3 or 4): never half.
   recover_restore
   local profile="${1:-$(cat "$LOGS/profile" 2>/dev/null || echo local)}" said
-  said=$("$ROOT/vx" ready "$profile" 2>&1) || { echo "$said"; exit 1; }
+  said=$(VX_START_ADMITTED=1 "$ROOT/vx" ready "$profile" 2>&1) || { echo "$said"; exit 1; }
   if held_by_other; then exit 1; fi
   load_profile "$profile"; livekit_keys; phone_key; own_folders; settle; up "$profile"
 }
@@ -1749,23 +1912,18 @@ restart() {  # restart [PROFILE]: checked first, once, before anything stops (wh
 down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, to show how it went.)
   # A start at work (the app's, Terminal's or the keeper's) is stopped first, so nothing comes up after this (before,
   # Quit stopped only the app's own); what it was downloading goes on from there at the next start.
-  local owner group
-  owner=$(cat "$LOGS/up.lock/pid" 2>/dev/null || true)
-  if [ -n "$owner" ] && [ "$owner" != "$$" ] && kill -0 "$owner" 2>/dev/null; then
-    group=$(ps -o pgid= -p "$owner" 2>/dev/null | tr -d ' ')
-    if [ -n "$group" ] && [ "$group" != "$(ps -o pgid= -p $$ | tr -d ' ')" ]; then kill -TERM -- "-$group" 2>/dev/null || true
-    else pkill -TERM -P "$owner" 2>/dev/null || true; kill -TERM "$owner" 2>/dev/null || true; fi
-    for _ in 1 2 3 4 5; do kill -0 "$owner" 2>/dev/null || break; sleep 1; done
-    rm -rf "$LOGS/up.lock"
-  fi
+  # Other lifecycle commands cannot overlap: they wait on the same kernel lock.
+  rm -rf "$LOGS/up.lock"
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
-  stop hearing-setup
+  stop hearing-setup; stop media-check
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
   stop hearing-files
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
-  for state in "$ROOT"/brain/state-*; do
+  for state in "$(data_path brain)"/state-*; do
     if [ -f "$state/config.json" ]; then xp_stop "$state"; fi
   done
+  if [ "${VX_KEEP_UI:-}" = 1 ]; then python3 "$ROOT/core/processes.py" stop "$LOGS" menubar ui
+  else python3 "$ROOT/core/processes.py" stop "$LOGS" menubar; fi
   echo "Stopped."
 }
 
@@ -1795,7 +1953,7 @@ status() {
       case "$(awk 'NR == 1 {print $1}' "$LOGS/mind-answer")" in
         answered) ;;
         connected)
-          local mind_state="${VX_STATE:-$ROOT/state}/core" since="$LOGS/mind-answer" reason=""
+          local mind_state="$(data_path state)/core" since="$LOGS/mind-answer" reason=""
           [ ! -s "$LOGS/agent.pid" ] || since="$LOGS/agent.pid"
           if [ ! "$mind_state/mind-answered" -nt "$since" ]; then
             if [ "$mind_state/mind-first-failure" -nt "$since" ] && [ -s "$mind_state/mind-first-failure" ]; then
@@ -1839,11 +1997,18 @@ source_line() {  # label, recorded identity, current checkout commit
 tool_ready() {  # A stock Mac's Apple executables can be installer stubs. Resolve without running them.
   local tool
   tool=$(command -v "$1") || return 1
+  [ "${tool#/}" != "$tool" ] || tool=$(type -P "$1") || return 1  # (a function of that name, python3 below: its file)
   case "$tool" in
     /usr/bin/python3|/usr/bin/git|/usr/bin/swiftc|/usr/bin/cc|/usr/bin/clang|/usr/bin/make)
       xcode-select -p >/dev/null 2>&1 ;;
     *) return 0 ;;
   esac
+}
+
+python3() {  # vx's own python3. On a Mac without Apple's developer tools, /usr/bin/python3 is only the stub that opens
+  # their install prompt: until Homebrew's Python is installed, a step that needs Python stops and says so instead.
+  tool_ready python3 || { echo "  Python is not installed yet: open Viventium AI to finish setting up." >&2; return 127; }
+  command python3 "$@"
 }
 
 source_status() {
@@ -1878,7 +2043,7 @@ source_status() {
       menubar) source_line 'running menu bar build' "$(sed -n 6p "$record" 2>/dev/null || true)" "$head" ;;
     esac
   done
-  for state in "$ROOT"/brain/state-*; do
+  for state in "$(data_path brain)"/state-*; do
     [ -f "$state/service.lock" ] || continue
     pid=$(xp_supervisor "$state") || continue
     name=${state##*/}
@@ -1922,7 +2087,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
       return 0  # a failed recovery waits for the person's one explicit retry or another backup
     fi
     recover_restore
-    [ -f "$LOGS/settings-pending.json" ] && return 0  # (a settings change is restarting her this minute: not gone)
+    [ ! -f "$ROOT-update.json" ] || return 0
     kept || menubar start  # (her mark stays while she rests: it is how you start her again; the keeper app shows its own)
   fi
   local profile gone="" held=""; profile="$(cat "$LOGS/profile" 2>/dev/null || echo local)"
@@ -1967,7 +2132,7 @@ OLD_APP="$HOME/Applications/Viventium Light.app"
 LEGACY_APP="$HOME/Library/Application Support/Viventium Light/Viventium.app"
 KEEPER=ai.viventium-light.keep
 if [ -n "$RELEASE" ]; then
-  APP=$(cat "$ROOT/.vx-app" 2>/dev/null || true)
+  APP=$(cat "$(data_path ".vx-app")" 2>/dev/null || true)
   KEEPER=ai.viventium-light.package.keep
   export PATH="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
 fi
@@ -2182,7 +2347,7 @@ doctor() {  # what is wrong, in plain words, and what to do (core/doctor.py says
   fi
   local profile said code=0 code2 flags=()
   profile="$(cat "$LOGS/profile" 2>/dev/null || echo local)"
-  said="$(mktemp)"; "$0" ready "$profile" >"$said" 2>&1 </dev/null || code=$?
+  said="$(mktemp)"; VX_START_ADMITTED=1 "$0" ready "$profile" >"$said" 2>&1 </dev/null || code=$?
   [ ! -f "$LOGS/stopped" ] || flags+=(--stopped)
   ! kept || flags+=(--autostart)
   load_profile "$profile" check
@@ -2491,26 +2656,27 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
     if [ "${1:-}" != background ]; then voice_files; fi
   fi
   progress "the page"
-  fetching "her page's parts" pnpm --dir "$ROOT/call/ui" install --frozen-lockfile --silent
+  fetching "her page's parts" pnpm --dir "$ROOT/call/ui" --package-import-method clone-or-copy install --frozen-lockfile --silent
   # (no LiveKit key here: ./vx gives the page Light's own from the Keychain, in its environment; an older file loses
   # the published sample pair it was made with, and nothing else)
-  if [ -f "$ROOT/call/ui/.env.local" ]; then sed -i '' -e '/^LIVEKIT_API_KEY=devkey$/d' -e '/^LIVEKIT_API_SECRET=secret$/d' "$ROOT/call/ui/.env.local"; \
-  else printf 'LIVEKIT_URL=ws://127.0.0.1:7880\nAGENT_NAME=\n' > "$ROOT/call/ui/.env.local"; fi
+  mkdir -p "$(data_path "call/ui")"
+  if [ -f "$(data_path "call/ui/.env.local")" ]; then sed -i '' -e '/^LIVEKIT_API_KEY=devkey$/d' -e '/^LIVEKIT_API_SECRET=secret$/d' "$(data_path "call/ui/.env.local")"; \
+  else printf 'LIVEKIT_URL=ws://127.0.0.1:7880\nAGENT_NAME=\n' > "$(data_path "call/ui/.env.local")"; fi
   prepare_xperfect
   for kind in local cloud; do
-    state="$ROOT/brain/state-$kind"
+    state="$(data_path "brain/state-$kind")"
     [ -f "$state/config.json" ] && continue
     "$ROOT/brain/xperfect/xperfect" doctor --state-dir "$state" --api-port "$(xp_ports "$state" api)" --ui-port "$(xp_ports "$state" ui)" \
       --mcp-port "$(xp_ports "$state" mcp)" >/dev/null 2>&1 || true
-    ONLINE_MODELS="$(online_models)" python3 - "$state/config.json" "$kind" "$ROOT" <<'EOF'
+    ONLINE_MODELS="$(online_models)" python3 - "$state/config.json" "$kind" "$ROOT" "$(data_path brain/codex-home-local)" <<'EOF'
 import json, os, sys
-path, kind, root = sys.argv[1:]
+path, kind, root, codex = sys.argv[1:]
 c = json.load(open(path))
 c["env"].update({"WPR_CODEX_CLI_REASONING_EFFORT": "high", "WPR_CLAUDE_CODE_EFFORT": "high",
                  # Claude Code Workers never change this Mac's security (brain/patches/xperfect-0002)
                  "WPR_CLAUDE_CODE_DENY": json.dumps(["Bash(sudo *)", "Bash(spctl *)", "Bash(csrutil *)", "Bash(tccutil *)", "Bash(systemsetup *)", "Bash(fdesetup *)", "Bash(pfctl *)", "Bash(nvram *)", "Bash(dscl *)", "Bash(security delete-*)", "Bash(security add-trusted-cert *)", "Bash(defaults write /Library/*)", "Bash(launchctl bootout *)"])})
 if kind == "local":  # Workers on the local Qwen, through this project's own Codex home
-    c["env"].update({"CODEX_HOME": f"{root}/brain/codex-home-local",
+    c["env"].update({"CODEX_HOME": codex,
                      "WPR_CLAUDE_CODE_BASE_URL": "http://127.0.0.1:11436", "WPR_CLAUDE_CODE_AUTH_TOKEN": "ollama-local",
                      "WPR_CLAUDE_CODE_MAX_CONTEXT_TOKENS": "65536",  # = OLLAMA_CONTEXT_LENGTH: compact before it
                      # Built-in tools a local Worker never needs leave its prompt (31k -> 17k tokens, prefill
@@ -2532,6 +2698,71 @@ EOF
 }
 
 case "${1:-}" in
+  update-signals)
+    profile=$(cat "$LOGS/profile" 2>/dev/null || echo local)
+    load_profile "$profile" assess
+    export VX_SIGNAL_STATES="$XPERFECT_STATE"
+    case "${WORKERS_LOCAL:-}" in also|first) export VX_SIGNAL_STATES="$VX_SIGNAL_STATES:$(data_path "brain/state-local")" ;; esac
+    update_python -m core.updates signals ;;
+  update-space) VX_UPDATE_PHASE="${3:-all}" update_python -m core.updates space "${2:?}" ;;
+  update-prepare)
+    export VX_UPDATE_ROOT="${2:?Supply the installed folder}"
+    export VX_UPDATE_ENVS="$VX_UPDATE_ROOT-envs/$(awk '{print $1}' "$ROOT/.vx-release")"
+    mkdir -p "$VX_UPDATE_ENVS"
+    profile=$(cat "$LOGS/profile" 2>/dev/null || echo local)
+    load_profile "$profile" assess
+    prepare_xperfect
+    for project in "$ROOT" "$ROOT/speech/tts"; do
+      [ "$project" = "$ROOT" ] && envname=main || envname=voice
+      if [ "$envname" = voice ] && [ -n "${SMALL_MAC_TIER:-}" ] && ! local_voice; then continue; fi
+      UV_PROJECT_ENVIRONMENT="$VX_UPDATE_ENVS/$envname" uv sync --link-mode clone --project "$project" --locked --no-editable --quiet
+      rm -rf "$project/.venv"; ln -s "$VX_UPDATE_ENVS/$envname" "$project/.venv"
+    done
+    for folder in tools/harnesses tools/grok-build; do
+      [ -d "$ROOT/$folder" ] || [ ! -d "$VX_UPDATE_ROOT/$folder" ] || { mkdir -p "$(dirname "$ROOT/$folder")"; cp -cR "$VX_UPDATE_ROOT/$folder" "$ROOT/$folder"; }
+    done
+    if [ -x "$VX_UPDATE_ROOT/tools/media/.venv/bin/python" ]; then
+      uv venv --python 3.12 "$VX_UPDATE_ENVS/media"
+      uv pip install --python "$VX_UPDATE_ENVS/media/bin/python" -r "$ROOT/tools/media/requirements.txt"
+      mkdir -p "$ROOT/tools/media"; ln -s "$VX_UPDATE_ENVS/media" "$ROOT/tools/media/.venv"
+    fi
+    pnpm --dir "$ROOT/call/ui" --package-import-method clone-or-copy install --frozen-lockfile --silent
+    VX_UPDATE_BUILD=1 build_page "$ROOT/call/ui" "$ROOT/call/ui/node_modules/.bin/next"
+    for kind in runtime ui; do
+      [ "$kind" = runtime ] && project="$ROOT/brain/xperfect/runtime_phase1" || project="$ROOT/brain/xperfect/frontends/glass-drive-ui"
+      xperfect_env "$VX_UPDATE_ENVS/xperfect-$kind" "$project" "$VX_UPDATE_ROOT"
+    done
+    export HF_HUB_CACHE="$(data_path state)/downloads/hub"
+    python3 "$ROOT/core/downloads.py" xperfect
+    harnesses
+    if local_voice; then voice_files; fi
+    if [ "$STT" != off ] || [ "${STT_AUTO:-}" = 1 ]; then python3 "$ROOT/core/downloads.py" hearing; fi ;;
+  update-health)  # After a switch whose start stopped at the person's own step (a sign-in, a key): the release's own
+    # parts and page, judged from their final folder, with no mind asked. Exit 0 only when each loads and the page answers.
+    (cd "$ROOT" && "$ROOT/.venv/bin/python" -c 'import core.paths, core.state, core.updates, settings') || { echo "Her environment does not load."; exit 1; }
+    envs="$ROOT-envs/$(awk '{print $1}' "$ROOT/.vx-release")"
+    for pair in runtime:workers_projects_runtime ui:glass_drive_ui; do
+      kind=${pair%%:*}; module=${pair#*:}
+      [ -x "$envs/xperfect-$kind/bin/python" ] || continue
+      (cd / && "$envs/xperfect-$kind/bin/python" -c "import $module") || { echo "Her Workers' $kind does not load."; exit 1; }
+    done
+    [ -f "$ROOT/call/ui/.next/BUILD_ID" ] || { echo "Her page was not built."; exit 1; }
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    NEXT_TELEMETRY_DISABLED=1 LOCAL_ONLY=1 VX_ROOT="$ROOT" "$ROOT/call/ui/node_modules/.bin/next" start -H 127.0.0.1 -p "$port" \
+      "$ROOT/call/ui" >/dev/null 2>&1 &
+    page=$! code=000
+    for _ in $(seq 1 90); do
+      code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$port/" || true)
+      case "$code" in 2*|3*) break ;; esac
+      kill -0 "$page" 2>/dev/null || break
+      sleep 0.5
+    done
+    kill "$page" 2>/dev/null; wait "$page" 2>/dev/null
+    pkill -f "next start -H 127.0.0.1 -p $port " 2>/dev/null || true
+    case "$code" in
+      2*|3*) echo "Parts and page ready; the person's own step comes next." ;;
+      *) echo "Her page did not answer ($code)."; exit 1 ;;
+    esac ;;
   setup-catalog) PYTHONDONTWRITEBYTECODE=1 "$ROOT/.venv/bin/python" -c 'import json; from settings.catalog import setup_accounts; print(json.dumps(setup_accounts()))' ;;
   setup-hearing) load_profile "${2:?}" check running; prepare_hearing ;;
   setup-memory) load_profile "${2:?}" check running
@@ -2562,7 +2793,11 @@ case "${1:-}" in
   restart) restart "${2:-}" ;;
   status) status ;;
   doors-off) stop_doors ;;  # (Settings turned calling from the phone off: its doors close now, with no restart)
-  backup) case "${2:-save}" in  # core/backup.py
+  backup) if [ "${2:-}" = --update ]; then
+    update_python -c 'from pathlib import Path; import sys; from core.backup import save_update; print(save_update(Path(sys.argv[1])))' "${3:?}"
+    exit $?
+  fi
+  case "${2:-save}" in  # core/backup.py
       save|list) (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.backup "${2:-save}") ;;
       *) echo "./vx backup        make one"; echo "./vx backup list   see them"; echo "./vx restore [name]" ;;
     esac ;;

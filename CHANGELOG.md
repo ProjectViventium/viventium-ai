@@ -2,6 +2,29 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.0 experimental · release 63 · 29 November 2026
+
+- The Mac app can now update itself: it fetches a new version in the background, switches only when you are not in the
+  middle of a conversation, keeps your memory and settings where they are, and goes back to the version before if a new
+  one fails to start.
+- If you installed an earlier release, download this one once: it keeps your files and updates itself from then on.
+- It also updates while it waits for you to connect your first AI: an update found at "Connect your AI" is installed
+  there, and that window comes back after the relaunch. Waiting for a sign-in no longer counts as a failed start (before,
+  such an update rolled back, and its rollback stopped part-way and was tried again on every later start): a new
+  version is judged by whether its own parts load and its page answers, and goes back only if they do not. An update
+  never costs you a sign-in you already made: a new version that asks a signed-in Mac to sign in again goes back to
+  the one you had, and is not tried again there. Checked on a clean Mac; keeping a sign-in you already made is covered
+  by tests only.
+- Proven on a clean 8 GB Mac with an earlier build of this release: an update while the app was closed; an update held
+  until a long answer had ended; and an update that failed to start, rolled back three times with the data restored
+  each time, then held.
+- Not yet proven: a first install from releases 45 to 53 followed by an update; a call or a Worker job during an
+  update; an install from source, like this repository's.
+- Known limits: `keep look` and `doctor` can wait a few minutes during an update. After an update found while opening
+  the app, the conversation page opens on the next open, not this one. A reopen right after an update's relaunch does
+  not look for another update (the daily check does).
+- In a call, Viventium says once, aloud, which mind is answering. Checked by tests.
+
 ## 0.5.0 experimental · release 62 · 29 November 2026
 
 - Check-ins keep coming while the backup on your Mac answers for the mind you chose. Before, once one check-in had
