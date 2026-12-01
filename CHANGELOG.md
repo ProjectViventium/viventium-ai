@@ -2,6 +2,63 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.0 experimental · release 64 · 1 December 2026
+
+- Calling from away, through Tailscale. In Settings, under Phone, a new switch, Call from anywhere, lets your phone
+  reach the conversation page and calls on this Mac from anywhere, through your own Tailscale network, encrypted
+  between your devices. It is off until you turn it on, and it is for your own devices only: only a device signed in
+  to the same Tailscale account as this Mac gets in, never one shared with you or a tagged one. Settings shows the one
+  step left at each point (get Tailscale, sign in, connect it, turn on MagicDNS). A phone already paired at home trusts
+  this Mac and pairs once more, for its new address. Checked with stand-ins for Tailscale, and the switch in a browser.
+- On Telegram, /call answers with where to call: this Mac's own call page, always, and once a phone is set up, the
+  phone's address too (the Tailscale address once calling from away is ready). A phone never set up is told that its
+  one-time setup starts on this Mac, in Settings, under Channels, then Phone. Before, /call went to Viventium as words,
+  and could start a background job. This Mac, opening the phone's address, now goes to its own page instead of being
+  asked to pair. Checked by tests; that Telegram makes this Mac's address a tappable link was checked with a real
+  message.
+- Settings connects a phone in one click, then shows a code to scan that opens pairing on the phone. Channels are now
+  four tiles (Telegram, Web, Phone, and + to add one), and each account is one row. Settings also opens at once: its
+  slower checks run side by side, and an answer is kept until something it read changes. The Files you sent section
+  is no longer in Settings. Checked by tests and in a browser: a test read the code back and paired with it, but no
+  real phone has scanned it yet.
+- On a phone, the call page lets go of the microphone when a call ends (before, the phone could show its microphone
+  in use until the page was closed), no longer brings up the keyboard or zooms in when a call ends, and shows the
+  speaking dots on the page itself, with no box around them, as the conversation scrolls under them. The keyboard and
+  zoom fix was checked on a real iPhone, the microphone fix on a Mac only. For developers, the test bench can open
+  phone doors of its own, so a real phone can be tested beside an everyday install.
+- After a restart, shutdown or log-out, Viventium starts again when you log in. Before, the quit at a restart counted
+  as your own Quit, and Viventium stayed resting until it was opened. Your own Quit still keeps it resting until you
+  open it again, or until the first login after a restart. Checked by tests; a real restart of a Mac is not yet
+  proven.
+- An update no longer refuses or rolls back while macOS keeps a stale Time Machine snapshot mounted. Before, the
+  warning such a mount causes stopped every update while it lasted. The check for programs still using the old
+  version now reads the mounts, and still refuses whenever it cannot be sure. Checked by tests and on a Mac with such
+  a mount.
+- Check-ins see the results already given and what Viventium said in the last day, with the files each one sent, and
+  which mind is answering, including when the backup answers for it. Before, a check-in could offer again what was
+  already delivered, send its links again, or repeat its own words. Checked by tests of what a check-in is given; how
+  the mind uses it is not yet measured.
+- A voice note sent in answer to yours keeps the voice's own expression marks, such as a laugh or a sigh, as calls
+  do; before, those voice notes dropped them. A voice note that falls back to plain text is now logged as such.
+  Checked by tests; not yet heard in a real voice note.
+- Claude Opus 5.5 on your own Claude subscription can now be chosen in Settings as the mind you talk to. It runs
+  through Claude Code on this Mac, on its own sign-in, with no tools and nothing saved, one warm process per
+  conversation; when it does not answer, the backup does, as for other minds. Off unless you choose it. Checked with
+  a stand-in for Claude Code only.
+- A background job handed to a backup Worker no longer carries every earlier instruction again, so a long job stays
+  within what the Worker accepts. Memory recall reads each Life note once per question, even when both of its
+  searches start together. Checked by tests.
+- For an install from source, `./vx up` now starts again any part whose own code changed since it started, as it
+  already did when a part's settings changed. Before, after updating a source install, a part could keep running its
+  old code. The app's own updates already start every part again. Checked by tests.
+- Not yet proven: this release's disk image on a clean Mac; a call from away over a real Tailscale network, on Wi-Fi
+  or a cellular connection, and with the Tailscale app from the App Store; scanning the pairing code with a real phone;
+  a real restart of a Mac; the Claude subscription mind on a real account; a laugh or sigh heard in a real voice note;
+  the phone's addresses that /call gives, as tappable links in Telegram.
+- Known limits: calling from away needs the Tailscale app on this Mac and on the phone, signed in to the same account,
+  and each asks once to allow a VPN. MagicDNS must be on in your Tailscale network; Settings says so when it is not.
+  On a source install, `./vx up` takes a fraction of a second longer for each running part whose code it reads.
+
 ## 0.5.0 experimental · release 63 · 29 November 2026
 
 - The Mac app can now update itself: it fetches a new version in the background, switches only when you are not in the

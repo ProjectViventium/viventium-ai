@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { TokenSource } from 'livekit-client';
+import { Room, TokenSource } from 'livekit-client';
 import { useSession } from '@livekit/components-react';
 import { WarningIcon } from '@phosphor-icons/react/dist/ssr';
 import { AgentSessionProvider } from '@/components/agents-ui/agent-session-provider';
@@ -53,7 +53,14 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
   // (lib/start-call.ts): she can answer (app/api/token PUT: it waits until Viventium can answer and holds a settings
   // restart back), then the room. While she is still starting, or after the room closed (a restart), the page says so
   // in one plain sentence and asks again by itself.
-  const session = useSession(tokenSource, agentName ? { agentName } : {});
+  // Her room, made once. When the microphone goes off (a call ends), its track is stopped, not only muted: a muted
+  // track keeps the device open, so an iPhone still showed its microphone in use after End, until the page closed
+  // (seen on an iPhone). The next call takes the microphone afresh (as the check before the room opens does).
+  const ownRoom = useMemo(() => new Room({ publishDefaults: { stopMicTrackOnMute: true } }), []);
+  const session = useSession(
+    tokenSource,
+    agentName ? { room: ownRoom, agentName } : { room: ownRoom }
+  );
   const { start, end, room, connectionState } = session;
   const [problem, setProblem] = useState('');
   const [round, setRound] = useState(0); // (each try to join; a failed one schedules the next)

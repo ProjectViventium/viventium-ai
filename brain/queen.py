@@ -43,7 +43,7 @@ from core import accounts, attachments, chatgpt_sign_in, jobs, life, live as liv
 from core.provider_switch import turned_off as _turned_off
 from core.state import STATE_ROOT, call_live, setting
 from speech import sounds
-from . import memory_tools, rounds, xperfect
+from . import fastmind, memory_tools, rounds, xperfect
 from .xperfect import LOCAL, XPerfect, harnesses as worker_harnesses
 
 HERE = Path(__file__).parent
@@ -118,7 +118,7 @@ QUEEN_IDLE_WAIT = float(os.environ.get("QUEEN_IDLE_WAIT") or 30)
 QUEEN_ALONE_WAIT = float(os.environ.get("QUEEN_ALONE_WAIT") or 30)
 QUEEN_STEP_WAIT = float(os.environ.get("QUEEN_STEP_WAIT") or 120)
 KEY_OF = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "xai": "XAI_API_KEY",
-          "xai_plan": "grok_mind", "chatgpt_plan": "chatgpt_mind"}
+          "xai_plan": "grok_mind", "chatgpt_plan": "chatgpt_mind", "claude_plan": fastmind.NEEDS}
 
 
 def _in_job() -> bool:
@@ -183,6 +183,8 @@ def _mind(provider: str, model: str, effort: str | None, url: str | None, backed
         # given: a model without reasoning refuses any)
         return _GrokPlan(backed=backed, model=model, client=_grok_client(), use_websocket=False, store=False,
                          **({"reasoning": {"effort": effort}} if effort else {}))
+    if provider == "claude_plan":  # your Claude subscription, through the Claude Code CLI's own sign-in: one warm
+        return fastmind.ClaudePlan(model=model, effort=effort, backed=backed)  # process a conversation (brain/fastmind)
     raise ValueError(f"Unknown Queen provider: {provider}")
 
 
@@ -236,7 +238,8 @@ class _MindChunk(ChatChunk):
 def _small_mind(mind, provider: str, model: str):
     """Give each attempt its own identity. Keep its route on the chunks visible to the conversation only."""
     chat = mind.chat
-    label = {"chatgpt_plan": "ChatGPT", "xai_plan": "Grok", "xai": "Grok", "anthropic": "Anthropic", "openai": "OpenAI", "ollama": "Ollama"}[provider]
+    label = {"chatgpt_plan": "ChatGPT", "xai_plan": "Grok", "xai": "Grok", "anthropic": "Anthropic", "openai": "OpenAI", "ollama": "Ollama",
+             "claude_plan": "Claude"}[provider]
 
     def identified(**kwargs):
         ctx = kwargs["chat_ctx"].copy()
@@ -322,7 +325,9 @@ def _chain(minds: list) -> "lk_llm.FallbackAdapter":
                 kwargs["conn_options"] = dataclasses.replace(options, timeout=QUEEN_IDLE_WAIT)
             return chat(**kwargs)
         last.chat, last._last_in_chain = asked, True
-    return lk_llm.FallbackAdapter(minds, attempt_timeout=QUEEN_BACKUP_WAIT, max_retry_per_llm=0)
+    chain = lk_llm.FallbackAdapter(minds, attempt_timeout=QUEEN_BACKUP_WAIT, max_retry_per_llm=0)
+    fastmind.own_recovery(chain)  # (her Claude subscription's mind: asked again by each request, never probed behind it)
+    return chain
 
 
 # A request her chosen mind took and then gave no word for (it hung, or it ended with no word and no tool call:
@@ -1118,7 +1123,8 @@ def _sibling(provider: str, model: str) -> str:
     for option in options:
         env = option.get("env", {})
         other = env.get("QUEEN", "")
-        if env.get("QUEEN_MODEL") != model or other in (provider, "ollama", "chatgpt_plan") \
+        # (never her Claude subscription's mind: a process of its own, chosen only by name, never beside a key's mind)
+        if env.get("QUEEN_MODEL") != model or other in (provider, "ollama", "chatgpt_plan", "claude_plan") \
                 or option.get("where") not in ("key", "plan"):
             continue
         key = KEY_OF.get(other, "")
@@ -1152,7 +1158,7 @@ def queen_llm(record=None):
             await close()
         finally:
             await call.aclose()
-    text.chat, text.aclose = routed, closed
+    text.chat, text.aclose, text._call_mind = routed, closed, call  # (_call_mind: which one a call warms, fastmind.warm)
     return text
 
 
@@ -1326,6 +1332,8 @@ def _usable(key: str) -> bool:
         except Exception:  # noqa: BLE001 (its record or the Keychain unreadable: not usable now)
             return False
         return not _turned_off(key) and state in ("connected", "limited")
+    if key == fastmind.NEEDS:  # (your Claude subscription: the Claude Code CLI here, its sign-in not just found missing)
+        return not _turned_off(key) and fastmind.usable()
     return bool(os.environ.get(key))
 
 
@@ -2899,9 +2907,7 @@ class Workers(Toolset):
             admitted = await xp._call("POST", f"{base}/turns", {
                 "idempotency_key": turn_key, "goals": [{"id": xperfect.GOAL, "text": xperfect.exact(request, xperfect.GOAL_LIMIT,
                                                                                                job, "request")}],
-                "message": xperfect.exact(f"Goal {xperfect.GOAL} of this job already runs on Worker {worker}, which has full "
-                                          "use of this Mac; its brief is below. Do not redo it yourself.\n\n" + brief,
-                                          xperfect.MESSAGE_LIMIT, job, "turn")})
+                "message": xperfect.turn_message(worker, brief, job)})
             if admitted.get("state") == "blocked":
                 raise RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")
         except RuntimeError as e:
@@ -3854,6 +3860,7 @@ class Queen(Agent):
         self._late_for: str | None = None  # the one reply that hand-off is for (never another)
         self._change_reply: tuple[int, str] | None = None
         self._bound: dict[str, list[dict]] = {}  # a reply's id -> his turns its hand-off is for (hand_off_in_place)
+        self._voiced: list[tuple[str, str, str]] = []  # (a reply's id, a message's copy, its words as voiced: voiced())
 
         LISTENERS.append(weakref.WeakMethod(self._mind_moved))
         ANSWERING.append(weakref.WeakMethod(self._mind_answering))
@@ -3990,6 +3997,15 @@ class Queen(Agent):
         """What the call page shows of her words, on a call and in its typed chat alike (typed_out: a message marker is a
         new paragraph, a call written out is not shown); her voice's own controls ([laugh]) are heard, never read."""
         typed = typed_out(text, self._tool_ids(), paragraphs=self.channel not in SPLITS, his=self.his_words())
+        # Her words as her voice is given them, its own controls kept: this copy (shown, and kept in her context and
+        # record) leaves them out, so a channel that makes its own voice of a reply takes them from here (voiced).
+        speech, voiced, copy = _speech_now(self), [], []
+
+        async def voicing(source):
+            async for piece in source:
+                if isinstance(piece, str):
+                    voiced.append(piece)
+                yield piece
         # Each file a link target of hers names outside code (#viv-file-<32 hex>, across pieces too): the channel's files
         # step is asked about it before the piece that completes it goes on, once per id in a reply.
         files, scan, near, looked = getattr(self, "files", None), Scan(), "", set()
@@ -3999,7 +4015,9 @@ class Queen(Agent):
                       and not self._first_audio and self._first_index < len(self.first_segments))
         if first_text:
             self._first_segment_started(time.time())
-        async for piece in unvoiced(typed):
+        async for piece in unvoiced(voicing(typed)):
+            if isinstance(piece, str):
+                copy.append(piece)
             if files is not None and isinstance(piece, str):
                 named = []
                 for ch in piece:
@@ -4013,10 +4031,29 @@ class Queen(Agent):
                     with contextlib.suppress(Exception):  # (never in the way of her words)
                         await files(ident)
             yield piece
+        if speech is not None and voiced and isinstance(getattr(self, "_voiced", None), list):
+            self._voiced.append((speech.id, "".join(copy), "".join(voiced)))
+            del self._voiced[:-16]  # (each is taken as its message is kept: one cut short is not)
         if first_text:
             if self.first_segments[self._first_index].control:
                 await asyncio.sleep(1.25)  # allow the native panel to show the cue for a silent segment
             self._first_segment_finished()
+
+    def voiced(self, reply: str, copy: str) -> str:
+        """One message of a reply (the reply's id, and the copy of its words shown and kept: LiveKit's message, joined
+        from one transcription_node run per segment of it) as her voice is given it, her voice's own controls kept
+        ([sigh], <soft>…</soft>); "" for none. Telegram makes a voice note of it: made from the copy, a voice note
+        answering one carried no control at all (none of 47 recorded)."""
+        mine = [n for n, (speech, _, _) in enumerate(self._voiced) if speech == reply]
+        for start in range(len(mine)):
+            for end in range(len(mine), start, -1):  # (a segment that is only a sound has no words in the copy)
+                run = mine[start:end]
+                if "".join(self._voiced[n][1] for n in run).strip() == copy.strip():
+                    words = "".join(self._voiced[n][2] for n in run)
+                    for n in reversed(run):
+                        del self._voiced[n]
+                    return words
+        return ""
 
     async def tts_node(self, text, model_settings):
         """Keep a qualified sound in its spoken sentence and synthesis request."""
@@ -4672,7 +4709,12 @@ class Queen(Agent):
             if text := "\n".join(filter(None, [his, *attachments.lines(item.get("files"))])):
                 chat_ctx.add_message(role="user", content=text, extra={"said": his, **row, **({"files": item["files"]} if item.get("files") else {})}, **when)
 
+    async def update_instructions(self, instructions) -> None:
+        await super().update_instructions(instructions)
+        fastmind.warm(self)  # (her Claude subscription's mind: its process started anew with them, before his next words)
+
     async def on_enter(self) -> None:
+        fastmind.warm(self)  # (her Claude subscription's mind: its process ready as the conversation opens)
         # Quiet means neither of you has spoken or been answered for SETTLE seconds (see _quiet).
         def active(_ev) -> None:
             self._last_activity = time.monotonic()

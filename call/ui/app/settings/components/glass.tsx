@@ -5,15 +5,14 @@ import {
   AudioLines,
   BadgeCheck,
   Check as CheckIcon,
+  ChevronDown,
   Cloud,
   CreditCard,
   Ear,
   Eye,
-  Globe,
   Lock,
   Pause,
   Play as PlayIcon,
-  Smartphone,
   WifiOff,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
@@ -99,18 +98,22 @@ export function useChoiceKeys<T extends HTMLElement>() {
   return { ref, onKeyDown };
 }
 
+// tips: a few words for a choice, shown above the group while the pointer is on it or it has the keys' focus (beside
+// the choice, never inside it, so its name stays its own)
 export function Segmented<T extends string>({
   label,
   value,
   options,
   onChange,
   size,
+  tips,
 }: {
   label: string;
   value: T | '';
   options: { id: T; name: string }[];
   onChange: (id: T) => void;
   size?: 'sm';
+  tips?: Partial<Record<T, ReactNode>>;
 }) {
   const id = useId();
   const keys = useChoiceKeys<HTMLDivElement>();
@@ -123,26 +126,78 @@ export function Segmented<T extends string>({
       ref={keys.ref}
       onKeyDown={keys.onKeyDown}
     >
-      {options.map((o) => (
-        <motion.button
-          key={o.id}
-          type="button"
-          role="radio"
-          aria-checked={o.id === value}
-          onClick={() => o.id !== value && onChange(o.id)}
-          whileTap={{ scale: 0.96 }}
-        >
-          {o.id === value && (
-            <motion.div
-              layoutId={id}
-              className="vs-thumb"
-              transition={spring}
-              style={{ borderRadius: 999 }}
-            />
-          )}
-          <span>{o.name}</span>
-        </motion.button>
-      ))}
+      {options.map((o) => {
+        const tip = tips?.[o.id];
+        return (
+          <span key={o.id} className="vs-seg-opt">
+            <motion.button
+              type="button"
+              role="radio"
+              aria-checked={o.id === value}
+              aria-describedby={tip ? `${id}-${o.id}` : undefined}
+              onClick={() => o.id !== value && onChange(o.id)}
+              whileTap={{ scale: 0.96 }}
+            >
+              {o.id === value && (
+                <motion.div
+                  layoutId={id}
+                  className="vs-thumb"
+                  transition={spring}
+                  style={{ borderRadius: 999 }}
+                />
+              )}
+              <span>{o.name}</span>
+            </motion.button>
+            {tip && (
+              <span id={`${id}-${o.id}`} role="tooltip" className="vs-tip vs-seg-tip">
+                {tip}
+              </span>
+            )}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+// More for those who want it, behind one small link that opens in place with a short animation.
+export function Advanced({ children }: { children: ReactNode }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="vs-adv">
+      <button
+        type="button"
+        className="vs-adv-btn"
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        Advanced
+        <ChevronDown aria-hidden="true" />
+      </button>
+      <Expand open={open}>
+        <div className="vs-adv-in">{children}</div>
+      </Expand>
+    </div>
+  );
+}
+
+// One line of a panel: what it is (and a few words under it), and its control at the end.
+export function Row({
+  name,
+  hint,
+  children,
+}: {
+  name: ReactNode;
+  hint?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="vs-row">
+      <span className="vs-kv">
+        <span className="vs-name">{name}</span>
+        {hint && <span className="vs-hint">{hint}</span>}
+      </span>
+      {children && <span className="vs-row-end">{children}</span>}
     </div>
   );
 }
@@ -176,16 +231,57 @@ const DRAWN: Record<string, React.ComponentType<{ strokeWidth?: number }>> = {
   whisper: Ear,
   chatterbox: AudioLines,
   waveform: AudioLines,
-  web: Globe,
-  phone: Smartphone,
+};
+// Viventium's own channels (no brand of their own): drawn here, on a graphite orb lit from above
+const glyph = {
+  viewBox: '0 0 24 24',
+  fill: 'none',
+  stroke: 'currentColor',
+  strokeWidth: 1.6,
+  strokeLinecap: 'round' as const,
+  strokeLinejoin: 'round' as const,
+};
+const ORB: Record<string, ReactNode> = {
+  web: (
+    <svg {...glyph}>
+      <circle cx="12" cy="12" r="7" />
+      <path d="M5 12h14M12 5c2.1 2 3.1 4.3 3.1 7s-1 5-3.1 7c-2.1-2-3.1-4.3-3.1-7s1-5 3.1-7Z" />
+      <ellipse cx="12" cy="12" rx="11" ry="3.4" transform="rotate(-22 12 12)" opacity="0.5" />
+    </svg>
+  ),
+  phone: (
+    <svg {...glyph}>
+      <rect x="7.5" y="3" width="9" height="18" rx="2.8" />
+      <path d="M10.8 5.8h2.4" />
+      <circle cx="12" cy="17.7" r="0.9" fill="currentColor" stroke="none" />
+      <path d="M19.6 9a5 5 0 0 1 0 6M4.4 9a5 5 0 0 0 0 6" opacity="0.55" />
+    </svg>
+  ),
+  add: (
+    <svg {...glyph} strokeWidth={1.8}>
+      <path d="M12 6.5v11M6.5 12h11" />
+    </svg>
+  ),
 };
 const FULL = new Set(['telegram', 'whatsapp']);
 export function Disc({ mark, size }: { mark: string; size?: 'lg' | 'sm' }) {
   const Drawn = DRAWN[mark];
+  const orb = ORB[mark];
   return (
-    <span className="vs-disc" data-size={size} data-full={FULL.has(mark)} aria-hidden="true">
-      {/* eslint-disable-next-line @next/next/no-img-element */}
-      {Drawn ? <Drawn strokeWidth={1.7} /> : <img src={`/marks/${mark}.svg`} alt="" />}
+    <span
+      className="vs-disc"
+      data-size={size}
+      data-full={FULL.has(mark)}
+      data-orb={orb ? true : undefined}
+      aria-hidden="true"
+    >
+      {orb ??
+        (Drawn ? (
+          <Drawn strokeWidth={1.7} />
+        ) : (
+          // eslint-disable-next-line @next/next/no-img-element
+          <img src={`/marks/${mark}.svg`} alt="" />
+        ))}
     </span>
   );
 }

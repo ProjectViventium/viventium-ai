@@ -76,7 +76,8 @@ export default function SettingsPage() {
         )}
       </AnimatePresence>
       <main className="vs-col">
-        <Link href="/" className="vs-back" aria-label="Back to the call">
+        {/* (not fetched ahead: the call page's scripts are 1.5 MB this page never runs) */}
+        <Link href="/" prefetch={false} className="vs-back" aria-label="Back to the call">
           <ArrowLeft size={18} />
         </Link>
         <header className="vs-top">
@@ -102,8 +103,9 @@ export default function SettingsPage() {
             </>
           )}
           {!settings && (
-            <p className="vs-line" data-tone={notice ? 'warn' : ''} role="status">
-              {notice}
+            // (nothing read yet: said so, never a value drawn from nothing)
+            <p className="vs-line" data-tone={notice ? 'warn' : 'busy'} role="status">
+              {notice || 'Reading your settings…'}
             </p>
           )}
         </header>

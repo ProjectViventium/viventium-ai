@@ -9,7 +9,7 @@ Nothing half-done ever looks ready: a model counts as installed only when every 
 the program that runs it is there. Before anything is downloaded, this Mac's free space and memory are
 checked, and a refusal says why in plain words.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import hashlib
 import json
 import os
@@ -109,6 +109,35 @@ def _digest(path: Path, kind: str) -> str:
         for chunk in iter(lambda: handle.read(1 << 22), b""):
             made.update(chunk)
     return made.hexdigest()
+
+
+_digests_lock = threading.Lock()
+
+
+def _digests() -> Path:
+    return data("logs", ROOT) / "settings-digests.json"  # (a file's digest, with what the file was when it was read)
+
+
+def _digest_kept(path: Path, kind: str) -> str:
+    """_digest(), read in full only when the file changed since it was last read: its size, change times and inode are
+    kept with its digest (as prove() keeps a model's). Before, Grok Build's binary was hashed whole at every look of the
+    page (0.12 s)."""
+    seen, kept = path.stat(), _digests()
+    mark, key = [seen.st_size, seen.st_mtime_ns, seen.st_ctime_ns, seen.st_ino], f"{kind}:{path}"
+
+    def known() -> dict:
+        try:
+            said = json.loads(kept.read_text())
+            return said if isinstance(said, dict) else {}
+        except (OSError, ValueError):
+            return {}
+    was = known().get(key)
+    if isinstance(was, dict) and was.get("stat") == mark:
+        return str(was["digest"])
+    made = _digest(path, kind)
+    with _digests_lock, suppress(OSError):
+        private_write(kept, json.dumps({**known(), key: {"stat": mark, "digest": made}}))
+    return made
 
 
 def needed(model: str, folder: Path) -> list[str]:
@@ -266,7 +295,7 @@ def tool_path(name: str) -> str:
         import platform
         binary = CODE / "tools/grok-build/grok"
         expected = json.loads((CODE / "tools/grok-build-pin.json").read_text())["sha256"][platform.machine()]
-        return str(binary) if binary.is_file() and not binary.is_symlink() and _digest(binary, "sha256") == expected else ""
+        return str(binary) if binary.is_file() and not binary.is_symlink() and _digest_kept(binary, "sha256") == expected else ""
     places = [ROOT / "tools" / "node_modules" / ".bin" / command] + ([Path(TOOLS[name]["home"]).expanduser()] if TOOLS.get(name, {}).get("home") else [])
     return shutil.which(command) or next((str(place) for place in places if os.access(place, os.X_OK)), "")
 

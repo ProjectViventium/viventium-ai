@@ -5,7 +5,7 @@ import {
   RoomConfiguration,
   type VideoGrant,
 } from 'livekit-server-sdk';
-import { allowed, fromPhone } from '../settings/carry';
+import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
 import { mindDown } from './mind';
 import { paired, renewed } from './pairing';
 import { claim, full, ready } from './ready';
@@ -37,20 +37,15 @@ function caller(req: Request, writing: boolean): 'mac' | 'phone' | null {
 }
 const refused = () => new NextResponse('Not from here.', { status: 403 });
 
-// Where his phone reaches LiveKit (VX_LAN_LIVEKIT_URL, wss on his network): LIVEKIT_URL is this computer's own.
-function phoneLiveKit(): string | null {
-  try {
-    const url = new URL(process.env.VX_LAN_LIVEKIT_URL ?? '');
-    if (url.protocol !== 'wss:' || url.username || url.password) return null;
-    return url.href.endsWith('/') ? url.href.slice(0, -1) : url.href;
-  } catch {
-    return null;
-  }
+// Where his phone reaches LiveKit from the address it came to (wss: VX_LAN_LIVEKIT_URL on his network, or the same
+// port on the tailnet name while calling from away is on: ../settings/carry.ts): LIVEKIT_URL is this computer's own.
+function phoneLiveKit(req: Request): string | null {
+  return arrivedAt(req)?.livekit ?? null;
 }
 
 // The call door's own address for a page to reach (https, as the phone's browser checks its certificate), or null.
-function phoneDoor(): string | null {
-  const lk = phoneLiveKit();
+function phoneDoor(req: Request): string | null {
+  const lk = phoneLiveKit(req);
   return lk ? `https://${new URL(lk).host}/` : null;
 }
 
@@ -79,7 +74,8 @@ export async function GET(req: Request) {
       here: who,
       ...(up && (await full()) ? { full: true } : {}), // (every conversation she takes at once is open: ready.ts)
       ...((await mindDown()) ? { mind: 'down' } : {}),
-      ...(fresh ? { renewed: true, ...fresh, door: phoneDoor() } : {}),
+      ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
+      ...(who === 'phone' && onBackup(req) ? { backup: true } : {}), // (the home address, with calling from away on)
     },
     { headers: { 'Cache-Control': 'no-store' } }
   );
@@ -102,7 +98,7 @@ export async function PUT(req: Request) {
 export async function POST(req: Request) {
   const who = caller(req, true);
   if (!who) return refused();
-  const serverUrl = who === 'phone' ? phoneLiveKit() : LIVEKIT_URL;
+  const serverUrl = who === 'phone' ? phoneLiveKit(req) : LIVEKIT_URL;
   if (who === 'phone' && !serverUrl)
     return new NextResponse('Calls from your phone are not set up yet.', { status: 503 });
 

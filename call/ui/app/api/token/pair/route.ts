@@ -37,7 +37,7 @@ export async function PUT(req: Request) {
       ? new NextResponse(null, { status: 204, headers: { ...headers, 'Set-Cookie': renewed } })
       : new NextResponse('This phone is not paired.', { status: 403, headers });
   }
-  const cookie = await redeem(body?.code);
+  const cookie = await redeem(req, body?.code);
   if (!cookie)
     return new NextResponse('That code did not work. Ask your Mac for a new one.', {
       status: 403,

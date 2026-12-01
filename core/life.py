@@ -94,17 +94,32 @@ def one_pass():
         _PASS.reset(token)
 
 
+_LOCKS, _LOCKS_GUARD = ("one pass", "its locks"), threading.Lock()
+
+
+def _lock_for(held: dict, key) -> threading.RLock:
+    """The pass's own lock for one key. Her recall runs its two halves in two threads on one pass (memory._search): without
+    it both read the same file at once, each finding it not yet read."""
+    with _LOCKS_GUARD:
+        return held.setdefault(_LOCKS, {}).setdefault(key, threading.RLock())
+
+
 def _once(key, make):
-    """make() once per pass for this key (an Unreadable too); every time outside a pass."""
+    """make() once per pass for this key (an Unreadable too), even from two threads at once; every time outside a pass."""
     held = _PASS.get()
     if held is None:
         return make()
-    if key not in held:
-        try:
-            held[key] = (True, make())
-        except Unreadable as e:
-            held[key] = (False, e)
-    ok, value = held[key]
+    slot = held.get(key)
+    if slot is None:
+        with _lock_for(held, key):
+            slot = held.get(key)
+            if slot is None:
+                try:
+                    slot = (True, make())
+                except Unreadable as e:
+                    slot = (False, e)
+                held[key] = slot
+    ok, value = slot
     if not ok:
         raise value
     return value
@@ -435,21 +450,28 @@ def line_mark(line: str) -> str:
 _LINES: dict[str, tuple[tuple[int, int], list[str]]] = {}  # (a Life file's lines, by its version: placed() reads them)
 
 
+_LINES_LOCKS: dict[str, threading.RLock] = {}  # (one per Life file: two recall halves wait for one read of the same file,
+#   and read different files side by side)
+
+
 def _file_lines(rel: str) -> list[str] | None:
     root = life()
     if not root or not rel:
         return None
     path = root / rel
-    try:
-        st = path.stat()
-        key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)  # (a copy keeping the time is another)
-        if (hit := _LINES.get(str(path))) and hit[0] == key:
-            return hit[1]
-        lines = path.read_text(errors="replace").split("\n")
-    except OSError:
-        return None
-    _LINES[str(path)] = (key, lines)
-    return lines
+    with _LOCKS_GUARD:
+        lock = _LINES_LOCKS.setdefault(str(path), threading.RLock())
+    with lock:
+        try:
+            st = path.stat()
+            key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)  # (a copy keeping the time is another)
+            if (hit := _LINES.get(str(path))) and hit[0] == key:
+                return hit[1]
+            lines = path.read_text(errors="replace").split("\n")
+        except OSError:
+            return None
+        _LINES[str(path)] = (key, lines)
+        return lines
 
 
 def placed(passage: dict) -> tuple[str, int | None]:
@@ -534,6 +556,7 @@ def summary_input(rows: list[dict]) -> list[dict]:
 
 
 _RECORD: dict = {}  # (the conversation record's rows, read once per version of it: record_rows)
+_RECORD_LOCK = threading.RLock()  # (two threads that find it not yet read: one reads, the other waits for its rows)
 
 
 def record_rows(path: Path | None = None) -> list[dict | None]:
@@ -545,6 +568,11 @@ def record_rows(path: Path | None = None) -> list[dict | None]:
     """
     from core import relationship
     path = relationship.LOG if path is None else path
+    with _RECORD_LOCK:
+        return _record_rows(path)
+
+
+def _record_rows(path: Path) -> list[dict | None]:
     try:
         st = path.stat()
     except FileNotFoundError:
@@ -3045,9 +3073,10 @@ def _marks(path: Path) -> dict:
     except OSError:
         return read()
     held = _PASS.get()
-    if key not in held:
-        held[key] = read()
-    return held[key]
+    with _lock_for(held, key):
+        if key not in held:
+            held[key] = read()
+        return held[key]
 
 
 def _marks_of(call_id: str) -> tuple[int, int]:

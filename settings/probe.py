@@ -21,12 +21,13 @@ import select
 import stat
 import sys
 
-NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "SpaceXSI", "chatgpt_plan": "ChatGPT"}
+NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "SpaceXSI", "chatgpt_plan": "ChatGPT",
+         "claude_plan": "Claude"}
 # What a provider's refusal is, in plain words, by its own HTTP status (never its wording); another 4xx is "refused it".
 REFUSED = {401: "{p} refused its key", 403: "{p} does not let its key use this model", 404: "{p} does not have this model",
            429: "{p}'s limit is reached"}
 # The same for a mind on your subscription, signed in by Light itself (QUEEN=xai_plan): it has no key
-SIGNED_IN = {"xai_plan", "chatgpt_plan"}
+SIGNED_IN = {"xai_plan", "chatgpt_plan", "claude_plan"}  # (and your Claude subscription, on Claude Code's own sign-in)
 REFUSED_PLAN = {**REFUSED, 401: "{p} needs you to sign in again (Settings, System)", 402: "{p}'s limit is reached",
                 403: "{p} does not let your subscription be used here"}
 # A setup that can never work: the provider answered that it has no such model there (not deployed on that endpoint, or

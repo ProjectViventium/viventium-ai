@@ -703,11 +703,9 @@ class OlderRuntime(Runtime):
                 break
         roots = [str(Path(p).resolve()) for p in (self.root, *others)]
         logs = str((self.root / 'logs').resolve()) + '/'
-        result = subprocess.run(['/usr/sbin/lsof', '-nP', '-Fpfn'], capture_output=True, text=True, timeout=15)
-        if result.returncode or result.stderr.strip():
-            raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
+        from core.processes import open_files
         found, pid, fd = set(), None, ''
-        for line in result.stdout.splitlines():
+        for line in open_files(roots, 'pfn').splitlines():
             if line.startswith('p'):
                 pid, fd = int(line[1:]), ''
             elif line.startswith('f'):

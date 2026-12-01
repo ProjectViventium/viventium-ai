@@ -88,6 +88,7 @@ export type Account = {
     use: boolean;
     state: string;
     install?: Install | null;
+    signing_in?: boolean; // its own sign-in, started here, is under way (the page looks every two seconds meanwhile)
     accounts: Added[]; // the other accounts you added for it (xPerfect's Connections), each its own sign-in
   };
   // The conscious mind on your subscription: a sign-in Viventium makes itself (in your browser, kept in its Keychain
@@ -184,6 +185,23 @@ export type Settings = {
       fingerprint?: string;
       still?: boolean; // (off, yet something answers where its doors were)
       renewed?: boolean; // (Viventium's root made new: a paired phone needs it, once)
+      home?: string; // (the address on this Wi-Fi: the home backup once calling from away is ready)
+      // calling from away, through Tailscale (components/away.tsx): on or off, the one step left as Tailscale says it
+      // is, and the address the phone opens once this Mac has its tailnet name
+      away?: {
+        on: boolean;
+        step?:
+          | 'app'
+          | 'open'
+          | 'sign_in'
+          | 'connect'
+          | 'wait'
+          | 'magicdns'
+          | 'opening'
+          | 'phone'
+          | 'ready';
+        page?: string;
+      };
     };
   };
   character: {
@@ -263,6 +281,8 @@ export type Change = Partial<{
   remove_file: string; // one file you sent, by its day and name
   phone: boolean; // calling from the phone on the same Wi-Fi, on or off
   forget_phones: boolean; // every paired phone unpaired
+  away: boolean; // calling from away, through Tailscale, on or off
+  away_step: 'get' | 'open'; // Tailscale's page in the App Store, or the Tailscale app, opened again
   install: string;
 }>;
 
@@ -273,10 +293,18 @@ export type Saved = {
   telegram_approval_link?: string;
 };
 
-export async function show(): Promise<Settings> {
-  const reply = await fetch('/api/settings', { cache: 'no-store' });
+// The settings, and how long ago they were looked at (ms). The server answers at once from its last look while nothing
+// it read has changed; fresh: a new look, waited for (app/api/settings/route.ts).
+export async function look(fresh = false): Promise<{ settings: Settings; age: number }> {
+  const reply = await fetch(fresh ? '/api/settings?fresh=1' : '/api/settings', {
+    cache: 'no-store',
+  });
   if (!reply.ok) throw new Error('The settings could not be read.');
-  return reply.json();
+  return { settings: await reply.json(), age: Number(reply.headers.get('x-settings-age') ?? 0) };
+}
+
+export async function show(fresh = false): Promise<Settings> {
+  return (await look(fresh)).settings;
 }
 
 export async function save(change: Change): Promise<Saved> {

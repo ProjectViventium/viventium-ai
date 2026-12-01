@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { type ReactNode, useState } from 'react';
 import { ArrowRight, Check as CheckIcon, Plus, X } from 'lucide-react';
 import type { Account, Added, Settings } from '../lib/api';
 import type { Save } from './choices';
@@ -30,6 +30,29 @@ function Found({ on, state, ok }: { on: boolean; state: string; ok: string }) {
   );
 }
 
+// One row of an account, read across as one: its name, how it is, its switch, then its × or +. The same columns on
+// every row, so the switches stand in one line down the list.
+function Line({
+  name,
+  state,
+  use,
+  end,
+}: {
+  name?: ReactNode;
+  state?: ReactNode;
+  use?: ReactNode;
+  end?: ReactNode;
+}) {
+  return (
+    <div className="vs-account-line">
+      <span className="vs-line-name">{name}</span>
+      <span className="vs-line-state">{state}</span>
+      <span className="vs-line-use">{use}</span>
+      <span className="vs-line-end">{end}</span>
+    </div>
+  );
+}
+
 // Another account you added for a provider: its sign-in until it is done, then like any account (a switch, how it
 // was last found), and removed with one click (xPerfect's own copy of it; nothing of this Mac's).
 function AddedLine({ account, added, save }: { account: Account; added: Added; save: Save }) {
@@ -37,10 +60,10 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
   const ready = added.status === 'ready';
   return (
     <>
-      <div className="vs-account-line">
-        <span className="vs-sub">{added.label}</span>
-        <span className="vs-account-end">
-          {ready ? (
+      <Line
+        name={added.label}
+        state={
+          ready ? (
             <>
               <Found on={added.use} state={added.state} ok="Logged in" />
               {/* (found needing a log-in by Viventium, though its home still says ready: the way to do it, here) */}
@@ -70,8 +93,10 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
             </button>
           ) : (
             <span className="vs-off">Signing in</span>
-          )}
-          {ready && (
+          )
+        }
+        use={
+          ready && (
             <Switch
               label={`Use ${added.label}`}
               on={added.use}
@@ -79,18 +104,36 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
                 save({ account: { id: account.id, line: 'account', account: added.id, use: on } })
               }
             />
-          )}
+          )
+        }
+        end={
           <button
             type="button"
             className="vs-x"
             aria-label={`Remove ${added.label}`}
             title="Remove"
-            onClick={() => save({ remove_account: { id: account.id, account: added.id } })}
+            onClick={() =>
+              // (gone from the page at once; put back with the reason if it could not be removed)
+              save({ remove_account: { id: account.id, account: added.id } }, (s) => ({
+                ...s,
+                accounts: s.accounts.map((a) =>
+                  a.id !== account.id || !a.plan
+                    ? a
+                    : {
+                        ...a,
+                        plan: {
+                          ...a.plan,
+                          accounts: a.plan.accounts.filter((x) => x.id !== added.id),
+                        },
+                      }
+                ),
+              }))
+            }
           >
             <X />
           </button>
-        </span>
-      </div>
+        }
+      />
       {ready && added.same && (
         <p className="vs-hint vs-same">Same account as {added.same}, so it is no backup.</p>
       )}
@@ -156,119 +199,53 @@ function MindLine({
   );
   return (
     <>
-      <div className="vs-account-line">
-        <span className="vs-account-end vs-account-connected">
-          {mind.setup?.url ? (
-            <>
-              <a className="vs-act" href={mind.setup.url} target="_blank" rel="noreferrer">
-                {mind.setup.code || 'Finish in your browser'}
-              </a>
-              <button
-                type="button"
-                className="vs-x"
-                aria-label="Cancel this sign-in"
-                title="Cancel"
-                onClick={() => save({ sign_in_cancel: mind.id })}
-              >
-                <X />
-              </button>
-            </>
+      <Line
+        name="Subscription"
+        state={
+          mind.setup?.url ? (
+            <a className="vs-act" href={mind.setup.url} target="_blank" rel="noreferrer">
+              {mind.setup.code || 'Finish in your browser'}
+            </a>
           ) : mind.on ? (
             <>
               <Found on={mind.use} state={mind.state} ok="Signed in" />
               {again && signIn}
-              <Switch
-                label={`Use your ${account.name} subscription for the mind and Grok Workers`}
-                on={mind.use}
-                onChange={use}
-              />
             </>
           ) : mind.checking ? (
             <span className="vs-off">Checking</span>
           ) : (
             signIn
-          )}
-        </span>
-      </div>
+          )
+        }
+        use={
+          !mind.setup?.url &&
+          mind.on && (
+            <Switch
+              label={`Use your ${account.name} subscription for the mind and Grok Workers`}
+              on={mind.use}
+              onChange={use}
+            />
+          )
+        }
+        end={
+          mind.setup?.url && (
+            <button
+              type="button"
+              className="vs-x"
+              aria-label="Cancel this sign-in"
+              title="Cancel"
+              onClick={() => save({ sign_in_cancel: mind.id })}
+            >
+              <X />
+            </button>
+          )
+        }
+      />
       {mind.setup?.url && <p className="vs-hint">Approve it in your browser with this code.</p>}
       {(!mind.on || locked) && !mind.setup && mind.last && (
         <p className="vs-hint">{LAST[mind.last] ?? LAST.failed}</p>
       )}
     </>
-  );
-}
-
-const dayWords = (iso: string) => {
-  const d = new Date(`${iso}T12:00:00`);
-  const days = Math.round((d.setHours(0, 0, 0, 0) - new Date().setHours(0, 0, 0, 0)) / 86_400_000);
-  if (days === 0) return 'today';
-  if (days === -1) return 'yesterday';
-  if (days === 1) return 'tomorrow';
-  return new Date(`${iso}T12:00:00`).toLocaleDateString([], { day: 'numeric', month: 'short' });
-};
-
-// The files you sent, kept on this Mac: the rule in one line, the newest few, and one click to remove one now.
-function Files({ settings, save }: { settings: Settings; save: Save }) {
-  const kept = settings.files;
-  const [all, setAll] = useState(false);
-  const shown = all ? kept.files : kept.files.slice(0, 4);
-  if (!kept.count) return null; // (nothing kept: nothing to see or remove, and no words at rest)
-  return (
-    <div className="vs-files">
-      <div className="vs-col-head">
-        <span className="vs-h3">Files you sent</span>
-        <span className="vs-hint">
-          Kept {kept.days} days, unless a job or your notes still use them.
-        </span>
-      </div>
-      {kept.count > 0 && (
-        <ul className="vs-file-list" aria-label="Files you sent">
-          {shown.map((file) => (
-            <li key={file.id}>
-              <span className="vs-file-name" title={file.name}>
-                {file.name}
-              </span>
-              <span className="vs-sub">
-                {file.size} · {dayWords(file.came)} ·{' '}
-                {file.goes ? `goes ${dayWords(file.goes)}` : 'still in use'}
-              </span>
-              <button
-                type="button"
-                className="vs-x"
-                aria-label={`Remove ${file.name}`}
-                title="Remove now"
-                onClick={() =>
-                  save({ remove_file: file.id }, (s) => ({
-                    ...s,
-                    files: {
-                      ...s.files,
-                      files: s.files.files.filter((f) => f.id !== file.id),
-                      count: s.files.count - 1,
-                    },
-                  }))
-                }
-              >
-                <X />
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {kept.files.length > 4 && (
-        <button
-          type="button"
-          className="vs-quiet-btn"
-          aria-expanded={all}
-          onClick={() => setAll(!all)}
-        >
-          {all
-            ? 'Fewer'
-            : kept.count > kept.files.length
-              ? `The newest ${kept.files.length} of ${kept.count} (${kept.size})`
-              : `All ${kept.count} (${kept.size})`}
-        </button>
-      )}
-    </div>
   );
 }
 
@@ -291,21 +268,23 @@ function ChatGPTConnection({ mind, save }: { mind: NonNullable<Account['mind']>;
   const [registration, setRegistration] = useState('');
   if (mind.pending) {
     return (
-      <div className="vs-account-line">
-        <span className="vs-hint">Finish in browser</span>
-        <button
-          className="vs-act"
-          type="button"
-          onClick={() => save({ chatgpt: { action: 'cancel' } })}
-        >
-          Cancel
-        </button>
-      </div>
+      <Line
+        name={<span className="vs-hint">Finish in browser</span>}
+        state={
+          <button
+            className="vs-act"
+            type="button"
+            onClick={() => save({ chatgpt: { action: 'cancel' } })}
+          >
+            Cancel
+          </button>
+        }
+      />
     );
   }
   if (connecting) {
     return (
-      <div className="vs-account-line">
+      <div className="vs-account-form">
         <div className="vs-kv">
           <span className="vs-hint">{mind.privacy}</span>
           {!!mind.registrations?.length && (
@@ -355,44 +334,42 @@ function ChatGPTConnection({ mind, save }: { mind: NonNullable<Account['mind']>;
     );
   }
   return (
-    <div className="vs-account-line">
-      <span className="vs-kv">
-        {(mind.on || mind.state === 'scope_missing') && (
-          <span className="vs-hint">{mind.email || 'ChatGPT plan'}</span>
-        )}
-        {mind.state === 'limited' && mind.usage && (
-          <a className="vs-act" target="_blank" rel="noreferrer" href={mind.usage}>
-            ChatGPT Usage
-          </a>
-        )}
-      </span>
-      <span className="vs-account-end vs-account-actions">
-        <button
-          className="vs-act"
-          type="button"
-          onClick={() => {
-            setRegistration(mind.account || '');
-            setConnecting(true);
-          }}
-        >
-          {mind.on && mind.state !== 'sign_in' && mind.state !== 'refused'
-            ? 'Switch account'
-            : mind.account
-              ? 'Reconnect'
-              : 'Connect'}
-        </button>
-        {(mind.on || mind.state === 'scope_missing') && (
+    <Line
+      name={((mind.on || mind.state === 'scope_missing') && mind.email) || 'ChatGPT plan'}
+      state={
+        <>
+          {mind.state === 'limited' && mind.usage && (
+            <a className="vs-act" target="_blank" rel="noreferrer" href={mind.usage}>
+              ChatGPT Usage
+            </a>
+          )}
           <button
             className="vs-act"
             type="button"
-            data-quiet="true"
-            onClick={() => save({ chatgpt: { action: 'disconnect' } })}
+            onClick={() => {
+              setRegistration(mind.account || '');
+              setConnecting(true);
+            }}
           >
-            Disconnect
+            {mind.on && mind.state !== 'sign_in' && mind.state !== 'refused'
+              ? 'Switch account'
+              : mind.account
+                ? 'Reconnect'
+                : 'Connect'}
           </button>
-        )}
-      </span>
-    </div>
+          {(mind.on || mind.state === 'scope_missing') && (
+            <button
+              className="vs-act"
+              type="button"
+              data-quiet="true"
+              onClick={() => save({ chatgpt: { action: 'disconnect' } })}
+            >
+              Disconnect
+            </button>
+          )}
+        </>
+      }
+    />
   );
 }
 
@@ -431,6 +408,12 @@ function AccountTile({ account, save }: { account: Account; save: Save }) {
     }
   };
   const primary = account.mind ?? account.plan;
+  // (a subscription's own line; beside a mind's sign-in, it is the Workers' tool on that subscription)
+  const planName = account.mind
+    ? account.mind.id === 'chatgpt_mind'
+      ? 'Native Codex'
+      : 'Workers'
+    : 'Subscription';
   const chatgpt = account.mind?.id === 'chatgpt_mind' ? account.mind : undefined;
   const connectHere =
     primary &&
@@ -495,48 +478,49 @@ function AccountTile({ account, save }: { account: Account; save: Save }) {
       </div>
       {chatgpt && <ChatGPTConnection mind={chatgpt} save={save} />}
       {account.plan && (account.plan.on || account.mind) && (
-        <div className="vs-account-line">
-          {account.plan.on ? (
-            <>
-              <span className="vs-account-end vs-account-connected">
-                <Found on={account.plan.use} state={account.plan.state} ok="Subscription" />
-                <Switch
-                  label={`Use your ${account.name} subscription`}
-                  on={account.plan.use}
-                  onChange={(on) => use('plan', on)}
-                />
-                <button
-                  type="button"
-                  className="vs-x"
-                  aria-label={`Add another ${account.name} account`}
-                  title="Add another account"
-                  onClick={() => save({ add_account: { id: account.id } })}
-                >
-                  <Plus />
-                </button>
-              </span>
-            </>
-          ) : account.plan.installed ? (
-            <button
-              type="button"
-              className="vs-act"
-              data-quiet="true"
-              aria-label={chatgpt ? 'Connect native Codex' : undefined}
-              onClick={() => connect(account.plan!.id)}
-            >
-              {asked === account.plan.id
-                ? 'Finish in browser'
-                : chatgpt
-                  ? 'Connect Codex'
-                  : 'Connect Workers'}
-            </button>
-          ) : (
-            <>
-              {chatgpt && <span className="vs-hint">Native Codex</span>}
+        <Line
+          name={planName}
+          state={
+            account.plan.on ? (
+              <Found on={account.plan.use} state={account.plan.state} ok="Logged in" />
+            ) : account.plan.installed ? (
+              <button
+                type="button"
+                className="vs-act"
+                data-quiet="true"
+                aria-label={chatgpt ? 'Connect native Codex' : 'Connect Workers'}
+                onClick={() => connect(account.plan!.id)}
+              >
+                {/* (the row's name says what: its button says only what it does) */}
+                {asked === account.plan.id ? 'Finish in browser' : 'Connect'}
+              </button>
+            ) : (
               <Install item={account.plan.install} quiet={false} />
-            </>
-          )}
-        </div>
+            )
+          }
+          use={
+            account.plan.on && (
+              <Switch
+                label={`Use your ${account.name} subscription`}
+                on={account.plan.use}
+                onChange={(on) => use('plan', on)}
+              />
+            )
+          }
+          end={
+            account.plan.on && (
+              <button
+                type="button"
+                className="vs-x"
+                aria-label={`Add another ${account.name} account`}
+                title="Add another account"
+                onClick={() => save({ add_account: { id: account.id } })}
+              >
+                <Plus />
+              </button>
+            )
+          }
+        />
       )}
       {account.plan?.accounts?.map((added) => (
         <AddedLine key={added.id} account={account} added={added} save={save} />
@@ -547,16 +531,17 @@ function AccountTile({ account, save }: { account: Account; save: Save }) {
           <MindLine account={account} save={save} use={(on) => use('mind', on)} />
         )}
       {account.key.on && (
-        <div className="vs-account-line">
-          <span className="vs-account-end vs-account-connected">
-            <Found on={account.key.use} state={account.key.state} ok="API key" />
+        <Line
+          name="API key"
+          state={<Found on={account.key.use} state={account.key.state} ok="Ready" />}
+          use={
             <Switch
               label={`Use your ${account.name} API key`}
               on={account.key.use}
               onChange={(on) => use('key', on)}
             />
-          </span>
-        </div>
+          }
+        />
       )}
       <Expand open={open && !account.key.on}>
         <form
@@ -645,7 +630,7 @@ export function System({ settings, save }: { settings: Settings; save: Save }) {
               </button>
             </p>
           </Expand>
-          <Files settings={settings} save={save} />
+          {/* (the files you sent are kept and removed as before: their part of the page is hidden) */}
         </div>
         <div id="accounts">
           <div className="vs-col-head">

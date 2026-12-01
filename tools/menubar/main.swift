@@ -412,7 +412,7 @@ func vxCommand(_ args: [String], dev: Bool = instance == "dev", parts: InstanceP
     if packaged && olderInstall(at: installed) { return nil }  // (adopted first: its vx never sees this app's home)
     guard dev else { return ("/bin/bash", ["\(root)/vx"] + args, root) }
     guard let parts else { return nil }
-    if args == ["down"], let stop = parts.stop { return (stop[0], Array(stop.dropFirst()), parts.folder) }
+    if args.first == "down", let stop = parts.stop { return (stop[0], Array(stop.dropFirst()), parts.folder) }
     if args.first == "up", let start = parts.start { return (start[0], Array(start.dropFirst()), parts.folder) }
     return (parts.vx, args, parts.folder)
 }
@@ -496,6 +496,24 @@ func stopping(_ run: Process?) -> Bool {
     for _ in 0..<50 where run.isRunning { usleep(100_000) }
     if run.isRunning { kill(group, SIGKILL); usleep(200_000) }
     return !run.isRunning
+}
+
+/// The quit reasons macOS gives (the quit Apple event's kAEQuitReason) when it ends this session: typed codes.
+let sessionEndReasons: [OSType: String] = [
+    OSType(kAELogOut): "log out", OSType(kAEReallyLogOut): "log out", OSType(kAEShowRestartDialog): "restart",
+    OSType(kAERestart): "restart", OSType(kAEShowShutdownDialog): "shut down", OSType(kAEShutDown): "shut down"]
+
+/// Whether this quit is macOS ending the session, and which way: the quit Apple event's own reason, or AppKit's notice
+/// that this Mac logs out or powers off (willPowerOffNotification). nil: a person's Quit (the panel, the menu,
+/// Command-Q, the Dock), and she rests as before. (A restart used to write the rest mark, and the keeper then left her down.)
+func sessionEnd(_ event: NSAppleEventDescriptor?, poweringOff: Bool) -> String? {
+    if let event, event.eventClass == AEEventClass(kCoreEventClass), event.eventID == AEEventID(kAEQuitApplication),
+       let why = event.attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+           ?? event.paramDescriptor(forKeyword: AEKeyword(kAEQuitReason)),
+       let said = sessionEndReasons[why.typeCodeValue] {
+        return said
+    }
+    return poweringOff ? "log out, restart or shut down" : nil
 }
 
 func isUp(_ status: String) -> Bool {
@@ -1692,6 +1710,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var quietForCheck = false  // (--stop-dry: the window's moment, never a window)
     var shown: Bool { popover.isShown || shownForCheck }
     var starter: Process?  // (the start this app made: Quit stops it whole)
+    var poweringOff = false  // (macOS said this Mac logs out, restarts or shuts down: watchPowerOff)
     var setupInput: Pipe?
     var offlineTries = 0
     var told = ""  // (why a change from the panel did not happen, shown until the next look)
@@ -1721,8 +1740,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         NSApp.mainMenu = menu
     }
 
+    /// macOS's notice that this Mac logs out, restarts or shuts down, kept for the quit that follows (sessionEnd).
+    func watchPowerOff() {
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil,
+                                                          queue: nil) { [weak self] _ in
+            self?.poweringOff = true
+            note("this Mac said it logs out, restarts or shuts down")
+        }
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         applicationMenu()
+        watchPowerOff()
         if packaged && requiresManualInstall(at: installed) {
             NSApp.setActivationPolicy(.regular)
             say(.manualUpdate)
@@ -2551,24 +2580,28 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func quit() {  // she rests, and so does this mark, until the app is opened again, ./vx up or login
-        note("Quit Viventium: she rests until the app is opened again")
         popover.performClose(nil)
         NSApp.terminate(nil)
     }
 
     /// Quit's work: a start this app made stopped whole (a setup's downloads and builds too), then what of
-    /// her had started already (./vx down: nothing, when nothing had).
-    func rest() {
+    /// her had started already (./vx down: nothing, when nothing had). When this Mac ends the session (`sessionEnds`),
+    /// her parts stop the same way but no rest is marked, so the keeper brings her back at login.
+    func rest(sessionEnds: Bool = false) {
         if !stopping(starter) { note("a start would not stop") }
         starter = nil
-        _ = vx(["down"])
+        _ = vx(sessionEnds ? ["down", "--session-ends"] : ["down"])
     }
 
-    // The same app owns setup and the running menu bar, including when the Dock or Command-Q quits it.
+    // The same app owns setup and the running menu bar, including when the Dock or Command-Q quits it, and when macOS
+    // quits it to log out, restart or shut down (read here, on the main thread, while its quit event is current).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if installingApp || (packaged && requiresManualInstall(at: installed)) { return .terminateNow }
+        let ends = sessionEnd(NSAppleEventManager.shared().currentAppleEvent, poweringOff: poweringOff)
+        note(ends.map { "this Mac is going to \($0): she stops for it, and is not marked resting" }
+             ?? "Quit Viventium: she rests until the app is opened again")
         DispatchQueue.global().async {
-            self.rest()
+            self.rest(sessionEnds: ends != nil)
             DispatchQueue.main.async { NSApp.reply(toApplicationShouldTerminate: true) }
         }
         return .terminateLater
@@ -2776,13 +2809,32 @@ if let at = flag("--lines-dry") {
     exit(0)
 }
 
-// `viventium-menubar ROOT --quit-dry`: a start made as the app makes it, then Quit's work: whether all of it stopped.
-if flag("--quit-dry") != nil {
+// `viventium-menubar ROOT --quit-dry [WHY]`: a start made as the app makes it, then Quit's work: whether all of it stopped.
+// With WHY, the quit comes as macOS sends it (restart, shutdown, logout: its quit event with that reason; dock: a quit
+// event with none; notice: macOS's power-off notice, then no event): first how the app reads it ("quit": a person's).
+if let at = flag("--quit-dry") {
     _ = NSApplication.shared
     let quitting = Bar()
+    let why = CommandLine.arguments.count > at + 1 ? CommandLine.arguments[at + 1] : nil
+    var ends: String?
+    if let why {
+        let reasons = ["restart": kAERestart, "shutdown": kAEShutDown, "logout": kAEReallyLogOut].mapValues { OSType($0) }
+        var event: NSAppleEventDescriptor?
+        if why != "notice" {
+            event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass), eventID: AEEventID(kAEQuitApplication),
+                                           targetDescriptor: nil, returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+            if let code = reasons[why] { event?.setAttribute(NSAppleEventDescriptor(typeCode: code), forKeyword: AEKeyword(kAEQuitReason)) }
+        } else {
+            quitting.watchPowerOff()  // (the app's own watch, told as macOS tells it: in this process only)
+            NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willPowerOffNotification, object: NSWorkspace.shared)
+        }
+        ends = sessionEnd(event, poweringOff: quitting.poweringOff)
+        print(ends ?? "quit")
+    }
     quitting.starter = startHer(line: { _ in }, done: { _ in })
     for _ in 0..<50 where !here("up-child") { usleep(100_000) }
-    quitting.rest()
+    quitting.rest(sessionEnds: ends != nil)
     print(quitting.starter == nil ? "stopped" : "running")
     exit(0)
 }

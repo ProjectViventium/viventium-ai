@@ -85,13 +85,77 @@ export function lanOrigin(): URL | null {
   }
 }
 
-// A request from that address, carried by the phone's door (its pass), asked the way his phone's browser asks. Only the
-// call's own routes take it, and only from a phone he paired (app/api/token/pairing.ts); everything else stays on this
-// computer. (The page itself listens on this computer only: the door is the one way in from his network.)
-export function fromPhone(req: Request, writing: boolean): boolean {
+// Where his phone reaches LiveKit from that address (VX_LAN_LIVEKIT_URL, wss on his network), or null.
+function lanLiveKit(): string | null {
+  try {
+    const url = new URL(process.env.VX_LAN_LIVEKIT_URL ?? '');
+    if (url.protocol !== 'wss:' || url.username || url.password) return null;
+    return url.href.endsWith('/') ? url.href.slice(0, -1) : url.href;
+  } catch {
+    return null;
+  }
+}
+
+// Calling from away, through Tailscale (call/tailnet.py): while its switch is on (state/core/phone/away, under calling
+// from the phone), his phone's second address is this Mac's tailnet name its doors opened under (tailnet-name beside
+// it), on the same two door ports. Read at every request: the switch off, that address is refused from the next one.
+const PHONE_STATE = path.join(dataPath('state', ROOT), 'core', 'phone');
+const TAILNET_NAME =
+  /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+function awayName(): string | null {
+  try {
+    readFileSync(path.join(PHONE_STATE, 'away'));
+    const name = readFileSync(path.join(PHONE_STATE, 'tailnet-name'), 'utf8').trim().toLowerCase();
+    return TAILNET_NAME.test(name) && !name.endsWith('.local') ? name : null;
+  } catch {
+    return null; // (off, or no tailnet name yet)
+  }
+}
+
+// The phone's addresses now, each with its LiveKit: the one on his network (VX_LAN_ORIGIN), and, while calling from
+// away is on, the tailnet one (away). None while calling from the phone is off.
+export type PhoneAddress = { origin: URL; livekit: string | null; away: boolean };
+export function phoneAddresses(): PhoneAddress[] {
   const lan = lanOrigin();
-  if (!served() || !lan || (req.headers.get('host') ?? '').toLowerCase() !== lan.host) return false;
-  return throughDoor(req) && sameOrigin(req, lan.origin, writing);
+  if (!lan) return [];
+  const livekit = lanLiveKit();
+  const found: PhoneAddress[] = [{ origin: lan, livekit, away: false }];
+  const name = awayName();
+  if (name && name !== lan.hostname) {
+    const origin = new URL(lan.href);
+    origin.hostname = name;
+    let far: string | null = null;
+    if (livekit) {
+      const url = new URL(livekit);
+      url.hostname = name;
+      far = url.href.endsWith('/') ? url.href.slice(0, -1) : url.href;
+    }
+    found.push({ origin, livekit: far, away: true });
+  }
+  return found;
+}
+
+// Which of those addresses this request names (its Host), or null: each door carries only its own (call/phone.py).
+export function arrivedAt(req: Request): PhoneAddress | null {
+  const host = (req.headers.get('host') ?? '').toLowerCase();
+  return phoneAddresses().find((at) => at.origin.host === host) ?? null;
+}
+
+// A request from one of those addresses, carried by the phone's door (its pass), asked the way his phone's browser
+// asks from that address. Only the call's own routes take it, and only from a phone he paired there
+// (app/api/token/pairing.ts); everything else stays on this computer. (The page itself listens on this computer only:
+// the doors are the one way in from his network and his tailnet.)
+export function fromPhone(req: Request, writing: boolean): boolean {
+  const at = arrivedAt(req);
+  if (!served() || !at) return false;
+  return throughDoor(req) && sameOrigin(req, at.origin.origin, writing);
+}
+
+// Calling from away is on, so the tailnet address is the phone's own: a request at the address on his network came by
+// the home backup, and the call page says so (fallbacks are named when they take over).
+export function onBackup(req: Request): boolean {
+  const at = arrivedAt(req);
+  return !!at && !at.away && phoneAddresses().some((other) => other.away);
 }
 
 export function settings(args: string[], input = ''): Promise<unknown> {

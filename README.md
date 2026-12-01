@@ -29,7 +29,7 @@ you address it, so it can listen in while you talk with others.
 
 ## Install
 
-**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.63/Viventium-AI-0.5.0-63.dmg)**
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.64/Viventium-AI-0.5.0-64.dmg)**
 
 1. Drag Viventium AI into Applications.
 2. Open it. In System Settings › Privacy & Security, click Open Anyway and enter your Mac password.
@@ -82,7 +82,10 @@ there, and sign-ins and keys are kept in the macOS Keychain. When a part is set 
 receives what the request needs, through your own account: your words for an online mind (with the time, and the
 time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
 Mac), the text to speak for an online voice, the task and its files
-for an online Worker. Settings shows which parts are online, and each can be moved
+for an online Worker. Telegram and calling from away
+also pass through a service: on Telegram, your messages and its replies go through Telegram, as any chat there
+does; calling from away, once you turn it on, reaches this Mac through your own Tailscale network, encrypted between
+your devices. Settings shows which parts are online, and each can be moved
 to this Mac where it has the memory for it. It is fully private and offline only when every part runs on this Mac.
 
 Viventium is an AI. Its mood is simulated, and it is not a therapist.

@@ -236,7 +236,11 @@ export function AgentSessionView_01({
       className={cn('bg-background relative z-10 h-full w-full overflow-hidden', className)}
       {...props}
     >
-      <Fade top className="absolute inset-x-4 top-0 z-10 h-40" />
+      {/* (the page itself, solid, behind the modes and her dots at their tallest, then fading: the conversation
+          scrolls away under it, never through her dots. Solid to 112 px on a phone, where her tile's middle is at
+          77 px, and to 128 px from md, where it is at 93 px (tile-view.tsx top-8 / md:top-12); her first message, at
+          160 px, stays clear) */}
+      <Fade top className="absolute inset-x-4 top-0 z-10 h-40 from-70% md:from-80%" />
       {/* transcript */}
       <AnimatePresence>
         {isChatOpen && (

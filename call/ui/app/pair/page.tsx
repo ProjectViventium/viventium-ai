@@ -34,12 +34,21 @@ export default function PairPage() {
     }).catch(() => null);
     if (reply?.status === 204) setRenewal(null);
   }, []);
+  // (scanned from his Mac's Phone panel: the code came after # in the address; it is taken from the address at once,
+  // so a reload never spends a try on a code made later, and typed in for him)
+  const [linked, setLinked] = useState(false);
   useEffect(() => {
+    const given = new URLSearchParams(window.location.hash.slice(1)).get('code') ?? '';
+    const scanned = given.toUpperCase().replace(LETTERS, '').slice(0, 8);
+    if (window.location.hash)
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    if (scanned.length === 8) setCode(scanned);
     fetch('/api/token', { cache: 'no-store' })
       .then(async (r) => {
         const said = r.ok ? await r.json() : {};
         if (said.here === 'mac') return setSeen('mac');
         setSeen(r.ok ? 'paired' : r.status === 403 ? 'unpaired' : 'away');
+        if (r.status === 403 && scanned.length === 8) await pair(scanned, true);
         if (said.renewed) {
           const now = { fingerprint: String(said.fingerprint ?? ''), door: said.door ?? null };
           setRenewal(now);
@@ -48,16 +57,18 @@ export default function PairPage() {
       })
       .catch(() => setSeen('away'));
   }, [check]);
-  const pair = async () => {
+  const pair = async (typed: string, scanned = false) => {
     try {
       const reply = await fetch('/api/token/pair', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code }),
+        body: JSON.stringify({ code: typed }),
       });
       if (reply.status !== 204) return setSeen('wrong');
       setSeen('paired');
-      setTimeout(() => window.location.assign('/'), 900);
+      // (scanned: this phone may not trust Viventium's certificate yet, which the call needs; the page says how first)
+      if (scanned) setLinked(true);
+      else setTimeout(() => window.location.assign('/'), 900);
     } catch {
       setSeen('away');
     }
@@ -112,6 +123,24 @@ export default function PairPage() {
                 Check again
               </button>
             </>
+          ) : linked ? (
+            <>
+              <p>This phone is paired.</p>
+              <p className="text-muted-foreground text-sm leading-relaxed">
+                If this phone has not trusted Viventium yet, do it once before your first call:
+              </p>
+              <a
+                href="/pair/certificate"
+                className="bg-foreground/10 w-fit rounded-full px-5 py-2.5 font-medium"
+              >
+                Get the certificate
+              </a>
+              <p className="text-muted-foreground text-sm leading-relaxed">
+                Then in Settings: General, VPN &amp; Device Management, install it, after checking
+                its SHA-256 fingerprint is the one your Mac shows (Settings, Channels, Phone,
+                Advanced). Then General, About, Certificate Trust Settings, turn on Viventium.
+              </p>
+            </>
           ) : (
             <p className="text-muted-foreground">This phone is paired.</p>
           )}
@@ -136,9 +165,9 @@ export default function PairPage() {
             </a>
             <p className="text-muted-foreground text-sm leading-relaxed">
               Then in Settings: General, VPN &amp; Device Management, install it, after checking its
-              SHA-256 fingerprint is the one your Mac shows (Settings, Channels, Phone). Then
-              General, About, Certificate Trust Settings, turn on Viventium. Come back and reload
-              this page.
+              SHA-256 fingerprint is the one your Mac shows (Settings, Channels, Phone, Advanced).
+              Then General, About, Certificate Trust Settings, turn on Viventium. Come back and
+              reload this page.
             </p>
           </section>
           <section className="flex flex-col gap-3" aria-labelledby="code">
@@ -146,13 +175,14 @@ export default function PairPage() {
               2. Type the code your Mac shows
             </h2>
             <p className="text-muted-foreground text-sm">
-              On your Mac: Settings, Channels, Phone, Show a code.
+              On your Mac: Settings, Channels, Phone. Or scan the code there with this phone&rsquo;s
+              camera.
             </p>
             <form
               className="flex gap-2"
               onSubmit={(e) => {
                 e.preventDefault();
-                if (code.length === 8) pair();
+                if (code.length === 8) pair(code);
               }}
             >
               <input

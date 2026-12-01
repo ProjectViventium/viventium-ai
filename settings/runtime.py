@@ -13,6 +13,7 @@ vx is the one at the settings root: this checkout's, a test's stand-in, or the t
 (tools/bench/bench.py writes it), which restarts only the bench's parts and never this Mac's own (VX_SETTINGS_BENCH).
 """
 import base64
+import concurrent.futures
 import contextlib
 import fcntl
 import hashlib
@@ -20,8 +21,11 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -84,6 +88,113 @@ def alive(pid_file: Path) -> bool:
 
 def profile_now() -> str:
     return read(LOGS / "profile").strip() or "local"
+
+
+# -- One look: what the page shows, asked once (service.show) --
+# Each slow question (a Keychain item, a sign-in, a vx line) is asked once per look, side by side in a few threads, and
+# its answer used wherever the page needs it. Outside a look (a check before a change, the menu bar, first run) every
+# question is asked afresh, as before. A look also keeps which of her files it read (watched()): the page's server
+# answers from its last look until one of them changes (call/ui/app/api/settings/route.ts).
+
+_look: dict | None = None
+_look_lock = threading.Lock()
+_read: dict | None = None  # (each path the look read or went through: True; only asked about: False)
+_hooked = False
+
+
+def _asked_of(path, read: bool) -> None:
+    if _read is None or path is None or isinstance(path, int):
+        return
+    try:
+        where = os.path.abspath(os.fsdecode(path))
+    except (TypeError, ValueError):
+        return
+    _read[where] = read or _read.get(where, False)
+
+
+def _opened(event: str, args: tuple) -> None:
+    if _read is None or not args:
+        return
+    if event in ("os.listdir", "os.scandir"):  # (a folder whose files it went through: one appearing there is seen)
+        _asked_of(args[0], True)
+        return
+    if event != "open":
+        return
+    mode, flags = (args[1] if len(args) > 1 else None), (args[2] if len(args) > 2 else 0)
+    if (mode and any(c in str(mode) for c in "wax+")) or (mode is None and flags & (os.O_WRONLY | os.O_RDWR)):
+        return  # (written, not read)
+    _asked_of(args[0], True)
+
+
+@contextlib.contextmanager
+def look():
+    """One look: slow answers asked once; the files it reads, the ones it only asks about (there or not: os.stat, as
+    exists() does) and the folders it goes through, kept (watched())."""
+    global _look, _read, _hooked
+    if not _hooked:  # (an audit hook stays for the process: it does nothing outside a look)
+        sys.addaudithook(_opened)
+        _hooked = True
+    _look, _read = {}, {}
+    real = os.stat
+
+    def asked_about(path, *args, **kwargs):
+        _asked_of(path, False)
+        return real(path, *args, **kwargs)
+
+    os.stat = asked_about  # (Python's own imports use posix.stat, never this)
+    try:
+        yield
+    finally:
+        os.stat = real
+        _look = None
+
+
+def asked(key, question):
+    """question()'s answer, once per look (two parts asking the same thing at once wait for the one answer); outside a
+    look, asked now."""
+    with _look_lock:  # (never waited on while held: an answer being asked may ask another)
+        mine = _look is not None and key not in _look
+        future = None if _look is None else _look.setdefault(key, concurrent.futures.Future())
+    if future is None:
+        return question()
+    if not mine:
+        return future.result()
+    try:
+        future.set_result(question())
+    except BaseException as e:
+        future.set_exception(e)
+    return future.result()
+
+
+def side_by_side(*questions):
+    """Each question's answer, asked at the same time (a few threads); in order."""
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(questions))) as pool:
+        return [f.result() for f in [pool.submit(q) for q in questions]]
+
+
+def watched() -> dict:
+    """What the last look read, asked about, or went through, each with its change time then (ns, as text; "-1": not
+    there; "dir": a folder it only asked is there, whatever is written inside it, which her running parts do all the
+    time). When none of them has changed, nothing it showed from them has. Her code and Python's own are left out. What
+    no file tells (the Keychain, a sign-in, an xPerfect account, a process ending) is looked at again by time and, while
+    something is under way, every two seconds (the page)."""
+    code = (Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path("/System"), Path("/usr"), Path("/dev"))
+    temp = (Path(tempfile.gettempdir()), Path(tempfile.gettempdir()).resolve())
+    roots = [ROOT, data("logs", ROOT), data("state", ROOT), data("profiles", ROOT)]
+    out = {}
+    for name, read in sorted((_read or {}).items()):
+        path = Path(name)
+        if path.suffix in (".py", ".pyc", ".so", ".pth", ".dylib") or any(path.is_relative_to(c) for c in code):
+            continue
+        if not any(path.is_relative_to(r) for r in roots) and any(path.is_relative_to(t) for t in temp):
+            continue  # (a passing folder of a look's own, cleared once read; her own root may be in there, as a test's)
+        try:
+            seen = path.stat()
+        except OSError:
+            out[name] = "-1"
+            continue
+        out[name] = "dir" if not read and stat.S_ISDIR(seen.st_mode) else str(seen.st_mtime_ns)
+    return out
 
 
 # -- What this Mac has: keys (by name only), sign-ins, local models --
@@ -236,8 +347,9 @@ def key_kept(name: str, env: dict) -> bool:
     """Whether the key is in this Mac's Keychain (or the environment), whether or not Light uses it."""
     if OFFLINE or BENCH:
         return name in os.environ.get("VX_SETTINGS_KEYS", "").split()
-    return bool(os.environ.get(name)) or subprocess.run(
-        ["security", "find-generic-password", "-s", key_item(name, env)], capture_output=True).returncode == 0
+    item = key_item(name, env)
+    return bool(os.environ.get(name)) or asked(("keychain", item), lambda: subprocess.run(
+        ["security", "find-generic-password", "-s", item], capture_output=True).returncode == 0)
 
 
 def add_key(name: str, value: str, env: dict) -> str:
@@ -276,26 +388,83 @@ def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY") -> str:
     return ""
 
 
+def _sign_ins() -> Path:
+    return LOGS / "settings-signins.json"
+
+
+def _signing() -> Path:
+    return LOGS / "settings-signing-in.json"  # (a harness's own sign-in started here: {name: when})
+
+
+SIGNING_FOR = 300.0  # s such a sign-in is looked at afresh at every look, until it is signed in
+_cache_lock = threading.Lock()  # (one look asks two sign-ins at once; each keeps its answer in the same file)
+
+
+def _kept(path: Path) -> dict:
+    try:
+        known = json.loads(path.read_text())
+        return known if isinstance(known, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def signing_in(name: str) -> bool:
+    """Whether a harness's own sign-in was started from the page in the last SIGNING_FOR seconds and is not signed in yet
+    (the page looks every two seconds meanwhile, and asks the harness itself each time)."""
+    if OFFLINE or BENCH:
+        return False
+    return time.time() - float(_kept(_signing()).get(name) or 0) < SIGNING_FOR
+
+
+def recheck(plan: str) -> None:
+    """A sign-in, sign-out or account change of this subscription made here: what was last found of it (signed in, who)
+    is asked again at the next look, never kept for the rest of its minute."""
+    with _cache_lock:
+        for path, mine in ((_sign_ins(), lambda k: k == plan), (LOGS / "settings-identities.json", lambda k: k.startswith(f"{plan}:"))):
+            known = _kept(path)
+            if any(mine(k) for k in known):
+                with contextlib.suppress(OSError):
+                    private_write(path, json.dumps({k: v for k, v in known.items() if not mine(k)}))
+
+
 def signed_in(name: str) -> bool:
-    """Whether a Worker harness is signed in, asked of its own CLI (remembered for a minute: the page asks often)."""
+    """Whether a Worker harness is signed in, asked of its own CLI (remembered for a minute: the page asks often; asked
+    afresh while a sign-in started here is under way). A harness whose CLI has no sign-in status to tell (Grok Build:
+    core/harness_status) is never asked: its answer could only be no (before, `grok models` went to xAI at every look)."""
     if OFFLINE or BENCH:
         return name in os.environ.get("VX_SETTINGS_SIGNED_IN", "").split()
-    cache, spec = LOGS / "settings-signins.json", catalog.SIGN_INS[name]
-    try:
-        known = json.loads(cache.read_text())
-    except (OSError, ValueError):
-        known = {}
-    if name != "grok" and name in known and time.time() - known[name]["t"] < 60:
+    if connection(name, 0) != Connection.CONNECTED:
+        return False
+    return asked(("signed_in", name), lambda: _signed_in(name))
+
+
+def _tool_says(tool: str, args: list, env: dict) -> subprocess.CompletedProcess:
+    """A harness CLI's own answer, run once per look for the same question (`claude auth status` tells both whether it is
+    signed in and who: asked once). Raises as subprocess.run does."""
+    return asked(("tool", tool, *args, env.get("HOME", "")), lambda: subprocess.run(
+        [tool, *args], capture_output=True, text=True, timeout=20, env=env, cwd=ROOT))
+
+
+def _signed_in(name: str) -> bool:
+    spec, waiting = catalog.SIGN_INS[name], signing_in(name)
+    known = _kept(_sign_ins())
+    if not waiting and name in known and time.time() - known[name]["t"] < 60:
         return known[name]["ok"]
     ok = False
     if tool := install.tool_path(name):
         try:
-            done = subprocess.run([tool, *spec["check"][1:]], capture_output=True, text=True, timeout=20, env=clean_env(), cwd=ROOT)
+            done = _tool_says(tool, spec["check"][1:], clean_env())
             ok = done.returncode == 0 and connection(name, done.returncode) == Connection.CONNECTED
         except (OSError, subprocess.TimeoutExpired):
             ok = False
-    known[name] = {"ok": ok, "t": time.time()}
-    private_write(cache, json.dumps(known))
+    with _cache_lock:
+        known = _kept(_sign_ins())
+        known[name] = {"ok": ok, "t": time.time()}
+        private_write(_sign_ins(), json.dumps(known))
+        if ok and waiting:  # (signed in: nothing is under way any more)
+            stamps = _kept(_signing())
+            stamps.pop(name, None)
+            private_write(_signing(), json.dumps(stamps))
     return ok
 
 
@@ -311,19 +480,22 @@ def signed_in_as(name: str, account_id: str = "") -> str:
             return str(json.loads((LOGS / "xp-identities.json").read_text()).get(key, ""))
         except (OSError, ValueError):
             return ""
+    return asked(("who", key), lambda: _signed_in_as(name, account_id, key))
+
+
+def _signed_in_as(name: str, account_id: str, key: str) -> str:
     cache = LOGS / "settings-identities.json"
-    try:
-        known = json.loads(cache.read_text())
-    except (OSError, ValueError):
-        known = {}
+    known = _kept(cache)
     if key in known and time.time() - known[key]["t"] < 60:
         return known[key]["who"]
     home = None
     if account_id:  # (xPerfect keeps each account's home under its own state: data/provider_accounts/<tenant>/<owner>/<id>)
         home = next(iter(sorted((data("brain/state-cloud", ROOT) / "data" / "provider_accounts").glob(f"*/*/{account_id}"))), None)
     who = "" if account_id and home is None else _who(name, home)
-    known[key] = {"who": who, "t": time.time()}
-    private_write(cache, json.dumps(known))
+    with _cache_lock:
+        known = _kept(cache)
+        known[key] = {"who": who, "t": time.time()}
+        private_write(cache, json.dumps(known))
     return who
 
 
@@ -345,8 +517,7 @@ def _who(name: str, home: Path | None) -> str:
         if home:  # (as xPerfect runs it for that account: its own home and its own Keychain item)
             env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / "claude"), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(home / "claude"))
         try:
-            said = json.loads(subprocess.run([tool, "auth", "status"], capture_output=True, text=True, timeout=20,
-                                             env=env, cwd=ROOT).stdout)
+            said = json.loads(_tool_says(tool, ["auth", "status"], env).stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
             return ""
         return short(str(said.get("email") or "").lower(), str(said.get("orgId") or "")) if said.get("loggedIn") else ""
@@ -370,6 +541,10 @@ def own_presence(name: str) -> tuple[bool, bool]:
     time: what it last said, or not signed in yet with "checking". Settings never waits on it."""
     if name in _own_now:
         return _own_now[name]
+    return asked(("own", name), lambda: _own_presence(name))
+
+
+def _own_presence(name: str) -> tuple[bool, bool]:
     cache = LOGS / "settings-own-sign-in.json"
     try:
         known = json.loads(cache.read_text())
@@ -445,6 +620,11 @@ def own_sign_in(name: str) -> dict:
 
 
 def chatgpt_status() -> dict:
+    """ChatGPT's sign-in as the page shows it (asked once per look: the page names it in several places)."""
+    return dict(asked(("chatgpt",), _chatgpt_status))
+
+
+def _chatgpt_status() -> dict:
     from core import accounts, chatgpt_sign_in as sign_in
 
     try:
@@ -569,7 +749,9 @@ def sign_in(name: str) -> str:
     if not OFFLINE:
         subprocess.Popen([install.tool_path(name), *spec["login"][1:]], cwd=ROOT, env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
-        (LOGS / "settings-signins.json").unlink(missing_ok=True)  # asked again next time
+        with _cache_lock:  # (under way: asked again at every look until it is signed in, SIGNING_FOR at most)
+            private_write(_signing(), json.dumps({**_kept(_signing()), name: time.time()}))
+        recheck(name)
     return ""
 
 
@@ -593,7 +775,8 @@ def system() -> dict:
     once when the folder is in Documents, Desktop or Downloads; until you allow it, nothing starts by itself)."""
     if BENCH:  # (his Light's, never the bench's: shown off, and a change says why: set_system)
         return {"login": False, "menubar": False, "blocked": False}
-    login = "autostart: on" in vx("autostart").stdout
+    autostart, menubar = side_by_side(lambda: vx("autostart"), lambda: vx("menubar"))
+    login = "autostart: on" in autostart.stdout
     if OFFLINE:
         blocked = os.environ.get("VX_SETTINGS_KEEP_BLOCKED") == "1"
     else:
@@ -602,7 +785,7 @@ def system() -> dict:
         except (OSError, ValueError):
             blocked = False
     from core.updates import status
-    return {"login": login, "menubar": "menubar: on" in vx("menubar").stdout, "blocked": login and blocked,
+    return {"login": login, "menubar": "menubar: on" in menubar.stdout, "blocked": login and blocked,
             "update": status(ROOT)}
 
 
@@ -737,6 +920,48 @@ def phone_address() -> dict:
     return phone.address()
 
 
+def tailnet_now():
+    """This Mac in its tailnet now (call/tailnet.py status); a test says what Tailscale says, in the environment
+    (VX_SETTINGS_TAILNET: the state, its addresses, name and user, and whether a phone of that user joined)."""
+    from call import tailnet
+    if OFFLINE:
+        try:
+            said = json.loads(os.environ.get("VX_SETTINGS_TAILNET") or "{}")
+        except ValueError:
+            said = {}
+        return tailnet.Me(said.get("state", "missing"), tuple(said.get("ips", ())), said.get("name", ""),
+                          said.get("user", ""), bool(said.get("phone")))
+    return tailnet.status()
+
+
+def away_open(me) -> bool:
+    """Whether calling from away is open for this tailnet state: the doors opened under its name (call/phone.py Doors
+    keeps it) and LiveKit's settings for the phone offer its tailnet IPv4 (call/phone.py livekit, which vx's keeper
+    makes again when that address changes, and LiveKit starts again with it)."""
+    from call import tailnet
+    import yaml
+    ipv4 = next((ip for ip in me.ips if ":" not in ip), "")
+    try:
+        offered = yaml.safe_load((phone_state() / "livekit.yaml").read_text())["rtc"]["ips"]["includes"]
+    except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
+        return False
+    return bool(ipv4) and tailnet.kept_name() == me.name and f"{ipv4}/32" in (offered or [])
+
+
+TAILSCALE_STORE = "macappstore://apps.apple.com/app/id1475387142"  # (Tailscale in the Mac App Store)
+
+
+def open_tailscale(what: str) -> None:
+    """Tailscale for calling from away: its page in the App Store (get), or the app itself (open: its sign-in and its
+    VPN's Allow are its own). Nothing in Tailscale is changed here."""
+    if OFFLINE:
+        with private_open(LOGS / "opened", "a") as log:
+            log.write(f"tailscale-{what}\n")
+        return
+    subprocess.run(["open", TAILSCALE_STORE] if what == "get" else ["open", "-a", "Tailscale"], check=False,
+                   capture_output=True, timeout=20)
+
+
 def phone_state() -> Path:
     """Her folder for the phone (call/phone.py's HOME): the doors' certificate, the round of pairings."""
     return data("state", ROOT) / "core" / "phone"
@@ -758,15 +983,16 @@ def door_ports() -> list[int]:
 
 
 def doors_answer() -> bool:
-    """Whether anything listens on a door port of this Mac (on any of its addresses), as lsof sees it."""
-    for port in door_ports():
-        try:
-            if subprocess.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True, text=True,
-                              timeout=10).stdout.strip():
-                return True
-        except (OSError, subprocess.TimeoutExpired):
-            continue
-    return False
+    """Whether anything listens on a door port of this Mac (on any of its addresses), as lsof sees it (every port in one
+    ask: each ask reads every process's sockets, about 70 ms however many ports it names)."""
+    ports = door_ports()
+    if not ports:
+        return False
+    try:
+        return bool(subprocess.run(["lsof", "-nP", f"-iTCP:{','.join(str(p) for p in ports)}", "-sTCP:LISTEN", "-t"],
+                                   capture_output=True, text=True, timeout=10).stdout.strip())
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def doors_off() -> None:
@@ -786,6 +1012,17 @@ def phone_renewed() -> bool:
     except (OSError, ValueError):
         return False
     return bool(now) and isinstance(kept, dict) and any(str(mark) != now for mark in kept.values())
+
+
+def phone_paired() -> bool:
+    """Whether a phone has been paired on this Mac since paired phones were last forgotten: the page keeps the root each
+    paired phone trusts, from its pairing on (call/ui/app/api/token/pairing.ts keepTrusted), and Forget paired phones
+    clears it (forget_phones). None kept, or unreadable: no phone is set up yet."""
+    try:
+        kept = json.loads((phone_state() / "trusted.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(kept, dict) and bool(kept)
 
 
 def forget_phones() -> str:

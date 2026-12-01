@@ -1,11 +1,16 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import { MeshGradient } from '@paper-design/shaders-react';
+import dynamic from 'next/dynamic';
 
 // The living field behind the glass: a slow, quiet current in the page's own colours, drawn on the GPU
-// (@paper-design/shaders, 8 kB). It pauses itself when the tab is hidden; it holds still when you ask
-// for reduced motion; and without WebGL the page's plain background is what you see.
+// (@paper-design/shaders). It pauses itself when the tab is hidden; it holds still when you ask
+// for reduced motion; and without WebGL the page's plain background is what you see. Its script (30 kB) comes
+// after the page's first screen, which never waits for it.
+const MeshGradient = dynamic(
+  () => import('@paper-design/shaders-react').then((shaders) => shaders.MeshGradient),
+  { ssr: false }
+);
 function colours(): string[] {
   const style = getComputedStyle(document.querySelector('.vs') ?? document.documentElement);
   return [1, 2, 3, 4].map((n) => style.getPropertyValue(`--field-${n}`).trim() || '#111214');

@@ -177,11 +177,10 @@ export function TileLayout({
                       audioVisualizerGridColumnCount={audioVisualizerGridColumnCount}
                       audioVisualizerWaveLineWidth={audioVisualizerWaveLineWidth}
                       isChatOpen={isChatOpen}
-                      className={cn(
-                        'absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2',
-                        'bg-background rounded-[50px] border border-transparent transition-[border,drop-shadow]',
-                        isChatOpen && 'border-input shadow-2xl/10 delay-200'
-                      )}
+                      // (her dots sit on the page itself, as part of it: no outline, shadow or patch of their own,
+                      // with the conversation open or not. The page's top fade is solid behind them:
+                      // agent-session-block.tsx)
+                      className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
                       style={{ color: audioVisualizerColor }}
                     />
                   )}

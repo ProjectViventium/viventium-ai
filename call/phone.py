@@ -16,8 +16,16 @@ the page knows it came from the network: never "this computer" (call/ui/app/api/
 routes only for a phone paired with a code shown on this Mac. The call door carries bytes: LiveKit checks every call's
 token itself. With calling from the phone off, LiveKit offers only this computer's own address (call/livekit.yaml).
 
-The certificate: a root of Viventium's own that may sign only for this Mac's exact name, no name under it and never an
-address (name constraints), and the doors' certificate it signs (800 days, as Apple accepts). The root's key signs that once and is
+Away from home, through Tailscale (Settings, Channels, Phone, its own switch: call/tailnet.py): while that switch is
+on and this Mac is in its tailnet, the same two doors also open on this Mac's tailnet addresses (never on every address,
+never on the network's), whatever network it is on, under its MagicDNS name. They answer only a device of the same
+Tailscale user as this Mac (Tailscale's own whois, asked for each connection): a device someone else shared in, a tagged
+one, any other address, and every one once the switch is off or Tailscale is down or signed out, are refused. The doors
+on your network stay as they are, as the home backup. LiveKit offers the phone's sound on the tailnet address too.
+
+The certificate: a root of Viventium's own that may sign only for this Mac's exact name (and, once the doors opened on
+the tailnet, its exact tailnet name too), no name under them and never an address (name constraints), and the doors'
+certificate it signs (800 days, as Apple accepts). The root's key signs that once and is
 gone: it is never kept, so nothing can sign another name with it, nor take it in a backup. The doors' key stays in her
 state, his alone. His Mac shows the root's fingerprint, for the phone to check once before it trusts it.
 
@@ -50,6 +58,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlparse
 
+from call import tailnet
 from core.state import STATE_ROOT, private_dir, private_file
 
 log = logging.getLogger("phone")
@@ -68,6 +77,7 @@ UNSAID = HOP | {MARK.lower(), "forwarded", "x-forwarded-for", "x-forwarded-host"
                 "x-real-ip"}
 LONGEST = 1 << 20  # (a phone sends the page a code or a call's settings: never more than this)
 LOOK = 20  # seconds between looks at the network
+NEAR = 5  # (while calling from away is on: seconds between looks at Tailscale)
 
 
 def _openssl() -> str:
@@ -101,9 +111,10 @@ def network() -> str:
     return hashlib.sha256(hardware.group(1).encode()).hexdigest()[:16] if hardware else ""
 
 
-def address() -> dict:
+def address(ask: tailnet.Ask = tailnet.REAL) -> dict:
     """This Mac's name on your network (its Bonjour name, as Sharing shows it), its address and network now, with the
-    two doors."""
+    two doors; the tailnet name the root names ("" before calling from away first opened its doors), and, while that is
+    on and Tailscale is running, this Mac's tailnet IPv4 address now (Tailscale is never asked while it is off)."""
     try:
         name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True, timeout=5).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
@@ -111,7 +122,16 @@ def address() -> dict:
     name = name or socket.gethostname().split(".")[0]
     host = f"{name}.local".lower()
     return {"name": name, "host": host, "ip": lan_ip(), "network": network(), "page": f"https://{host}:{DOORS['page'][0]}",
-            "call": f"wss://{host}:{DOORS['call'][0]}"}
+            "call": f"wss://{host}:{DOORS['call'][0]}", "tailnet": tailnet.kept_name(), "tailnet_ip": tailnet_ip(ask)}
+
+
+def tailnet_ip(ask: tailnet.Ask = tailnet.REAL) -> str:
+    """This Mac's tailnet IPv4 address now, while calling from away is on and Tailscale is running; "" otherwise (and
+    Tailscale is not asked while it is off)."""
+    if not tailnet.on():
+        return ""
+    me = tailnet.status(ask)
+    return next((ip for ip in me.ips if ":" not in ip), "") if me.state == "running" else ""
 
 
 # -- The certificate --
@@ -134,11 +154,13 @@ def _expires(cert: Path) -> float:
 MADE = 2  # (which rule the root was made under: 2 also excludes every name under this Mac's; an older root is made again)
 
 
-def root_settings(name: str, host: str) -> str:
-    """OpenSSL's settings for Viventium's root: a CA for one level, that may sign only for this exact name (no name under
-    it: .<name> excluded) and never for an address of any kind (the phone reaches the doors by name)."""
-    allowed = (f"permitted;DNS:{host},excluded;DNS:.{host},"
-               "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0")
+def root_settings(name: str, host: str, also: str = "") -> str:
+    """OpenSSL's settings for Viventium's root: a CA for one level, that may sign only for this exact name (and the
+    tailnet name, also, when there is one), no name under either (.<name> excluded) and never for an address of any
+    kind (the phone reaches the doors by name)."""
+    hosts = [host, *([also] if also else [])]
+    allowed = ("".join(f"permitted;DNS:{h}," for h in hosts) + "".join(f"excluded;DNS:.{h}," for h in hosts)
+               + "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0")
     return ("[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n"
             f"[dn]\nCN = Viventium on {name}\nO = Viventium AI\n"
             "[ext]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\n"
@@ -147,7 +169,8 @@ def root_settings(name: str, host: str) -> str:
 
 def certificate(where: dict | None = None, force: bool = False) -> Path:
     """The folder with Viventium's root (root.crt, for the phone to trust) and the doors' certificate chain (doors.crt)
-    and key, made once; made again, with a new root (the phone trusts it once more), when this Mac's name changed, when
+    and key, made once; made again, with a new root (the phone trusts it once more), when this Mac's name changed (or
+    the tailnet name call/tailnet.py keeps: where["tailnet"]), when
     the root was made under an older rule (MADE), or within 30 days of the doors' certificate's end. The root's key is made in a temporary folder, signs the doors'
     certificate there and is deleted with it."""
     where = where or address()
@@ -159,20 +182,22 @@ def certificate(where: dict | None = None, force: bool = False) -> Path:
         made = {}
     (folder / "root.key").unlink(missing_ok=True)  # (an earlier build kept the root's key: never again)
     fresh = (folder / "doors.crt").exists() and _expires(folder / "doors.crt") - time.time() > 30 * 86400
-    if not force and made == {"host": where["host"], "made": MADE} and fresh and (folder / "doors.key").exists() \
-            and (folder / "root.crt").exists():
-        return folder
     host = where["host"]
+    also = where.get("tailnet", "") if where.get("tailnet", "") != host else ""
+    named = {"host": host, "made": MADE, **({"tailnet": also} if also else {})}  # (no tailnet name: as it always was)
+    if not force and made == named and fresh and (folder / "doors.key").exists() and (folder / "root.crt").exists():
+        return folder
     with tempfile.TemporaryDirectory(dir=folder, prefix=".making-") as work:
         work = Path(work)
-        (work / "root.cnf").write_text(root_settings(where["name"], host))
+        (work / "root.cnf").write_text(root_settings(where["name"], host, also))
         _run("req", "-x509", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", str(ROOT_DAYS), "-config", "root.cnf",
              "-keyout", "root.key", "-out", "root.crt", cwd=work)
         (work / "doors.cnf").write_text(
             "[req]\ndistinguished_name = dn\nprompt = no\n"
             f"[dn]\nCN = {host}\n"
             "[ext]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\n"
-            f"extendedKeyUsage = serverAuth\nsubjectAltName = DNS:{host}\nauthorityKeyIdentifier = keyid\n")
+            f"extendedKeyUsage = serverAuth\nsubjectAltName = {','.join(f'DNS:{h}' for h in (host, also) if h)}\n"
+            "authorityKeyIdentifier = keyid\n")
         _run("req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256", "-config", "doors.cnf", "-keyout", "doors.key",
              "-out", "doors.csr", cwd=work)
         _run("x509", "-req", "-in", "doors.csr", "-CA", "root.crt", "-CAkey", "root.key", "-set_serial",
@@ -184,7 +209,7 @@ def certificate(where: dict | None = None, force: bool = False) -> Path:
             os.chmod(work / name, 0o600)
             os.replace(work / name, folder / name)
     with private_file(kept) as out:
-        json.dump({"host": host, "made": MADE}, out)
+        json.dump(named, out)
     return folder
 
 
@@ -202,14 +227,15 @@ def fingerprint(folder: Path | None = None) -> str:
 
 def livekit(where: dict | None = None) -> Path:
     """LiveKit's own settings (call/livekit.yaml) with this Mac's address on your network beside its own: the phone's
-    sound goes there, over UDP (TCP when UDP cannot). Its signal still answers this computer only (the call door
-    carries the phone's). The file written, in her state."""
+    sound goes there, over UDP (TCP when UDP cannot), and to its tailnet address too while calling from away is on and
+    Tailscale is running. Its signal still answers this computer only (the call doors carry the phone's). The file
+    written, in her state."""
     import yaml
     where = where or address()
     config = yaml.safe_load((ROOT / "call" / "livekit.yaml").read_text())
     rtc = config.setdefault("rtc", {})
     rtc["tcp_port"] = 7881
-    rtc["ips"] = {"includes": ["127.0.0.1/32", *([f"{where['ip']}/32"] if where.get("ip") else [])]}
+    rtc["ips"] = {"includes": ["127.0.0.1/32", *_offered(where.get("ip", ""), where.get("tailnet_ip", ""))]}
     path = private_dir(HOME) / "livekit.yaml"
     with private_file(path) as out:
         out.write("# Made by call/phone.py while calling from the phone is on: call/livekit.yaml, with the phone's sound on\n"
@@ -217,16 +243,21 @@ def livekit(where: dict | None = None) -> Path:
     return path
 
 
-def moved(ip: str | None = None) -> bool:
+def _offered(ip: str, away: str) -> list[str]:
+    return [f"{a}/32" for a in (ip, away) if a]
+
+
+def moved(ip: str | None = None, away: str | None = None) -> bool:
     """Whether this Mac's address on your network is no longer the one LiveKit's settings for the phone name (DHCP gave
-    it another): LiveKit then offers the phone's sound where nothing answers, until it starts again with the new one."""
+    it another), or its tailnet address is not (calling from away turned on or off, Tailscale up or down): LiveKit then
+    offers the phone's sound where nothing answers, until it starts again with the new one (never during a call: vx)."""
     import yaml
     try:
         offered = yaml.safe_load((HOME / "livekit.yaml").read_text())["rtc"]["ips"]["includes"]
     except (OSError, ValueError, KeyError, TypeError, yaml.YAMLError):
         return False
     now = lan_ip() if ip is None else ip
-    return [x for x in offered if x != "127.0.0.1/32"] != ([f"{now}/32"] if now else [])
+    return [x for x in offered if x != "127.0.0.1/32"] != _offered(now, tailnet_ip() if away is None else away)
 
 
 # -- The two doors --
@@ -240,6 +271,18 @@ def nearby(ip: str) -> bool:
     if isinstance(seen, ipaddress.IPv6Address) and seen.ipv4_mapped:
         seen = seen.ipv4_mapped
     return seen.is_private or seen.is_link_local or seen.is_loopback
+
+
+def this_computer(ip: str, bound: str) -> bool:
+    """A connection from this computer itself: from loopback, or from the very address the door is bound to (this Mac
+    opening its own address on the network, or its own tailnet address). A device of the network never has either."""
+    try:
+        seen, at = (ipaddress.ip_address(str(a).split("%", 1)[0]) for a in (ip, bound))
+    except ValueError:
+        return False
+    if isinstance(seen, ipaddress.IPv6Address) and seen.ipv4_mapped:
+        seen = seen.ipv4_mapped
+    return seen.is_loopback or seen == at
 
 
 def _new_pass() -> str:
@@ -271,11 +314,23 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def _to_this_computer(self) -> None:
+        """This computer itself at the phone's door (his Mac's browser at the phone's address): sent to its own page on
+        this computer, the same path. Nothing is carried (no request, no door pass): the door grants it nothing."""
+        self.close_connection = True
+        self.send_response_only(307)
+        for name, value in (("Location", f"http://localhost:{self.server.to}{self.path}"), ("Content-Length", "0"),
+                            ("Cache-Control", "no-store"), ("Connection", "close")):
+            self.send_header(name, value)
+        self.end_headers()
+
     def _carry(self) -> None:
         door = self.server
         hosts = self.headers.get_all("Host") or []
         if not self.path.startswith("/") or len(hosts) != 1:
             return self._refuse(400, "Not a request this door carries.")
+        if door.own(self.client_address[0]):  # (before anything is read or carried: whatever address he typed)
+            return self._to_this_computer()
         if not door.host or hosts[0].strip().lower() != door.host:
             return self._refuse(421, "Not this address.")
         lengths = self.headers.get_all("Content-Length") or []
@@ -333,13 +388,20 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
 
 
 class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    """The page door: https on one address, a thread per connection (at most 64 at once), devices nearby only."""
+    """The page door: https on one address, a thread per connection (at most 64 at once), devices nearby only (or, on
+    the tailnet, tailnet addresses only, each vouched for by Tailscale in its own thread before anything is read)."""
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, where: tuple, made: ssl.SSLContext, to: int, host: str, door_pass: str):
+    def __init__(self, where: tuple, made: ssl.SSLContext, to: int, host: str, door_pass: str, near=None, vouch=None,
+                 own=None):
         self.made, self.to, self.host, self.door_pass = made, to, host.lower(), door_pass
+        self.near, self.vouch = near or nearby, vouch
+        # (this computer itself: sent to its own page, never carried; a test reaching the door as a phone says never)
+        self.own = own or (lambda ip, at=where[0]: this_computer(ip, at))
         self.slots = threading.BoundedSemaphore(64)
+        if ":" in where[0]:
+            self.address_family = socket.AF_INET6
         super().__init__(where, _PageDoor)
 
     def server_bind(self) -> None:  # (HTTPServer's own asks the network for this address's name: never needed here)
@@ -347,7 +409,7 @@ class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.server_name, self.server_port = self.server_address[:2]
 
     def verify_request(self, request, client_address) -> bool:
-        return nearby(client_address[0])
+        return self.own(client_address[0]) or self.near(client_address[0])
 
     def process_request(self, request, client_address) -> None:
         if not self.slots.acquire(blocking=False):
@@ -367,6 +429,8 @@ class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     def finish_request(self, request, client_address) -> None:
         request.settimeout(15)  # (the handshake: a phone that stops halfway is let go)
+        if self.vouch is not None and not self.own(client_address[0]) and not self.vouch(client_address[0]):
+            return  # (this computer is not asked about: it only ever gets the redirect to its own page)
         try:
             tls = self.made.wrap_socket(request, server_side=True)
         except (OSError, ssl.SSLError):
@@ -394,10 +458,12 @@ class _Threaded:
         threading.Thread(target=lambda: (self.server.shutdown(), self.server.server_close()), daemon=True).start()
 
 
-async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to: int) -> None:
-    """One connection, through: its bytes to this computer's port and back, as they are, until either side ends."""
-    peer = writer.get_extra_info("peername") or ("",)
-    if not nearby(str(peer[0])):
+async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to: int, near=None, vouch=None,
+                 held: set | None = None) -> None:
+    """One connection, through: its bytes to this computer's port and back, as they are, until either side ends (or
+    its doors shut, for the doors on the tailnet: held, so a call through them ends when they do)."""
+    peer = str((writer.get_extra_info("peername") or ("",))[0])
+    if not (near or nearby)(peer) or (vouch is not None and not await asyncio.to_thread(vouch, peer)):
         writer.close()
         return
     try:
@@ -405,6 +471,8 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
     except OSError:
         writer.close()
         return
+    if held is not None:
+        held.add(writer)
 
     async def one_way(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
         try:
@@ -419,7 +487,11 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
             except Exception:  # noqa: BLE001 (already gone)
                 pass
 
-    await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer))
+    try:
+        await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer))
+    finally:
+        if held is not None:
+            held.discard(writer)
 
 
 def context(folder: Path) -> ssl.SSLContext:
@@ -438,22 +510,29 @@ def _page_host() -> str:
         return ""
 
 
-async def serve(folder: Path, doors: dict | None = None, host: str = "", page_host: str | None = None) -> list:
+async def serve(folder: Path, doors: dict | None = None, host: str = "", page_host: str | None = None, near=None,
+                vouch=None, door_pass: str = "", held: set | None = None, own=None) -> list:
     """Open the doors on one address of this Mac (host: its address on your network; a test's own 127.0.0.1), the page
     door carrying only requests for page_host (VX_LAN_ORIGIN's when not given: none, so nothing, when that is unset),
-    with a new door pass; returns the servers, each with serve_forever() and close()."""
-    if not host:
+    with the door pass given (a new one when none is: the doors on the tailnet share the one on your network's); who may
+    come in: near (devices nearby when not given), then vouch, when given, for each connection; this computer itself
+    (own: from loopback or this address, when not given) is sent to its own page at the page door, never carried.
+    Returns the servers, each with serve_forever() and close()."""
+    if not host or ipaddress.ip_address(host).is_unspecified:
         raise ValueError("the doors open on one address of this Mac, never on every one")
+    if vouch is not None and not tailnet.inside(host):
+        raise ValueError("the doors that ask Tailscale who comes open only on this Mac's own tailnet address")
     made = context(folder)
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _loop, said: log.info("a connection ended: %s", type(said.get("exception")).__name__))
-    servers = []
+    servers, door_pass = [], door_pass or _new_pass()
     for door, (port, to) in (doors or DOORS).items():
         if door == "page":
-            servers.append(_Threaded(_Doorway((host, port), made, to, _page_host() if page_host is None else page_host, _new_pass())))
+            servers.append(_Threaded(_Doorway((host, port), made, to, _page_host() if page_host is None else page_host,
+                                              door_pass, near, vouch, own)))
         else:
-            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to), host=host, port=port, ssl=made,
-                                                      ssl_handshake_timeout=15))
+            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to, near, vouch, held), host=host,
+                                                      port=port, ssl=made, ssl_handshake_timeout=15))
         log.info("%s door open on %s, to this computer's %s", door, port, to)
     return servers
 
@@ -477,31 +556,105 @@ def at_home(ip: str, seen: str, home: str) -> bool:
     return bool(ip) and bool(home) and seen == home
 
 
-async def _doors() -> None:
-    """The doors while ./vx runs them: open on this Mac's address on the network calling from the phone was turned on in
-    (VX_LAN_NETWORK), shut on any other or with none, and opened again on the new address when the address changes."""
-    env = dict(os.environ)
-    doors, home = doors_from(env), env.get("VX_LAN_NETWORK", "")
-    folder = certificate()
-    servers, tasks, at = [], [], ""
-    while True:
+def _page_port_host(name: str, port: int) -> str:
+    return name if port == 443 else f"{name}:{port}"
+
+
+class _Set:
+    """One set of doors (the two, on one or more addresses): open, shut, and what they were opened for."""
+    def __init__(self) -> None:
+        self.servers, self.tasks, self.at, self.held = [], [], None, set()
+
+    def shut(self) -> None:
+        for server in self.servers:
+            server.close()
+        for writer in list(self.held):  # (the tailnet's: a call through them ends with them)
+            writer.close()
+        self.held.clear()
+        for task in self.tasks:
+            task.cancel()
+        self.servers, self.tasks, self.at = [], [], None
+
+    def opened(self, servers: list, at) -> None:
+        self.servers, self.at = servers, at
+        self.tasks = [asyncio.ensure_future(server.serve_forever()) for server in servers]
+
+
+class Doors:
+    """The doors while ./vx runs them. On your network: open on this Mac's address on the network calling from the
+    phone was turned on in (VX_LAN_NETWORK), shut on any other or with none, and opened again on the new address when
+    the address changes. On the tailnet: open on this Mac's tailnet addresses while calling from away is on and
+    Tailscale is running with a MagicDNS name, on any network; shut when it is off, or Tailscale is signed out, stopped
+    or starting, or has not answered twice in a row, and opened again when its addresses, user or name change. The
+    first name they open under is kept, and the root made again once to name it (a phone trusts it once more); one door
+    pass for both, made at this start."""
+    def __init__(self, env: dict, ask: tailnet.Ask = tailnet.REAL) -> None:
+        self.doors, self.home, self.ask = doors_from(env), env.get("VX_LAN_NETWORK", ""), ask
+        self.folder = certificate(address(ask))
+        self.door_pass = _new_pass()
+        self.lan, self.away = _Set(), _Set()
+        self.unanswered = 0  # (Tailscale's status reads in a row it did not answer)
+
+    def _reopen_all(self) -> None:
+        self.lan.shut()
+        self.away.shut()
+
+    async def look(self) -> None:
         ip = lan_ip()
-        here = at_home(ip, network() if ip else "", home)
-        if servers and (not here or ip != at):
-            for server in servers:
-                server.close()
-            for task in tasks:
-                task.cancel()
-            servers, tasks, at = [], [], ""
+        here = at_home(ip, network() if ip else "", self.home)
+        if self.lan.servers and (not here or ip != self.lan.at):
+            self.lan.shut()
             log.info("doors shut: %s", "a new address" if here else "not the network calling from the phone was turned on in")
-        if here and not servers:
+        if here and not self.lan.servers:
             try:
-                servers = await serve(folder, doors, ip)
+                self.lan.opened(await serve(self.folder, self.doors, ip, door_pass=self.door_pass), ip)
             except OSError as e:
                 log.info("the doors did not open: %s", e)
-            else:
-                tasks, at = [asyncio.ensure_future(server.serve_forever()) for server in servers], ip
-        await asyncio.sleep(LOOK)
+        await self.look_away()
+
+    async def look_away(self) -> None:
+        switch = tailnet.on()  # (off: Tailscale is never asked; asked, it is off the loop, which carries every call)
+        me = await asyncio.to_thread(tailnet.status, self.ask) if switch else tailnet.Me("off")
+        unanswered = switch and me.state in ("off", "missing")  # (no answer at all: once is not enough to end a call)
+        self.unanswered = self.unanswered + 1 if unanswered else 0
+        if self.away.servers and self.unanswered == 1:
+            log.info("Tailscale did not answer: the doors on the tailnet stay open until it does not answer again")
+            return
+        ready = me.state == "running" and bool(me.ips) and bool(me.name) and bool(me.user)
+        at = (me.ips, me.name, me.user) if ready else None
+        if self.away.servers and at != self.away.at:
+            self.away.shut()
+            log.info("doors on the tailnet shut: %s", "it changed" if ready else "calling from away is off, or Tailscale is not running")
+        if not ready or self.away.servers:
+            return
+        if tailnet.kept_name() != me.name:  # (the first name, or a new one: the root names it from now on)
+            tailnet.keep_name(me.name)
+            self.folder = await asyncio.to_thread(lambda: certificate(address(self.ask)))
+            self._reopen_all()  # (every door takes the new certificate)
+            log.info("Viventium's root made again for this Mac's tailnet name")
+            return await self.look()
+        servers = []
+        page_host = _page_port_host(me.name, self.doors["page"][0])
+        try:
+            for ip in me.ips:  # (each one Tailscale's own address for this Mac: never every address, never the network's)
+                servers += await serve(self.folder, self.doors, ip, page_host, near=tailnet.inside,
+                                       vouch=lambda peer, me=me: tailnet.his(peer, me, self.ask), door_pass=self.door_pass,
+                                       held=self.away.held)
+        except (OSError, ValueError) as e:
+            for server in servers:
+                server.close()
+            log.info("the doors on the tailnet did not open: %s", e)
+            return
+        self.away.opened(servers, at)
+
+    async def run(self) -> None:
+        while True:
+            await self.look()
+            await asyncio.sleep(NEAR if tailnet.on() else LOOK)
+
+
+async def _doors() -> None:
+    await Doors(dict(os.environ)).run()
 
 
 if __name__ == "__main__":

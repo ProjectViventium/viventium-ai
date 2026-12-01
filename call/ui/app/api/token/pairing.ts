@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { lanOrigin } from '../settings/carry';
+import { arrivedAt, lanOrigin } from '../settings/carry';
 import { STATE, privateFolder, writePrivate } from './private';
 
 // Pairing his phone, for calls from the same Wi-Fi. His Mac's own page asks for a code (this computer only, pair/);
@@ -64,10 +64,11 @@ function same(a: string, b: string): boolean {
   return x.length === y.length && timingSafeEqual(x, y);
 }
 
-// The phone's cookie, when its signature holds for the phone address set now, since he last forgot paired phones.
+// The phone's cookie, when its signature holds for the phone address it came to (the one on his network, or the
+// tailnet one while calling from away is on: each pairs once), since he last forgot paired phones.
 function shown(req: Request): { id: string; root: string } | null {
   const key = secret();
-  const lan = lanOrigin();
+  const lan = arrivedAt(req)?.origin;
   const now = round();
   if (!key || !lan || !now) return null;
   const kept = (req.headers.get('cookie') ?? '')
@@ -101,7 +102,7 @@ export function renewed(req: Request): { fingerprint: string } | null {
 export async function trusted(req: Request): Promise<string | null> {
   const was = shown(req);
   const key = secret();
-  const lan = lanOrigin();
+  const lan = arrivedAt(req)?.origin;
   const now = round();
   if (!was || !key || !lan || !now) return null;
   await keepTrusted(was.id, rootNow().mark);
@@ -120,9 +121,9 @@ export async function newCode(): Promise<{ code: string; until: number } | null>
 // The phone typed a code: right, in time and within its tries, the code is spent and the phone gets its cookie
 // (the Set-Cookie value); otherwise null. A try takes the waiting code whole first (a rename: one at a time), so two
 // at once can never both spend it; a wrong one puts it back with one try less, unless a new code came meanwhile.
-export async function redeem(code: unknown): Promise<string | null> {
+export async function redeem(req: Request, code: unknown): Promise<string | null> {
   const key = secret();
-  const lan = lanOrigin();
+  const lan = arrivedAt(req)?.origin; // (the cookie is bound to the address the phone typed the code at)
   if (!key || !lan || typeof code !== 'string') return null;
   const taken = `${PENDING}.${randomBytes(8).toString('hex')}`;
   try {

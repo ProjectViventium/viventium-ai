@@ -46,6 +46,7 @@ import os
 import re
 import time
 import weakref
+from pathlib import Path
 
 from core import cards
 
@@ -358,22 +359,27 @@ def facts(queen, now: dt.datetime | None = None) -> str:
              f"They last said something to you {_ago(theirs['t'], t)}." if theirs else "They have not spoken to you yet.",
              f"You last said something to them {_ago(mine['t'], t)}." if mine else "",
              "The last words between you were yours." if mine and (theirs is None or mine["t"] > theirs["t"]) else ""]
+    notes.append(_mind_now())
+    # (what a beat sees of what she told and said: the last day, and back to their last words at least; its own window,
+    # never FOLLOW_UP's hour, which is for routing a follow-up to the same Worker)
+    since = min(t - SEEN_FOR, theirs["t"]) if theirs else t - SEEN_FOR
     states = work_states(XPerfect.slots())
     work = [f'job {j["job_id"]} ({state}): "{j["request"][:120]}"' for j, state in states if state != "result ready to tell"]
     notes.append("Work running (each result is told by itself when it is ready): " + "; ".join(work[:8]) + "." if work else "No work is running.")
     if len(work) < len(states):  # (a finished result has its own telling, core/jobs: never a beat's to say)
         notes.append("A finished result is being told by itself.")
-    # (work that ended and was told, as its own record keeps it for a while: how each ended, typed, never read from words)
-    ended = [j for j in jobs.finished() if j.get("told") and j.get("request")]
+    # (work that ended and was told, as its own record keeps it: how each ended and the files sent, typed, never read from
+    # words)
+    ended = [j for j in jobs.finished(within=t - since) if j.get("told") and j.get("request")]
     if ended:
-        notes.append("Work that ended lately, each told to them: " + "; ".join(
-            f'"{j["request"][:120]}" {_how_ended(j)} {_ago(float(j["finished"]), t)}' for j in ended[:6]) + ".")
+        notes.append("Work that ended, each told to them, with what was sent: " + "; ".join(
+            f'"{j["request"][:120]}" {_how_ended(j)} {_ago(float(j["finished"]), t)}{_sent(j)}' for j in ended[:8]) + ".")
     soon = [i for i in schedules.upcoming() if not i.get("paused")
             and schedules.instant(i["at"]) - schedules.instant(now) < dt.timedelta(hours=24)]
     if soon:
         notes.append("Coming in the next day (each wakes you by itself at its time): "
                      + "; ".join(f'"{i["what"][:80]}" at {schedules.local(schedules.instant(i["at"])).strftime("%H:%M")}' for i in soon[:6]) + ".")
-    today, did, earlier = now.date().isoformat(), [], {}
+    today, did, earlier, reached_before = now.date().isoformat(), [], {}, []
     for r in _beats():
         at, day = str(r.get("at", ""))[11:16], str(r.get("at", ""))[:10]
         for job in (r.get("jobs") or []) if r.get("how") == "work" else []:
@@ -383,6 +389,8 @@ def facts(queen, now: dt.datetime | None = None) -> str:
             elif ask := _asked(job, r):  # (a try from the history not yet with its promise: kept there now)
                 earlier[job] = (ask, dt.datetime.fromisoformat(str(r["at"])), (r.get("ends") or {}).get(job))
         if day != today:
+            if (words := _reached(r)) and dt.datetime.fromisoformat(str(r["at"])).timestamp() >= since:
+                reached_before.append(f'{dt.datetime.fromisoformat(str(r["at"])).strftime("%a %H:%M")}: "{words}"')
             continue
         if r.get("how") == "failed":
             did.append(f"{at} nothing came of your look ({r.get('why') or r.get('result') or 'no answer'})")
@@ -392,7 +400,9 @@ def facts(queen, now: dt.datetime | None = None) -> str:
             did.append(f"{at} you stayed quiet")
         if words := _reached(r):
             answered = theirs is not None and theirs["t"] > dt.datetime.fromisoformat(r["at"]).timestamp()
-            did.append(f'{at} you reached out: "{words[:200]}" ({"they answered since" if answered else "no answer since"})')
+            did.append(f'{at} you reached out: "{words}" ({"they answered since" if answered else "no answer since"})')
+    if reached_before:  # (her own words of the last day before today, whole, so a look does not say them again)
+        notes.append("Before today, within the last day, you reached out: " + "; ".join(reached_before[-6:]) + ".")
     notes.append("Your looks today: " + ("; ".join(did[-12:]) + "." if did else "none yet."))
     for job, (ask, when, end) in earlier.items():
         tried({job: ask}, when)
@@ -410,6 +420,22 @@ def facts(queen, now: dt.datetime | None = None) -> str:
         notes.append("Work your looks started before today, for what they were asked, every try and how it ended: "
                      + "; ".join(promises) + ".")
     return "\n".join(n for n in notes if n)
+
+
+SEEN_FOR = 24 * 3600.0  # s what a beat sees of what she told and said: the last day (and back to their last words)
+
+
+def _sent(job: dict) -> str:
+    """The files a told job sent, by name, from its own record (never read from her words)."""
+    names = [Path(str(f)).name for f in job.get("files") or [] if str(f)]
+    return f" (sent: {', '.join(names[:6])})" if names else ""
+
+
+def _mind_now() -> str:
+    """Her mind as it stands, from Settings' own names: the chosen one, and whether her backup answers for it now."""
+    from brain.queen import MIND, mind_names
+    chosen, backup = mind_names()
+    return f"Your mind is {chosen}" + (f"; it does not answer right now, so {backup} answers for it." if MIND["aside"] else ".")
 
 
 def _how_ended(job: dict) -> str:

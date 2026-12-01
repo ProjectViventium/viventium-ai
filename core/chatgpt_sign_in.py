@@ -24,10 +24,16 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
-import httpx
-import jwt
-
 from core.state import STATE_ROOT, closed_dir, closed_file
+
+
+def __getattr__(name):
+    """httpx and jwt are imported where OpenAI is asked, not with this module: reading the sign-in the Settings page shows
+    needs neither (their import was about 0.1 s of every look of the page). Read from here, they are imported then."""
+    if name in ("httpx", "jwt"):
+        import importlib
+        return importlib.import_module(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 NAME = "Viventium AI"
 ITEM = "viventium-light/chatgpt_sign_in"
@@ -113,6 +119,7 @@ def _redact(*values):
 
 
 def _post(url, form):
+    import httpx
     try:
         with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
             reply = client.post(url, data=form)
@@ -132,6 +139,8 @@ def _body(reply):
 
 
 def _identity(token, audience, nonce):
+    import httpx
+    import jwt
     try:
         with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
             reply = client.get(JWKS)
@@ -367,6 +376,7 @@ class Connection:
 
     def refresh_catalog(self):
         """Get account metadata without submitting an inference request."""
+        import httpx
         grant = self.authorization()
         try:
             with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:

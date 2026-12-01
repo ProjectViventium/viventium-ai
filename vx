@@ -809,6 +809,18 @@ launch_holds() {  # launch_holds PID [NAME]: its launch record (for NAME) holds:
   [ -z "${2:-}" ] || [ "$(sed -n 1p "$record")" = "$2" ] || return 1
   [ "$(started_at "$1")" = "$(sed -n 2p "$record")" ]
 }
+code_changed() {  # code_changed NAME: NAME runs this checkout's own code (python -m X, or a script here) and that code
+  # changed since it started (its launch record's commit against HEAD: core/units.py). It then starts again as one whose
+  # settings changed: before, a part whose settings stayed the same kept its old code after a FINISH (the phone's doors
+  # ran four-day-old code). Not for a release install, whose update stops and starts every part.
+  local pid commit
+  [ -z "${RELEASE:-}" ] && [ -x "$ROOT/.venv/bin/python" ] || return 1
+  pid=$(own_pid "$1") || return 1
+  commit=$(sed -n 4p "$LOGS/launched/$pid" 2>/dev/null | cut -d' ' -f1)
+  [[ "$commit" =~ ^[0-9a-f]{40}$ ]] && [ "$commit" != "$(git -C "$ROOT" rev-parse HEAD 2>/dev/null)" ] || return 1
+  "$ROOT/.venv/bin/python" -I "$ROOT/core/units.py" "$ROOT" "$commit" "$pid" 2>/dev/null
+}
+
 own_pid() {  # own_pid NAME: the pid vx recorded for NAME, only while that very process runs (proved by its record; a pid
   # the system has since given another program is never NAME)
   local pid at gap; pid=$(cat "$LOGS/$1.pid" 2>/dev/null) || return 1
@@ -860,8 +872,11 @@ start() {  # start NAME PORT COMMAND...  (background, own process group, log + p
     if [ ! -f "$LOGS/$name.how" ] && [[ " livekit agent ui " == *" $name "* ]]; then
       echo "  $name: something this project did not start is running$([ "$port" = - ] || echo " on port $port"). Stop it (./vx down), then ./vx up."; exit 1
     fi
-    if [ ! -f "$LOGS/$name.how" ] || [ "$(cat "$LOGS/$name.how")" = "$how" ]; then echo "  $name: already running"; return; fi
-    echo "  $name: its settings changed"; if [ "$name" = doors ]; then stop_doors; else stop "$name" "${port#-}"; fi
+    if [ ! -f "$LOGS/$name.how" ]; then echo "  $name: already running"; return; fi
+    if [ "$(cat "$LOGS/$name.how")" != "$how" ]; then echo "  $name: its settings changed"
+    elif code_changed "$name"; then echo "  $name: its code changed"
+    else echo "  $name: already running"; return; fi
+    if [ "$name" = doors ]; then stop_doors; else stop "$name" "${port#-}"; fi
   fi
   keep_log "$LOGS/$name.log"  # (its last run's log kept, then a fresh one for this run)
   mine "$LOGS/$name.how" "$LOGS/$name.log" "$LOGS/$name.pid"  # (her part's own files: his alone from the start)
@@ -2078,16 +2093,22 @@ source_status() {
 }
 
 keep() {  # what autostart runs: brings back any part of her that stopped, on the profile she last ran
-  # Never during a test run (it swaps her agent) or after ./vx down (stay down until ./vx up).
+  # Never during a test run (it swaps her agent) or after ./vx down or Quit in this boot (stay down until ./vx up or the
+  # app). A rest marked before this Mac started (its mark older than BOOT, kern.boottime) ends at login, as Quit promises.
   tests_running && return 0
   if [ "${1:-}" != look ]; then  # (./vx keep look: only say which parts are missing; ./vx doctor asks)
     starting && return 0  # (a start is at work this minute: what looks gone is being brought up)
-    [ -f "$LOGS/stopped" ] && return 0
+    local rested=""
+    if [ -f "$LOGS/stopped" ]; then
+      [ "$(stat -f %m "$LOGS/stopped")" -lt "$BOOT" ] || return 0
+      rested=yes  # (ended below, once the gates that follow let her start)
+    fi
     if restore_pending && (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.backup blocked); then
       return 0  # a failed recovery waits for the person's one explicit retry or another backup
     fi
     recover_restore
     [ ! -f "$ROOT-update.json" ] || return 0
+    if [ -n "$rested" ]; then rm -f "$LOGS/stopped"; echo "$(date '+%F %T') a rest from before this Mac started ends at login"; fi
     kept || menubar start  # (her mark stays while she rests: it is how you start her again; the keeper app shows its own)
   fi
   local profile gone="" held=""; profile="$(cat "$LOGS/profile" 2>/dev/null || echo local)"
@@ -2280,7 +2301,7 @@ autostart() {  # autostart on|off: launchd (yours, in ~/Library/LaunchAgents) ru
       launchctl bootstrap "gui/$(id -u)" "$plist" || { echo "launchd did not take it; see $plist"; exit 1; }
       echo "Autostart on: Viventium starts when you log in, and a part that stops comes back within 2 minutes (logs/keep.log)."
       echo "If this folder is in Documents, Desktop or Downloads, macOS asks once whether Viventium may read it: choose Allow."
-      echo "./vx down still stops it until ./vx up. Undo: ./vx autostart off" ;;
+      echo "./vx down still stops it until ./vx up, or until this Mac starts again. Undo: ./vx autostart off" ;;
     off) launchctl bootout "gui/$(id -u)/$KEEPER" 2>/dev/null || true; rm -f "$plist"; menubar start; echo "Autostart off." ;;
     plist) cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -2776,7 +2797,10 @@ case "${1:-}" in
     migrate_setup_marker; shared record; trap 'shared check' EXIT; setup ;;
   up) up "${2:-}" ;;  # (no profile: the one she last ran; on the first run, Local or Hybrid: first_choice)
   telegram) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)"; telegram ;;
-  down) touch "$LOGS/stopped"; resting; down ;;
+  # (--session-ends: the app, as this Mac logs out, restarts or shuts down. Her parts stop, but no rest is marked and
+  # Telegram is not told she rests: the keeper brings her back at login. Plain ./vx down is a rest you chose: it stays
+  # until ./vx up, the app, or the keeper's first look after this Mac starts again, keep.)
+  down) if [ "${2:-}" = --session-ends ]; then down; else touch "$LOGS/stopped"; resting; down; fi ;;
   keep) keep "${2:-}" ;;
   autostart) autostart "${2:-}" ;;
   menubar) menubar "${2:-}" ;;

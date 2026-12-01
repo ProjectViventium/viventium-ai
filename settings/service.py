@@ -15,11 +15,18 @@ one you last chose for that place, never a default we fixed; your choices are re
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from urllib.parse import urlparse
 
 from core import resources, telegram_approvals
 from settings import catalog, files, install, probe, runtime, store
 from settings.catalog import PARTS
+
+# _TAILNET_HERE: call/tailnet.py is imported inside the three functions that use it (away, phone_off, apply), never at
+# the top. settings' own start (python -m settings: an interrupted restore recovered before any profile loads) needs
+# only core/ and settings/, and must start even when the call package cannot be imported (tests/backup_restore_test.py,
+# backup_recovery_test.py).
 
 NATURES = [p["id"] for p in catalog.PERSONALITIES]
 ON_MAC = next(o["id"] for o in PARTS["hands"]["options"] if o["where"] == "mac")  # the Worker on this Mac
@@ -329,6 +336,13 @@ def accounts(env: dict) -> list[dict]:
     from core import accounts as found
     states, off, added = found.states(), set(turned_off()), connected()
     setup = {row["id"]: row for row in catalog.setup_accounts()}
+    # (each subscription's sign-in, and who each sign-in is where an added one is ready to compare (same()), asked at once)
+    plans = [a["plan"] for a in catalog.ACCOUNTS if a.get("plan")]
+    ready = {p: [str(a.get("account_id")) for a in added if a.get("provider") == PLAN_PROVIDER.get(p) and a.get("status") == "ready"]
+             for p in plans}
+    runtime.side_by_side(*[lambda p=p: runtime.signed_in(p) for p in plans],
+                         *[lambda p=p: runtime.signed_in_as(p) for p in plans if ready[p]],
+                         *[lambda p=p, i=i: runtime.signed_in_as(p, i) for p in plans for i in ready[p]])
     out = []
     for account in catalog.ACCOUNTS:
         name = account["key"]
@@ -347,6 +361,8 @@ def accounts(env: dict) -> list[dict]:
                                                    if a.get("provider") == PLAN_PROVIDER.get(plan)])}
             if not row["plan"]["installed"]:  # its own tool is not on this Mac yet: one click gets it
                 row["plan"]["install"] = install.status(plan)
+            if not row["plan"]["on"] and runtime.signing_in(plan):  # (its own sign-in, started here, under way)
+                row["plan"]["signing_in"] = True
         if mind := account.get("mind"):  # (her mind on your subscription: Light's own sign-in, apart from the Workers')
             row["mind"] = {"id": mind, "use": mind not in env.get("KEYS_OFF", "").split() and not runtime.own_is_off(mind),
                            "state": states.get(found.route(mind), {}).get("state", ""), **runtime.own_sign_in(mind)}
@@ -407,6 +423,8 @@ def same(plan: str, mine: list[dict]) -> list[dict]:
     for one. Asked only when one is signed in."""
     if not any(row["status"] == "ready" for row in mine):
         return mine
+    runtime.side_by_side(lambda: runtime.signed_in_as(plan),  # (each asked at the same time; kept for the look)
+                         *[lambda row=row: runtime.signed_in_as(plan, row["id"]) for row in mine if row["status"] == "ready"])
     seen = {who: "yours"} if (who := runtime.signed_in_as(plan)) else {}
     for row in mine:
         if row["status"] == "ready" and (who := runtime.signed_in_as(plan, row["id"])):
@@ -562,6 +580,7 @@ def add_account(want: dict) -> str:
             runtime.logged(f"adding a {provider} account", f"{type(e).__name__}: {e}")
             return f"Another {entry['product']} account could not be added. Try again in a moment."
     runtime.bound_sign_in(str(made["account_id"]))
+    recheck(want)
     return ""
 
 
@@ -579,6 +598,7 @@ def sign_in_again(want: dict) -> str:
     runtime.bound_sign_in(account_id)
     from core import accounts
     accounts.up(f"account:{account_id}")  # (signed in again: tried among the first again; found out again, it rests)
+    recheck(want)
     return ""
 
 
@@ -601,7 +621,16 @@ def remove_account(want: dict) -> str:
         runtime.logged("removing an added account", f"{type(e).__name__}: {e}")
         return "That account could not be removed, so it is still there. Try again in a moment."
     store.remember(lambda s: s.__setitem__("accounts_off", [t for t in turned_off() if not t.endswith(f"@{account_id}")]))
+    recheck(want)
     return ""
+
+
+def recheck(want: dict) -> None:
+    """An account of a provider changed here (added, removed, signed in again, turned off or on): its subscription's
+    check runs again at this answer's look, never waiting out what was last found of it (runtime.recheck)."""
+    entry = next((a for a in catalog.ACCOUNTS if a["id"] == want.get("id")), None)
+    if entry and entry.get("plan"):
+        runtime.recheck(entry["plan"])
 
 
 # -- Calling from your phone on the same Wi-Fi (call/phone.py; who may: call/ui/app/api/token) --
@@ -610,14 +639,45 @@ def phone(env: dict) -> dict:
     """Whether calling from the phone is on (this Mac's VX_LAN_ORIGIN, unless VX_PHONE=off says otherwise), where the
     phone opens it, whether this Mac is on a network a phone could reach it on now, and on the one it was turned on in,
     and the fingerprint of the certificate the phone trusts (to check on the phone, once)."""
-    where = runtime.phone_address()
     on = bool(env.get("VX_LAN_ORIGIN")) and env.get("VX_PHONE") != "off"
+    # (off: whether something still answers where its doors were, asked beside where this Mac is now)
+    where, still = (runtime.phone_address(), False) if on else runtime.side_by_side(runtime.phone_address, runtime.doors_answer)
     moved = on and env.get("VX_LAN_ORIGIN") != where["page"]  # (this Mac was renamed since: turn it on again)
-    return {"on": on, "page": (env.get("VX_LAN_ORIGIN") if on else where["page"]) + "/pair", "network": bool(where["ip"]),
+    far = away(env) if on else {"on": False}
+    home = (env.get("VX_LAN_ORIGIN") if on else where["page"]) + "/pair"
+    # (calling from away ready: the phone uses its tailnet address everywhere; the one on this Wi-Fi is the home backup)
+    return {"on": on, "page": far["page"] if far.get("step") == "ready" else home, "home": home, "network": bool(where["ip"]),
             "moved": moved, "elsewhere": on and bool(where["ip"]) and where.get("network", "") != env.get("VX_LAN_NETWORK", ""),
             "fingerprint": runtime.phone_fingerprint() if on else "",
             "renewed": on and runtime.phone_renewed(),  # (a paired phone trusts the old root: it needs the new one)
-            "still": not on and runtime.doors_answer()}  # (off, yet something answers where its doors were: said plainly)
+            "still": still,  # (off, yet something answers where its doors were: said plainly)
+            "away": far}
+
+
+# The one step left before calling from away works, as Tailscale on this Mac says it is (call/tailnet.py status): each
+# is done when Tailscale says so, never when someone says it is.
+STEPS = {"missing": "app", "off": "open", "signed_out": "sign_in", "stopped": "connect", "starting": "wait"}
+
+
+def away(env: dict) -> dict:
+    """Calling from away, through Tailscale (its own switch, under calling from the phone): off, or on with the one step
+    left (get Tailscale, open it and allow its VPN, sign in, turn it on, MagicDNS, the phone joins with the same account,
+    ready) and, once this Mac has its tailnet name, the address the phone opens (it pairs there once). Tailscale is not
+    asked while it is off."""
+    from call import tailnet  # (here, not at the top: see _TAILNET_HERE)
+    if not tailnet.on():
+        return {"on": False}
+    me = runtime.tailnet_now()
+    # (ready only once the doors opened under this name and LiveKit offers the tailnet address: vx's keeper starts it
+    # again with it, never during a call; until then a call from away would have no sound, so it says "opening")
+    step = STEPS.get(me.state) or ("magicdns" if not me.name else "opening" if not runtime.away_open(me)
+                                   else "phone" if not me.phone else "ready")
+    try:
+        port = urlparse(env.get("VX_LAN_ORIGIN", "")).port or 3443
+    except ValueError:
+        port = 3443
+    host = me.name if port == 443 else f"{me.name}:{port}"
+    return {"on": True, "step": step, "page": f"https://{host}/pair" if step in ("phone", "ready") else ""}
 
 
 def phone_lines(mine: dict, on: dict | None, plain: dict) -> dict:
@@ -644,6 +704,8 @@ def phone_off(always: bool = False) -> bool:
     head = store.split(store.read(machine))[0]
     plain = {p["id"]: store.values(p["id"], KEYS, blocks=False) for p in profiles(runtime.profile_now())}
     hand = {k: v for values in plain.values() for k, v in values.items() if k in PHONE_KEYS and v}
+    from call import tailnet  # (here, not at the top: see _TAILNET_HERE)
+    tailnet.turn(False)  # (calling from away goes with it: it lives under calling from the phone)
     runtime.doors_off()  # (first: nothing after this can leave a door open)
     store.write(machine, store.join(head, phone_lines(dict(store.machine_block()), None, hand)))
     return was
@@ -678,17 +740,37 @@ def voice_available(env: dict) -> bool:
 
 
 def show() -> dict:
+    """What the page shows, in one look (runtime.look): the slow questions (the Keychain, each sign-in, the phone's
+    network, vx's lines) asked once each, side by side, then the page put together from their answers."""
+    with runtime.look():
+        return _show()
+
+
+def _show() -> dict:
     from core import accounts as found
 
     applying = runtime.applying()
     profile = applying.get("profile") or runtime.profile_now()  # (a saved change she has not restarted into yet)
-    env = store.values(profile, KEYS)
     places = profiles(profile)
-    plains = {p["id"]: store.values(p["id"], KEYS, blocks=False) for p in places}
-    defaults = {p: choices(plain) for p, plain in plains.items()}
-    now = choices(env)
-    saved = store.remembered()
-    telegram = runtime.telegram(env)
+    env = store.values(profile, KEYS)
+    hers = character(env)  # (first: it sets FEELINGS in this process's environment, before any thread starts a program)
+    with ThreadPoolExecutor(max_workers=24) as pool:  # (each thread mostly waits on a program it started)
+        plain = [pool.submit(store.values, p["id"], KEYS, blocks=False) for p in places]
+        later = {name: pool.submit(question) for name, question in (
+            ("phone", lambda: phone(env)), ("system", runtime.system), ("accounts", lambda: accounts(env)),
+            ("telegram", lambda: runtime.telegram(env)))}
+        for question in ([lambda k=k: runtime.key_kept(k, env) for k in catalog.KEY_NAMES]
+                         + [lambda n=n: runtime.signed_in(n) for n in catalog.SIGN_INS]
+                         + [lambda n=n: runtime.own_signed_in(n) for n in catalog.OWN_SIGN_INS]):
+            pool.submit(question)  # (asked now; each answer is kept for the look, and used below where it is needed)
+        defaults = {p["id"]: choices(values.result()) for p, values in zip(places, plain)}
+        return _page(profile, places, env, defaults, choices(env), store.remembered(), hers, later, applying)
+
+
+def _page(profile, places, env, defaults, now, saved, hers, later, applying) -> dict:
+    """The page from one look's answers (later: the parts still being asked, each taken where it is shown)."""
+    from core import accounts as found
+
     return {
         "profile": profile,
         "profiles": places,
@@ -702,7 +784,7 @@ def show() -> dict:
                   for part, spec in PARTS.items()},
         "voice_available": voice_available(env),
         **({"voice_need": "Voice needs a Grok or ChatGPT API key."} if env.get("STT_AUTO") == "1" and not voice_available(env) else {}),
-        "ask": catalog.ASK, "accounts": accounts(env), "media": media(env, saved), "backup": backup(env, now),
+        "ask": catalog.ASK, "accounts": later["accounts"].result(), "media": media(env, saved), "backup": backup(env, now),
         "backup_now": backup_now(env, now), **backup_attempt(env, now), "paused": paused(env, now),
         **({"last_mind": found.last_mind(profile)} if env.get("SMALL_MAC_TIER") else {}),
         "where": catalog.WHERE, "speed": catalog.SPEED, "smart": catalog.SMART, "effort_names": catalog.EFFORT,
@@ -711,16 +793,21 @@ def show() -> dict:
         "presence": presence(saved),
         # (the voice switch: a voice message gets a voice reply unless it is off; read by chat/telegram.py
         # at each voice note, so a change needs no restart)
-        "channels": {"telegram": {**telegram, "voice": saved.get("telegram_voice", True) is not False,
-                                  "approvals": telegram_approvals.ready(telegram["id"]) if telegram["id"] else False,
-                                  "paired": telegram_approvals.paired(telegram["id"]) if telegram["id"] else False},
-                     "web": runtime.web(), "phone": phone(env)},
-        "character": character(env),
-        "system": runtime.system(),
+        "channels": {"telegram": telegram(later["telegram"].result(), saved),
+                     "web": runtime.web(), "phone": later["phone"].result()},
+        "character": hers,
+        "system": later["system"].result(),
         "files": files.listed(),
         "applying": applying,
         "installing": install.running(),
     }
+
+
+def telegram(bot: dict, saved: dict) -> dict:
+    """Telegram as the page shows it: her bot (runtime.telegram), the voice switch, and whether a chat of yours is paired."""
+    return {**bot, "voice": saved.get("telegram_voice", True) is not False,
+            "approvals": telegram_approvals.ready(bot["id"]) if bot["id"] else False,
+            "paired": telegram_approvals.paired(bot["id"]) if bot["id"] else False}
 
 
 def set_presence(shown) -> str:
@@ -945,6 +1032,7 @@ def remember_choice(saved: dict, part: str, choice: dict) -> None:
 
 
 def apply(want: dict) -> dict:
+    from call import tailnet  # (here, not at the top: see _TAILNET_HERE; one import for the whole function)
     now = show()
     if runtime.tests_running():
         return no("Viventium is being tested right now. Try again when it ends.")
@@ -1054,6 +1142,23 @@ def apply(want: dict) -> dict:
         want = {k: v for k, v in want.items() if k != "phone"}
         if not want:
             return {"ok": True, "state": show()}
+    if "away" in want:  # calling from away, through Tailscale: saved at once; the doors on the tailnet open (or shut)
+        # within seconds by themselves (call/phone.py Doors), and the page takes (or refuses) its address at once
+        if not isinstance(want["away"], bool):
+            return no("Calling from away is on or off.")
+        if want["away"] and not now["channels"]["phone"]["on"]:
+            return no("Turn on Call from your phone first.")
+        tailnet.turn(want["away"])
+        if want["away"]:  # (what Light does for him: gets Tailscale, or opens it for its sign-in and its VPN's Allow)
+            step = away(env)["step"]
+            if step in ("app", "open", "sign_in", "connect"):
+                runtime.open_tailscale("get" if step == "app" else "open")
+        return {"ok": True, "state": show()}
+    if want.get("away_step") in ("get", "open"):  # the step's own button, again
+        if not tailnet.on():
+            return no("Calling from away is off.")
+        runtime.open_tailscale(want["away_step"])
+        return {"ok": True, "state": show()}
     if want.get("forget_phones"):  # every paired phone unpaired at once: a new round of pairings, no restart
         why = runtime.forget_phones()
         return no(why) if why else {"ok": True, "state": show()}
@@ -1119,6 +1224,7 @@ def apply(want: dict) -> dict:
         made = account(want["account"], env, dict(now["choices"]))
         if isinstance(made, str):
             return no(made)
+        recheck(want["account"])
         keys_off = made.pop("keys_off", None)
         if keys_off is not None:  # (her mind's own sign-in turned off or on: a call and Telegram follow it at their next
             # request, brain/queen._turned_off; she restarts at her next calm moment, never checked first and never put

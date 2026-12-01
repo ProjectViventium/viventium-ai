@@ -110,6 +110,13 @@ PARTS = {
              "needs": "grok_mind", "speed": "ok", "smart": "smart", "sees": True, "search": False,
              "efforts": ["low", "medium", "high", "xhigh"], "effort": "low",
              "env": {"QUEEN": "xai_plan", "QUEEN_MODEL": "grok-4.7", "QUEEN_URL": ""}},
+            # Your Claude subscription, through the Claude Code CLI's own sign-in (the one her Workers use): one warm
+            # process a conversation (brain/fastmind.py). Words only: no tools of hers on it (the quick check decides
+            # her work), no pictures. Not measured here yet (first text 1.4 s on one sample, through the CLI alone).
+            {"id": "claude-plan", "provider": "Anthropic", "model": "Claude Opus 5.5", "mark": "claude", "where": "plan",
+             "needs": "claude", "speed": "ok", "smart": "smart", "tried": False, "sees": False, "search": False,
+             "backup": "qwen", "efforts": ["low", "medium", "high"], "effort": "low",
+             "env": {"QUEEN": "claude_plan", "QUEEN_MODEL": "claude-opus-5-5", "QUEEN_URL": "", "QUEEN_FALLBACK": "local"}},
             {"id": "qwen", "provider": "Ollama", "model": "Qwen 3.6", "mark": "ollama", "where": "mac",
              "local_model": "qwen3.6:latest", "speed": "fast", "timed": "0.3 s", "smart": "balanced", "pick": True,
              "search": False,  # (offline: no web; whether it sees is Ollama's answer for the model installed)
@@ -232,7 +239,8 @@ ACCOUNTS = [
 
 def setup_accounts() -> list[dict]:
     """The subscription and key routes shown during first run and in Settings."""
-    mind = {option.get("needs") for option in PARTS["mind"]["options"]}
+    # (a mind's sign-in Light makes itself; Claude Code's own sign-in stays its Workers' row, as before claude-plan)
+    mind = {option.get("needs") for option in PARTS["mind"]["options"] if option.get("needs") in OWN_SIGN_INS}
     rows = []
     for account in ACCOUNTS:
         if not (connect := account.get("mind") or account.get("plan")):

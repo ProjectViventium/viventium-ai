@@ -45,6 +45,13 @@ PUBLICATION_WAIT = 3.0  # s: looking up files must not hold a telling
 # xPerfect's own limits for what one request carries (coordinator.py: a goal's text; a dispatch's instruction and a
 # turn's message): within them a job's words go whole; past them, as an exact reference to the whole text on disk.
 GOAL_LIMIT, MESSAGE_LIMIT = 262_144, 524_288
+# The coordinator's own turn of a job, in UTF-8 bytes. xPerfect admits a turn only within its coordinator model's native
+# input budget, in bytes (conversation_provider): 512 KiB for Sol (475k window) and Opus 5.5 (1M) on the cloud
+# profiles, 400,000 for Opus (200k) on Local, 64 KiB only on a 32k window, which Light's coordinators do not use. It
+# refused a 524,287-character turn (http_413, recorded) that MESSAGE_LIMIT allows. Past it, the turn refers to its whole
+# text on disk (exact); the Worker's own instruction is not this turn and stays whole. (The longest first brief yet:
+# 30,897 characters.)
+TURN_BYTES = 128 * 1024
 RESULT_PAGE = 64_000  # the most of a result xPerfect gives at once (read_result); a longer one is read page by page
 # xPerfect's typed marks of a run that waits for room (its queue of host capacity waiters, store.py)
 CAPACITY_WAIT = {"host_capacity", "host_worker_busy"}
@@ -609,17 +616,28 @@ def pictures_note(pictures: str) -> str:
             f"{pictures}") if pictures else ""
 
 
-def exact(text: str, limit: int, job: str, part: str) -> str:
+def exact(text: str, limit: int, job: str, part: str, max_bytes: int = 0) -> str:
     """A job's words as one request to xPerfect carries them: whole when they fit its limit (always, but for a very
     long dictation with a very long conversation); else saved whole in this job's own file and referred to by its full
     path, with as much of the beginning as fits. Never cut without saying where the rest is (a Worker's goal was
-    cut at 4,000 characters, and his words after that never reached it)."""
-    if len(text) <= limit:
+    cut at 4,000 characters, and his words after that never reached it). max_bytes: a limit in UTF-8 bytes as well
+    (a coordinator's turn: TURN_BYTES)."""
+    if len(text) <= limit and (not max_bytes or len(text.encode("utf-8")) <= max_bytes):
         return text
     path = keep_text(job, part, text)
     note = (f"[The whole text is {len(text):,} characters, more than one request to a Worker holds. Read this file first "
             f"and work from it, it is the exact text; what follows is only its beginning:\n{path}\n]\n\n")
-    return note + text[:max(0, limit - len(note) - 1)]
+    head = text[:max(0, limit - len(note) - 1)]
+    if max_bytes:  # (whole characters only: a cut inside one is dropped)
+        head = head.encode("utf-8")[:max(0, max_bytes - len(note.encode("utf-8")) - 1)].decode("utf-8", "ignore")
+    return note + head
+
+
+def turn_message(worker: str, brief: str, job: str) -> str:
+    """A job's coordinator turn, as its admission and a completed one after a restart both send it (the same body for
+    the same key): its goal runs on its Worker already, and its brief, within TURN_BYTES (exact)."""
+    return exact(f"Goal {GOAL} of this job already runs on Worker {worker}, which has full use of this Mac; its brief "
+                 "is below. Do not redo it yourself.\n\n" + brief, MESSAGE_LIMIT, job, "turn", max_bytes=TURN_BYTES)
 
 
 _kept_private: set[Path] = set()  # (folders made owner-only by this process already)
@@ -883,8 +901,7 @@ class XPerfect:
             created(conversation, worker)
         admitted = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns", {
             "idempotency_key": turn, "goals": [{"id": GOAL, "text": exact(request, GOAL_LIMIT, job, "request")}],
-            "message": exact(f"Goal {GOAL} of this job already runs on Worker {worker}, which has full use of this Mac; "
-                             "its brief is below. Do not redo it yourself.\n\n" + brief, MESSAGE_LIMIT, job, "turn")})
+            "message": turn_message(worker, brief, job)})
         if admitted.get("state") == "blocked":
             raise RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")
         try:
@@ -1501,7 +1518,8 @@ class XPerfect:
         return final
 
     async def continuation(self, conversation: str, stopped: dict) -> dict:
-        """The prior runs' own results and run-scoped receipts, for a replacement Worker."""
+        """The prior runs' own results and run-scoped receipts, for a replacement Worker. Each event is kept, but not
+        a message that is the instruction Light gave that run (_event_receipt)."""
         receipts = []
         goals = list(stopped.get("goals") or [])
         if prior := stopped.get("prior_run"):
@@ -1511,9 +1529,11 @@ class XPerfect:
             worker = goal.get("worker_id")
             for run in dict.fromkeys(filter(None, (goal.get("run_id"), goal.get("control_run_id")))):
                 record = {"run_id": run, "worker_id": worker, "state": goal["state"]}
+                given = ""  # (the instruction this run was given: xPerfect's own record of it)
                 try:
                     native = await self._call("GET", f"/v1/runs/{run}")
                     if native.get("run_id") == run and native.get("worker_id") == worker:
+                        given = str(native.get("instruction") or "")
                         record.update({key: native[key] for key in (
                             "state", "started_at", "runtime_invoked_at", "ended_at", "failure_class",
                             "output_text", "active_attempt_id") if key in native})
@@ -1531,9 +1551,21 @@ class XPerfect:
                         record["native_evidence_path"] = str(Path(workspace) / "glasshive-run" / "runs" / run / "evidence.json")
                     try:
                         events = await self._call("GET", f"/v1/workers/{worker}/events")
-                        record["events"] = [{key: e.get(key) for key in ("event_id", "event_type", "message", "created_at")}
-                                            for e in events.get("items") or [] if e.get("run_id") == run]
+                        record["events"] = [_event_receipt(e, given) for e in events.get("items") or []
+                                            if e.get("run_id") == run]
                     except (RuntimeError, httpx.HTTPError):
                         record["events"] = None
                 receipts.append(record)
         return {"conversation_id": conversation, "runs": receipts}
+
+
+def _event_receipt(event: dict, given: str) -> dict:
+    """One of a run's events for a replacement Worker: all of it, but a message that is the very instruction Light gave
+    that run (xPerfect's queued and started events carry it whole), which the replacement's own brief already holds.
+    Carried again, every backup's brief held all the earlier ones: a recorded job's briefs went 19.5k, 60.8k, 185.5k,
+    then 524k characters, which xPerfect refused (http_413), and the job never ran."""
+    out = {key: event.get(key) for key in ("event_id", "event_type", "message", "created_at")}
+    if given and out.get("message") == given:
+        del out["message"]
+        out["message_is_the_run_instruction"] = True
+    return out

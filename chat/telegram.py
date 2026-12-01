@@ -21,6 +21,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 from uuid import uuid4
 
 import aiohttp
@@ -314,6 +315,22 @@ def shown(text: str) -> str:
     return bq.outside_code(text, drop).strip()
 
 
+def voice_note_tool() -> str:
+    """send_voice_note's description. The words she sends as a voice note on a typed turn get the voice rules her other
+    spoken replies get (brain/queen.voice_rules: main's feeling-aware expression with this voice's own controls). It
+    said "plain spoken words" and gave no rules, so such a voice note never carried a sound. A voice with no controls
+    keeps that line as it was."""
+    rules = bq.voice_rules().strip()
+    said = ("What to say, in plain spoken words." if not rules else
+            "What to say, in spoken words, never links or long numbers read out. Your voice performs its own controls, "
+            "as in any spoken reply of yours:\n" + rules)
+    return ('Send explicitly requested audio on Telegram. Ordinary replies are sent automatically\n'
+            'as text; a request for "messages" alone means text, without this tool. Call this tool for\n'
+            'a voice note the user asked for, including an active earlier request for voice replies.\n'
+            'Plain reply text does not send that audio. Incoming voice notes already get automatic\n'
+            'audio replies.\n\nArgs:\n    text: ' + said.replace("\n", "\n        ") + "\n")
+
+
 async def speak(text: str) -> bytes:
     """Her reply as OGG/Opus, with qualified native tags in the same request as their words."""
     live_voice.now()  # (the voice the settings page gives now: a choice never waits for a restart)
@@ -452,6 +469,81 @@ def _his_id(msg: dict) -> str:
     """His message's own id in the record (Telegram's chat and message ids), for a turn kept without her mind."""
     return f"tg-{(msg.get('chat') or {}).get('id')}-{msg.get('message_id')}"
 
+
+def _command(msg: dict) -> str:
+    """The bot command his message is, by Telegram's own typed entity (from its menu, or typed): "call" for /call, "" for
+    none. Only a message that is the command alone: a command with words after it is his words to her, as before."""
+    text = msg.get("text") or ""
+    for entity in msg.get("entities") or ():
+        if entity.get("type") == "bot_command" and entity.get("offset") == 0 and entity.get("length") == len(text.rstrip()):
+            return text.strip()[1:].split("@")[0].lower()
+    return ""
+
+
+def _phone_lines() -> dict:
+    """This Mac's lines for calling from the phone, as the settings page reads them now (settings/service.phone)."""
+    from settings import runtime, service, store
+    return store.values(runtime.profile_now(), list(service.PHONE_KEYS))
+
+
+def _away_page(lines: dict) -> str:
+    """The call page's address from anywhere, once calling from away is on and ready as the Settings page shows it
+    (settings/service.away: Tailscale running with MagicDNS, the doors open under its name, LiveKit offering its address,
+    a phone of his in his tailnet): the origin of its page; "" otherwise. Tailscale is not asked while the switch is off."""
+    from settings import service
+    far = service.away(lines)
+    if far.get("step") != "ready":
+        return ""
+    page = urlparse(far["page"])
+    return f"{page.scheme}://{page.netloc}"
+
+
+def _mac_page() -> str:
+    """His Mac's own call page, for use on this Mac, on the port the Settings page gives it (settings/runtime.web). By
+    127.0.0.1, the same page as localhost (call/ui/app/api/settings/carry.ts takes both): Telegram makes a link of the
+    address, and refuses one to localhost."""
+    from settings import runtime
+    return f"http://127.0.0.1:{runtime.web()['port']}"
+
+
+def _phone_set_up() -> bool:
+    """Whether a phone was ever paired on this Mac (settings/runtime.phone_paired): one that never was trusts none of
+    Viventium's certificates yet, so the phone's address opens nothing on it."""
+    from settings import runtime
+    return runtime.phone_paired()
+
+
+def call_words() -> str:
+    """What /call gives him: the call page's address for his phone, the page that calls her (main Viventium's /call gave
+    a link to the call too), and his Mac's own call page for use on this Mac (the phone's address on this Mac is taken
+    as a phone: call/phone.py sends this computer to its own page). Before, /call reached her mind as words, and she
+    handed it to a Worker as a job, which then told him the service was at capacity. While calling from the phone is
+    off, where to turn it on. With no phone ever paired, that it needs a one-time setup and where it starts, never a
+    link that cannot open yet. With calling from away ready, its tailnet address, which works at home too (the Settings
+    page gives the phone the same one); otherwise the one on this Wi-Fi. A blocking read (Tailscale's own command): the
+    channel runs it off its loop."""
+    mac = _mac_page()
+    here = f"On this Mac, call me here:\n{mac}"
+    try:
+        lines = _phone_lines()
+    except Exception as error:  # (the settings could not be read: said, never a guess at an address)
+        log.warning("/call: this Mac's phone settings could not be read (%s)", type(error).__name__)
+        return f"I couldn't read this Mac's phone settings just now, so no phone link this time.\n\n{here}"
+    origin = (lines.get("VX_LAN_ORIGIN") or "").strip()
+    if not origin or lines.get("VX_PHONE") == "off":
+        return ('Calling from your phone is off on this Mac. Turn on "Call from your phone" in Settings (Channels, then '
+                f'Phone), then send /call again.\n\n{here}')
+    if not _phone_set_up():
+        return (f"Your phone needs a one-time setup first. It starts on this Mac, in Settings (Channels, then Phone):\n"
+                f"{mac}/settings\n\n{here}")
+    try:
+        away = _away_page(lines)
+    except Exception as error:  # (Tailscale or its state could not be read: the address on this Wi-Fi, as before)
+        log.warning("/call: calling from away could not be read (%s)", type(error).__name__)
+        away = ""
+    if away:
+        return f"Call me here, from your phone, wherever you are (through Tailscale):\n{away}\n\n{here}"
+    return f"Call me here, from your phone on the same Wi-Fi as this Mac:\n{origin}\n\n{here}"
 
 def _not_arrived(ref: dict) -> str:
     """What he is told, in a message of its own, of a file of his that did not arrive (Telegram._receive's reference):
@@ -805,6 +897,17 @@ class Telegram:
                 await self.text(reply)
         return True
 
+    async def _call_command(self, msg: dict) -> bool:
+        """/call, answered by the channel itself with the call page (call_words, off the loop), once under his message's
+        own id: never a turn of her mind, so never a Worker's job."""
+        if _command(msg) != "call":
+            return False
+        words = await asyncio.to_thread(call_words)
+        self._enqueue(f"call-{(msg.get('chat') or {}).get('id')}-{msg.get('message_id')}", None, words, plain=True,
+                      notice=True)
+        note("call command", item=_his_id(msg))
+        return True
+
     async def _answer(self, msgs: list[dict]) -> bool:
         """Her one reply to these messages; True once it is settled: written and kept for sending (the outbox sends it,
         across a restart too, never writing it again), or nothing to send."""
@@ -816,7 +919,8 @@ class Telegram:
             # Recovered inbox entries go through the same raw reply path.
             ordinary = []
             for msg in msgs:
-                if (msg.get("chat") or {}).get("id", self.chat_id) != self.chat_id or await self._approval_message(msg):
+                if (msg.get("chat") or {}).get("id", self.chat_id) != self.chat_id or await self._approval_message(msg) \
+                        or await self._call_command(msg):
                     self._answered([msg])
                 else:
                     ordinary.append(msg)
@@ -1058,19 +1162,28 @@ class Telegram:
             if text.strip("`'\" ").lower() != "no_reply" and speech is not None:
                 self.written.add(speech.id)
             return
-        # Kept for sending, and in her history only once Telegram has every message of it (_sender).
-        self._enqueue(item.id, speech.id if speech is not None else None, text,
-                      voice=speech is not None and speech.id in self.voice_speeches)
+        # Kept for sending, and in her history only once Telegram has every message of it (_sender). Its voice note is
+        # made of her words as her voice was given them, its own controls kept ([sigh], <soft>…</soft>): this message is
+        # the copy shown and kept, which leaves them out (made from it, none of 47 recorded carried a control).
+        voice = speech is not None and speech.id in self.voice_speeches
+        voiced = self.queen.voiced(speech.id, text) if speech is not None else ""  # (taken once, as its message is kept)
+        if voice and not voiced:  # (no words of her voice matched this message: its voice note is the copy shown and
+            # kept, her voice's own controls left out. A typed row, so a flat voice note is seen in the log.)
+            note("voice note plain copy", item=item.id, speech=speech.id, why="unmatched")
+        self._enqueue(item.id, speech.id if speech is not None else None, text, voice=voice,
+                      voiced=voiced if voice else "")
 
     # -- The outbox: each message she sends, kept until Telegram has it, sent once --
 
     def _enqueue(self, item: str, speech: str | None, text: str, voice: bool = False, kept: str = "",
-                 plain: bool = False, literal: bool = False, notice: bool = False) -> None:
+                 plain: bool = False, literal: bool = False, notice: bool = False, voiced: str = "") -> None:
         """One reply of hers, as the messages Telegram will show, each with its own immutable words, destination and
         send state, kept (state/core/telegram-outbox.json) until Telegram has it or refused it. `kept` is what her
         history keeps once all of it is sent (her words, or a note of a voice note). `plain`: the channel's own words,
         sent exactly as written (a file's name in them is never read as Markdown or as a voice control). `notice`:
-        Light's own notice, which her history keeps as Light's elsewhere (Telegram.notice): no row here."""
+        Light's own notice, which her history keeps as Light's elsewhere (Telegram.notice): no row here. `voiced`: a
+        voice note's words as her voice was given them, its own controls kept, where `text` is the copy shown and kept
+        (Queen.voiced): its voice is made of them; its caption, any text in its place and her history of `text`."""
         if literal:
             # Slice without trimming or inserting formatting. Even astral characters fit Telegram's limit.
             parts = [("plain", text[i:i + 2000]) for i in range(0, len(text), 2000)]
@@ -1090,7 +1203,8 @@ class Telegram:
             for n, (kind, words) in enumerate(parts):
                 out.append({"key": f"{item}:{n}", "item": item, "speech": speech, "part": n, "parts": len(parts),
                             **({"attempt": attempt} if attempt else {}), **({"notice": True} if notice else {}),
-                            "kind": kind, "text": words, "kept": (kept or unbroken(text)) if n == 0 else "",
+                            "kind": kind, "text": words, **({"voiced": voiced} if voiced and kind == "voice" else {}),
+                            "kept": (kept or unbroken(text)) if n == 0 else "",
                             "chat": self.chat_id, "state": "pending", "first": now, "next": now})
         self.wake.set()
 
@@ -1159,13 +1273,13 @@ class Telegram:
                 started = time.time()
                 caption = readable(shown(unbroken(entry["text"])), link=links)
                 fits = len(readable(shown(unbroken(entry["text"])))) <= 1024  # (as _enqueue decided: else its words follow)
-                ogg = await speak(unbroken(entry["text"]))
+                ogg = await speak(unbroken(entry.get("voiced") or entry["text"]))
                 if not voice_on():  # the switch may change while synthesis is in flight
                     self._as_text(entry, "voice replies switched off")
                     return "replaced", None, ""
                 sent = await self.bot.call("sendVoice", files={"voice": ("reply.ogg", ogg, "audio/ogg")}, chat_id=entry["chat"],
                                            **({"caption": caption} if fits else {}))
-                note("sent", voice=True, seconds=round(time.time() - started, 2), text=entry["text"])
+                note("sent", voice=True, seconds=round(time.time() - started, 2), text=entry.get("voiced") or entry["text"])
             elif entry["kind"] == "plain":  # (the channel's own words, exactly as written)
                 sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=entry["text"])
                 note("sent", voice=False, part=entry["part"], parts=entry["parts"], text=entry["text"])
@@ -1561,17 +1675,7 @@ class Telegram:
                 self.files_sent.add(speech.id)
             return ToolResult(f"Sent {name}.", reply_required=not await _spoke(ctx))
 
-        @function_tool()
         async def send_voice_note(ctx: RunContext, text: str) -> ToolResult:
-            """Send explicitly requested audio on Telegram. Ordinary replies are sent automatically
-            as text; a request for "messages" alone means text, without this tool. Call this tool for
-            a voice note the user asked for, including an active earlier request for voice replies.
-            Plain reply text does not send that audio. Incoming voice notes already get automatic
-            audio replies.
-
-            Args:
-                text: What to say, in plain spoken words.
-            """
             if not voice_on():  # (the voice switch: no voice of hers on Telegram)
                 return ToolResult("Voice notes are switched off for Telegram in Settings: say it in your text reply.",
                                   reply_required=True)
@@ -1582,7 +1686,8 @@ class Telegram:
             if speech is not None:  # (her reply's receipt waits for it: told only once it is sent)
                 self.tool_items.setdefault(speech.id, []).append(key)
             return ToolResult("It is going out as a voice note now.", reply_required=False)
-        return [send_file, resend_file, send_voice_note]
+        send_voice_note.__doc__ = voice_note_tool()
+        return [send_file, resend_file, function_tool()(send_voice_note)]
 
     async def text(self, text: str) -> None:  # put_in_chat: here it is simply a message, in her reply's receipt
         key, speech = f"chat-{time.time_ns()}", bq._speech_now(self.queen)

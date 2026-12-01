@@ -31,6 +31,11 @@ import {
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { cn } from '@/lib/shadcn/utils';
 
+// A phone or tablet (a touch screen, even with a mouse or iPhone Mirroring's pointer on it): its keyboard comes up
+// only when he taps the box. On iPhone and iPad (WebKit's touch-callout) the box's text is 16px, so Safari does not
+// zoom into the page when it is focused (seen on an iPhone).
+const touchScreen = () => typeof navigator !== 'undefined' && navigator.maxTouchPoints > 0;
+
 const LK_TOGGLE_VARIANT_1 = [
   'data-[state=off]:bg-accent data-[state=off]:hover:bg-foreground/10',
   'data-[state=off]:[&_~_button]:bg-accent data-[state=off]:[&_~_button]:hover:bg-foreground/10',
@@ -112,9 +117,10 @@ function AgentChatInput({
   // a new message takes her turn as before).
   const stops =
     busy && !!onStop && !waiting && !isSending && message.trim().length === 0 && files.length === 0;
-  // Ready once Viventium has joined: the box is where you type, at once.
+  // Ready once Viventium has joined: the box is where you type, at once (on a computer; never by itself on a
+  // phone: there the keyboard would come up over her as each call ends, and Safari zooms into the page).
   useEffect(() => {
-    if (!waiting && chatOpen) inputRef.current?.focus();
+    if (!waiting && chatOpen && !touchScreen()) inputRef.current?.focus();
   }, [waiting, chatOpen]);
 
   const add = useCallback((picked: Iterable<File> | ArrayLike<File>) => {
@@ -186,7 +192,7 @@ function AgentChatInput({
   };
 
   useEffect(() => {
-    if (chatOpen) return;
+    if (chatOpen || touchScreen()) return;
     // when not disabled refocus on input
     inputRef.current?.focus();
   }, [chatOpen]);
@@ -231,7 +237,6 @@ function AgentChatInput({
           <Paperclip />
         </Button>
         <textarea
-          autoFocus
           ref={inputRef}
           value={message}
           disabled={!chatOpen || isSending || waiting}
@@ -243,7 +248,7 @@ function AgentChatInput({
             e.preventDefault(); // (a pasted screenshot or file joins the message as a file)
             add(e.clipboardData.files);
           }}
-          className="field-sizing-content max-h-16 min-h-8 flex-1 resize-none [scrollbar-width:thin] py-2 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50"
+          className="field-sizing-content max-h-16 min-h-8 flex-1 resize-none [scrollbar-width:thin] py-2 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 supports-[-webkit-touch-callout:none]:text-base"
         />
         {stops ? (
           <Button

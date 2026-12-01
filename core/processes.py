@@ -6,17 +6,92 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import threading
 import time
+
+
+class _StatFS(ctypes.Structure):  # struct statfs with 64-bit inodes, <sys/mount.h> (2168 bytes)
+    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32), ('f_blocks', ctypes.c_uint64),
+                ('f_bfree', ctypes.c_uint64), ('f_bavail', ctypes.c_uint64), ('f_files', ctypes.c_uint64),
+                ('f_ffree', ctypes.c_uint64), ('f_fsid', ctypes.c_int32 * 2), ('f_owner', ctypes.c_uint32),
+                ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32), ('f_fssubtype', ctypes.c_uint32),
+                ('f_fstypename', ctypes.c_char * 16), ('f_mntonname', ctypes.c_char * 1024),
+                ('f_mntfromname', ctypes.c_char * 1024), ('f_flags_ext', ctypes.c_uint32),
+                ('f_reserved', ctypes.c_uint32 * 7)]
+
+
+def _mounts():
+    """(mount point, device) of every mounted file system, from the mount table (getfsstat), asking none of them."""
+    libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    try:
+        getfsstat = libc['getfsstat$INODE64']  # (an Intel Mac's 64-bit-inode name; Apple silicon has only getfsstat)
+    except AttributeError:
+        getfsstat = libc.getfsstat
+    count = getfsstat(None, 0, 2)  # 2 = MNT_NOWAIT: the table as it is
+    mounts = (_StatFS * max(count + 8, 1))()
+    count = getfsstat(mounts, ctypes.sizeof(mounts), 2)
+    if count < 0:
+        raise RuntimeError('Cannot check processes holding the release: the mount table cannot be read')
+    return [(os.fsdecode(mount.f_mntonname), mount.f_fsid[0]) for mount in mounts[:count]]
+
+
+def unreadable_devices(wait=2.0):
+    """The devices of mounted file systems whose mount point cannot be read: a Time Machine snapshot mount left in the
+    table after its snapshot went fails at once, and a mount that does not answer within `wait` seconds counts too
+    (each is asked on a thread of its own that is never waited for again, so a hung network mount never holds this)."""
+    readable, asked = set(), []
+    for path, device in _mounts():
+        def read(path=path, device=device):
+            try:
+                os.stat(path)
+                readable.add((path, device))
+            except OSError:
+                pass
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        asked.append((thread, path, device))
+    deadline = time.monotonic() + wait
+    for thread, _, _ in asked:
+        thread.join(max(0.0, deadline - time.monotonic()))
+    return {device for thread, path, device in asked if thread.is_alive() or (path, device) not in readable}
+
+
+def open_files(roots, fields):
+    """lsof's -F records of every process, read to find the ones using the release roots. Fails closed: a root that
+    cannot be read, a warning while no mount is unreadable, an unreadable mount on a root's own device, or anything
+    lsof writes on stderr with -w, refuses."""
+    devices = set()
+    for root in roots:
+        try:
+            devices.add(os.stat(root).st_dev)
+        except OSError as error:
+            raise RuntimeError(f'Cannot check processes holding the release: {error}') from None
+    def lsof(*options):
+        result = subprocess.run(['/usr/sbin/lsof', *options, '-nP', '-F' + fields], capture_output=True, text=True,
+                                timeout=15)
+        if result.returncode:
+            raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
+        return result
+    result = lsof()
+    if not result.stderr.strip():
+        return result.stdout
+    # lsof warned. Only when the mount table shows unreadable mounts, none of them on a root's own device, is it asked
+    # again with -w (its warnings about those mounts left out: it lists every other file system in full, the
+    # release's own included). Otherwise, or if lsof still writes anything, the check refuses as it always did.
+    unreadable = unreadable_devices()
+    if not unreadable or unreadable & devices:
+        raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
+    result = lsof('-w')
+    if result.stderr.strip():
+        raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
+    return result.stdout
 
 
 def using_release(root, *others):
     """Read the kernel's paths, independent of our session records. Never match process names."""
     roots = [str(Path(p).resolve()) for p in (root, *others)]
     found, pid = set(), None
-    result = subprocess.run(['/usr/sbin/lsof', '-nP', '-Fpn'], capture_output=True, text=True, timeout=15)
-    if result.returncode or result.stderr.strip():
-        raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
-    for line in result.stdout.splitlines():
+    for line in open_files(roots, 'pn').splitlines():
         if line.startswith('p'):
             pid = int(line[1:])
         elif line.startswith('n/') and pid is not None:

@@ -47,5 +47,6 @@ elif action == "phone-off":  # ./vx restore: calling from the phone off until it
 elif action == "sample":
     from settings import samples
     samples.main(sys.argv[2:])
-else:
-    print(json.dumps(service.apply(json.load(sys.stdin)) if action == "apply" else service.show()))
+else:  # (with the files its last look read, for the page's server: it answers from that look until one changes)
+    print(json.dumps({**(service.apply(json.load(sys.stdin)) if action == "apply" else service.show()),
+                      "watch": runtime.watched()}))

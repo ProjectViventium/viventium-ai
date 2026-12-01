@@ -2,7 +2,7 @@
 
 Your first conversation, with a picture of each step.
 
-**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.63/Viventium-AI-0.5.0-63.dmg)**
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.64/Viventium-AI-0.5.0-64.dmg)**
 
 ## 1. Download and open
 
@@ -102,7 +102,8 @@ Still stuck? The window's one line names the step; include it when you ask for h
 ## Later
 
 - **Start at login:** Settings, System.
-- **Turn off:** the power control in the V panel. Viventium rests until you open the app again.
+- **Turn off:** the power control in the V panel. Viventium rests until you open the app again, or until the Mac
+  restarts when it starts at login.
 - **Installed from source:** the viventium-ai-main folder holds Viventium's conversation history and settings, so keep
   it where it is. `./vx up` in that folder starts Viventium, and `./vx backup` keeps a checked copy outside it.
 - **Remove:** turn off start at login, turn Viventium off, then move Viventium AI from Applications to the Bin. Your Life notes,

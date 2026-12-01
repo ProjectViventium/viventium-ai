@@ -4,9 +4,31 @@ import type { Settings } from '../lib/api';
 import { Pair, type Save } from './choices';
 import { Pane, Segmented } from './glass';
 
+// What each call mode does, as her agent does it (call/agent.py switch_to, brain/queen.py): Talk answers and brings
+// things up; Wing keeps what it hears, answers only words said to it, and still tells finished work; Listen only never
+// speaks (it stops at once) and holds finished work. A mode is for calls: typed messages are always answered.
+const MODE_SAYS: Record<string, string> = {
+  talk: 'A normal conversation. Viventium answers what you say, and can bring things up by itself.',
+  wing: 'For when you talk with other people. Viventium hears and remembers it all, answers only when you speak to it, and still tells you when its work is done.',
+  listen:
+    'Viventium hears and remembers, and never speaks. It stops at once if it is talking. Finished work waits until you switch back.',
+};
+
 // Ears and voice, side by side, sharing their groups; a recording to hear a voice first; and the call mode.
 export function Voice({ settings, save }: { settings: Settings; save: Save }) {
   const mode = settings.call_modes.find((m) => m.id === settings.call_mode);
+  const tips = Object.fromEntries(
+    settings.call_modes
+      .filter((m) => MODE_SAYS[m.id])
+      .map((m) => [
+        m.id,
+        <>
+          <b className="vs-tip-name">{m.name}</b>
+          <span>{MODE_SAYS[m.id]}</span>
+          <span className="vs-tip-foot">On a call, while your microphone is on.</span>
+        </>,
+      ])
+  );
   const column = (part: 'listen' | 'talk') => ({
     name: settings.parts[part].name,
     hint: settings.parts[part].hint,
@@ -31,6 +53,7 @@ export function Voice({ settings, save }: { settings: Settings; save: Save }) {
           label="On a call"
           value={settings.call_mode}
           options={settings.call_modes}
+          tips={tips}
           onChange={(id) => save({ call_mode: id }, (s) => ({ ...s, call_mode: id }))}
         />
       </div>
