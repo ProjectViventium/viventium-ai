@@ -222,6 +222,9 @@
   font-size: 13.5px;
   color: var(--quiet);
 }
+.vs-ladder .vs-hint[data-now='true'] {
+  color: var(--text);
+}
 .vs-region {
   font-size: 10.5px;
   font-weight: 650;
@@ -1344,6 +1347,30 @@ button.vs-tile:hover {
 .vs-rest[data-held='true']::after {
   scale: 1.5;
 }
+.vs-now {
+  /* how it feels now: the top of the bar, its own handle (it comes back to where it rests by itself) */
+  position: absolute;
+  left: -7px;
+  bottom: calc(var(--now) * 1%);
+  width: 0;
+  height: 0;
+  cursor: grab;
+}
+.vs-now::after {
+  content: '';
+  position: absolute;
+  left: -5px;
+  top: -5px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--c);
+  transition: scale var(--respond) var(--ease);
+}
+.vs-now:hover::after,
+.vs-now[data-held='true']::after {
+  scale: 1.5;
+}
 .vs-trail {
   width: 100%;
   max-width: 78px;
@@ -1929,6 +1956,11 @@ button.vs-tile:hover {
   }
   .vs-rest::before {
     inset: 0 -12px;
+  }
+  .vs-now {
+    left: calc(var(--now) * 1%);
+    top: auto;
+    bottom: -7px;
   }
   .vs-rest::after {
     right: auto;

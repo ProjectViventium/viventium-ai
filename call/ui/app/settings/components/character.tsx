@@ -184,11 +184,20 @@ function patch(
   }));
 }
 
+// Each feeling's tube holds two things to drag: the bar is how it feels now (it comes back by itself), the dashed line
+// is where it rests. Moving where it rests leaves how it feels now: it drifts there (brain/feelings.py control "rest").
+type Handle = 'now' | 'rest';
+
 function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolean }) {
   const tube = useRef<HTMLDivElement>(null);
-  const [held, setHeld] = useState<number | null>(null);
-  const rest = held ?? band.rest;
+  const [held, setHeld] = useState<{ what: Handle; value: number } | null>(null);
+  const rest = held?.what === 'rest' ? held.value : band.rest;
+  const now = held?.what === 'now' ? held.value : band.now;
   const on = band.on && alive;
+  const send = (what: Handle, value: number) =>
+    what === 'now'
+      ? patch(save, band, { now: value }, { now: value })
+      : patch(save, band, { rest: value }, { rest: value });
   const read = (e: React.PointerEvent) => {
     const box = tube.current!.getBoundingClientRect();
     const share =
@@ -197,16 +206,15 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
         : (e.clientX - box.left) / box.width;
     return Math.round(Math.min(1, Math.max(0, share)) * 100);
   };
-  const keys = (e: React.KeyboardEvent) => {
+  const keys = (what: Handle) => (e: React.KeyboardEvent) => {
     const step =
       (e.shiftKey ? 5 : 1) *
       ({ ArrowUp: 1, ArrowRight: 1, ArrowDown: -1, ArrowLeft: -1 }[e.key] ?? 0);
     if (!step) return;
     e.preventDefault();
-    const value = Math.min(100, Math.max(0, band.rest + step));
-    patch(save, band, { rest: value }, { rest: value });
+    send(what, Math.min(100, Math.max(0, band[what] + step)));
   };
-  const drift = Math.abs(band.now - rest) < 1 ? 'none' : band.now > rest ? 'down' : 'up';
+  const drift = Math.abs(now - rest) < 1 ? 'none' : now > rest ? 'down' : 'up';
   return (
     <div
       className="vs-band"
@@ -214,7 +222,7 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
       style={
         {
           '--c': band.color,
-          '--now': band.now,
+          '--now': now,
           '--rest': rest,
           '--flow': flow(band.pace),
         } as React.CSSProperties
@@ -240,20 +248,34 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
         onPointerDown={(e) => {
           if (!on) return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          setHeld(read(e));
+          // (the dashed line, or its handle, is where it rests; anywhere else on the bar is how it feels now)
+          const what = (e.target as HTMLElement).closest('.vs-rest') ? 'rest' : 'now';
+          setHeld({ what, value: read(e) });
         }}
-        onPointerMove={(e) => held !== null && setHeld(read(e))}
+        onPointerMove={(e) => held !== null && setHeld({ ...held, value: read(e) })}
         onPointerUp={() => {
           if (held === null) return;
-          const value = held;
+          const { what, value } = held;
           setHeld(null);
-          if (value !== band.rest) patch(save, band, { rest: value }, { rest: value });
+          if (value !== band[what]) send(what, value);
         }}
         onPointerCancel={() => setHeld(null)}
       >
         <span className="vs-fill" />
         {/* the stretch still to travel back to where it rests, with a current flowing that way */}
         <span className="vs-wake" data-drift={drift} />
+        <span
+          className="vs-now"
+          role="slider"
+          tabIndex={on ? 0 : -1}
+          aria-label={`How ${band.name} feels now`}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={now}
+          aria-valuetext={`${now}, comes back to ${rest}`}
+          data-held={held?.what === 'now'}
+          onKeyDown={keys('now')}
+        />
         <span
           className="vs-rest"
           role="slider"
@@ -262,9 +284,9 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={rest}
-          aria-valuetext={`${rest}, now ${band.now}`}
-          data-held={held !== null}
-          onKeyDown={keys}
+          aria-valuetext={`${rest}, now ${now}`}
+          data-held={held?.what === 'rest'}
+          onKeyDown={keys('rest')}
         />
       </div>
       <span className="vs-pole" data-end="low">
@@ -274,7 +296,7 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
       <span className="vs-band-num">
         <b>{band.word}</b>
         <span>
-          {band.now} · rests {rest}
+          {now} · rests {rest}
         </span>
       </span>
     </div>
@@ -296,6 +318,9 @@ const LEAST = 5; // points each level keeps, so every level can still be reached
 const ranges = (bounds: number[]) =>
   [0, ...bounds].map((from, n) => [from, n < bounds.length ? bounds[n] - 1 : 100] as const);
 const levelOf = (value: number, bounds: number[]) => bounds.filter((b) => value >= b).length;
+// When your own words for a level are given: the values of that level (settings/service.py: inUse says "now").
+const usedAt = ([from, to]: readonly [number, number], n: number) =>
+  n === 4 ? `Used from ${from}` : n === 0 ? `Used up to ${to}` : `Used at ${from}–${to}`;
 
 // Where a feeling's levels begin: one slim scale, a handle at each threshold (drag it, or focus it and use the arrow
 // keys; Shift moves five). A level keeps at least five points. It saves when you let go, at once.
@@ -515,6 +540,11 @@ function Editor({ band, save, tune }: { band: Band; save: Save; tune: boolean })
                 value={band.levels[n].yours}
                 onSave={(text) => save({ words: { band: band.id, level: n, text } })}
               />
+              {band.levels[n].yours && (
+                <span className="vs-hint" data-now={!!band.levels[n].inUse}>
+                  {band.levels[n].inUse ? 'In use now' : usedAt(spans[n], n)}
+                </span>
+              )}
             </li>
           ))}
         </ol>
@@ -543,7 +573,7 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
   const one = c.bands.find((b) => b.id === picked) ?? c.bands[0];
   const own: Nature = {
     id: 'custom',
-    name: 'Your own',
+    name: 'Custom',
     sign: 'own',
     rests: c.bands.map((b) => b.rest),
   };
@@ -582,7 +612,7 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
         <span className="vs-h3">Personality</span>
         <span className="vs-hint">
           {c.nature === 'custom'
-            ? 'Your own: you moved where a feeling rests.'
+            ? 'Custom: you moved where a feeling rests.'
             : (c.natures.find((n) => n.id === c.nature)?.line ?? 'Where every feeling rests.')}
         </span>
       </div>
@@ -682,25 +712,32 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
       {/* How Viventium shows above the conversation. Soulface is an add-on, on this Mac only once switched on here (the
           requirement: someone who does not want it never downloads it): switching it on adds it, then shows it. One
           word on the page (few words); what it is, in its title. */}
-      <div className="vs-foot">
-        <span
-          className="vs-kv"
-          title="A living face that shows what Viventium feels and does. Adds about 1 MB."
-        >
-          <span className="vs-h3">Soulface</span>
-        </span>
-        {settings.presence.chosen === 'soulface' && settings.presence.soulface.install && (
-          <Install item={settings.presence.soulface.install} />
-        )}
-        <Switch
-          label="Soulface"
-          on={settings.presence.chosen === 'soulface'}
-          onChange={(on) => {
-            const id = on ? 'soulface' : 'dots';
-            save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
-          }}
-        />
-      </div>
+      {/* (offered only where it can be added: it is here, or there is an address to get it from; settings/service.py) */}
+      {settings.presence.soulface.can !== false && (
+        <div className="vs-foot">
+          <span
+            className="vs-kv"
+            title="A living face that shows what Viventium feels and does. Adds about 1 MB."
+          >
+            <span className="vs-h3">Soulface</span>
+          </span>
+          {settings.presence.chosen === 'soulface' && settings.presence.soulface.install && (
+            <Install item={settings.presence.soulface.install} />
+          )}
+          {settings.presence.chosen !== 'soulface' &&
+            settings.presence.soulface.install?.state === 'failed' && (
+              <span className="vs-hint">{settings.presence.soulface.install.error}</span>
+            )}
+          <Switch
+            label="Soulface"
+            on={settings.presence.chosen === 'soulface'}
+            onChange={(on) => {
+              const id = on ? 'soulface' : 'dots';
+              save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
+            }}
+          />
+        </div>
+      )}
     </Pane>
   );
 }

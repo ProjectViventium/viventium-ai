@@ -13,12 +13,15 @@ RUNTIMES = {
 
 
 def command(model: str, runtime: Path, weights: Path, prompt_file: Path, output: Path, *,
-            width: int, height: int, seed: int, reference: Path | None = None) -> list[str]:
+            width: int, height: int, seed: int, reference: Path | list[Path] | None = None) -> list[str]:
     entrypoints = RUNTIMES[model]
+    references = reference if isinstance(reference, list) else [reference] if reference else []
+    if len(references) > 10:
+        raise ValueError("Qwen Image 2.1 accepts up to ten separate references.")
     if reference and len(entrypoints) == 1:
         raise ValueError(f"{model} accepts text input only. Select a configured reference-edit model.")
     args = [
-        str(runtime / entrypoints[int(reference is not None)]),
+        str(runtime / entrypoints[int(bool(references))]),
         "--model", str(weights), "--base-model", model,
         "--width", str(width), "--height", str(height),
         "--steps", "25" if model == "qwen-image-2.1" else "9",
@@ -26,6 +29,6 @@ def command(model: str, runtime: Path, weights: Path, prompt_file: Path, output:
     ]
     if model == "qwen-image-2.1":
         args += ["--guidance", "2.5"]
-    if reference:
-        args += ["--image-paths", str(reference)]
+    if references:
+        args += ["--image-paths", *(str(path) for path in references)]
     return args

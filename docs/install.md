@@ -2,7 +2,7 @@
 
 Your first conversation, with a picture of each step.
 
-**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.64/Viventium-AI-0.5.0-64.dmg)**
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.65/Viventium-AI-0.5.0-65.dmg)**
 
 ## 1. Download and open
 

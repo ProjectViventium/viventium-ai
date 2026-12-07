@@ -90,7 +90,7 @@ async def capsule(session: str, turn: int, text: str, reaction_id: str | None = 
     """This turn's note ("" when off or on any error), and the user's words kept for completed().
     `reaction_id` names this moment uniquely (default: a new uuid). `turn` is the caller's counter only:
     it restarts with the process, so it never identifies a reaction. peek: the note as it reads now, with nothing
-    marked or kept (a draft of her reply made before his turn has ended: Queen._draft)."""
+    marked or kept (a draft of her reply made before the user's turn has ended: Queen._draft)."""
     if nature() == "off":
         return ""
     try:
@@ -100,6 +100,7 @@ async def capsule(session: str, turn: int, text: str, reaction_id: str | None = 
         if snapshot["enabled"] and (text or "").strip() and not peek:
             waiting = _pending.setdefault(session, [])
             waiting.append(_stimulus(text, reaction_id, snapshot["controlEpoch"]))
+            _dropped("too_many_waiting", waiting[:-MAX_PENDING])
             del waiting[:-MAX_PENDING]
         note = kernel.manner(snapshot.get("mannerId")) if snapshot["enabled"] else ""
         return "\n\n".join(filter(None, (kernel.prompt("user_fact_guard"), snapshot["capsule"], note, _own_words(snapshot))))
@@ -217,14 +218,17 @@ def completed(session: str, turn: int, reply: str, reaction_id: str | None = Non
               route: dict | None = None, *, end_turn: bool = True) -> None:
     """Her reply is out: appraise the user's words that led to it, detached (fire-and-forget).
     By default the words this session's capsule() kept; `reaction_id` picks one of them; `words` gives
-    them directly. The reply itself is never appraised. route: where the appraisal runs, as the Subconscious
-    page's Emotional reaction card sets it (brain/rounds.Place.word(): "helpers", "mac" or "worker"); None is
-    this profile's own appraiser (FEELINGS_URL)."""
+    them directly. The reply itself is never appraised, and it may hold no text at all: an answer made by a voice note
+    or an action is an answer too (the caller calls this only once her answer is out). route: where the appraisal runs,
+    as the Subconscious page's Emotional reaction card sets it (brain/rounds.Place.word(): "helpers", "mac" or
+    "worker"); None is this profile's own appraiser (FEELINGS_URL)."""
     if end_turn:
         _end_turn(session, turn)
-    if nature() == "off" or not (reply or "").strip():
+    if nature() == "off":
         return
-    waiting = [s for s in _pending.pop(session, []) if time.time() - s["at"] < MAX_AGE]
+    waiting = _pending.pop(session, [])
+    _dropped("too_old", [s for s in waiting if time.time() - s["at"] >= MAX_AGE])
+    waiting = [s for s in waiting if time.time() - s["at"] < MAX_AGE]
     if words is not None:
         jobs, keep = ([_stimulus(words, reaction_id, None)] if words.strip() else []), waiting
     else:
@@ -256,7 +260,9 @@ def state() -> dict:
             "bands": {band.id: {"name": band.name, "low": band.low, "high": band.high, "color": band.color,
                                 "current": round(bands[band.id]["current"], 2), "nature": bands[band.id]["baseline"],
                                 "halfLifeMinutes": bands[band.id]["halfLifeMinutes"], "enabled": bands[band.id]["enabled"],
-                                "word": band.words[kernel.level(bands[band.id]["current"], bounds.get(band.id))]} for band in kernel.BANDS},
+                                "word": band.words[kernel.level(bands[band.id]["current"], bounds.get(band.id))],
+                                # (the level her turn reads, from the unrounded value: the page's "in use now")
+                                "level": kernel.level(bands[band.id]["current"], bounds.get(band.id))} for band in kernel.BANDS},
             # (where each band's levels begin, every band, and what his levels say in place of main's: the settings page's
             # Advanced part, which reads both and edits them through control("bounds") and control("says"))
             "levelBounds": {band.id: list(kernel.bounds_of(bounds.get(band.id))) for band in kernel.BANDS},
@@ -277,10 +283,14 @@ def control(action: str, choice: str = "", band: str = "", value: float = 0) -> 
     A choice outlives restarts; each change drops a reaction in flight (cancel-on-edit)."""
     if nature() == "off":
         return "Feelings are off on this Mac (FEELINGS=off in the profile)."
-    if action == "show":
+    if action == "show":  # (to her mind: words, no number readings of her feelings; the settings page reads state())
         now = state()
         lines = [f"Nature: {now['nature']}" + ("" if now["enabled"] else " (paused)")]
-        lines += [f"{b['name']}: {b['word']} ({b['current']:.0f}; rests at {b['nature']:.0f})" for b in now["bands"].values()]
+        for band in kernel.BANDS:
+            b = now["bands"][band.id]
+            rests = band.words[kernel.level(b["nature"], now["levelBounds"][band.id])]
+            lines.append(f"{b['name']}: " + ("switched off" if not b["enabled"] else b["word"] if rests == b["word"]
+                                              else f"{b['word']}, coming back to {rests}"))
         if now.get("innerState"):
             lines.append("Inner state: " + now["innerState"]["text"])
         lines += [f"Lately: {e['band']} {e['direction']} {e['strength']} ({e.get('cause') or e.get('sourceType')})"
@@ -304,7 +314,7 @@ def control(action: str, choice: str = "", band: str = "", value: float = 0) -> 
         raise ValueError(f"Thresholds are four rising whole numbers, each level at least {kernel.MIN_LEVEL_WIDTH} points "
                          "wide, like 20,40,60,80 (or nothing, for those).")
     with _changing() as current:
-        now, chosen = _now(), current.setdefault("userSet", {})
+        now, chosen, moved = _now(), current.setdefault("userSet", {}), False  # moved: a feeling changed by hand
         if action == "pause":
             current["enabled"], chosen["paused"] = False, True
         elif action == "resume":
@@ -312,6 +322,7 @@ def control(action: str, choice: str = "", band: str = "", value: float = 0) -> 
             chosen.pop("paused", None)
         elif action in ("on", "off"):  # one band in or out of what shapes her (it keeps resting meanwhile)
             bands_now = kernel.materialize(current["bands"], now)
+            moved = bands_now[band]["enabled"] != (action == "on")
             bands_now[band]["enabled"] = action == "on"
             current["bands"] = bands_now
         elif action == "pace":  # how fast this one comes back to where it rests
@@ -322,18 +333,21 @@ def control(action: str, choice: str = "", band: str = "", value: float = 0) -> 
             key = "rangePromptOverrides" if action == "words" else "levelWords"
             kept = {name: dict(levels) for name, levels in current.get(key, {}).items()}
             kept.setdefault(band, {})[kernel.LEVEL_IDS[int(value)]] = choice
-            current[key] = kernel.normalize_additions(kept)  # (empty text drops the entry: main's words again)
+            kept = kernel.normalize_additions(kept)  # (empty text drops the entry: main's words again)
+            moved, current[key] = kept != kernel.normalize_additions(current.get(key, {})), kept
         elif action == "bounds":  # where this band's five levels begin (its Current and its rest stay where they are)
-            current["levelBounds"] = kernel.normalize_bounds({**current.get("levelBounds", {}), band: list(cuts)})
+            kept = kernel.normalize_bounds({**current.get("levelBounds", {}), band: list(cuts)})
+            moved, current["levelBounds"] = kept != kernel.normalize_bounds(current.get("levelBounds", {})), kept
         elif action in ("set", "rest"):  # one band only: where it is now, or where it rests (its Nature)
             bands_now = kernel.materialize(current["bands"], now)
             key = "current" if action == "set" else "baseline"
             before = bands_now[band][key]
+            # (a resting point moves only where it drifts: how it feels now has its own control, "set", and comes back to
+            # its rest by itself, settling on it exactly: kernel.decay)
             bands_now[band].update({key: float(value), "updatedAt": kernel.iso(now)})
-            if action == "rest":  # (a resting point you set applies now, as a personality's do: kernel.apply_nature)
-                bands_now[band]["current"] = float(value)
             current["bands"] = bands_now
-            if before != value:
+            moved = before != value
+            if moved and action == "set":  # (the trail is the path of how it feels now: a new rest is not a step on it)
                 current["trail"] = (current["trail"] + [{
                     "timestamp": kernel.iso(now), "band": band, "direction": "up" if value > before else "down",
                     "strength": kernel.strength_for(abs(value - before)), "sourceType": "manual",
@@ -350,6 +364,8 @@ def control(action: str, choice: str = "", band: str = "", value: float = 0) -> 
                 current["trail"], current["processedStimulusKeys"] = [], []
             if action == "nature":
                 current["profileId"], chosen["nature"], current["mannerId"] = choice, choice, choice
+        if moved:  # (her own line said how a reaction left her; a hand change made it stale: none until the next)
+            current["innerState"] = None
         current["version"] += 1
         current["controlEpoch"] += 1
     return {"pause": "Paused: no feeling now shapes you, and nothing moves them.", "resume": "Resumed.",
@@ -374,14 +390,14 @@ def _cuts(choice: str):
 
 
 def voice_expression() -> str:
-    """How her feelings shape her voice, with the active voice's documented controls (TTS, TTS_MODEL):
-    Chatterbox's [laugh] [sigh] [gasp], xAI's speech tags. "" when Feelings are off or the voice has none."""
+    """The shared Feelings instructions followed by the selected voice's own instructions."""
     if nature() == "off":
         return ""
     try:
-        controls = _voice_controls()
-        rules = "voice_expression_main" if _online_mind() else "voice_expression"
-        return (kernel.prompt(rules).replace("{{controls}}", controls) + voice_usage()) if controls else ""
+        foundation = kernel.prompt("voice_expression_main")
+        if "{{controls}}" in foundation:
+            foundation = foundation.replace("{{controls}}", _voice_controls())
+        return "\n\n".join(filter(None, (foundation, voice_usage())))
     except Exception as e:
         log.warning("feelings voice rules skipped: %s", type(e).__name__)
         return ""
@@ -485,9 +501,9 @@ def _dispatch(jobs: list[dict]) -> None:
     try:
         with _locked():
             epoch = _read()["controlEpoch"]
-            queue = (_read_pending() + [job | {"epoch": epoch if job["epoch"] is None else job["epoch"]}
-                                        for job in jobs])[-MAX_PENDING:]
-            _write(STATE / "pending.json", queue)
+            queue = _read_pending() + [job | {"epoch": epoch if job["epoch"] is None else job["epoch"]} for job in jobs]
+            _write(STATE / "pending.json", queue[-MAX_PENDING:])
+        _dropped("too_many_waiting", queue[:-MAX_PENDING])
         _start_reactor()
     except Exception as e:
         log.warning("feelings reaction not queued: %s", type(e).__name__)
@@ -534,15 +550,34 @@ def _requeue(job: dict) -> None:
     """A reaction that gave way to his turn, back in line: the reactor takes it next, and it waits for her to be free
     (her reply ended) before it is asked."""
     with _locked():
-        _write(STATE / "pending.json", (_read_pending() + [job])[-MAX_PENDING:])
+        queue = _read_pending() + [job]
+        _write(STATE / "pending.json", queue[-MAX_PENDING:])
+    _dropped("too_many_waiting", queue[:-MAX_PENDING])
 
 
 def _take() -> dict | None:
     with _locked():
-        queue = [job for job in _read_pending() if time.time() - job.get("at", 0) < MAX_AGE]
+        waiting = _read_pending()
+        queue = [job for job in waiting if time.time() - job.get("at", 0) < MAX_AGE]
         job = queue.pop(0) if queue else None
         _write(STATE / "pending.json", queue)
+    if old := len(waiting) - len(queue) - (job is not None):  # (the reactor's stdout is her reaction log)
+        _record({"t": round(time.time(), 3), "status": "skipped", "reason": "too_old", "count": old})
     return job
+
+
+def _dropped(reason: str, jobs: list) -> None:
+    """Words that will never be appraised, named in her reaction log with why and how many (never the words); written
+    to the log file itself, as this runs in the process of her turn, whose output is not that log. No lock: a turn
+    never waits on it."""
+    if not jobs:
+        return
+    try:
+        with closed_file(LOG, "a") as out:
+            out.write(json.dumps({"t": round(time.time(), 3), "status": "skipped", "reason": reason,
+                                  "count": len(jobs)}) + "\n")
+    except OSError as e:
+        log.warning("feelings skip not logged: %s", type(e).__name__)
 
 
 def _react(job: dict, appraise) -> dict:
@@ -883,45 +918,34 @@ def _voice() -> dict:
     provider = os.environ.get("TTS", "mlx_local")
     provider = "xai" if provider == "xai_plan" else provider
     return providers.get(provider) or (next(
-        (p for p in providers.values() if any(m["id"] == model for m in p["runtime_models"])), {})
+        (p for p in providers.values() if any(m.get("local") and m["id"] == model for m in p["runtime_models"])), {})
         if provider == "mlx_local" else {})
 
 
-def _online_mind() -> bool:
-    """Whether her mind is an online model (main's voice rules, verbatim) rather than this Mac's (the rules tuned
-    on it: qwen3.6 laughed at 18 % of everyday replies with main's wording)."""
-    return os.environ.get("QUEEN", "ollama") != "ollama"
-
-
 def voice_usage() -> str:
-    """How the active voice's controls are written (main's per-provider rules), "" for a voice without any. With an
-    online mind and xAI's voice: main's own rule, verbatim, its tags filled in, and no restraint line of Light's."""
+    """Render only the selected speech provider's instructions and supported controls."""
     try:
-        mode = _voice().get("inline_controls", {}).get("mode")
-        if mode == "xai_speech_tags" and _online_mind():
-            controls = _voice().get("inline_controls", {})
-            tags = json.loads((kernel.PROMPTS / controls["dialect_contract"]).read_text(encoding="utf-8"))["speech_tags"]
-            inline, wrapping = _heard(tags["inline"]), _heard_wrapping(tags["wrapping"])
-            if not inline and not wrapping:  # (none heard on this voice: natural speech, no rule to follow)
-                return ""
-            return " " + kernel.prompt("voice_provider_xai_main").replace("{{xai.inline_tags}}", ", ".join(inline) or "none") \
-                .replace("{{xai.wrapping_tags}}", ", ".join(f"<{tag}>words</{tag}>" for tag in wrapping) or "none")
-        name = {"chatterbox_nonverbal_markers": "voice_provider_chatterbox", "xai_speech_tags": "voice_provider_xai"}.get(mode)
-        controls = _voice_controls()
-        if not controls:  # (none heard on this voice: natural speech, no rule to follow)
-            return ""
-        listed = f" Its tags: {controls}." if mode == "xai_speech_tags" else ""  # (Chatterbox's rule names its own)
-        # (the judgment line sits before the list of tags: after it, the list is the last thing she reads, and
-        # she laughed at 7 of 8 fun facts instead of 3)
-        return " " + kernel.prompt(name).replace("{{controls}}", controls) + " " + kernel.prompt("voice_restraint") + listed if name else ""
+        provider = _voice()
+        if prompt := provider.get("usage_prompt"):
+            return kernel.prompt(prompt)
+        mode = provider.get("inline_controls", {}).get("mode")
+        if mode == "xai_speech_tags":
+            from speech.sounds import xai_tags
+            tags = xai_tags()
+            inline = ", ".join(tags["inline"]) or "none"
+            wrapping = ", ".join(f"<{tag}>words</{tag}>" for tag in tags["wrapping"]) or "none"
+            return kernel.prompt("voice_provider_xai_main").replace("{{xai.inline_tags}}", inline).replace(
+                "{{xai.wrapping_tags}}", wrapping)
+        if mode == "chatterbox_nonverbal_markers" and (controls := _voice_controls()):
+            return kernel.prompt("voice_provider_chatterbox").replace("{{controls}}", controls) + " " + kernel.prompt("voice_restraint")
+        return ""
     except Exception as e:
         log.warning("voice usage rules skipped: %s", type(e).__name__)
         return ""
 
 
 def _heard(tokens: list[str]) -> list[str]:
-    """The voice's offered native controls, intersected with its typed documentation. Eve keeps its measured gate;
-    Chatterbox keeps its best-effort markers. No clip qualifies a runtime sound."""
+    """The local voice's supported native controls, intersected with its typed documentation."""
     import re
     measured = {tag.lower() for tag in re.findall(r"\[[^\]\s]+\]", os.environ.get("TTS_TAGS", ""))}
     try:
@@ -936,14 +960,6 @@ def _heard(tokens: list[str]) -> list[str]:
     return [tag for tag in tokens if tag.lower() in measured]
 
 
-def _heard_wrapping(names: list[str]) -> list[str]:
-    """The documented wrapping controls measured to be heard on this profile's voice (its TTS_TAGS names each one as
-    <name>, from ./vx test-sound's delivery checks); none without that evidence."""
-    import re
-    measured = {name.lower() for name in re.findall(r"<([a-z][a-z-]*)>", os.environ.get("TTS_TAGS", ""))}
-    return [name for name in names if name.lower() in measured]
-
-
 def _voice_controls() -> str:
     """The active voice's documented controls, found by its typed capability (main's shared/voice data),
     narrowed to its allowed native controls."""
@@ -951,8 +967,9 @@ def _voice_controls() -> str:
     if controls.get("mode") == "chatterbox_nonverbal_markers":
         return ", ".join(_heard(controls["exact_tokens"]))
     if controls.get("mode") == "xai_speech_tags":
-        tags = json.loads((kernel.PROMPTS / controls["dialect_contract"]).read_text(encoding="utf-8"))["speech_tags"]
-        inline, wrapping = _heard(tags["inline"]), _heard_wrapping(tags["wrapping"])
+        from speech.sounds import xai_tags
+        tags = xai_tags()
+        inline, wrapping = tags["inline"], tags["wrapping"]
         return "; ".join(([", ".join(inline)] if inline else []) + (
             ["or around a few words: " + ", ".join(f"<{tag}>words</{tag}>" for tag in wrapping)] if wrapping else []))
     return ""  # no documented controls: natural, unmarked speech

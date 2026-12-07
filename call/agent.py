@@ -40,7 +40,7 @@ if os.environ.get("STT") != "off":
 
 from brain import feelings  # noqa: E402
 from brain import prompts as ledger  # noqa: E402
-from brain.queen import MIND_FAILED, Queen, Workers, _spoke, code_pieces, drafts, mind_silent_words, put_in_chat, queen_llm, speakable, unbroken, voice_only, written_call  # noqa: E402
+from brain.queen import MIND_FAILED, TOOL_STEPS, Queen, Workers, _spoke, code_pieces, drafts, history_room, mind_silent_words, put_in_chat, queen_llm, speakable, unbroken, voice_only, written_call  # noqa: E402
 from core import attachments, brain_trace, clock, jobs, life, relationship, schedules, state  # noqa: E402
 from core import live as conversation  # noqa: E402
 from core import page_sound, tooltrace  # noqa: E402
@@ -461,7 +461,7 @@ async def call(ctx: JobContext) -> None:
             record("error", room=ctx.room.name, source="voice parts", error=f"{type(e).__name__}: {str(e)[:160]}")
     session = AgentSession(
         stt=ears, llm=queen_llm(record=note), tts=mouth, vad=ctx.proc.userdata.get("vad"),
-        tools=[workers],
+        tools=[workers], max_tool_steps=TOOL_STEPS,
         tts_text_transforms=[sounds.unstaged, voice_only, said, "filter_markdown", speakable, "filter_emoji"],
         turn_handling={
             # Whether you have finished: LiveKit's text turn model, on this Mac's CPU, reading your words (it tells
@@ -715,7 +715,7 @@ async def call(ctx: JobContext) -> None:
     # result said then would be lost (it stays owed until they are back, or for the next channel).
     # (Its connection quality goes LOST within seconds of a closed browser; the participant only
     # leaves the room when LiveKit's reconnect window ends, about 20 s later.)
-    earlier = await asyncio.to_thread(relationship.recent)
+    earlier = await asyncio.to_thread(relationship.recent, history_room(call=True))  # (its reader's room)
 
     async def notice(words: str) -> None:
         """Light's notice of who answers for her mind (Queen._mind_answering), once in this room: said in her voice

@@ -86,6 +86,25 @@ def words(name: str) -> str:
     return next(r["prompt"] for r in read() if r["id"] == name)
 
 
+def own_work() -> str:
+    """Her own night routines at work right now, as one line beside the work she runs for them (brain/night.py's own
+    status of each, typed: running, and its run still held), so she can answer from the current run state. The night
+    note is shown only with My days ahead on."""
+    from brain import acquaint, night
+    from core import life
+    if not life.days_on():
+        return acquaint.line()
+    running = []
+    for routine in night.NIGHT:
+        status = night.status(routine)
+        if status.get("state") == "running" and night._holds(routine):
+            since = str(status.get("since") or "")[11:16]
+            running.append(night.NAMES.get(routine, routine) + (f" (since {since})" if since else ""))
+    said = ("Your own night routine running now, by itself (no job of theirs, nothing for them to wait for): "
+            + "; ".join(running) + ".") if running else ""
+    return " ".join(part for part in (said, acquaint.line()) if part)  # (Getting to know you: "" while it is off)
+
+
 def inside_day(at: str, day_from: str, day_to: str) -> str:
     """Why a night routine may not be set at `at` ("" when it may): a time inside your day (from the beat's first hour
     to its last), where its window would run on into the next day's start (Sleep at 10:00 with the day from
@@ -126,8 +145,9 @@ def ensure() -> None:
 # What a beat's own turn is told last, after the heartbeat's words and what she can see (the choice is hers).
 TURN = ("This is not a message from them, and nobody is waiting for an answer. Do as the words above say, by what you "
         "see in your conversation and above. What you say goes to them now, in your own voice. To start work you said "
-        "you would do for them, use hand_off_to and tell them in a few words that you have; a moment like this starts "
-        "no other work by itself. To let the moment pass, call no_reply, with why in a few words. The thought last "
+        "you would do for them, use hand_off_to and tell them in a few words that you have. To send a Worker to look, "
+        "as the words above allow, use hand_off_to too; you need not tell them, as what it finds comes back to you. A "
+        "moment like this starts no other work by itself. To let the moment pass, call no_reply, with why in a few words. The thought last "
         "night's dreaming left you, when there is one, is for now, this first moment of the morning: say the thought "
         "itself, what it noticed (the pattern or connection, not only a wish around it), as a statement rather than a "
         "question, in a sentence or two in your own voice, unless they are in the middle of something or it no longer "
@@ -446,17 +466,33 @@ def _how_ended(job: dict) -> str:
 
 
 def _last_night() -> tuple[str, str]:
-    """(the night's id, how it went in a few lines) for the latest night that ran, or ("", "")."""
+    """(the night's id, how it went in a few lines) for the latest night that ran, or ("", ""). A missed night says
+    whether it is caught up yet (brain/night.catch_up): being caught up now, or not yet and what it waits for (a Worker
+    that could not start, their talk). Its id changes once its catch-up was first tried and again once it ended, so a
+    later beat sees each, once."""
+    from brain import night as nights
     from core import schedules
-    lines, night = [], ""
+    lines, night, caught, tried = [], "", False, False
     for routine, name in (("sleep", "Sleep"), ("dreaming", "Dreaming")):
         run = next((r for r in schedules.runs(routine, limit=3) if r.get("night")), None)
         if run is None:
             continue
         night = max(night, run["night"])
         what = (run.get("result") or "")[:300] if run.get("how") == "work" else (run.get("why") or run.get("result") or run.get("how"))
+        if run.get("caught_up"):
+            caught = True
+            what = "; ".join(w for w in (run.get("why") if run.get("how") == "work" else "", what) if w)
+        elif run.get("how") == "missed":
+            held = nights.status(routine)
+            mine = schedules.same(str(held.get("occurrence") or ""), run.get("due_at") or run["due"])
+            tried = tried or bool((run.get("catch_up") or {}).get("tries"))
+            if mine and held.get("state") == "running":
+                what = f"{what}; being caught up now"
+            else:
+                waits = held.get("why") if mine and held.get("state") == "waiting" else ""
+                what = f"{what}; not caught up yet" + (f": {waits}" if waits else "")
         lines.append(f"{name}: {run.get('how')}" + (f" ({what})" if what else ""))
-    return night, "; ".join(lines)
+    return night + (" caught up" if caught and night else " tried" if tried and night else ""), "; ".join(lines)
 
 
 def _first_after_night(night: str) -> bool:
@@ -551,13 +587,19 @@ def _still(item: dict, started_turn: int, queen) -> str:
     return ""
 
 
-def _nobody_waits(speech):
+def _nobody_waits(speech, slot: str = "", primary_failure: Exception | None = None):
     """A check-in's reply, marked as nobody waits on it (brain/queen.reply_nobody_waits): written by the mind answering
     the person, alone, for the beat's wait, never handed to a later mind inside it; while the backup answers the
-    person's turns, by the backup. The speech, as it was given."""
+    person's turns, by the backup; slot="backup": by her backup on this Mac, asked alone (_own_turn). The speech, as given."""
     from brain.queen import reply_nobody_waits
-    reply_nobody_waits(speech, CHECKIN_WAIT, later=False)
+    reply_nobody_waits(speech, CHECKIN_WAIT, later=False, slot=slot, primary_failure=primary_failure)
     return speech
+
+
+def _backup_here() -> bool:
+    """Her profile declares this Mac's model as her online mind's backup (QUEEN_FALLBACK=local: brain/queen)."""
+    import brain.queen as bq
+    return bq._mind_backup_available(os.environ.get("QUEEN", "ollama")) == "local"
 
 
 async def _watched(queen, speech, item: dict, started_turn: int) -> str:
@@ -644,6 +686,15 @@ async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, 
         if not again:
             _empty(queen, item)
     else:
+        # (her chosen mind failed before a word, asked once more fresh too: timed out, refused or not reached, by the
+        # error its request kept, never an empty answer. With her backup on this Mac, the beat is that model's typed
+        # choice, decided and written by it, asked alone, nothing set aside for his turns; a morning note it does not
+        # say waits for the next beat (note_waits). Without this, a check-in whose chosen mind could not be reached
+        # failed with this Mac's backup up and never asked)
+        failure = (getattr(speech, "_waiting", None) or {}).get("failed")
+        if failure is not None and _backup_here():
+            outcome = await _gate_turn(queen, item, told, sees, started_turn, slot="backup", primary_failure=failure)
+            return {**outcome, "note_waits": True} if note else outcome
         return {"how": "failed", "why": "its reply was empty twice"}
     got = await _delivery(queen, speech) if words else ""
     heard = {"result": words, "delivery": got} if words else {}
@@ -666,9 +717,10 @@ async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, 
 
 
 def _empty(queen, item: dict) -> None:
-    """Her check-in's reply came back empty (no word, no tool call): it is asked once more, fresh, of the same mind, as
-    nobody waits, never handed to the backup while her chosen mind is in place (the backup speaks a check-in only while
-    it answers the person's turns). Kept in her log as its own row (a "beat" row without an outcome reads as a choice)."""
+    """Record that a reply with no word or tool call gets one fresh ask of the same mind.
+
+    The own-turn caller checks the fresh ask's failure mark before handing over to the backup.
+    """
     queen.record("beat_reply", routine=item["routine"], beat_id=f"{item['id']}:{item['occurrence']}" if item.get("id") and item.get("occurrence") else "",
                  empty="asked once more, fresh")
 
@@ -780,15 +832,20 @@ CHECKIN_WAIT = 30.0
 
 
 async def _gate_question(queen, told: str, sees: str) -> tuple[str, str, str]:
-    """The one question a beat's choice is asked (its system words, the question, how she feels now)."""
+    """The one question a beat's choice is asked (its system words, the question, how she feels now). It carries her
+    standing view of them (life.core: My days ahead with it), as her own turn has it in her instructions: a choice
+    made by this Mac's model, or by her backup when her chosen mind failed, sees their days as her mind would."""
     from brain import feelings
+    from core import life
     system, _ = _gate_system()
     talk = "\n".join(f"{who}: {' '.join(words.split())[:GATE_CHARS]}" for who, words, _ in _conversation(queen)[-GATE_TALK:])
     # (how she feels now, the same note her reply gets: the words ask her to choose as the moment and how she feels
     # suggest, so the choice is made with it, not only the words after it)
     feels = await feelings.capsule(getattr(queen, "call_id", ""), getattr(queen, "turn", 0), "")
-    question = (f"What Viventium is given at a heartbeat:\n{told}\n\nIts recent conversation:\n"
-                f"{talk or '(none yet)'}\n\nWhat it can see right now:\n{sees}"
+    known = await asyncio.to_thread(life.core)
+    question = (f"What Viventium is given at a heartbeat:\n{told}\n\n"
+                + (f"What Viventium knows about them, from their Life folder:\n{known}\n\n" if known else "")
+                + f"Its recent conversation:\n{talk or '(none yet)'}\n\nWhat it can see right now:\n{sees}"
                 + (f"\n\nHow Viventium feels right now:\n{feels}" if feels else ""))
     return system, question, feels
 
@@ -810,20 +867,36 @@ async def _next_after_note(queen, item: dict, told: str, sees: str) -> None:
                  next_look_asked=decision.next_look, **({"why": decision.why} if not decision.choice else {}))
 
 
-async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int) -> dict:
+async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int, slot: str = "",
+                     primary_failure: Exception | None = None) -> dict:
     """The mind's typed quiet/speak/act choice. Keep the routine facts, wording and action permissions.
     Only an explicitly unsupported route uses the legacy word gate. Invalid structure fails without a guess.
+    slot="backup": decided and written by her backup on this Mac, asked alone (her chosen mind failed this check-in).
     """
     from brain.queen import beat_decision
     system, question, feels = await _gate_question(queen, told, sees)
-    decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT)
+    decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                   primary_failure=primary_failure)
     if decision.again and not decision.choice:
+        # Give the chosen mind its two-minute re-ask before an explicit handover.
         queen.record("beat", routine=item["routine"], beat_id=f"{item['id']}:{item['occurrence']}" if item.get("id") and item.get("occurrence") else "",
                      choice=None, decision=dataclasses.asdict(decision.structure), why=decision.why, again_in=BEAT_AGAIN)
         await asyncio.sleep(BEAT_AGAIN)
         if why := _not_now(item, started_turn, queen):
             return _stopped(why)
-        decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT)
+        decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                       primary_failure=primary_failure)
+        if decision.again and not decision.choice and not slot and _backup_here() and not _decides()[1]:
+            if why := _not_now(item, started_turn, queen):
+                return _stopped(why)
+            slot, primary_failure = "backup", decision.failure
+            decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                           primary_failure=primary_failure)
+            if decision.again and not decision.choice:  # (her backup newly asked: its own one retry, as a cold start
+                if why := _not_now(item, started_turn, queen):  # may miss its first wait; the beat checked again first)
+                    return _stopped(why)
+                decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                               primary_failure=primary_failure)
     choice, why = decision.choice, decision.why
     item["next_look"] = decision.next_look  # (her own next look, kept as the beat ends: _keep_next)
     if decision.structure.mechanism == "legacy_word":
@@ -856,7 +929,8 @@ async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int)
     for again in (False, True):
         if why := _not_now(item, started_turn, queen):
             return _stopped(why)
-        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n" + (f"{feels}\n\n" if feels else "") + SPEAK, tools=[]))
+        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n" + (f"{feels}\n\n" if feels else "") + SPEAK, tools=[]),
+                               slot, primary_failure)
         stopped = await _watched(queen, speech, item, started_turn)
         if stopped:
             return _stopped(stopped)
@@ -987,10 +1061,11 @@ def _spent(before: dict, after: dict) -> dict:
 
 def _note_state(how: str, outcome: dict) -> str:
     """What became of Dreaming's note at a beat of her own mind, from how the beat ended: her delivered words are checked
-    (said_about) or unverified; quiet keeps it in mind; nothing that went out leaves it waiting."""
+    (said_about) or unverified; quiet keeps it in mind; nothing that went out leaves it waiting, nor a beat her backup
+    took over without saying it (note_waits: her own turn chose nothing)."""
     if outcome.get("result") and outcome.get("delivery") in ("delivered", "unknown"):
         return "unknown" if outcome["delivery"] == "unknown" else "unverified"
-    return "kept" if how in ("quiet", "work") else "refused"
+    return "kept" if how in ("quiet", "work") and not outcome.get("note_waits") else "refused"
 
 
 def beat(queen, item: dict) -> asyncio.Task:
@@ -1071,8 +1146,9 @@ def beat(queen, item: dict) -> asyncio.Task:
             note_state = _note_state(how, outcome)
             said_about = getattr(queen, "said_about", None)  # (the Queen's own check of what her words told)
             if callable(said_about) and note_state == "unverified":
-                try:
-                    note_state = "told" if await said_about(outcome.get("result", ""), note["text"]) else "kept"
+                try:  # (a beat her backup took over owes the note still when its words left it out: note_waits)
+                    note_state = "told" if await said_about(outcome.get("result", ""), note["text"]) else \
+                        "refused" if outcome.get("note_waits") else "kept"
                 except Exception:  # noqa: BLE001 (no verdict: delivered, not known to be said)
                     note_state = "unverified"
         try:  # (her next look, as she chose it at this beat, else the page's pace: never in the way of the beat)

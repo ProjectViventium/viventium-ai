@@ -53,7 +53,13 @@ export type One = { id: string; effort?: string };
 export type Many = { use: string[]; effort: Record<string, string> };
 // One of a feeling's five levels: its word, what it says (main Viventium's words, or yours in their place: `original` is
 // main's), and your own words added to it.
-export type Level = { word: string; text: string; original: string; yours: string };
+export type Level = {
+  word: string;
+  text: string;
+  original: string;
+  yours: string;
+  inUse?: boolean;
+};
 export type Band = {
   id: string;
   name: string;
@@ -158,7 +164,7 @@ export type Settings = {
   presence: {
     chosen: 'dots' | 'soulface';
     shown: 'dots' | 'soulface';
-    soulface: { here: boolean; install?: Install | null; entry?: string | null };
+    soulface: { here: boolean; can?: boolean; install?: Install | null; entry?: string | null };
   };
   channels: {
     // voice: the voice switch, a voice message gets a voice reply (off: text only; chat/telegram.py)

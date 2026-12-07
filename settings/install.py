@@ -374,20 +374,36 @@ def addon_source(item: str) -> str:
     return os.environ.get(ADDONS[item]["package"], "").strip()
 
 
+def addon_why(item: str) -> str:
+    """Why an add of this add-on cannot work here, said before anything is fetched ("" when it can): no address, an
+    https address without its fingerprint, another kind of address, or a path on this Mac with nothing there. The page
+    and the menu bar offer it only where this is ""."""
+    source, want = addon_source(item), os.environ.get(ADDONS[item]["sha256"], "").strip()
+    if not source:
+        return f"{name(item)} is not available to download yet."
+    if source.startswith("https://"):
+        return "" if want else f"{name(item)}'s download has no fingerprint to check it against, so nothing was installed."
+    if source.startswith(("http:", "file:", "ftp:")) or "://" in source:
+        return f"{name(item)} can only come from this Mac or an https address."
+    try:
+        there = Path(source).expanduser().is_file()
+    except (RuntimeError, OSError):  # (a ~ that names no account on this Mac: nothing there, never an error)
+        there = False
+    return "" if there else f"{name(item)}'s package is not where it should be on this Mac."
+
+
 def addon(item: str) -> None:
     """Fetch the package, check it, unpack it beside the old one, check every file, then put it in place at once."""
     source, want = addon_source(item), os.environ.get(ADDONS[item]["sha256"], "").strip().lower()
-    if not source:
-        raise Stop(f"{name(item)} is not available to download yet.")
+    if why := addon_why(item):
+        raise Stop(why)
     home = addons_home()
     home.mkdir(parents=True, exist_ok=True)
     package = home / f".{item}.tgz"
     say(item, 10, f"Getting {name(item)}")
     if source.startswith("https://"):
-        # From the internet, only what matches a fingerprint given beside the address (VX_SOULFACE_SHA256): the files'
-        # own list (addon.json) vouches only for itself, so it cannot be what proves where a download came from.
-        if not want:
-            raise Stop(f"{name(item)}'s download has no fingerprint to check it against, so nothing was installed.")
+        # From the internet, only what matches a fingerprint given beside the address (VX_SOULFACE_SHA256, addon_why):
+        # the files' own list (addon.json) vouches only for itself, so it cannot be what proves where a download came from.
         opener = urllib.request.build_opener(_HttpsOnly)
         with opener.open(source, timeout=60) as reply, open(package, "wb") as out:
             got = 0
@@ -396,12 +412,8 @@ def addon(item: str) -> None:
                 if got > ADDON_MOST:
                     raise Stop(f"{name(item)}'s download is far larger than it should be, so nothing was installed.")
                 out.write(chunk)
-    elif source.startswith(("http:", "file:", "ftp:")) or "://" in source:
-        raise Stop(f"{name(item)} can only come from this Mac or an https address.")
-    else:
+    else:  # (a path on this Mac, there: addon_why)
         local = Path(source).expanduser()
-        if not local.is_file():
-            raise Stop(f"{name(item)}'s package is not where it should be on this Mac.")
         shutil.copyfile(local, package)
         sidecar = Path(f"{local}.sha256")
         if not want and sidecar.is_file():
@@ -738,8 +750,22 @@ def run(item: str) -> int:
     except Stop as stop:
         write(item, state="failed", percent=read(item).get("percent", 0), error=str(stop))
         print(str(stop), flush=True)
+        not_chosen(item)
         return 1
     except Exception as error:  # (anything unforeseen is still said, never left looking as if it were running)
         write(item, state="failed", percent=read(item).get("percent", 0), error="It stopped on an error. Try again.")
         print(f"{type(error).__name__}: {error}", flush=True)
+        not_chosen(item)
         return 1
+
+
+def not_chosen(item: str) -> None:
+    """An add-on that could not be added is not left chosen: the saved look goes back to the built-in dots (its row keeps
+    why it failed; choosing it again tries again)."""
+    if item != "soulface":
+        return
+    from settings import store
+    try:
+        store.remember(lambda saved: saved.__setitem__("presence", "dots") if saved.get("presence") == "soulface" else None)
+    except OSError as error:
+        print(f"the saved choice stayed: {type(error).__name__}", flush=True)

@@ -276,12 +276,17 @@ def character(env: dict) -> dict:
     says = kernel.policy()["levels"] if state.get("bands") else {}
     words = {band.id: band.words for band in kernel.BANDS}
     bounds, worded = state.get("levelBounds") or {}, state.get("levelWords") or {}
+    # (the level each feeling is at now, as her note reads it, from the engine's unrounded value: words for that level
+    # are in use while it and Feelings are on)
+    using = {band_id: b["level"] if b["enabled"] and state.get("enabled") else None
+             for band_id, b in (state.get("bands") or {}).items()}
     bands = [{"id": band_id, "name": b["name"], "low": b["low"], "high": b["high"], "color": b["color"], "word": b["word"],
               "now": round(b["current"]), "rest": round(b["nature"]), "on": bool(b["enabled"]), "pace": round(b["halfLifeMinutes"]),
               "trail": [{"t": e["timestamp"], "from": round(e["before"]), "to": round(e["after"])} for e in trail if e["band"] == band_id][-16:],
               "bounds": [round(x) for x in bounds.get(band_id) or BOUNDS],
               "levels": [{"word": words[band_id][n], "text": (worded.get(band_id) or {}).get(level_id) or says[band_id][level_id],
-                          "original": says[band_id][level_id], "yours": yours.get(band_id, {}).get(level_id, "")}
+                          "original": says[band_id][level_id], "yours": yours.get(band_id, {}).get(level_id, ""),
+                          "inUse": using[band_id] == n}
                          for n, level_id in enumerate(kernel.LEVEL_IDS)]}
              for band_id, b in (state.get("bands") or {}).items()]
     inner = state.get("innerState") or {}
@@ -814,10 +819,20 @@ def set_presence(shown) -> str:
     """The dots, or Soulface: asking for Soulface adds it first when it is not here (one click). Returns why not, or ""."""
     if shown not in ("dots", "soulface"):
         return "That choice does not exist."
-    if shown == "soulface" and not install.installed("soulface"):
-        if why := install.start("soulface"):
-            return why
+    adding = shown == "soulface" and not install.installed("soulface")
+    if adding and (why := install.addon_why("soulface")):  # (an add that could never work: none starts, nothing saved)
+        return why
+    # (saved before the add starts: an add that fails, however soon, puts the dots back over it, never under it)
     store.remember(lambda s: s.__setitem__("presence", shown))
+    if adding:
+        try:
+            why = install.start("soulface")
+        except Exception as error:  # noqa: BLE001 (it could not even start, its log unopened included: the dots again)
+            why = f"{install.name('soulface')} could not start being added ({type(error).__name__}). Try again."
+            install.write("soulface", state="failed", error=why)  # (its row: not left saying it is being added)
+        if why:
+            install.not_chosen("soulface")
+            return why
     return ""
 
 
@@ -844,7 +859,9 @@ def presence(saved: dict) -> dict:
     chosen = saved.get("presence", "dots")
     here = install.installed("soulface")
     return {"chosen": chosen, "shown": "soulface" if chosen == "soulface" and here else "dots",
-            "soulface": {"here": here, "install": None if here else install.status("soulface"),
+            # can: it is here, or an add can work (install.addon_why; the menu bar's panel offers it by the same rule)
+            "soulface": {"here": here, "can": here or not install.addon_why("soulface"),
+                         "install": None if here else install.status("soulface"),
                          "entry": install.addon_manifest("soulface").get("entry") if here else None}}
 
 
@@ -944,7 +961,7 @@ def menu() -> dict:
         "ears": bool(talk.get("ears")),
         "mode": talk.get("mode") or saved.get("call_mode", "talk"),
         "modes": catalog.CALL_MODES,
-        "eyes": {"can": install.installed("soulface") or bool(install.addon_source("soulface")),
+        "eyes": {"can": install.installed("soulface") or not install.addon_why("soulface"),
                  "on": saved.get("presence", "dots") == "soulface", "adding": adding.get("state") == "running"},
     }
 

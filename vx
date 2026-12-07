@@ -1480,6 +1480,18 @@ door_ports() {  # the ports of the phone's two doors: the ones set now (or the u
   done
   cat "$LOGS/doors.ports" 2>/dev/null || true
 }
+phone_status() {  # the phone's line of ./vx status while its doors' process runs. That process runs with its doors shut
+  # wherever this Mac is not on the network calling from the phone was turned on in (call/phone.py), so the line says
+  # whether anything listens on a door port of this Mac, on any of its addresses (lsof, as settings/runtime.doors_answer).
+  # Before, it said "on ... on this Wi-Fi" whenever the process ran.
+  local ports; ports=$(door_ports | head -2 | tr '\n' ' ')
+  if [ -n "$(lsof -nP -iTCP:"$(door_ports | sort -un | paste -sd, -)" -sTCP:LISTEN -t 2>/dev/null)" ]; then
+    echo "  phone: on (${ports}calls from your phone on this Wi-Fi)"
+  else
+    echo "  phone: on, its doors shut here (${ports}they open on the Wi-Fi it was turned on in, or through Tailscale: Settings, Channels, Phone)"
+  fi
+}
+
 stop_doors() {  # the doors stopped, by their ports too; their pass goes with them (no door: nothing may claim one). Their
   # ports' record stays while anything still answers on one (the Phone tile says so), and goes once all are closed.
   local ports port left=""; ports=$(door_ports | sort -u | tr '\n' ' '); stop doors $ports
@@ -1991,7 +2003,7 @@ status() {
   else echo "  agent: down"; fi
   running chat && echo "  telegram: up" || echo "  telegram: off"
   if running clock; then echo "  clock: up (reminders, with no Telegram bot)"; fi
-  if running doors; then echo "  phone: on ($(door_ports | head -2 | tr '\n' ' ')calls from your phone on this Wi-Fi)"; fi
+  if running doors; then phone_status; fi
   nc -z 127.0.0.1 8869 2>/dev/null && echo "  doorbell: up (8869; xPerfect's clock rings it)" || echo "  doorbell: down (Light rings its reminders itself)"
   local online=down here=down  # her Workers' xPerfect: the online ones', and the one of the Workers on this Mac
   if nc -z 127.0.0.1 8866 2>/dev/null; then online=up; echo "  xperfect: up (8866, UI 8880)"; fi
@@ -2246,6 +2258,8 @@ helper() {  # the app, built once and again only when its source changed (a new 
   <key>NSDocumentsFolderUsageDescription</key><string>$why</string>
   <key>NSDesktopFolderUsageDescription</key><string>$why</string>
   <key>NSDownloadsFolderUsageDescription</key><string>$why</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
+  <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
 </dict></plist>
 EOF
   codesign --force -s - "$APP" >>"$LOGS/menubar-build.log" 2>&1 || return 1

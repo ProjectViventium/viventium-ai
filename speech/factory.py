@@ -84,6 +84,19 @@ class _LocalTTS(openai.TTS):
         return super().synthesize(_local_text(self, text), conn_options=conn_options)
 
 
+class _AlloyTTS(openai.TTS):
+    def synthesize(self, text, *, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+        from speech.delivery import Header, instructions
+        if "[[" in text:
+            from speech.mac_commands import clean
+            text = clean(text, allow=False)
+        stream = super().synthesize(text, conn_options=conn_options)
+        # LiveKit gives each ChunkedStream its own options snapshot, including for retries.
+        direction = instructions.get()
+        stream._opts.instructions = (direction.direction if isinstance(direction, Header) else direction) or None
+        return stream
+
+
 STREAM_SECONDS = float(os.environ.get("TTS_STREAM_SECONDS", "1.0"))  # audio per streamed chunk
 
 
@@ -102,6 +115,9 @@ class _LightSpeech(lk_tts.TTS):
         if self.provider == "mac_say":
             from speech.sounds import native_text
             text = native_text(text, "mac-speech")
+        elif "[[" in text:
+            from speech.mac_commands import clean
+            text = clean(text, allow=False)
         return _LightSpeechChunk(tts=self, input_text=text, conn_options=conn_options)
 
 
@@ -140,6 +156,8 @@ class _LightSpeechChunk(lk_tts.ChunkedStream):
 
 def _say(text):
     import subprocess
+    from speech.mac_commands import clean
+    text = clean(text, allow=os.environ.get("TTS") == "mac_say")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "speech.wav"
         try:
@@ -187,7 +205,7 @@ def _voice(provider: str, http_session, name: str | None):
     if provider in ("xai_plan", "mac_say"):
         return _LightSpeech(provider, name, http_session)
     if provider == "openai":
-        return openai.TTS(model="gpt-4o-mini-tts", voice=name or "alloy", response_format="wav")
+        return _AlloyTTS(model="gpt-4o-mini-tts", voice=name or "alloy", response_format="wav")
     if provider == "mlx_local":  # mlx-audio's OpenAI-compatible server (speech/tts): Ming, Chatterbox, …
         voice = _StreamedTTS if os.environ.get("TTS_STREAM") == "1" else _LocalTTS
         return voice(base_url=os.environ.get("TTS_URL", "http://127.0.0.1:8940/v1"), api_key="local",

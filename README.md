@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/viventium-v-dark.svg">
+    <img src="docs/images/viventium-v-light.svg" alt="Viventium" width="96">
+  </picture>
+</p>
+
 # Viventium AI
 
 **A cognitive system that lives on your Mac.** It thinks beside you, with its brain visible: one mind you talk to, a
@@ -29,7 +36,7 @@ you address it, so it can listen in while you talk with others.
 
 ## Install
 
-**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.64/Viventium-AI-0.5.0-64.dmg)**
+**[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/download/v0.5.0-experimental.65/Viventium-AI-0.5.0-65.dmg)**
 
 1. Drag Viventium AI into Applications.
 2. Open it. In System Settings › Privacy & Security, click Open Anyway and enter your Mac password.
@@ -81,7 +88,8 @@ Viventium runs on your Mac, and your memory stays on your Mac: conversation hist
 there, and sign-ins and keys are kept in the macOS Keychain. When a part is set to an online service, that service
 receives what the request needs, through your own account: your words for an online mind (with the time, and the
 time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
-Mac), the text to speak for an online voice, the task and its files
+Mac; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
+calendar), the text to speak for an online voice, the task and its files
 for an online Worker. Telegram and calling from away
 also pass through a service: on Telegram, your messages and its replies go through Telegram, as any chat there
 does; calling from away, once you turn it on, reaches this Mac through your own Tailscale network, encrypted between

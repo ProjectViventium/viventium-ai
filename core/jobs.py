@@ -2,9 +2,9 @@
 
 A hang-up does not stop a Worker. Its job stays here (state/core/jobs.json, untracked) with everything that decides its
 telling: his exact words (`asked`), the channel he asked on, an explicit destination or time (`dest`, `not_before`),
-quiet, its outcome (`result`, `state`, `version`: xPerfect's run, so a question and the answer after it are told apart),
-the telling in flight or done (`telling`, `told`), failed tellings per channel (`fails`, `wait`), whether xPerfect is
-answering (`unreachable_since`), and whether it holds the job's run for room, with its own reason (`waiting`).
+quiet (and her mind's weighing of a quiet outcome, `weighed`), its outcome (`result`, when it came: `result_at`,
+`state`, `version`: xPerfect's run, so a question and the answer after it are told apart), the telling in flight or
+done (`telling`, `told`), failed tellings per channel (`fails`, `wait`), whether xPerfect is answering (`unreachable_since`), and whether it holds the job's run for room, with its own reason (`waiting`).
 `state`, typed, as far as is known: starting (accepted, being admitted), admitted (xPerfect has it), queued (xPerfect
 holds its run for room: `waiting` says why), running, unreachable (xPerfect not answering: its work may still run), then
 its outcome's own word (completed, failed, needs_input: its Worker's `question` waits for his answer, cancelled).
@@ -218,10 +218,26 @@ def working(job: dict) -> bool:
     return job["state"] in WORKING if job.get("state") else not job.get("unreachable_since")
 
 
+def weighed_tell(job: dict) -> bool:
+    """A quiet outcome her mind weighed and chose to tell now (brain/queen.py Queen._weigh): told as any result is."""
+    weighed = job.get("weighed") or {}
+    return weighed.get("version") == job.get("version") and weighed.get("choice") == "tell"
+
+
+def weighable(job: dict) -> bool:
+    """A quiet outcome her mind has not weighed yet (tell it now, or keep it for when they ask): never one with a place
+    or a time they named (those keep their own rules), held, or told."""
+    weighed, told = job.get("weighed"), job.get("told")
+    return ("result" in job and bool(job.get("quiet")) and not job.get("dest") and not job.get("not_before")
+            and not job.get("held") and not (weighed and weighed.get("version") == job.get("version"))
+            and not (told and told.get("version") == job.get("version")))
+
+
 def tellable(job: dict) -> bool:
-    """An outcome still to be told by itself: not quiet, not before its time, not told, not held, not unknown, not
-    waiting for a verdict on a telling that reached him."""
-    if "result" not in job or job.get("quiet") or job.get("held") or time.time() < float(job.get("not_before") or 0):
+    """An outcome still to be told by itself: not quiet (unless her mind weighed it and chose to tell it now), not
+    before its time, not told, not held, not unknown, not waiting for a verdict on a telling that reached him."""
+    if "result" not in job or (job.get("quiet") and not weighed_tell(job)) or job.get("held") \
+            or time.time() < float(job.get("not_before") or 0):
         return False
     told, telling = job.get("told") or {}, job.get("telling") or {}
     if told and told.get("version") == job.get("version"):

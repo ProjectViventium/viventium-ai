@@ -438,7 +438,8 @@ def kept(*, file=None, made: str | None = None):
     try:
         saved = json.loads(file.read_text())
         if (saved.get("key") != (key(relationship.recent()) if made is None else made)
-                or time.time() - float(saved.get("made", 0)) > FRESH):
+                or time.time() - float(saved.get("made", 0)) > FRESH
+                or file == FILE and dt.date.fromtimestamp(float(saved.get("made", 0))) != dt.date.today()):  # (its "tomorrow" was yesterday's)
             return ""
         if file == FILE and saved.get("plan"):
             return ""  # Skip a delayed draft left by an older version using the plan.
@@ -568,7 +569,8 @@ async def _write(history) -> str:
         saved = json.loads(FILE.read_text())
     except (OSError, ValueError):
         saved = {}
-    if not saved.get("plan") and saved.get("key") == made and time.time() - float(saved.get("made", 0)) < FRESH / 2:
+    if (not saved.get("plan") and saved.get("key") == made and time.time() - float(saved.get("made", 0)) < FRESH / 2
+            and dt.date.fromtimestamp(float(saved.get("made", 0))) == dt.date.today()):
         return ""
     from brain import feelings
     chat = _context(history)

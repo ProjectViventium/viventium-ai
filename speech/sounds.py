@@ -3,6 +3,7 @@
 Isolated clips remain a research/build asset, never part of live calls or voice notes.
 The runtime never inserts a recording from another utterance.
 """
+from functools import cache
 import json
 import os
 import random
@@ -13,6 +14,7 @@ import wave
 from pathlib import Path
 
 from core.paths import data
+from speech import mac_commands
 
 import numpy as np
 
@@ -63,6 +65,17 @@ def clips() -> dict[str, list[tuple[np.ndarray, int]]]:
     return _cache[name]
 
 
+@cache
+def xai_tags() -> dict[str, list[str]]:
+    """Grok's published TTS dialect, shared by the model instructions and the audio path."""
+    from brain import feelings_kernel
+    return json.loads((feelings_kernel.PROMPTS / "xai_tts_capabilities.json").read_text())["speech_tags"]
+
+
+def xai_selected() -> bool:
+    return os.environ.get("TTS") in ("xai", "xai_plan")
+
+
 def documented() -> list[str]:
     """The active voice's documented inline tags, without brackets, as her voice rules name them (main's typed voice
     data in brain/prompts/feelings, found the way brain/feelings.py finds it)."""
@@ -73,7 +86,7 @@ def documented() -> list[str]:
         if controls.get("mode") == "chatterbox_nonverbal_markers":
             tokens = controls.get("exact_tokens", [])
         elif controls.get("mode") == "xai_speech_tags":
-            tokens = json.loads((feelings.kernel.PROMPTS / controls["dialect_contract"]).read_text())["speech_tags"]["inline"]
+            tokens = xai_tags()["inline"]
         else:
             tokens = []
         _documented[key] = [t.strip("[]").lower() for t in tokens]
@@ -102,17 +115,18 @@ def wrapping() -> list[str]:
     controls = feelings._voice().get("inline_controls", {})
     if controls.get("mode") != "xai_speech_tags":
         return []
-    return json.loads((feelings.kernel.PROMPTS / controls["dialect_contract"]).read_text())["speech_tags"]["wrapping"]
+    return list(xai_tags()["wrapping"])
 
 
 def heard() -> list[str]:
-    """Offered native sounds. Chatterbox's are best effort; Eve keeps its measured gate."""
+    """Native inline controls available to the selected voice."""
     name = voice()
+    if xai_selected():
+        return [tag[1:-1] for tag in xai_tags()["inline"]]
     return list(INLINE[name]) if name in INLINE else [t.strip("[]") for t in native_controls(name).get("exact_tokens", ())]
 
 
-# Eve's release-42 qualification is unchanged. Local controls come from the same typed data Feelings reads.
-INLINE = {"xai-eve": ("laugh", "sigh"), "mac-speech": ()}
+INLINE = {"mac-speech": ()}
 
 
 def native_controls(name: str | None = None) -> dict:
@@ -133,12 +147,27 @@ def native_controls(name: str | None = None) -> dict:
 def native_text(text: str, name: str | None = None) -> str:
     """Only declared sound tags are controls. Ordinary words and other brackets stay intact."""
     name = name or voice()
-    local = {} if name in INLINE else native_controls(name)
-    allowed = INLINE.get(name, tuple(t.strip("[]") for t in local.get("exact_tokens", ())))
-    if name not in INLINE and not local:
-        return text
-    pattern = r"\[(" + "|".join(map(re.escape, SOUND_OF)) + r")\]"
-    return re.sub(pattern, lambda m: (f"[{m[1].lower()}]" if local else m[0]) if m[1].lower() in allowed else "", text, flags=re.I)
+    if "[[" in text:
+        text = mac_commands.clean(text, allow=name == "mac-speech" and voice() == name)
+    grok = xai_tags()
+    if name == voice() and xai_selected():
+        allowed = {token[1:-1] for token in grok["inline"]}
+        local = {}
+    else:
+        local = native_controls(name)
+        if name not in INLINE and not local:
+            return text
+        allowed = {token[1:-1] for token in local.get("exact_tokens", ())}
+        # A fallback engine receives its own dialect, even when the original request was written for Eve.
+        text = re.sub(r"</?(?:" + "|".join(grok["wrapping"]) + r")>", "", text, flags=re.I)
+    known = set(SOUND_OF) | {token[1:-1] for token in grok["inline"]}
+    pattern = r"\[(" + "|".join(map(re.escape, known)) + r")\]"
+    def substitute(match):
+        tag = match[1].lower()
+        if tag not in allowed:
+            return ""
+        return f"[{tag}]" if local else match[0]
+    return re.sub(pattern, substitute, text, flags=re.I)
 
 
 def pick(sound: str) -> tuple[np.ndarray, int]:
@@ -181,8 +210,8 @@ _SOUND_WORDS = (r"laugh(?:s|ing)?|chuckl(?:e|es|ing)|giggl(?:e|es|ing)|sigh(?:s|
                 r"|whisper(?:s|ing)?|clears? (?:her |his )?throat"
                 r"|clearing (?:her |his )?throat|smacks? (?:her |his )?lips|clicks? (?:her |his )?tongue")
 _STAGE = re.compile(rf"\s*(?:\*\s*(?:{_SOUND_WORDS})\s*\*|\(\s*(?:{_SOUND_WORDS})\s*\))", re.I)
-_CUT = re.compile(r"\s*\[[A-Za-z][A-Za-z -]{0,20}$")
-_OPEN = re.compile(r"[*(\[][^*()\[\]]{0,30}$")  # (a stage direction or a tag still arriving)
+_CUT = re.compile(r"\s*(?<!\[)\[[A-Za-z][A-Za-z -]{0,20}$")
+_OPEN = re.compile(r"\[\[[^\]\n]{0,30}$|[*(\[][^*()\[\]]{0,30}$")  # (a stage direction or a tag still arriving)
 
 
 async def unstaged(text):
@@ -213,7 +242,11 @@ async def voiced(text, speak, rate: int):
         async for piece in text:
             held += piece
             cut = re.search(r"\[[A-Za-z -]{0,20}$|\[$", held)
-            out, held = (held[:cut.start()], held[cut.start():]) if cut else (held, "")
+            end = cut.start() if cut else len(held)
+            apple = held.rfind("[[")
+            if apple >= 0 and mac_commands.take(held[apple:], allow=False) is None:
+                end = min(end, apple)
+            out, held = held[:end], held[end:]
             if out:
                 yield native_text(out)
         if held:

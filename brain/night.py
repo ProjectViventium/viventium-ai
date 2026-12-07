@@ -73,12 +73,13 @@ import sys
 import time
 from pathlib import Path
 
-from core import relationship, routines, schedules
+from core import clock, relationship, routines, schedules
 from core.state import STATE_ROOT, call_live, closed_dir, log_file, private_dir, private_file, setting
 
 ROOT = Path(__file__).resolve().parents[1]
 NIGHT = schedules.NIGHT
 NAMES = {"sleep": "Sleep", "dreaming": "Dreaming"}
+ACQUAINT = "acquaint"  # Getting to know you (brain/acquaint.py): its own journal in this same home, never beside a night
 WAIT = float(os.environ.get("NIGHT_WAIT") or 3 * 3600)  # one night's run, at most, from when it starts (bench: NIGHT_WAIT)
 HOME = STATE_ROOT / "core" / "night"
 FOR_MORNING = STATE_ROOT / "core" / "for-the-morning.json"  # what Dreaming left for the morning (only Dreaming writes it)
@@ -177,6 +178,8 @@ def turn(routine: str, occurrence: str, zone: str = "") -> str:
     other = "dreaming" if routine == "sleep" else "sleep"
     if _holds(other):
         return f"{NAMES[other]} is running"
+    if _holds(ACQUAINT):  # (Getting to know you writes the same Life folder: brain/acquaint.py, never beside a night)
+        return "Getting to know you is running"
     if routine == "dreaming":
         sleep = next((i for i in schedules._load() if i["id"] == "sleep"), None)
         if sleep is not None and not sleep.get("paused") and not _ended("sleep", schedules.night_of(occurrence, zone), sleep):
@@ -192,6 +195,8 @@ def start(item: dict) -> bool:
         mine = _holds(routine)
         if mine and (not mine.get("process") or _alive(mine["process"])):
             return False  # (its run is going, or being started right now: never a second process)
+        if item.get("catch_up") and _catching(routine, occurrence).get("how") != "missed":
+            return False  # (a missed night already caught up: never a second run of it)
         if not mine:  # (else its process ended while its run at xPerfect may still go on: a new one follows it again)
             why = turn(routine, occurrence, item.get("zone", ""))
             if why:
@@ -282,7 +287,7 @@ async def make_room(local: bool, harness: str = "") -> bool:
     from brain import xperfect
     from brain.xperfect import THINKING_TITLE, XPerfect
     from core import jobs
-    for routine in NIGHT:
+    for routine in (*NIGHT, ACQUAINT):  # (Getting to know you gives its place to his work too: brain/acquaint.py)
         held = _read(HOME / routine / "attempt.json")
         if not held.get("worker") or held.get("ended") or bool(held.get("local")) != bool(local):
             continue
@@ -513,7 +518,8 @@ def instruction(routine: dict, part: dict | None = None, lines: int = 0, words: 
     bite = held // 8  # (bytes read at a time on a model whose room is known: many small reads fit between compactions)
     if folder_path and sizes(folder_path, bite):
         where.append(f"- The Life folder's own top files, with their sizes: {sizes(folder_path, bite)}.")
-    where.append("- Read the Life folder and the files named here, nothing else on this Mac. Read a large file in parts: "
+    where.append("- Read the Life folder and the files named here, nothing else on this Mac (apart from their mail and "
+                 "calendars, read only, where the words above ask you to look ahead). Read a large file in parts: "
                  "its size and lines first (wc -c -l), search it (grep -n), and read only the lines you need; change "
                  "files by small edits." + (f" This run's model holds about {held:,} tokens at once, its own instructions "
                  f"and tools taking about a quarter of that: read no more than about {bite:,} bytes at a time, never a "
@@ -531,7 +537,7 @@ def instruction(routine: dict, part: dict | None = None, lines: int = 0, words: 
     ask = (f"\n\nAt the end, on lines of their own: {CHANGED} and then every file in the Life folder you created, changed, "
            f"renamed or deleted, one path per line relative to the Life folder (or {CHANGED} nothing).")
     ask += (f" Then, on its own last line, {WORTH} and the same sentence, or {WORTH} nothing.") if dreaming else ""
-    return (f"{routine['prompt'].strip()}\n\nIt is {now.strftime('%A %d %B %Y, %H:%M')}. Where things are, on this Mac:\n"
+    return (f"{routine['prompt'].strip()}\n\nIt is {clock._now_text()}. Where things are, on this Mac:\n"
             + "\n".join(where) + "\nChange nothing outside the Life folder" + (" and that one file" if dreaming else "")
             + ", and send no message to anyone." + ask)
 
@@ -1016,8 +1022,8 @@ def _accepts(think, name: str) -> bool:
 
 
 ROLE = {"sleep": "Viventium's Sleep: it goes through the person's day and writes what should last into their Life folder "
-                 "by small edits, following that folder's own rules; it changes nothing outside the Life folder and sends "
-                 "no message to anyone",
+                 "by small edits, following that folder's own rules, and looks ahead in their mail, calendars and public "
+                 "alerts, read only; it changes nothing outside the Life folder and sends no message to anyone",
         "dreaming": "Viventium's Dreaming: it wanders through the person's Life folder for connections nobody has made yet and "
                     "writes at most three to its Insights, and one note in Viventium's own folder; it changes nothing else and "
                     "sends no message to anyone"}
@@ -1268,7 +1274,61 @@ def resume() -> list[str]:
             taken.append(routine)
         except OSError:
             (HOME / routine / "claim.json").unlink(missing_ok=True)
-    return taken
+    return taken + catch_up()
+
+
+# -- a missed night, caught up --
+
+CATCH_AGAIN = 10 * 60  # s between two starts of a catch-up that could not run yet (as a moment woken again)
+
+
+def _catching(routine: str, occurrence: str) -> dict:
+    """That occurrence's history line when it is a missed night marked for its catch-up ({} otherwise)."""
+    return next((r for r in reversed(schedules._load("runs")) if r["id"] == routine and r.get("catch_up")
+                 and schedules.same(r.get("due_at") or r["due"], occurrence)), {})
+
+
+def _missed_today(routine: str, now: dt.datetime) -> dict:
+    """This routine's latest night when it was missed and that was written today, while the routine is on and its next
+    turn has not come ({} otherwise): the night a catch-up may run."""
+    item = next((i for i in schedules._load() if i["id"] == routine), None)
+    if item is None or item.get("paused"):
+        return {}
+    line = next((r for r in reversed(schedules._load("runs")) if r["id"] == routine and r.get("night")), {})
+    if line.get("how") != "missed" or str(line.get("at", ""))[:10] != schedules.local(now).date().isoformat():
+        return {}
+    return line if schedules.instant(now) < schedules._at(item) else {}
+
+
+def catch_up(now: dt.datetime | None = None) -> list[str]:
+    """A night routine that did not run in its window (its history line says missed, and why: this Mac asleep, no
+    Worker free) is run once later that day, from every look of the clock (resume): no call is on, none of your work
+    runs on its place (_busy), and your last words were a while ago (core/routines._quiet_moment); Dreaming only once
+    that night's Sleep no longer waits for its own. It is that night's own run (the same occurrence: its night, its
+    span, its progress), started the usual way (start), and its line, when it ends, is the missed one, saying it was
+    caught up and why the night was missed. Never twice: only a line still missed, checked again under the schedules'
+    lock as it is claimed. The routines started."""
+    now = now or dt.datetime.now().astimezone()
+    missed = {routine: _missed_today(routine, now) for routine in NIGHT}
+    started = []
+    for routine, line in missed.items():
+        if not line or (routine == "dreaming" and missed["sleep"].get("night") == line.get("night")) or _holds(routine):
+            continue  # (nothing to catch up, Sleep's comes first, or its run is going: its status stays its own)
+        occurrence, kept = line.get("due_at") or line["due"], line.get("catch_up") or {}
+        if time.time() - float(kept.get("t") or 0) < CATCH_AGAIN:
+            continue
+        why = _busy(*place(next(r for r in routines.read() if r["id"] == routine))[:2]) or (
+            "" if routines._quiet_moment() else "you are talking with Viventium")
+        if why:
+            if status(routine).get("why") != why:
+                _status(routine, state="waiting", why=why, occurrence=occurrence, catch_up=True)
+            continue
+        schedules.annotate(routine, occurrence, catch_up={"missed": kept.get("missed", line.get("why", "")),
+                                                          "t": time.time(), "tries": int(kept.get("tries") or 0) + 1})
+        item = next((i for i in schedules._load() if i["id"] == routine), None)
+        if item is not None and start({**item, "occurrence": occurrence, "catch_up": True}):
+            started.append(routine)
+    return started
 
 
 async def _run(routine: dict, item: dict, occurrence: str, night: str, think) -> str:
@@ -1300,7 +1360,8 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
         _status(routine_id, state="waiting", why=why, occurrence=occurrence)
         schedules.waiting(routine_id, occurrence, why)
         return "later"
-    if schedules.instant(dt.datetime.now()) >= schedules._until(item, schedules.instant(occurrence, zone)):
+    if schedules.instant(dt.datetime.now()) >= schedules._until(item, schedules.instant(occurrence, zone)) \
+            and not _catching(routine_id, occurrence):  # (a missed night caught up runs in the day: catch_up)
         why = "your day had begun"
         _status(routine_id, state="waiting", why=why, occurrence=occurrence)
         schedules.waiting(routine_id, occurrence, why)
@@ -1317,6 +1378,11 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
     if kept.get("failed"):  # (no Worker writes his Life without its verified copy when a night commits)
         return _failed_before(routine_id, item, occurrence, night,
                               f"the copy of your Life folder before the night could not be made whole ({kept['failed']}); nothing was run")
+    if _catching(routine_id, occurrence) and not routines._quiet_moment():  # (a catch-up's last look before its Worker:
+        why = "you are talking with Viventium"  # the same quiet moment catch_up chose it in; it gives way, comes again)
+        _status(routine_id, state="waiting", why=why, occurrence=occurrence, catch_up=True)
+        day_file(routine_id).unlink(missing_ok=True)
+        return "later"
     if routine_id == "dreaming":
         note_file().unlink(missing_ok=True)
     _caffeinate()
@@ -1328,9 +1394,16 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
 
 
 def _failed_before(routine_id: str, item: dict, occurrence: str, night: str, why: str) -> str:
-    """A night that failed before any Worker was asked: its line says why; its day goes to the next night."""
+    """A night that failed before any Worker was asked: its line says why; its day goes to the next night. A catch-up's
+    line is the missed one (done() would find it settled and write nothing): it says the catch-up failed, and why."""
     day_file(routine_id).unlink(missing_ok=True)
-    schedules.done(routine_id, occurrence, how="failed", result=why, night=night, why=why, kept=_kept_item(item, routine_id))
+    if caught := _catching(routine_id, occurrence).get("catch_up"):
+        at = dt.datetime.now().isoformat(timespec="seconds")
+        schedules.annotate(routine_id, occurrence, how="failed", result=why[:1200], night=night, caught_up=at,
+                           why=f"{why}; tried as a catch-up at {at[11:16]}; the night was missed "
+                               f"({caught.get('missed') or 'why is not known'})")
+    else:
+        schedules.done(routine_id, occurrence, how="failed", result=why, night=night, why=why, kept=_kept_item(item, routine_id))
     _status(routine_id, state="done", how="failed", why=why, occurrence=occurrence)
     return "failed"
 
@@ -1537,6 +1610,7 @@ async def _try_routes(routine, item, occurrence, night, part, lines, words, thin
     tries = int(held.get("try") or 0)
     failed_routes = []
     order = await _routes(local, harness) if think is None else [harness]
+    caught = _catching(routine_id, occurrence).get("catch_up")  # (a missed night, caught up: its line is the missed one)
     attempt = {}
     for token in order:
         where_local, run_harness, account = local, harness, ""
@@ -1549,7 +1623,7 @@ async def _try_routes(routine, item, occurrence, night, part, lines, words, thin
         attempt = {"occurrence": occurrence, "night": night, "try": tries, "route": token, **_where(where_local),
                    "harness": run_harness, "span_kept": {k: part[k] for k in ("from", "to", "limited", "unread", "read_to") if k in part},
                    "item": _kept_item(item, routine_id), "began": time.time(), "worker": "", "run_id": "", "ended": False,
-                   "pid": os.getpid()}
+                   "pid": os.getpid(), **({"catch_up": caught} if caught else {})}
         _write(attempt_file, attempt)
         (folder(routine_id) / "stop.json").unlink(missing_ok=True)
         xp = XPerfect(local=where_local, title=THINKING_TITLE) if think is None else None
@@ -1659,11 +1733,14 @@ async def _watch(routine_id: str, occurrence: str, local: bool, attempt: dict, a
     from brain.xperfect import THINKING_TITLE, XPerfect
     item = next((i for i in schedules._load() if i["id"] == routine_id), {}) or attempt.get("item") or {}
     end = schedules._until({"repeat": "daily", "routine": routine_id, **item}, schedules.instant(occurrence, item.get("zone", "")))
+    caught = bool(attempt.get("catch_up"))  # (a missed night caught up in the day: it gives way to them, not to the day)
     while True:
         await asyncio.sleep(LOOK)
         why, day_began = "", False
         if call_live():
             why = "a call began"
+        elif caught:
+            why = "" if routines._quiet_moment() else "they spoke to Viventium"
         elif schedules.instant(dt.datetime.now()) >= end:
             why, day_began = "your day began: it gave this Mac back", True
         if why and attempt.get("worker"):
@@ -1756,8 +1833,15 @@ def _finish(routine: dict, attempt: dict) -> str:
     if not steps.get("line"):
         made = steps.get("commit") if isinstance(steps.get("commit"), str) else ""
         extra = {**line["extra"], **({"commit": made} if made else {})}
-        schedules.done(routine_id, occurrence, how=how, result=line["result"], kept=attempt.get("item") or _kept_item({}, routine_id),
-                       **extra)
+        if attempt.get("catch_up"):  # (its night's line was written as missed: it now says what the catch-up did)
+            at = dt.datetime.now().isoformat(timespec="seconds")
+            said = f"caught up at {at[11:16]}; the night was missed ({attempt['catch_up'].get('missed') or 'why is not known'})"
+            schedules.annotate(routine_id, occurrence, how=how, result=line["result"][:1200], caught_up=at,
+                               why="; ".join(w for w in (extra.pop("why", ""), said) if w),
+                               **{k: v for k, v in extra.items() if v not in (None, "")})
+        else:
+            schedules.done(routine_id, occurrence, how=how, result=line["result"], kept=attempt.get("item") or _kept_item({}, routine_id),
+                           **extra)
         steps["line"] = True
         _write(path, attempt)
     day_file(routine_id).unlink(missing_ok=True)

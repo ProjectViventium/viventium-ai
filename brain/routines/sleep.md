@@ -19,4 +19,9 @@ Go through today's conversations and what the Workers did, and harden what shoul
 
 Every fact you keep carries its date and where it came from. Write only what was said or verified; mark a guess as a guess. Then refresh the short view of who they are and what is going on now.
 
-Hand back three lines: what you kept, what you repaired, what is still open.
+Then look ahead, at the coming days. Where they are is in their Life (the "Where they are now" line of My days ahead, in its view under Views/; else CURRENT.md and Places/). Read their mail and their calendars (your connected apps for them; else their own signed-in mail and calendar in their Chrome; else this Mac's Mail and Calendar apps), read only, and public alerts for where they are. Look for new or changed bookings, cancellations, meetings that moved, pick-ups and returns, deadlines, and warnings for their area.
+- Write each finding into the Life folder as a dated note where its rules put it: Calendar/ for scheduled time, Places/ for where they stay, Events/ for the rest. Name and date it the way their notes there are, and change the note that is already there rather than adding a second.
+- Its first lines say what it is, when (dates, time and time zone), where you read it (the source, in words), and until when it holds ("expires:" with a date and time).
+- Write only what you read. What you could not reach, you say in what you hand back; never guess it.
+
+Hand back four lines: what you could not reach in your look ahead (or "reached everything"), what you found ahead, what you kept and repaired, what is still open.

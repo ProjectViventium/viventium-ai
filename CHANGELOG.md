@@ -2,6 +2,68 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.0 experimental · release 65 · 7 December 2026
+
+In short: Viventium keeps your coming week in mind, carries the last two days into every new conversation, and
+follows background work through to the end.
+
+- My days ahead. Viventium's view of you now keeps your next seven days, where you are now, your time zone and what
+  it still owes you. It is written in the background, on this Mac's own model, from the notes in your Life folder that
+  are dated for those days, calendar files there, and your calendar app's events once you allow it. It is on by
+  default. The time Viventium is told is your time: when your notes say you are in another time zone, it uses yours.
+- The menu bar app asks once about your calendar, at a quiet moment after your first conversation and never during a
+  call, and asks again if macOS forgets the answer. Once allowed, it writes your next two weeks of events (titles, times
+  and calendar names) into a note in your Life folder, on this Mac. Take Calendar access back in System Settings,
+  switch My days ahead off, or say no when it asks again, and it takes that note out again, unless you changed the
+  note. Allow Calendar there after turning macOS's request down, and it writes it. A calendar file's timed events
+  count on the day they fall on this Mac (in UTC or a named time zone).
+- A new conversation, call or chat now picks up about the last two days of conversation, as much as its mind has
+  room for (before, a fixed number of the last messages). The Memory page says so. Viventium's search of your
+  conversations reads the whole record, and what you asked it to forget stays out of its searches and its earlier
+  summaries.
+- Sleep, the nightly routine, now also looks at the coming days. It reads your mail and calendars, read only:
+  through the apps you connected for it, else your signed-in mail and calendar in Chrome, else this Mac's Mail and
+  Calendar apps, and public alerts for where you are. A night that did not run (the Mac asleep, for example) is run
+  once later that day. When Viventium looks something up on its own, it writes what it finds for the coming days as
+  dated notes, with their source and when they expire, where My days ahead reads them.
+- Check-ins: when the online mind cannot answer a check-in, the backup on this Mac answers it. A check-in now sees
+  what Viventium keeps in mind of you, and looks things up only when something is unclear or may be out of date. An
+  online mind that ends a reply with nothing is asked once more before the backup answers. A reply can take up to
+  eight tool steps.
+- Background work is followed through. Viventium compares each result of work it handed to a Worker with what you
+  asked, and sends the same Worker what is still missing, until it is done, you change or cancel it, or something
+  truly blocks it. A Worker's instructions stay small enough for a change to reach its running job; a change that
+  still cannot reach it stops that job, and you are told, instead of the job running on as it was. A Worker is told
+  which other work is already over, and how it ended, so finished work is not done or sent again. A job whose first
+  start is refused fails at once instead of waiting. A result kept quiet (you asked not to be told, or Viventium
+  started the work itself) is now weighed once when it is done: it stays quiet unless waiting would cost you, such as
+  a deadline that may pass before you ask or a risk to you, and then you are told.
+- Feelings. On the Character page, how a feeling is now and where it rests are each dragged on its own bar, a mix of
+  your own is named Custom, and beside your own words for a level the page says whether they are in use now. A
+  reaction starts at once when Viventium answers with a voice note or an action, and a change you make by hand
+  replaces its line about how it feels until its next reaction. Asked how it feels, Viventium no longer answers with
+  only one wish. Soulface is offered only where it can be added; an add that fails says why on its row and keeps the
+  dots.
+- Voice. The instructions for spoken replies now apply to every speaking voice (Grok, OpenAI, Chatterbox and macOS
+  speech), and each voice uses only its own documented sound tags, such as a laugh or a sigh, not one fixed list.
+  This Mac's own mind (Local) now has the same wording as the online mind, so its spoken replies may carry more tags.
+  Wing mode stays quiet when its check of whether words were meant for it gives no answer.
+- Calls from the phone: /call on Telegram and the phone doors' log say when the doors are shut where this Mac is now,
+  and why; `./vx status` says when they are shut. They open on the Wi-Fi that calling from the phone was turned on in,
+  or through Tailscale.
+- The picture tool's Qwen Image 2.1 takes up to ten separate reference pictures, in their order.
+- Getting to know you, a background reading of your stored conversations with your other AI apps on this Mac, is in
+  the code but off, and not offered in Settings yet.
+- For an install from source updated over its folder: delete `brain/prompts/feelings/voice_expression.md` and
+  `brain/prompts/feelings/voice_provider_xai.md`. This release no longer has them. A text of your own kept for either
+  of them in Light's `state/prompts/` folder is no longer read: their replacements are Feelings in the voice and Eve's
+  tags, which the Prompts page shows.
+- Checked by tests. Not yet proven: this release's disk image on a clean Mac, its Calendar question included; My days
+  ahead with a real calendar app's events on a clean Mac; Sleep's look at mail and calendars through connected apps on
+  a clean install.
+- Known limits: the calendar question comes after the first conversation, not during setup. My days ahead is written
+  by the small model on this Mac, so a Mac with 8 GB of memory, which runs none, does not write it.
+
 ## 0.5.0 experimental · release 64 · 1 December 2026
 
 - Calling from away, through Tailscale. In Settings, under Phone, a new switch, Call from anywhere, lets your phone

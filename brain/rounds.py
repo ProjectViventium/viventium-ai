@@ -407,7 +407,7 @@ def thought_of(text: str) -> str:
 
 def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None, had: list | tuple = (),
              count: int = 0, seen: list | None = None, seen_had: list | None = None) -> str:
-    from core import life
+    from core import clock, life
     parts = []
     if found is not None and not getattr(found, "answered", True):  # (it could not search: never "found nothing")
         why = getattr(found, "why", "")
@@ -418,7 +418,7 @@ def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None
                       "comes from:\n\n" + "\n\n".join(f"[{n}] {life.name_of(f['path'])} (line {f['line']}):\n{f['text']}"
                                                      for n, f in enumerate(found, 1)))
                      if found else "The memory search found nothing new.")
-    parts.append(f"It is now {dt.datetime.now().strftime('%A %d %B %Y, %H:%M')}.")
+    parts.append(f"It is now {clock._now_text()}.")  # (their time first when it differs: core/clock)
     try:
         # (what he corrected, in words: it holds over what is found. His forgets only for a part run on a Worker: it can
         # read his files on this Mac as they are, and the list is its only guard (it is told never to hint at it). A
@@ -549,10 +549,13 @@ async def _held_off(held, deadline: float) -> bool:
 
 
 async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, json_out: bool, busy,
-               quiet, room: int = THINK_ROOM, temperature: float = 0.3) -> tuple[str, str]:
+               quiet, room: int = THINK_ROOM, temperature: float = 0.3, whole: bool = False) -> tuple[str, str]:
     """This Mac's model (the Workers' own server), one part at a time, never while she speaks or your work runs there.
     However it ends (an answer, she begins to speak, your work starts, the wait runs out, or this part is stopped), its
-    request and its watcher are stopped and awaited, and its client closed."""
+    request and its watcher are stopped and awaited, and its client closed. whole: for a caller that keeps the answer
+    as it stands, only one the model ended itself, and is said to have (finish reason "stop"), is an answer: one its
+    token limit or anything else ended first, or one with no reason given, is none ("", "cut"); every other caller
+    gets what there is, as before."""
     url = os.environ.get("MEMORY_URL")
     if not url:
         return "", "no_place"
@@ -587,6 +590,8 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
                         reply = call.result()
                     except Exception as e:  # noqa: BLE001 (a model that cannot be asked: no thought)
                         return "", type(e).__name__
+                    if whole and reply.choices and reply.choices[0].finish_reason != "stop":
+                        return "", "cut"  # (ended before the model finished it: a caller that keeps it whole keeps none)
                     return (reply.choices[0].message.content or "") if reply.choices else "", "ok"
                 if watch not in done:
                     return "", "timeout"

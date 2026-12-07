@@ -27,7 +27,7 @@ import re
 import stat
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 from core.update_http import AsyncClient as MaintenanceClient
@@ -41,6 +41,14 @@ PROJECT_TITLE = "Viventium voice"
 THINKING_TITLE = "Viventium subconscious"  # the cortices' own project: never mixed with your jobs (brain/rounds.py)
 GOAL = "job"  # each job conversation's one goal, run on the job's own Worker
 REPORT_WAIT = 60.0  # s: after a job's Workers finish, how long its coordinator has to report them
+START_READS, START_READ_EVERY = 3, 2.0  # a refused first dispatch: its goal read this often, s apart, before the start fails (_refused)
+CLOSE_KEY = "light-unstarted"  # the key of Light's own stop of a goal its coordinator only recorded (XPerfect._close)
+CLOSE_RETRY = 30.0  # s: a stop xPerfect did not take is asked again no sooner
+# How many of xPerfect's own recovery cycles (5 s each by default: five minutes) a goal must have been seen as only
+# recorded before Light stops it. xPerfect's recovery visits 100 conversations a cycle, in turn, so this is about one
+# whole pass over 6,000 of them (less each cycle's own run time); a dispatch it was interrupted in is completed when
+# its conversation is visited.
+CLOSE_CYCLES = 60
 PUBLICATION_WAIT = 3.0  # s: looking up files must not hold a telling
 # xPerfect's own limits for what one request carries (coordinator.py: a goal's text; a dispatch's instruction and a
 # turn's message): within them a job's words go whole; past them, as an exact reference to the whole text on disk.
@@ -86,6 +94,33 @@ class PlaceBusy(RuntimeError):
 class Unreachable(RuntimeError):
     """xPerfect did not answer for a minute while a job was followed: its work may still be running and its result may
     still come (a restarting xPerfect is not a failed job). The caller decides what to say; the job is not failed here."""
+
+
+class SteerRefused(RuntimeError):
+    """xPerfect refused a change for a job's running work, and the goal it was for is still running (steer_goal, STEERED):
+    the change cannot reach it. The caller decides what becomes of that job (brain/queen.py update_worker stops a
+    running one). Never raised for a job whose work ended in between, a run that moved on (xPerfect's 409), a goal in
+    any other state (paused, held, not started: xPerfect steers none of those, and that says nothing of the change),
+    a goal that ended while another of the job runs, or an xPerfect that did not answer."""
+
+
+def refusal(status: int, text: str = "") -> RuntimeError:
+    """xPerfect's own error answer to a request, as _call raises it: the RuntimeError it always was (the same words), its
+    HTTP status kept with it for a caller that decides by the status (status_of), never by the words."""
+    error = RuntimeError(f"xPerfect {status}: {text[:300]}")
+    error.status = status
+    return error
+
+
+def status_of(error: BaseException) -> int:
+    """The HTTP status of xPerfect's own error answer (refusal), or 0 for any other error."""
+    status = getattr(error, "status", 0)
+    return status if isinstance(status, int) else 0
+
+
+STEER_PAUSES = (1.0, 2.0)  # s before a steer xPerfect answered with a 5xx is tried again (it may be passing): then refused
+STEER_BYTES = 96_000  # a change as one steer carries it (xPerfect takes one of at most 100 KiB): a longer one by exact()
+STEERED = ("queued", "running", "settling")  # the states of a run xPerfect takes a steer for (its own steer's test)
 
 
 # A Worker's own thinking effort, as xPerfect's host runtimes read it from that Worker's settings (a run dispatched by a
@@ -616,17 +651,24 @@ def pictures_note(pictures: str) -> str:
             f"{pictures}") if pictures else ""
 
 
-def exact(text: str, limit: int, job: str, part: str, max_bytes: int = 0) -> str:
+EXACT_NOTE = ("[The whole text is {n:,} characters, more than one request to a Worker holds. Read this file first "
+              "and work from it, it is the exact text; what follows is only its beginning:\n{path}\n]\n\n")
+# (a message of the conversation is what was said, never the work to do: its file is named, not put before the request)
+MESSAGE_NOTE = ("[This one message is {n:,} characters, more than this brief holds. Its exact text is in this file, for "
+                "when what it says matters; what follows is only its beginning:\n{path}\n]\n\n")
+
+
+def exact(text: str, limit: int, job: str, part: str, max_bytes: int = 0, note: str = EXACT_NOTE) -> str:
     """A job's words as one request to xPerfect carries them: whole when they fit its limit (always, but for a very
     long dictation with a very long conversation); else saved whole in this job's own file and referred to by its full
     path, with as much of the beginning as fits. Never cut without saying where the rest is (a Worker's goal was
     cut at 4,000 characters, and his words after that never reached it). max_bytes: a limit in UTF-8 bytes as well
-    (a coordinator's turn: TURN_BYTES)."""
+    (a coordinator's turn: TURN_BYTES). note: the line that names the file ({n} characters, {path}), as its reader
+    should take it (EXACT_NOTE: the work itself; MESSAGE_NOTE: one message of a conversation)."""
     if len(text) <= limit and (not max_bytes or len(text.encode("utf-8")) <= max_bytes):
         return text
     path = keep_text(job, part, text)
-    note = (f"[The whole text is {len(text):,} characters, more than one request to a Worker holds. Read this file first "
-            f"and work from it, it is the exact text; what follows is only its beginning:\n{path}\n]\n\n")
+    note = note.format(n=len(text), path=path)
     head = text[:max(0, limit - len(note) - 1)]
     if max_bytes:  # (whole characters only: a cut inside one is dropped)
         head = head.encode("utf-8")[:max(0, max_bytes - len(note.encode("utf-8")) - 1)].decode("utf-8", "ignore")
@@ -769,6 +811,79 @@ def reports(local: bool = False) -> bool:
         return True
 
 
+def recovery_every(local: bool = False) -> float:
+    """How often a place's xPerfect runs its own recovery (its scheduler's cycle: an interrupted dispatch or action is
+    completed there, and the goal then shows a Worker, a run or a blocker). Its default 5 s unless the place sets it."""
+    try:
+        return min(3600.0, max(1.0, float(_config(local)["env"].get("GLASSHIVE_SCHEDULER_INTERVAL_S", 5))))
+    except (OSError, ValueError, KeyError, TypeError):
+        return 5.0
+
+
+def _never_ran(goal: dict) -> bool:
+    """A goal stopped before any Worker had it: cancelled, no Worker, no run. It is over, and has no result."""
+    return goal.get("state") == "cancelled" and not goal.get("worker_id") and not goal.get("run_id")
+
+
+def recorded_only(goal: dict) -> bool:
+    """A goal xPerfect holds as recorded and not given to a Worker: its state "accepted", no Worker, no run. In
+    xPerfect's own words an accepted goal is not a running job: nothing works on it until a dispatch gives it a run."""
+    return goal.get("state") == "accepted" and not goal.get("worker_id") and not goal.get("run_id")
+
+
+def _reported(turns: list[dict]) -> set[str] | None:
+    """The runs whose results the coordinator was handed in a results turn it has answered (xPerfect's own notice: a
+    "worker_results" turn's message names each run). None when one of those notices cannot be read."""
+    runs: set[str] = set()
+    for turn in turns:
+        if turn.get("origin") != "worker_results" or not turn.get("response_json"):
+            continue
+        try:
+            runs |= {str(item["run_id"]) for item in json.loads(turn.get("message") or "")["items"]}
+        except (ValueError, KeyError, TypeError):
+            return None
+    return runs
+
+
+def unstarted(snap: dict, own: tuple[str, ...] = (GOAL,)) -> list[dict]:
+    """The goals of a job that its coordinator recorded and never gave to a Worker, once the job is otherwise over: the
+    ones Light closes (XPerfect._close), so the job can end and nothing starts after it is told. (Without it, a second
+    goal the coordinator records for the same request would hold a finished, reported job open.)
+    Only in the plainest shape, and anything else holds the job as before:
+    - every turn of the coordinator is answered or was stopped (one that failed, or waits for room, a limit or its
+      route, may run again and dispatch what it recorded);
+    - every other goal has a run of its own that has ended (none asking them something, blocked, held, waiting or
+      still starting: Light's own goal with no run yet is one of these), but for one stopped before any Worker had it
+      (closed a moment ago, when two were recorded);
+    - the coordinator answered a results turn that names each of those runs (it may record a goal first and dispatch it
+      when the results come), and each of those notices can be read.
+    Never a goal Light made itself (own: the job; and any goal named as their answer to its Worker is, GOAL-key: one
+    whose dispatch did not land is sent again by answer, never closed)."""
+    turns, goals = snap.get("turns") or [], snap.get("goals") or []
+
+    def stray(goal: dict) -> bool:
+        name = str(goal.get("goal_id") or "")
+        return recorded_only(goal) and name not in own and not name.startswith(GOAL + "-")
+    left = [g for g in goals if stray(g)]
+    rest = [g for g in goals if not stray(g) and not _never_ran(g)]
+    if not left or not rest or not turns:
+        return []
+    if not all(t.get("response_json") or t.get("blocker") == "cancelled" for t in turns):
+        return []
+    if not all(g.get("run_id") and g.get("state") in TERMINAL_RUN for g in rest):
+        return []
+    told = _reported(turns)
+    if told is None or not {str(run) for g in rest for run in (g.get("run_id"), g.get("control_run_id")) if run} <= told:
+        return []
+    return left
+
+
+def never_run(goals: list[dict], own: tuple[str, ...] = (GOAL,)) -> list[str]:
+    """The goals of a job that were recorded and stopped before any Worker had them (by Light, _close; by the
+    coordinator itself; by a stop of the whole job): named in the job's outcome, so its row in the log keeps them."""
+    return [str(g.get("goal_id")) for g in goals if _never_ran(g) and g.get("goal_id") not in own]
+
+
 def settled(snap: dict, quiet_since: float | None = None, now: float | None = None, wait: float | None = None) -> dict | None:
     """A job's outcome once its background Queen has answered every turn and none of its Workers is still
     working, else None. A Worker's result wakes the coordinator to report it (a "worker_results" turn);
@@ -820,11 +935,12 @@ class XPerfect:
         # brain/state-local is set up for), or the one you prefer.
         self.profile = os.environ.get("WORKERS_LOCAL_PROFILE", "claude-code") if local else os.environ.get("WORKER_PROFILE", "codex-cli")
         self.reporting = reports(local)
+        self.recovery_every = recovery_every(local)  # (a goal only recorded is closed after CLOSE_CYCLES of these)
 
     async def _call(self, method: str, path: str, body: dict | None = None) -> dict:
         response = await self.http.request(method, path, json=body)
         if response.is_error:
-            raise RuntimeError(f"xPerfect {response.status_code}: {response.text[:300]}")
+            raise refusal(response.status_code, response.text)
         return response.json()
 
     async def _project(self) -> str:
@@ -910,6 +1026,7 @@ class XPerfect:
         except RuntimeError as e:  # (the coordinator dispatched it first: the work runs either way)
             if "already" not in str(e).lower() and "409" not in str(e):
                 raise
+            await self._refused(conversation, str(e))
         if not self.reporting or again:  # local: one GPU; the coordinator's runtime owns the job, its model sits out
             # (it redid the work in its sandbox, held the one session slot, and its results came after the
             # call)
@@ -920,22 +1037,77 @@ class XPerfect:
                     raise
         return conversation, worker
 
-    async def steer_goal(self, conversation: str, key: str, message: str) -> None:
+    async def _refused(self, conversation: str, refusal: str) -> None:
+        """xPerfect refused the job's own dispatch (a 409). When its coordinator dispatched the goal first, the goal has
+        a Worker or a run and the work runs either way: nothing to do. When it has neither (the refusal came before
+        anything of the hand-over was saved: a Worker closed or held back, say), nobody will ever start it, and before
+        every such refusal was taken for the first case: the job's own goal stayed only recorded and its job open for
+        good. Read a few times first (a hand-over of its coordinator's to a new Worker is saved before its Worker is
+        attached); still only recorded, what was made for the job is stopped (best effort: nothing of it runs later) and
+        the start fails with xPerfect's own reason, as Workers._complete says it for an admission taken up again.
+        A read xPerfect answers with an error decides nothing: the dispatch counts as before (the work may well run:
+        never "could not start" on a guess). xPerfect away (Unreachable, a connection that fails) is raised as it is:
+        Workers._admit takes the same admission up again on this conversation, and _complete reads the goal itself."""
+        for attempt in range(START_READS):
+            if attempt:
+                await asyncio.sleep(START_READ_EVERY)
+            try:
+                snap = await self.job(conversation)
+            except Unreachable:
+                raise
+            except RuntimeError as e:
+                log.warning("job conversation %s: its dispatch was refused and its goal could not be read (%s): taken as "
+                            "dispatched, as before", conversation, str(e)[:120])
+                return
+            goal = next((g for g in snap.get("goals") or [] if g.get("goal_id") == GOAL), None)
+            if goal is None or not recorded_only(goal):  # (it has a Worker or a run, it ended, or it is not shown: as before)
+                return
+        try:
+            await self.stop(conversation)
+        except Exception as e:  # noqa: BLE001 (the start fails either way; what could not be stopped is said in the log)
+            log.warning("job conversation %s: its start was refused and it could not be stopped (%s)", conversation, str(e)[:120])
+        raise RuntimeError(f"xPerfect did not start it ({refusal[:160]})")
+
+    async def steer_goal(self, conversation: str, key: str, message: str, job: str = "") -> None:
         """A change for a job's running work: steered on its Worker itself (a native run steer), the job
         and its Worker unchanged. Its latest goal still at work is the one steered (a goal answered later, answer,
-        is its own). xPerfect's 409 (its run moved on: a steer replaces the run) is read again and tried once more."""
-        for attempt in (1, 2):
-            goals = [g for g in (await self.job(conversation)).get("goals") or [] if g.get("state") not in DONE]
+        is its own), never one its coordinator only recorded, which has no Worker and no run (recorded_only: before,
+        the change was refused that way). xPerfect's 409 (its run moved on: a steer replaces the run) is read again and
+        tried once more. Any other error status to the steer itself is xPerfect refusing the change (a 500, for
+        one, for a brief too large to steer): a 5xx is tried again after a pause (STEER_PAUSES; the same key, so never taken
+        twice), and a change still refused is read once more: SteerRefused only when the goal it was for was running
+        as the refused steer was sent and still is (STEERED: a run xPerfect steers, so it refused this change itself);
+        its work ended in between is said as that, and a goal in any other state then or now (paused, held, not
+        started yet, just started) raises xPerfect's own answer as it was.
+        A change longer than one steer holds (STEER_BYTES) is never a refusal: it is kept whole in the job's own file
+        and named by its path, with its beginning (exact; `job`: whose file)."""
+        message = exact(message, len(message), job or conversation, f"change-{key}", max_bytes=STEER_BYTES)
+        refused, conflicts, pauses, goal = None, 0, list(STEER_PAUSES), {}
+        while True:
+            goals = [g for g in (await self.job(conversation)).get("goals") or []
+                     if g.get("state") not in DONE and not recorded_only(g)]
             if not goals:
                 raise RuntimeError("its work is not running any more")
+            if refused is not None:  # (read again: was the goal the change was for a run xPerfect steers, and is it still?)
+                same = next((g for g in goals if g.get("goal_id") == goal.get("goal_id")), {})
+                raise SteerRefused(str(refused)) if {goal.get("state"), same.get("state")} <= set(STEERED) else refused
             goal = goals[-1]
-            try:
+            try:  # (a goal with no run yet names none, "": xPerfect answers that with its 409, never a missing field)
                 await self._call("POST", f"/v1/coordinator/conversations/{conversation}/goals/{goal['goal_id']}/control",
-                                 {"action": "steer", "run_id": goal.get("control_run_id") or goal.get("run_id"),
+                                 {"action": "steer", "run_id": goal.get("control_run_id") or goal.get("run_id") or "",
                                   "idempotency_key": key, "message": message})
                 return
             except RuntimeError as e:
-                if attempt == 2 or not str(e).startswith("xPerfect 409"):
+                status = status_of(e)
+                if status == 409:  # (its run moved on: read again, once)
+                    conflicts += 1
+                    if conflicts == 2:
+                        raise
+                elif status >= 500 and pauses:  # (it may be passing: once more after a pause, with the same key)
+                    await asyncio.sleep(pauses.pop(0))
+                elif status:
+                    refused = e
+                else:
                     raise
 
     async def answer(self, conversation: str, key: str, words: str, question: str = "", job: str = "",
@@ -992,7 +1164,7 @@ class XPerfect:
             asked = bound[-1]
             said = f"Their answer, in their own words:\n\n{words}"
             if mine is None and asked.get("state") not in DONE:  # (still at work: the answer goes into it, nothing stopped)
-                await self.steer_goal(conversation, key, said + pictures_note(pictures))
+                await self.steer_goal(conversation, key, said + pictures_note(pictures), job)
                 return asked["goal_id"]
             brief = job_text(job, "brief") if job else None
             instruction = ("This is one job of Viventium's background work, going on after its Worker asked them something."
@@ -1395,16 +1567,19 @@ class XPerfect:
         is said to be waiting, never "underway"; the wait is logged once, never per poll. An `approval` outcome carries
         a live native request. The caller shows it and resumes settlement with its request id."""
         failures, quiet_since, waiting_now = 0, None, set()
+        closing: dict = {}  # (goals its coordinator only recorded: seen since when, asked to stop when: _close)
         while True:
             try:
                 snap = await self.job(conversation)
                 failures = 0
             except (httpx.HTTPError, RuntimeError) as e:  # a restarting xPerfect is not a failed job
                 failures += 1
+                closing.pop("seen", None)  # (xPerfect may have restarted: what is to close is counted from its return)
                 if failures > 60:
                     raise Unreachable(f"xPerfect did not answer for a minute ({type(e).__name__})") from e
                 await asyncio.sleep(1.0)
                 continue
+            whole = snap  # (every goal and turn of the job, as xPerfect holds them)
             if goal_id:
                 snap = {**snap, "goals": [g for g in snap.get("goals") or [] if g.get("goal_id") == goal_id],
                         "turns": [t for t in snap.get("turns") or [] if t.get("origin") != "worker_results"]}
@@ -1447,8 +1622,51 @@ class XPerfect:
                             and goal.get("worker_id") and goal["run_id"] not in prior_runs]
                     if runs:
                         outcome.update(await self.publications(runs))
+                if named := never_run(whole.get("goals") or [], (GOAL, goal_id) if goal_id else (GOAL,)):
+                    outcome["unstarted"] = named  # (recorded, stopped before any Worker had them: kept in its row)
                 return await self._framed(conversation, outcome, said)
+            if not goal_id:  # (their answer's goal is read alone: the job's other goals are not its outcome)
+                await self._close(conversation, snap, closing)
             await asyncio.sleep(1.5)
+
+    def close_after(self) -> float:
+        """How long a goal must have been seen as only recorded before it is stopped: CLOSE_CYCLES of this place's
+        recovery cycles, never less than REPORT_WAIT."""
+        return max(REPORT_WAIT, CLOSE_CYCLES * self.recovery_every)
+
+    async def _close(self, conversation: str, snap: dict, closing: dict) -> None:
+        """Stop each goal of this job that its coordinator recorded and never gave to a Worker, once the job is
+        otherwise over (unstarted), with xPerfect's own control: the one it allows for a goal with no run, the one its
+        coordinator uses for a goal it recorded twice. Stopped, the goal reads "cancelled" and the job ends by
+        settled() as it always did; nothing can give it a Worker afterwards (xPerfect refuses a dispatch of a stopped
+        goal, and its recovery starts no work for one).
+        Only once the same goals have been seen that way, look after look without a break, for close_after (five
+        minutes): a dispatch xPerfect was interrupted in (its process ended between saving the dispatch and giving the
+        goal its Worker: the one way a goal with a dispatch reads as only recorded, as every other failure leaves a
+        blocker) is completed when its recovery next visits the conversation, and the goal then shows a Worker, a run
+        or a blocker, which is never closed. A look that fails starts the count again (settle). The stop itself cannot
+        ask xPerfect whether a dispatch is saved: that check belongs in xPerfect's own stop.
+        A stop xPerfect refuses (the goal has a run after all: 409) or cannot take changes nothing: the job waits on,
+        and it is asked again no sooner than CLOSE_RETRY."""
+        names = tuple(str(goal.get("goal_id") or "") for goal in unstarted(snap))
+        if names != closing.get("seen"):  # (seen anew, or not the same goals: counted from now)
+            closing.update(seen=names, since=time.monotonic())
+        if time.monotonic() - closing["since"] < self.close_after():
+            return
+        asked = closing.setdefault("asked", {})
+        for name in names:
+            if not name or time.monotonic() - asked.get(name, -CLOSE_RETRY) < CLOSE_RETRY:
+                continue
+            again, asked[name] = name in asked, time.monotonic()
+            try:
+                await self._call("POST", f"/v1/coordinator/conversations/{conversation}/goals/{quote(name, safe='')}/control",
+                                 {"action": "stop", "run_id": "", "idempotency_key": f"{CLOSE_KEY}-{name}"[:160]})
+                log.warning("job %s: goal %s was recorded and never given to a Worker: closed, not waited for",
+                            conversation, name)
+            except (httpx.HTTPError, RuntimeError, ValueError) as e:  # (refused, away, or an answer that cannot be read)
+                if not again:  # (said once: it is asked again quietly)
+                    log.warning("job %s: goal %s was recorded and never given to a Worker; it could not be closed "
+                                "(%s): the job waits on", conversation, name, str(e)[:120])
 
     def here(self) -> bool:
         """Whether this place's Workers run on this Mac's own model, by its declared kind: the place on this Mac beside

@@ -32,6 +32,7 @@ import os
 import subprocess
 import sys
 import time
+import zoneinfo
 from pathlib import Path
 
 from core.paths import data
@@ -46,10 +47,23 @@ LOCK = data("logs", ROOT) / "tests.lock"  # held by a live ./vx test run (vx: te
 log = logging.getLogger("clock")
 
 
+def _held_back() -> bool:
+    """Whether My days ahead is held back now after a change of theirs (core/life.days_held_back), and can be written
+    now: while work of theirs runs on this Mac its writing would only give way to it the whole wait, so it does not
+    take the one slot from the five sections then (brain/rounds.yours_here)."""
+    from brain import rounds
+    try:
+        return bool(life.days_held_back(life.in_force())) and not rounds.yours_here()
+    except life.Unreadable:
+        return False
+
+
 class Upkeep:
     """What an always-on process looks after every tick, whatever the channel: the Codex and Claude CLIs main
     Viventium shares keep their permissions (core/shared.py), and her Life core view is rebuilt when it is
-    stale. Heavy model work waits while a call is on (one GPU on local: it slowed her voice)."""
+    stale, its days ahead when a note of them changed or a new day began. Heavy model work waits while a call is on
+    (one GPU on local: it slowed her voice), except My days ahead after a correction or a forget of theirs: written
+    again at once, during a call too, on this Mac's model behind any turn of theirs."""
 
     def __init__(self) -> None:
         self.core_job = None  # the Life core rebuild, when one is running
@@ -59,9 +73,23 @@ class Upkeep:
             shared.check()
             from core import attachments
             attachments.upkeep(background=True)  # (what he sent more than 30 days ago goes, at most once an hour)
-            if life.core_is_stale() and not call_live() and (self.core_job is None or self.core_job.poll() is not None):
-                self.core_job = subprocess.Popen([sys.executable, "-m", "core.life", "core"], cwd=ROOT,
-                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            # (one at a time: the five sections first, then My days ahead, each in a process of its own; the
+            # conversation reads whatever is written already and never waits for either. My days ahead held back after
+            # a change of theirs goes first, during a call too: it is written on this Mac's model behind any turn of
+            # theirs, and gives way to one, core/life.refresh_days)
+            if self.core_job is None or self.core_job.poll() is not None:
+                days = life.days_ahead_is_stale()
+                held = days and _held_back()
+                if job := "days" if held else "" if call_live() else "core" if life.core_is_stale() else "days" if days else "":
+                    self.core_job = subprocess.Popen([sys.executable, "-m", "core.life", job], cwd=ROOT,
+                                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            from brain import acquaint  # (Getting to know you: off until its evals pass; a pass in its own process,
+            if acquaint.due():           # its first at .first-ready on Hybrid, after the first conversation on Local)
+                acquaint.start()
+            if acquaint.ask_due():       # (its one question, once, after the first conversation: the menu bar asks)
+                acquaint.ask()
+            else:                        # (taken back while it waits, if a call began or they spoke again)
+                acquaint.unask()
         except Exception:
             log.exception("upkeep")
 
@@ -150,7 +178,26 @@ async def wake_due_async(queen, taker: str, now: dt.datetime | None = None) -> l
 
 
 def _now_text() -> str:
-    return dt.datetime.now().astimezone().strftime("%A %Y-%m-%d %H:%M:%S %Z")
+    """The time now, as every note that tells a model the time says it (her turns, a moment that came, a check-in's
+    facts, the greeting's notes: brain/queen._now). This Mac's clock, as before; when her standing view says where they
+    are now in a zone that is not this Mac's (core/life.zone_now, core/xclock.zone), their time first, then this Mac's,
+    which is still the local time her tools take unless she gives them their zone (schedule's zone, tell_at's offset);
+    on a day both clocks read the same it says so, as a time set for another season can still differ."""
+    from core import xclock
+    here = dt.datetime.now().astimezone()
+    mac = here.strftime("%A %Y-%m-%d %H:%M:%S %Z")
+    try:
+        zone = life.zone_now()
+        there = here.astimezone(zoneinfo.ZoneInfo(zone)) if zone and zone != xclock.zone() else None
+    except Exception:  # noqa: BLE001 (a view that cannot be read says no zone: this Mac's time, as before)
+        return mac
+    if there is None:  # (no zone, or this Mac's own)
+        return mac
+    if there.utcoffset() == here.utcoffset():
+        return (f"{mac}; where they are ({zone}) the clock reads the same today, but a time you give your tools for "
+                "them takes their zone")
+    return (f"{there.strftime('%A %Y-%m-%d %H:%M:%S %Z')} where they are ({zone}); this Mac's clock reads {mac}, the "
+            "local time your tools take unless you give them their zone")
 
 
 def woken(queen, item: dict) -> asyncio.Task:

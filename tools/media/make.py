@@ -3,7 +3,7 @@
     tools/media/make MODEL "what it should show" [--from PICTURE] [--size 1024x1024] [--seconds 6] [--seed N]
 
     MODEL      z-image-turbo (fast, from words) | qwen-image-2.1 (detailed; changes a picture) | minimax-h3 (video)
-    --from     a picture to change (qwen-image-2.1) or to start a video from
+    --from     a picture to change (qwen-image-2.1) or to start a video from; repeat for Qwen references
     --seconds  a video's length: 2 (the default) or 6
     --seed     the same number and words make the same picture again; without it, each one is new
 
@@ -31,7 +31,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Make a picture or a short video on this Mac.")
     parser.add_argument("model", choices=list(install.MEDIA))
     parser.add_argument("prompt")
-    parser.add_argument("--from", dest="source", type=Path)
+    parser.add_argument("--from", dest="sources", type=Path, action="append", default=[])
     parser.add_argument("--size", default="")
     parser.add_argument("--seconds", type=float, default=2)
     parser.add_argument("--seed", type=int, default=None)  # (a fixed one made every "another selfie" the same picture)
@@ -45,20 +45,25 @@ def main() -> int:
     except ValueError:
         print("A size looks like 1024x1024.", file=sys.stderr)
         return 1
-    if args.source and not is_video and len(spec["commands"]) == 1:  # said plainly, with the way out
+    if args.sources and not is_video and len(spec["commands"]) == 1:  # said plainly, with the way out
         print(f"{spec['name']} makes pictures from words only. To change an existing picture, choose Qwen Image 2.1 "
               "in Settings, under Photos and videos.", file=sys.stderr)
         return 1
+    if (is_video and len(args.sources) > 1) or len(args.sources) > 10:
+        print("Video accepts one reference; Qwen Image 2.1 accepts up to ten separate references.", file=sys.stderr)
+        return 1
     workspace = Workspace.open(Path.cwd())
-    reference = None
-    if args.source:  # the engine reads a picture from the folder it works in: one from elsewhere is copied in
-        source = args.source.expanduser().resolve()
+    references = []
+    for original in args.sources:  # preserve separate inputs and their order, including identical basenames
+        source = original.expanduser().resolve()
         if not source.is_file():
             print(f"There is no picture at {source}.", file=sys.stderr)
             return 1
         if not source.is_relative_to(workspace.root):
-            source = Path(shutil.copy(source, workspace.artifacts() / f"from-{source.name}"))
-        reference = str(source.relative_to(workspace.root))
+            source = Path(shutil.copy(source, workspace.artifacts() / f"from-{secrets.token_hex(8)}-{source.name}"))
+            source.chmod(0o600)
+        references.append(str(source.relative_to(workspace.root)))
+    reference = (references[0] if len(references) == 1 else references) if references else None
     ffmpeg = shutil.which("ffmpeg")
     # The weights are the folder their proof names (install.proved), never found again from "~": a Worker's shell has a
     # home of its own, where main Viventium's folder is not (Qwen Image 2.1 was "unavailable" to every Worker).

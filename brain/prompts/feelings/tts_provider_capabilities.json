@@ -3,6 +3,16 @@
   "schema_version": 1,
   "contract": "viventium_tts_provider_capabilities",
   "providers": {
+    "mac_say": {
+      "display_label": "macOS voice",
+      "runtime_models": [],
+      "usage_prompt": "voice_provider_mac"
+    },
+    "openai": {
+      "display_label": "OpenAI Alloy",
+      "runtime_models": [{"id": "gpt-4o-mini-tts"}],
+      "usage_prompt": "voice_provider_openai"
+    },
     "xai": {
       "display_label": "xAI",
       "default_model": "xai-tts",
@@ -44,9 +54,15 @@
         "supported": true,
         "mode": "chatterbox_nonverbal_markers",
         "exact_tokens": [
-          "[laugh]",
+          "[clear throat]",
           "[sigh]",
-          "[gasp]"
+          "[shush]",
+          "[cough]",
+          "[groan]",
+          "[sniff]",
+          "[gasp]",
+          "[chuckle]",
+          "[laugh]"
         ],
         "runtime_policy": "preserve_exact_tokens",
         "context_sentences": 1,
@@ -57,7 +73,7 @@
         "status": "model_authored_inline_controls"
       },
       "sources": [
-        "https://github.com/resemble-ai/chatterbox",
+        "https://github.com/resemble-ai/chatterbox/blob/master/gradio_tts_turbo_app.py#L9-L12",
         "https://huggingface.co/ResembleAI/chatterbox-turbo",
         "https://huggingface.co/mlx-community/chatterbox-turbo-8bit/blob/main/added_tokens.json"
       ]

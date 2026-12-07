@@ -32,6 +32,7 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
     rel = f"Views/{life.CORE_NAME}"
     live = life.in_force() if live is None else live
     forgets = [c for c in live if c["kind"] == "forget"]
+    held = life.days_held_back(live)  # (My days ahead after a change of theirs: held back until written again, as she reads it)
     out, section = [], ""
     for number, line in enumerate(path.read_text(errors="replace").split("\n"), 1):
         text = line.strip()
@@ -39,6 +40,8 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
             continue
         if title := life.core_title(line):  # (its titles are the runtime's: always a heading, never a line to change,
             section = title                 # with or without the marks a model wrote)
+            continue
+        if section == life.DAYS_TITLE and (held or not life.days_on()):  # (off: not shown, as before it existed)
             continue
         if heading := re.match(r"#{1,6}\s+(.*)", text):
             shown = life.current(line, 0.0, live, rel, first=number)

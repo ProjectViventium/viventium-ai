@@ -1,5 +1,4 @@
 ---
-source: main Viventium's surface/voice_provider_chatterbox.md (v4) and telegram_audio_provider_chatterbox.md,
-  the marker rules only, for Chatterbox Turbo's documented markers.
+source: Resemble AI's Chatterbox Turbo event tags and model-card usage example.
 ---
-With this voice, the available sound controls are {{controls}}. They make the sound itself. Put one between sentences, never inside a sentence.
+Chatterbox Turbo is selected. Its documented sound tags are {{controls}}. Copy the tag exactly and place it where the sound would naturally happen as you speak, including within a sentence. Chatterbox may skip a requested sound.

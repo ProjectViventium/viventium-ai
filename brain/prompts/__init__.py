@@ -54,10 +54,10 @@ def entry(prompt_id: str) -> dict:
 
 
 def body(raw: str) -> str:
-    """A prompt file's text without its front matter."""
+    """Remove front matter and the file newline. Keep spaces that belong to the prompt."""
     if raw.startswith("---\n") and "\n---\n" in raw[4:]:
         raw = raw[4:].split("\n---\n", 1)[1]
-    return raw.strip()
+    return raw.lstrip().rstrip("\r\n")
 
 
 def shipped(prompt_id: str) -> str:
@@ -74,7 +74,7 @@ def text(prompt_id: str) -> str:
     if prompt_id in _trying.get():
         return _trying.get()[prompt_id]
     try:
-        words = _yours(prompt_id).read_text(encoding="utf-8").strip()
+        words = _yours(prompt_id).read_text(encoding="utf-8").lstrip().rstrip("\r\n")
     except FileNotFoundError:
         _set_aside.pop(prompt_id, None)
         return shipped(prompt_id)
@@ -209,7 +209,7 @@ def _save(prompt_id: str, words: str, expected: str | None) -> str:
                          f"This one cannot be changed here yet: {found['reader']} does not read the ledger.")
     if expected is not None and expected != revision(prompt_id):
         raise ValueError("This text changed since you opened it: look at it again before you save.")
-    words = (words or "").strip()
+    words = (words or "").lstrip().rstrip("\r\n")
     ships, mine = shipped(prompt_id), _yours(prompt_id)
     if not words or words == ships:
         if mine.exists():

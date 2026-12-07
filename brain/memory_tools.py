@@ -138,21 +138,24 @@ def _list(text: str) -> tuple[str, ...]:
 
 
 @function_tool()
-async def recall(ctx: RunContext, keywords: str, only: str = "") -> str:
-    """Search the user's own Life memory: past conversations, people, plans, identity and
-    preferences. The messages shown now are not their full history: this tool retrieves facts from
-    older saved records. Before answering a personal-history question or saying you don't remember
-    or have no record, search here; a fact absent from this chat may be saved in Life.
-    General ideas, drafts or advice need no search just to be more personal. Use supplied context
-    directly; look up older personal facts when the request actually needs them.
+async def recall(ctx: RunContext, question: str, only: str = "", words: str = "") -> str:
+    """Search what you keep of the user: their Life memory (their notes, people, plans, summaries of
+    past conversations) and the conversation record (every message between you, on every channel,
+    as it stands now). The messages shown now are not all of it. Before answering a question about
+    their life or your past conversations, or saying you don't remember, ask here. General ideas,
+    drafts or advice need no search just to be more personal.
 
     Args:
-        keywords: 2-6 distinctive words, e.g. "Biscuit dog vet".
+        question: What you want to know, as a plain question, e.g. "What did they say about Robin's
+            new job, and when does it start?". The search reads its meaning.
         only: Only when they say where to look ("only in my plans"): those Life folders, comma-separated,
             e.g. "Plans". Usually empty.
+        words: Exact words to find too, when you know some (a name, a place), e.g. "Biscuit vet".
+            Usually empty.
     """
     # (each half inside the wait, so what one found is given when the other is slow: core/memory._search)
-    found = await _within(RECALL_WAIT, memory.search, keywords, _list(only), max(0.5, RECALL_WAIT - RECALL_ROOM))
+    found = await _within(RECALL_WAIT, memory.search, question, _list(only), max(0.5, RECALL_WAIT - RECALL_ROOM),
+                          words.strip(), _now(ctx))
     return RECALL_LATE if found is None else found
 
 
@@ -190,7 +193,8 @@ async def memory_forget(ctx: RunContext, what: str, passages: str = "") -> str:
         what: The words of what to forget, as they are written, e.g. "the surprise party".
         passages: Where it is, as recall or a look showed it: the file and line, e.g.
             "Plans/Party.md:4" or "conversation-2026-10-02-3f9a2b:7" (a past conversation, by the name recall
-            gives it), or the full row:<n>:<digest> from a look for a conversation message, comma-separated;
+            gives it), or the full row:<n>:<digest> recall or a look gives a message of the conversation (name
+            those too: a message that said it keeps it), comma-separated;
             for a whole past conversation, its name (an older one first gives back its messages, with one
             all:<mark> that names them all). Without them nothing is kept yet: a look comes back,
             for you to name them.

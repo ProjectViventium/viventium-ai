@@ -76,6 +76,8 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSUIElement</key><true/>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
+  <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>
@@ -105,17 +107,25 @@ ln -s /Applications "$layout/Applications"
 identity=${VX_SIGN_IDENTITY:--}
 sign_options=()
 app_options=()
+# Under the hardened runtime the app reads Calendar only with its entitlement (My days ahead's calendar note).
+calendar_entitlement='<key>com.apple.security.personal-information.calendars</key><true/>'
 if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
-elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
-  sign_options=(--options runtime)
-  if [ -n "$sparkle" ]; then
-    cat >"$tmp/standin.entitlements" <<'STANDIN'
+  cat >"$tmp/app.entitlements" <<APP
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict><key>com.apple.security.cs.disable-library-validation</key><true/></dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement</dict></plist>
+APP
+  app_options=(--entitlements "$tmp/app.entitlements")
+elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
+  sign_options=(--options runtime)
+  library=""
+  if [ -n "$sparkle" ]; then library='<key>com.apple.security.cs.disable-library-validation</key><true/>'; fi
+  cat >"$tmp/standin.entitlements" <<STANDIN
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>$calendar_entitlement$library</dict></plist>
 STANDIN
-    app_options=(--entitlements "$tmp/standin.entitlements")
-  fi
+  app_options=(--entitlements "$tmp/standin.entitlements")
 fi
 if [ -n "$sparkle" ]; then
   framework="$app/Contents/Frameworks/Sparkle.framework/Versions/B"

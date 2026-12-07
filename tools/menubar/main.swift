@@ -1646,9 +1646,215 @@ func glass(around content: NSView) -> NSView {
     return made
 }
 
+// -- Getting to know you: its one moment after the first conversation --
+// Nothing is asked during first run. Once the first conversation is over, the clock's upkeep leaves
+// state/core/acquaint/ask.json (brain/acquaint.ask_due), and takes it back when a call begins or they speak again:
+// this app asks only while it is there, never during a call. With Getting to know you on, it asks once for browser
+// history and opens Full Disk Access if they use Safari and say yes; My days ahead adds macOS's Calendar prompt. With
+// My days ahead on and no Calendar answer yet (Getting to know you off, or turned on later), a short question of its
+// own comes first, then macOS's prompt. Answers go in permissions.json (core/acquaint.permissions). While allowed and
+// My days ahead is on, the app writes two weeks of events to Calendar/From_your_calendar_app.md in Life. Getting to
+// know you alone can keep the allowed copy of Safari's history in Light's state.
+
+import CoreFoundation
+import CryptoKit
+import EventKit
+
+let acquaintFolder = ownPath("state/core/acquaint")
+let calendarNoteName = "From_your_calendar_app.md"  // (core/life.CALENDAR_NOTE)
+let calendarDays = 14
+let fullDiskAccess = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles")!
+enum Calendars { static let store = EKEventStore() }  // (made on first use: never by a check, an icon or a start)
+
+func acquaintWords(safari: Bool, calendar: Bool) -> (title: String, detail: String) {
+    var detail = "Viventium can read your browser history on this Mac to learn what you’re into."
+    if safari { detail += " Safari also needs Full Disk Access: System Settings opens for it." }
+    if calendar { detail += " Then macOS asks about your Calendar, so Viventium knows your coming days." }
+    return ("Help Viventium get to know you", detail)
+}
+
+let calendarWords = (title: "Let Viventium see your coming days",
+                     detail: "Viventium can read the next two weeks of your Calendar on this Mac: titles, times and "
+                             + "calendar names only. macOS asks next.")
+
+func safariIsDefault() -> Bool {
+    guard let app = NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.com")!) else { return false }
+    return Bundle(url: app)?.bundleIdentifier == "com.apple.Safari"
+}
+
+func readJSON(_ path: String) -> [String: Any] {
+    guard let data = FileManager.default.contents(atPath: path),
+          let found = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+    return found
+}
+
+/// A saved setting as a real JSON boolean (a number or a string is none), as core/state.setting reads it.
+func jsonBool(_ value: Any?) -> Bool? {
+    (value as? NSNumber).flatMap { CFGetTypeID($0) == CFBooleanGetTypeID() ? $0.boolValue : nil }
+}
+
+/// Getting to know you is on only when saved as true (core/acquaint.on); My days ahead unless saved as false
+/// (core/life.days_on).
+func acquaintSettings() -> (acquaint: Bool, days: Bool) {
+    let settings = readJSON(ownPath("state/settings.json"))
+    return (jsonBool(settings["acquaint"]) == true, jsonBool(settings["days_ahead"]) != false)
+}
+
+/// A file written whole at once (0600, its folder 0700 when made); nothing written when it already says that.
+@discardableResult
+func writeWhole(_ path: String, _ data: Data) -> Bool {
+    if FileManager.default.contents(atPath: path) == data { return false }
+    let folder = (path as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    let temp = path + ".part"
+    guard FileManager.default.createFile(atPath: temp, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+    if Darwin.rename(temp, path) != 0 { unlink(temp); return false }
+    return true
+}
+
+func keepAnswers(_ more: [String: Any]) {
+    let path = "\(acquaintFolder)/permissions.json"
+    let answers = readJSON(path).merging(more) { _, new in new }
+    if let data = try? JSONSerialization.data(withJSONObject: answers, options: [.sortedKeys]) { writeWhole(path, data) }
+}
+
+func askCalendar(_ done: @escaping (String) -> Void) {
+    switch EKEventStore.authorizationStatus(for: .event) {
+    case .fullAccess: return done("granted")
+    case .notDetermined: break
+    default: return done("denied")
+    }
+    let answer: (Bool, Error?) -> Void = { ok, _ in DispatchQueue.main.async { done(ok ? "granted" : "denied") } }
+    if #available(macOS 14.0, *) { Calendars.store.requestFullAccessToEvents(completion: answer) }
+    else { Calendars.store.requestAccess(to: .event, completion: answer) }
+}
+
+func showAcquaintAlert(_ words: (title: String, detail: String)) -> Bool {
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = words.title
+    alert.informativeText = words.detail
+    alert.addButton(withTitle: "Yes")
+    alert.addButton(withTitle: "Not now")
+    return alert.runModal() == .alertFirstButtonReturn
+}
+
+struct AcquaintAccess {
+    var safari = safariIsDefault
+    var calendarPending = { EKEventStore.authorizationStatus(for: .event) == .notDetermined }
+    var calendarGiven = { EKEventStore.authorizationStatus(for: .event) == .fullAccess }
+    var show = showAcquaintAlert
+    var request = askCalendar
+    var export = { DispatchQueue.global(qos: .utility).async { exportCalendar() } }
+    var withdraw = { DispatchQueue.global(qos: .utility).async { withdrawCalendarNote() } }
+}
+
+struct CalendarItem { let title: String; let start: Date; let end: Date; let allDay: Bool; let calendar: String }
+
+/// Their calendar note, as Life keeps it: one line per event, by its start, with its day, its times and its calendar's
+/// name; titles, times and calendar names only (never its notes, its people or its place).
+func calendarNote(_ items: [CalendarItem], from day: Date) -> String {
+    let date = DateFormatter(), time = DateFormatter()
+    date.locale = Locale(identifier: "en_US_POSIX"); date.dateFormat = "yyyy-MM-dd"
+    time.locale = Locale(identifier: "en_US_POSIX"); time.dateFormat = "HH:mm"
+    var lines = ["<!-- Written by Viventium AI's menu bar app from this Mac's calendar, for the \(calendarDays) days from "
+                 + "\(date.string(from: day)). Written again when it changes: edit your calendar, not this note. -->",
+                 "# From your calendar app", ""]
+    for item in items.sorted(by: { ($0.start, $0.title) < ($1.start, $1.title) }) {
+        let title = item.title.split(whereSeparator: \.isNewline).joined(separator: " ").trimmingCharacters(in: .whitespaces)
+        let first = date.string(from: item.start)
+        let when: String
+        if item.allDay {
+            let last = date.string(from: item.end.addingTimeInterval(-1))
+            when = first + (last > first ? " to \(last)" : "") + ", all day"
+        } else {
+            let last = date.string(from: item.end)
+            when = "\(first) \(time.string(from: item.start)) to " + (last == first ? "" : "\(last) ") + time.string(from: item.end)
+        }
+        lines.append("- \(when): \(title.isEmpty ? "(no title)" : title)" + (item.calendar.isEmpty ? "" : " (\(item.calendar))"))
+    }
+    if lines.count == 3 { lines.append("- Nothing in your calendar for these days.") }
+    return lines.joined(separator: "\n") + "\n"
+}
+
+func exportCalendar() {
+    let settings = acquaintSettings()
+    guard settings.days, EKEventStore.authorizationStatus(for: .event) == .fullAccess else { return }
+    let folder = vx(["life"]).said.trimmingCharacters(in: .whitespacesAndNewlines)
+    var isFolder: ObjCBool = false
+    let day = Calendar.current.startOfDay(for: Date())
+    guard !folder.isEmpty, FileManager.default.fileExists(atPath: folder, isDirectory: &isFolder), isFolder.boolValue,
+          let end = Calendar.current.date(byAdding: .day, value: calendarDays, to: day) else { return }
+    let found = Calendars.store.events(matching: Calendars.store.predicateForEvents(withStart: day, end: end, calendars: nil))
+    let items = found.map { CalendarItem(title: $0.title ?? "", start: $0.startDate, end: $0.endDate, allDay: $0.isAllDay,
+                                         calendar: $0.calendar?.title ?? "") }
+    guard acquaintSettings().days else { return }
+    if writeCalendarNote(folder, Data(calendarNote(items, from: day).utf8)) {
+        note("getting to know you: calendar note written (\(items.count) events)")
+    }
+}
+
+/// The calendar note written into Life, and the hash of what was written kept in Light's state outside Life
+/// (state/core/light-written, as core/life._record_written keeps the standing view's): a background pass that finds
+/// the note changed knows it was this app, never its Worker (core/life.light_wrote). Written after the note, so a pass
+/// that looks in between counts the note as not Light's (it fails closed).
+@discardableResult
+func writeCalendarNote(_ folder: String, _ data: Data) -> Bool {
+    let rel = "Calendar/\(calendarNoteName)"
+    let path = "\(folder)/\(rel)"
+    let wrote = writeWhole(path, data)
+    guard wrote || FileManager.default.contents(atPath: path) == data else { return false }
+    let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    writeWhole(ownPath("state/core/light-written/\(rel.replacingOccurrences(of: "/", with: "--")).sha256"), Data((hash + "\n").utf8))
+    return wrote
+}
+
+/// The calendar note taken out of Life once Calendar access is taken back in System Settings, My days ahead is off, or
+/// they said no: My days ahead then reads no note of this app's. Only the note as this app wrote it (the hash it kept);
+/// one changed since is theirs and stays. Whether it was taken out.
+@discardableResult
+func withdrawCalendarNote(_ given: String? = nil) -> Bool {
+    let folder = given ?? vx(["life"]).said.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rel = "Calendar/\(calendarNoteName)"
+    let path = "\(folder)/\(rel)", kept = ownPath("state/core/light-written/\(rel.replacingOccurrences(of: "/", with: "--")).sha256")
+    guard !folder.isEmpty, let data = FileManager.default.contents(atPath: path),
+          let hash = try? String(contentsOfFile: kept, encoding: .utf8),
+          SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == hash.trimmingCharacters(in: .whitespacesAndNewlines),
+          (try? FileManager.default.removeItem(atPath: path)) != nil else { return false }
+    try? FileManager.default.removeItem(atPath: kept)
+    note("getting to know you: calendar note taken out (Calendar access taken back, My days ahead off, or a no kept)")
+    return true
+}
+
+/// Safari's history copied into Light's state when it changed (it is readable only with Full Disk Access).
+func copySafari() {
+    let from = home.appendingPathComponent("Library/Safari").path, into = "\(acquaintFolder)/safari"
+    guard let reading = FileHandle(forReadingAtPath: "\(from)/History.db") else { return }
+    reading.closeFile()
+    try? FileManager.default.createDirectory(atPath: into, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    var copied = 0
+    for name in ["History.db", "History.db-wal"] {
+        let source = "\(from)/\(name)", target = "\(into)/\(name)"
+        let was = try? FileManager.default.attributesOfItem(atPath: source)
+        let had = try? FileManager.default.attributesOfItem(atPath: target)
+        guard let was else { try? FileManager.default.removeItem(atPath: target); continue }
+        if let had, had[.size] as? Int == was[.size] as? Int, (had[.modificationDate] as? Date).map({ $0 >= (was[.modificationDate] as? Date ?? .distantFuture) }) == true { continue }
+        let temp = target + ".part"
+        try? FileManager.default.removeItem(atPath: temp)
+        guard (try? FileManager.default.copyItem(atPath: source, toPath: temp)) != nil else { continue }
+        chmod(temp, 0o600)
+        if Darwin.rename(temp, target) == 0 { copied += 1 } else { unlink(temp) }
+    }
+    if readJSON("\(acquaintFolder)/permissions.json")["safari"] as? String != "granted" { keepAnswers(["safari": "granted"]) }
+    if copied > 0 { note("getting to know you: Safari's history copied") }
+}
+
 // -- The app --
 
 final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDelegate {
+    var acquaintAsking = false
+    var acquaintLooked: TimeInterval = 0
+    var acquaintDays = false
     var item: NSStatusItem?
     let popover = NSPopover()
     let panel = Panel(frame: .zero)
@@ -1815,6 +2021,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
             self.handOver()
             self.refresh()
+            self.acquaintLook()  // (its one moment while the clock leaves it, and the calendar note)
         }
         guard keeping else { return }
         let round = {
@@ -2608,9 +2815,145 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 }
 
+extension Bar {
+    /// Every look (5 s): its one moment while it is left (ask.json) and nothing else of hers is on screen; every 15
+    /// minutes, the calendar note while My days ahead is on and Safari's copy while Getting to know you is, as allowed.
+    func acquaintLook(_ access: AcquaintAccess = AcquaintAccess()) {
+        let ask = "\(acquaintFolder)/ask.json", answers = "\(acquaintFolder)/permissions.json"
+        let settings = acquaintSettings(), given = readJSON(answers)
+        var calendar = given["calendar"] as? String ?? ""
+        if settings.days, calendar == "granted", access.calendarPending() {  // (a new build macOS has not been asked for:
+            keepAnswers(["calendar": ""])                                    // the clock leaves the question again)
+            note("getting to know you: calendar access no longer given to this build, asked again at a quiet moment")
+            calendar = ""
+        }
+        if settings.days, ["not now", "denied"].contains(calendar), access.calendarGiven() {  // (given since, in System
+            keepAnswers(["calendar": "granted"])                                            // Settings: theirs to give)
+            note("getting to know you: calendar access given in System Settings since it was declined here")
+            calendar = "granted"
+        }
+        if !acquaintAsking, !firstWindow, window?.isVisible != true, !popover.isShown,
+           FileManager.default.fileExists(atPath: ask) {
+            if settings.acquaint, given["asked_at"] == nil {
+                return acquaintAsk(ask, days: settings.days && calendar.isEmpty, access: access)
+            }
+            if settings.days, calendar.isEmpty { return acquaintCalendarMoment(ask, access) }
+        }
+        if settings.days != acquaintDays { acquaintLooked = 0; acquaintDays = settings.days }
+        let now = Date().timeIntervalSince1970
+        guard now - acquaintLooked >= 15 * 60 else { return }
+        acquaintLooked = now
+        // (the note it wrote: written while access is given and My days ahead is on; taken out once access is taken
+        // back, it is off, or the answer kept here is no; kept while macOS is asked again, until that answer)
+        if calendar == "granted", settings.days, access.calendarGiven() { access.export() }
+        else if !calendar.isEmpty || !settings.days { access.withdraw() }
+        if settings.acquaint, given["browser"] as? Bool == true, given["safari_default"] as? Bool == true {
+            DispatchQueue.global(qos: .utility).async { copySafari() }
+        }
+    }
+
+    func acquaintAsk(_ ask: String, days: Bool, access: AcquaintAccess) {
+        acquaintAsking = true
+        let safari = access.safari()
+        let browser = access.show(acquaintWords(safari: safari, calendar: days && access.calendarPending()))
+        keepAnswers(["asked_at": ISO8601DateFormatter().string(from: Date()), "browser": browser,
+                     "safari": "", "safari_default": safari])
+        try? FileManager.default.removeItem(atPath: ask)
+        note("getting to know you: asked once (browser: \(browser ? "yes" : "not now"))")
+        let finish = {
+            if browser && safari { go(fullDiskAccess) }
+        }
+        if days, acquaintSettings().days {
+            acquaintAskCalendar(access, then: finish)
+        } else {
+            self.acquaintAsking = false
+            self.acquaintLooked = 0
+            finish()
+        }
+    }
+
+    /// The Calendar question alone, once: its own short yes first while macOS has not been asked, then macOS's prompt.
+    func acquaintCalendarMoment(_ ask: String, _ access: AcquaintAccess) {
+        acquaintAsking = true
+        let yes = !access.calendarPending() || access.show(calendarWords)
+        try? FileManager.default.removeItem(atPath: ask)
+        if yes { return acquaintAskCalendar(access) }
+        keepAnswers(["calendar": "not now"])
+        note("getting to know you: calendar not now")
+        acquaintAsking = false
+    }
+
+    func acquaintAskCalendar(_ access: AcquaintAccess, then: @escaping () -> Void = {}) {
+        acquaintAsking = true
+        access.request { calendar in
+            keepAnswers(["calendar": calendar])
+            note("getting to know you: calendar access \(calendar)")
+            self.acquaintAsking = false
+            self.acquaintLooked = 0  // (its first calendar note at the next look)
+            then()
+        }
+    }
+}
+
 // -- Checks that need no screen --
 
 func flag(_ name: String) -> Int? { CommandLine.arguments.firstIndex(of: name) }
+
+// `viventium-menubar [ROOT] --acquaint-dry [safari] [calendar]`: the words of Getting to know you's one moment.
+if let at = flag("--acquaint-dry") {
+    let rest = CommandLine.arguments.dropFirst(at + 1)
+    let said = acquaintWords(safari: rest.contains("safari"), calendar: rest.contains("calendar"))
+    print(said.title)
+    print(said.detail)
+    exit(0)
+}
+
+// `--acquaint-look-dry LIFE [yes] [authorized|denied]`: run the normal look with stand-ins for the dialog ("Not now",
+// or "Yes" when given) and EventKit (macOS not asked yet until it answers, or as given: full access only when
+// "authorized" or granted on its ask). Stdin holds the note.
+if let at = flag("--acquaint-look-dry"), at + 1 < CommandLine.arguments.count {
+    _ = NSApplication.shared
+    let folder = CommandLine.arguments[at + 1]
+    let data = FileHandle.standardInput.readDataToEndOfFile()
+    let bar = Bar()
+    var answer: ((String) -> Void)?
+    var access = AcquaintAccess()
+    access.safari = { false }
+    let extra = CommandLine.arguments.dropFirst(at + 2)
+    var pending = !extra.contains("authorized") && !extra.contains("denied")
+    var given = extra.contains("authorized")
+    access.calendarPending = { pending }
+    access.calendarGiven = { given }
+    access.show = { words in print(words.title); print(words.detail); return extra.contains("yes") }
+    access.request = { done in print("calendar requested"); answer = { pending = false; given = $0 == "granted"; done($0) } }
+    access.export = { print("calendar exported"); writeCalendarNote(folder, data) }
+    access.withdraw = { if withdrawCalendarNote(folder) { print("calendar note taken out") } }
+    bar.acquaintLook(access)
+    bar.acquaintLook(access)
+    answer?("granted")
+    bar.acquaintLook(access)
+    exit(0)
+}
+
+// `viventium-menubar [ROOT] --calendar-note-dry DAY [LIFE]`: the calendar note for the events given on stdin, one JSON object a
+// line ({"title", "start", "end", "all_day", "calendar"}, times in ISO 8601), as it is written for that day.
+if let at = flag("--calendar-note-dry"), at + 1 < CommandLine.arguments.count {
+    let iso = ISO8601DateFormatter()
+    let day = DateFormatter()
+    day.locale = Locale(identifier: "en_US_POSIX"); day.dateFormat = "yyyy-MM-dd"
+    var items = [CalendarItem]()
+    while let line = readLine() {
+        guard let data = line.data(using: .utf8), let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let start = (event["start"] as? String).flatMap(iso.date), let end = (event["end"] as? String).flatMap(iso.date) else { continue }
+        items.append(CalendarItem(title: event["title"] as? String ?? "", start: start, end: end,
+                                  allDay: event["all_day"] as? Bool ?? false, calendar: event["calendar"] as? String ?? ""))
+    }
+    let text = calendarNote(items, from: day.date(from: CommandLine.arguments[at + 1]) ?? Date())
+    // (with a Life folder after the day: written there by the app's own writer, its hash kept in state, as on)
+    if at + 2 < CommandLine.arguments.count { exit(writeCalendarNote(CommandLine.arguments[at + 2], Data(text.utf8)) ? 0 : 1) }
+    print(text, terminator: "")
+    exit(0)
+}
 
 /// A view written to a PNG, at twice its size, in dark or light, on a plain tone (the glass and the panel's arrow are
 /// drawn by macOS on screen and are not in a picture).

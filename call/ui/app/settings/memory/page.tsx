@@ -55,7 +55,7 @@ type Status = {
   meaning: boolean;
   model: boolean;
   record: number;
-  carried: number;
+  carried_days: number; // a new conversation's span (core/relationship.py RECENT_SPAN)
   core: string;
   core_due: boolean;
 };
@@ -305,7 +305,7 @@ function HowItRuns({ status }: { status: Status }) {
         },
     {
       icon: MessagesSquare,
-      words: `Each new conversation picks up from the last ${status.carried} messages`,
+      words: `Each new conversation picks up from about the last ${status.carried_days} days of conversation`,
     },
     status.core
       ? {

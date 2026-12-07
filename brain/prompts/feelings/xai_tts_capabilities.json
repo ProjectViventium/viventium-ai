@@ -1,8 +1,8 @@
 {
-  "_source": "main Viventium viventium_v0_4/shared/voice/xai_tts_capabilities.json, speech tags only (verbatim)",
+  "_source": "Grok Text to Speech, Speech tags reference",
   "provider": "xai",
   "source_urls": [
-    "https://docs.x.ai/developers/model-capabilities/audio/text-to-speech",
+    "https://docs.grok.com/developers/model-capabilities/audio/text-to-speech#speech-tags",
     "https://docs.livekit.io/agents/models/tts/xai/",
     "https://docs.livekit.io/reference/python/livekit/plugins/xai/index.html"
   ],
@@ -35,7 +35,6 @@
       "fast",
       "sing-song",
       "singing",
-      "laugh-speak",
       "emphasis"
     ]
   }

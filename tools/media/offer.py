@@ -89,8 +89,13 @@ def _line(kind: str, option: dict) -> str:
         what, words = WHAT[kind]
         start = (" (add --from and a picture's full path to change that picture)" if len(install.MEDIA[model]["commands"]) > 1
                  else " (add --from and a picture's full path to start from it)" if kind == "videos" else "")
-        return f'{name} ({_words(option)}): {shlex.quote(str(MAKE))} {model} "{words}"{start}'
-    return f"{name} ({_words(option)}): your own image tool, on their ChatGPT sign-in"
+        capability = (" Repeat --from for each separate original reference (up to ten); preserve their order."
+                      if model == "qwen-image-2.1" else
+                      " This adapter accepts text only; it cannot satisfy a required photo-reference or face lock."
+                      if model == "z-image-turbo" else "")
+        return f'{name} ({_words(option)}): {shlex.quote(str(MAKE))} {model} "{words}"{start}{capability}'
+    return (f"{name} ({_words(option)}): your own image tool, on their ChatGPT sign-in. "
+            "Pass every selected original reference separately using the tool's reference-image input.")
 
 
 def missed(place: str | None, worker: str) -> list[str]:

@@ -177,14 +177,20 @@ async def run_native(args: list[str], cwd: Path, timeout: int, *, capture: bool 
 
 
 async def render(settings: Settings, workspace: Workspace, model: str, prompt: str, *,
-                 width: int, height: int, seed: int, reference: str | None, frames: int = 56) -> Artifact:
+                 width: int, height: int, seed: int, reference: str | list[str] | None, frames: int = 56) -> Artifact:
     if not prompt.strip() or "\0" in prompt:
         raise MediaError("Enter a non-empty generation prompt.")
     if min(width, height, frames) < 1 or seed < 0:
         raise MediaError("Dimensions and frame count must be positive. The seed must be nonnegative.")
     if not settings.ready(model):
         raise MediaError("That local model is unavailable. Check the enabled models and their files.")
-    source = workspace.reference(reference)
+    values = reference if isinstance(reference, list) else [reference] if reference is not None else []
+    if (model == video.MODEL and len(values) > 1) or len(values) > 10:
+        raise MediaError("Video accepts one reference; Qwen Image 2.1 accepts up to ten separate references.")
+    sources = [workspace.reference(value) for value in values]
+    if any(source is None for source in sources):
+        raise MediaError("Each reference must name a picture in the workspace.")
+    source = (sources[0] if len(sources) == 1 else sources) if sources else None
     if source and model in images.RUNTIMES and len(images.RUNTIMES[model]) == 1:
         raise MediaError(f"{model} accepts text input only. Select a configured reference-edit model.")
     engine = settings.models[model]

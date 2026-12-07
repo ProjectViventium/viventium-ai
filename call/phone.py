@@ -556,6 +556,24 @@ def at_home(ip: str, seen: str, home: str) -> bool:
     return bool(ip) and bool(home) and seen == home
 
 
+# Why the doors on your network are shut where this Mac is now, in the doors' own log's words. The first two are no
+# network to open on at all (Settings refuses to turn calling from the phone on then too); the last two end when it is
+# turned off and on again where this Mac is (Settings then remembers that network).
+SHUT = {"no_address": "this Mac has no address a phone could reach",
+        "untold": "which network this Mac is on cannot be told",
+        "none_kept": "no network was remembered when calling from the phone was turned on",
+        "elsewhere": "not the network calling from the phone was turned on in"}
+
+
+def shut_for(ip: str, seen: str, home: str) -> str:
+    """Why the doors stay shut where this Mac is now, one of SHUT's names; "" when they may open (at_home, the one rule:
+    the doors' own loop and what /call says of them both ask this). A doors process that started on another network
+    must say so: otherwise its log would stay empty and ./vx status would say the phone was on."""
+    if at_home(ip, seen, home):
+        return ""
+    return "no_address" if not ip else "untold" if not seen else "none_kept" if not home else "elsewhere"
+
+
 def _page_port_host(name: str, port: int) -> str:
     return name if port == 443 else f"{name}:{port}"
 
@@ -594,6 +612,7 @@ class Doors:
         self.door_pass = _new_pass()
         self.lan, self.away = _Set(), _Set()
         self.unanswered = 0  # (Tailscale's status reads in a row it did not answer)
+        self.said = None  # (why the doors on your network are shut, as the log last said it: each reason once)
 
     def _reopen_all(self) -> None:
         self.lan.shut()
@@ -601,10 +620,14 @@ class Doors:
 
     async def look(self) -> None:
         ip = lan_ip()
-        here = at_home(ip, network() if ip else "", self.home)
+        why = shut_for(ip, network() if ip else "", self.home)
+        here = not why
         if self.lan.servers and (not here or ip != self.lan.at):
             self.lan.shut()
-            log.info("doors shut: %s", "a new address" if here else "not the network calling from the phone was turned on in")
+            log.info("doors shut: %s", "a new address" if here else SHUT[why])
+        elif why and why != self.said:  # (shut since this start, or for another reason now: said once, never at each look)
+            log.info("doors stay shut: %s", SHUT[why])
+        self.said = why
         if here and not self.lan.servers:
             try:
                 self.lan.opened(await serve(self.folder, self.doors, ip, door_pass=self.door_pass), ip)
