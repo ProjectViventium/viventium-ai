@@ -1,0 +1,233 @@
+/* Brain: three lines, Chat, Worker manager and Workers, each what it
+   is, what it uses now and an arrow, a hairline between them, as Accounts' rows (accounts.css). A line opens in place, one
+   at a time, to the AIs ready to use in one soft box, its thinking under them, and More choices at the end. */
+.vs-ais {
+  margin-top: 18px;
+}
+.vs-ai + .vs-ai {
+  box-shadow: 0 -1px var(--line-2);
+}
+.vs-ai-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 34px;
+  align-items: center;
+}
+.vs-ai-open {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 34%) minmax(0, 1fr) 18px;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 76px;
+  padding: 8px 10px 8px 4px;
+  border-radius: 16px;
+  text-align: left;
+  transition: background-color var(--respond) ease;
+}
+.vs-ai-open:hover {
+  background-color: var(--inner);
+}
+.vs-ai-open:focus-visible,
+.vs-pick .vs-check:focus-visible,
+.vs-ai-more-btn:focus-visible {
+  outline: 2px solid var(--select);
+  outline-offset: 2px;
+}
+.vs-ai-what {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.vs-ai-name {
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+.vs-ai-now {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+}
+.vs-ai-model {
+  font-size: 16.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.vs-ai-where {
+  font-size: 14px;
+  color: var(--quiet);
+}
+.vs-ai-arrow {
+  width: 18px;
+  height: 18px;
+  color: var(--quiet);
+  transition: transform var(--respond) var(--ease);
+}
+.vs-ai-open[aria-expanded='true'] .vs-ai-arrow {
+  transform: rotate(90deg);
+}
+/* (what the chosen AI still needs sits beside the arrow, never inside the line's button) */
+.vs-ai-go {
+  grid-column: 2;
+  grid-row: 1;
+  position: relative;
+  z-index: 1;
+  padding: 0 4px;
+}
+.vs-ai-more {
+  margin: 0 0 14px;
+  padding: 6px 16px;
+  border-radius: 18px;
+  background: var(--inner);
+}
+.vs-ai-list,
+.vs-ai-rest {
+  display: flex;
+  flex-direction: column;
+}
+.vs-pick {
+  display: grid;
+  grid-template-columns: 40px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 60px;
+  padding: 6px 4px;
+  border-radius: 12px;
+}
+.vs-pick[data-ready='true'] {
+  cursor: pointer;
+}
+.vs-pick[data-ready='true'][data-on='false']:hover {
+  background-color: var(--inner-2);
+}
+.vs-pick-what {
+  display: grid;
+  grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
+  align-items: center;
+  column-gap: 16px;
+  min-width: 0;
+}
+.vs-pick-what .vs-name {
+  font-size: 16px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.vs-pick-where {
+  font-size: 14px;
+  color: var(--quiet);
+}
+.vs-pick-what .vs-tags {
+  grid-column: 1 / -1;
+}
+.vs-pick-end {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.vs-pick-end .vs-missing {
+  align-self: center;
+}
+.vs-pick-thinking {
+  padding: 0 0 10px 58px;
+}
+.vs-thinking {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+.vs-thinking-name {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--quiet);
+}
+.vs-ai-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-height: 60px;
+  padding: 8px 4px;
+  box-shadow: 0 -1px var(--line-2);
+}
+.vs-ai-more-btn {
+  margin-left: auto;
+}
+.vs-ai-rest {
+  padding: 2px 0 10px;
+}
+.vs-ai-grp {
+  margin-top: 12px;
+}
+.vs-ai-grp > .vs-grp-head {
+  margin: 4px 4px 2px;
+}
+.vs-ai-absent {
+  max-width: 62ch;
+  padding: 6px 4px 8px;
+}
+/* (the Workers' question, inside the open line: one hairline above it, no page-wide gap) */
+.vs-ai-more .vs-ask {
+  margin-top: 4px;
+  padding: 14px 4px 14px;
+  border-top: 0;
+  border-image: none;
+  box-shadow: 0 -1px var(--line-2);
+}
+/* The backup line, small, under Chat's AI (its column: the line's padding, then 34% of what is inside, then the gap) */
+.vs-ai-note {
+  padding: 0 10px 14px calc((100% - 14px) * 0.34 + 20px);
+}
+.vs-ai-note .vs-backup {
+  margin: 0;
+}
+@media (max-width: 520px) {
+  .vs-ai-open {
+    grid-template-columns: minmax(0, 1fr) 18px;
+    row-gap: 10px;
+    padding: 12px 6px 12px 4px;
+  }
+  .vs-ai-what {
+    grid-column: 1;
+    grid-row: 1;
+  }
+  .vs-ai-now {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .vs-ai-arrow {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+  .vs-ai-more {
+    padding: 4px 12px;
+  }
+  .vs-pick {
+    gap: 12px;
+  }
+  .vs-pick-what {
+    grid-template-columns: minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .vs-pick-thinking {
+    padding-left: 0;
+  }
+  /* (five levels of thinking fit a phone's width: the small size, as under a Worker) */
+  .vs-ai-foot .vs-seg button {
+    min-height: 30px;
+    padding: 4px 9px;
+    font-size: 12.5px;
+  }
+  .vs-ai-note {
+    padding-left: 4px;
+  }
+}

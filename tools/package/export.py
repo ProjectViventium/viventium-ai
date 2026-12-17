@@ -11,16 +11,27 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-ROOT_FILES = {".gitignore", ".python-version", "pyproject.toml", "uv.lock", "vx", "LICENSE", "SECURITY.md", "README.md", "CHANGELOG.md"}
+ROOT_FILES = {".gitignore", ".python-version", "pyproject.toml", "uv.lock", "vx", "LICENSE", "SECURITY.md", "README.md", "CHANGELOG.md",
+              "CONTRIBUTING.md", "CODE_OF_CONDUCT.md"}
+COMMUNITY = {".github/pull_request_template.md", ".github/ISSUE_TEMPLATE/config.yml", ".github/ISSUE_TEMPLATE/bug_report.yml",
+             ".github/ISSUE_TEMPLATE/idea.yml"}  # (GitHub reads these by name; the rest of .github stays out)
 DOCS = {"docs/licences.md", "docs/dependencies.csv", "docs/distribution.md", "docs/downloads.md", "docs/notices/LobeHub-MIT.txt",
         "docs/install.md"}  # (the README and the install guide are written for the public; their pictures: BINARY)
 WORKER_TOOLS = {"tools/grok-build-pin.json", "tools/grok-worker-auth"}
+SOUL_MODULES = {"call/ui/lib/soul/bodies/colin27.glb", "call/ui/lib/soul/bodies/brie-coat.webp"} | {f"call/ui/lib/soul/{module}.js" for module in (
+    "art-format", "bodies/art", "bodies/brie", "bodies/catalog",
+    "bodies/common", "bodies/field", "bodies/index", "expression", "forces",
+    "palette", "places", "presence", "state", "world", "corona",
+    "bodies/dot", "bodies/face", "bodies/filament", "bodies/tree", "bodies/brain", "bodies/brain-signals",
+    "filament/activity-performance", "filament/atlas-particle-field", "filament/atlas-studies",
+    "filament/field-expression", "filament/form-studies", "filament/face-states", "filament/presence-geometry",
+)}
 PRODUCT = {"brain", "call", "chat", "core", "life-template", "settings", "speech"}
 PROFILES = {"cloud", "hybrid", "local", "small-8", "small-16", "small-24"}
 TEXT_SUFFIXES = {".css", ".csv", ".env", ".example", ".json", ".lock", ".md", ".mjs", ".patch",
                  ".py", ".sh", ".svg", ".swift", ".toml", ".ts", ".tsx", ".txt", ".yaml"}
 BINARY = re.compile(
-    r"call/ui/(?:app/icon\.png|fonts/(?:CommitMono-(?:400|700)-(?:Italic|Regular)\.otf|"
+    r"call/ui/(?:lib/soul/bodies/(?:colin27\.glb|brie-coat\.webp)|app/icon\.png|fonts/(?:CommitMono-(?:400|700)-(?:Italic|Regular)\.otf|"
     r"InterTight-Variable\.woff2|PublicSans-Variable\.ttf)|public/(?:"
     r"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:chatterbox|eve)\.wav))|"
     r"speech/sounds/(?:chatterbox-turbo-8bit-default|xai-eve)/(?:chuckle|gasp|laugh|sigh)-[1-6]\.wav|"
@@ -34,12 +45,20 @@ APPROVED_ADDRESSES = {
     "call/ui/fonts/CommitMono-OFL.txt": {b"eigi0088" b"@gmail.com"},  # copyright notice
     "brain/night.py": {b"night" b"@viventium.invalid"},  # synthetic record source
 }
+APPROVED_PATHS = {  # made-up paths in a patch's own test, kept byte for byte so the patch still applies
+    "brain/patches/xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch": {b"/Us" b"ers/someone/"},
+    "brain/patches/xperfect-0044-a-claude-worker-that-links-no-file-delivers-the-files-its-tools-wrote.patch": {b"/Us" b"ers/synthetic/"},
+}
+APPROVED_FINDINGS = {  # a secret scan's hit on a made-up value in a patch's own test: (file, rule, line): the value
+    ("brain/patches/xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch", "generic-api-key", 144):
+        b"token=" b"abcdef123456",
+}
 
 
 def selected(name, *, payload):
     path = PurePosixPath(name)
     head = path.parts[0]
-    if name in ROOT_FILES or name in DOCS or name in WORKER_TOOLS or name.startswith("docs/images/"):
+    if name in ROOT_FILES or name in DOCS or name in WORKER_TOOLS or name in COMMUNITY or name.startswith("docs/images/"):
         return True
     if not payload and name.startswith("speech/sounds/") and name.endswith(".wav"):
         return False  # (research and build clips: the runtime never plays them, so the public source does not carry them)
@@ -51,7 +70,7 @@ def selected(name, *, payload):
             len(path.parts) == 2 and path.suffix == ".env" and path.stem in PROFILES)
     if head in PRODUCT:
         return name != "brain/xperfect" and not name.startswith("brain/xperfect/") and name != "call/ui/README.md"
-    return name.startswith(("tools/media/", "tools/menubar/", "tools/desktop/")) or (
+    return name.startswith(("tools/media/", "tools/menubar/", "tools/desktop/", "tools/system/")) or (
         not payload and name.startswith("tools/package/")
     )
 
@@ -73,7 +92,10 @@ def scan(tree):
         for line, value in enumerate(raw.splitlines(), 1):
             emails = set(EMAIL.findall(value)) - APPROVED_ADDRESSES.get(name, set())
             emails = {email for email in emails if not re.search(rb"\d@\d", email)}
-            if PATH_OR_CHAT.search(value) or emails or (private_name and private_name.search(value)):
+            path_hit = PATH_OR_CHAT.search(value)
+            if path_hit and path_hit.group(0) in APPROVED_PATHS.get(name, set()) and not (private_name and private_name.search(value)):
+                path_hit = None
+            if path_hit or emails or (private_name and private_name.search(value)):
                 failed.append(f"{name}:{line}")
         if PATH_OR_CHAT.search(os.fsencode("/" + name)) or (private_name and private_name.search(os.fsencode(name))):
             failed.append(f"{name} (filename)")
@@ -85,9 +107,21 @@ def scan(tree):
                                  "--report-format=json", f"--report-path={report}", "."], cwd=tree,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
-            for item in json.loads(report.read_text()) if report.is_file() else []:
-                print(f"{item['File']}:{item['StartLine']} ({item['RuleID']})")
-            raise SystemExit(f"Secret scan did not pass (gitleaks exit {result.returncode}).")
+            found = json.loads(report.read_text()) if report.is_file() else []
+            left = [item for item in found if not approved_finding(tree, item)]
+            if result.returncode != 1 or not found or left:
+                for item in left:
+                    print(f"{item['File']}:{item['StartLine']} ({item['RuleID']})")
+                raise SystemExit(f"Secret scan did not pass (gitleaks exit {result.returncode}).")
+
+
+def approved_finding(tree, item):
+    """A hit APPROVED_FINDINGS names, at its line, with its made-up value still on that line."""
+    value = APPROVED_FINDINGS.get((item.get("File"), item.get("RuleID"), item.get("StartLine")))
+    if not value:
+        return False
+    lines = (Path(tree) / item["File"]).read_bytes().splitlines()
+    return item["StartLine"] <= len(lines) and value in lines[item["StartLine"] - 1]
 
 
 def export(destination, *, payload):
@@ -125,7 +159,7 @@ def export(destination, *, payload):
             if not stat.S_ISREG(source.lstat().st_mode):
                 raise SystemExit(f"Unexpected file type: {name}")
             target = tree / name
-            if target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | WORKER_TOOLS | {
+            if target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | {
                 "profiles/resources.tsv", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
             }:
                 raise SystemExit(f"Unreviewed file type: {name}")
@@ -139,6 +173,8 @@ def export(destination, *, payload):
             included.append(f"{mode} - 0\t".encode() + encoded)
         if not pin:
             raise SystemExit("xPerfect pin is missing.")
+        if any(not (tree / name).is_file() for name in SOUL_MODULES):
+            raise SystemExit("Incomplete Soulface renderer. Check the package source manifest before building.")
         archive_pin = tree / "brain/xperfect.archive.sha256.txt"
         if not archive_pin.is_file() or not re.fullmatch(rf"{pin} [0-9a-f]{{64}}\n", archive_pin.read_text()):
             raise SystemExit("The xPerfect archive checksum must match the selected commit.")

@@ -25,13 +25,14 @@ def _routine(entry: dict) -> tuple[str, str]:
 def _cards(state: dict) -> str:
     """The Subconscious as a round reads it: the coordinator's words, what every cortex is told first, each card that
     is on (When and Then), and how a thought reaches the conversation."""
-    on = [c for c in state["cortices"] if c.get("on", True)]
+    from settings import subconscious as page
+    on = [c for c in state["cortices"] if c.get("on", True) and page.in_round(c)]  # (Working Memory: its prompt is its own entry)
     parts = [("Before the cards", state["coordinator"]["before"]), ("What every cortex is told first", state["every_cortex"])]
     parts += [(f"[{c['id']}] {c['name']}", f"When: {c['when'].strip() or '(every turn)'}\nThen: {c['then'].strip()}")
               for c in on]
     parts += [("After the cards", state["coordinator"]["after"]),
               ("How a thought reaches the conversation", state.get("surfacing", ""))]
-    off = [c["name"] for c in state["cortices"] if not c.get("on", True)]
+    off = [c["name"] for c in state["cortices"] if not c.get("on", True) and page.in_round(c)]
     return "\n\n".join(f"{head}:\n{words.strip()}" for head, words in parts if words.strip()) \
         + (f"\n\nSwitched off: {', '.join(off)}." if off else "")
 

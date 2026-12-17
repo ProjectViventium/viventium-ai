@@ -28,16 +28,31 @@ HELPER_EFFORTS = ("none", "low")  # thinking off, or on (each helper thinks its 
 # of it has none to set (its harness sets its own), but a cortex or the coordinator asked there directly does: before,
 # the coordinator thought at low while its card said "This model has one".
 MAC_EFFORTS = ("none", "low", "medium", "high")
-PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "MEMORY_CORTEX"]
+PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "MEMORY_CORTEX", "MEMORY_URL"]
+# Working Memory: a card that hands back neither a thought nor a change to Feelings but writes what she keeps in mind of
+# where they are and their coming days (her view's My days ahead, core/life.refresh_days, on core/clock.py's upkeep). It
+# writes itself: the coordinator never reads its "When" (that says its real trigger) and a round never runs it.
+WORKING = "working_memory"
+WORKING_PLACE = {"kind": "mac", "name": "this Mac", "effort": "",
+                 "note": "Always on this Mac's own model, so your notes never leave this Mac for it."}
+WORKING_NONE = {"kind": "none", "name": "", "effort": "",  # (a Mac too small for a model of its own: core/life._this_mac)
+                "note": "This Mac runs no model of its own for it, so it is not written here."}
+
+
+def in_round(cortex: dict) -> bool:
+    """Whether a round has this card (the coordinator asks about it, or it runs every turn): all but Working Memory."""
+    return cortex.get("hands_back") != WORKING
 
 
 def _cortex(path) -> dict:
     facts, body = cards.read(path)
-    words = cards.parts(body, ("When", "Then"))
+    words = cards.parts(body, ("When", "Then", "Looks for"))
     then = words.get("then", "")
     if source := facts.get("then_from"):  # one text, kept in one place (Feelings' own prompt, as the prompt ledger has it in force)
         from brain import prompts as ledger
-        then = _unwrapped(ledger.text(source.removesuffix(".md")))
+        then = ledger.text(source.removesuffix(".md"))
+        if facts.get("hands_back") != WORKING:  # (a box to type in: hand-wrapped lines as running paragraphs; Working
+            then = _unwrapped(then)             # Memory's is shown read only, line for line, as its model reads it)
     return {"id": path.stem.split("-", 1)[1], "name": facts["name"], "group": facts["group"], "region": facts.get("region", ""),
             "does": facts.get("does", ""), "sign": facts.get("sign", "sparkles"), "system": True,
             "hands_back": facts.get("hands_back", "thought"),  # a thought for the conscious mind, or a change to Feelings
@@ -45,7 +60,11 @@ def _cortex(path) -> dict:
             "linked": facts.get("linked", True), "on": facts.get("on", True),
             # (typed, never read from a name: the memory search runs first and its finds come with the conversation;
             # needs_finds: when it finds nothing new, the cortex is not asked at all)
-            "searches": facts.get("searches", ""), "needs_finds": bool(facts.get("needs_finds", False))}
+            "searches": facts.get("searches", ""), "needs_finds": bool(facts.get("needs_finds", False)),
+            # (B.4: a memory card asked first what to look for, before it sees any find; "" for every other card)
+            "looks_for": words.get("looks_for", ""),
+            # (its effort on this Mac's own model, which knows only on and off, when it differs from the card's: "" none)
+            "mac_effort": facts.get("mac_effort", "")}
 
 
 def _unwrapped(text: str) -> str:
@@ -75,7 +94,7 @@ def defaults() -> dict:
 
 def merged(coordinator: dict, cortices: list[dict]) -> str:
     """The one prompt the coordinator reads: its own words, then the "When" of every card that is on and has one."""
-    asked = [c for c in cortices if c["on"] and c["when"].strip()]
+    asked = [c for c in cortices if c["on"] and c["when"].strip() and in_round(c)]
     listed = "\n\n".join(f"[{c['id']}] {c['name']}\n{c['when'].strip()}" for c in asked)
     return "\n\n".join(part for part in (coordinator["before"], listed, coordinator["after"]) if part)
 
@@ -92,6 +111,8 @@ def show() -> dict:
         where = rounds.cortex_place(c, env)
         c["runs_on"], c["place"] = where.chose, _runs(where)
         c["last"] = last.get(c["id"])
+        if c["hands_back"] == WORKING:
+            c.update(_working(bool(env.get("MEMORY_URL"))))
     coordinator["place"] = _runs(rounds.coordinator_place(coordinator, env))
     coordinator["last"] = last.get("coordinator")
     return {
@@ -104,10 +125,32 @@ def show() -> dict:
         "cortices": cortices,
         "every_cortex": saved.get("every_cortex", base["every_cortex"]), "surfacing": saved.get("surfacing", base["surfacing"]),
         "merged": merged(coordinator, cortices),
-        "always": [c["name"] for c in cortices if c["on"] and not c["when"].strip()],
+        "always": [c["name"] for c in cortices if c["on"] and not c["when"].strip() and in_round(c)],
         "waits": list(WAITS),
         "mac_efforts": list(MAC_EFFORTS),
     }
+
+
+def _working(model: bool) -> dict:
+    """Working Memory as it is now: its switch (My days ahead's own, core/life.days_on), what it holds as her mind reads
+    it in every conversation (core/life.days_shown: your corrections and forgets applied; nothing while the change list
+    cannot be read), when that was written, and what its last writing did (written, or nothing usable)."""
+    from core import life
+    holds, root = "", life.life()
+    try:
+        text = (root / "Views" / life.CORE_NAME).read_text(errors="replace") if root else ""
+        if text:
+            changes = life.in_force()
+            shown = life.days_shown(life.current(text, 0.0, changes, f"Views/{life.CORE_NAME}", first=1), changes)
+            holds = life.core_sections(shown).get(life.DAYS_TITLE, "").strip()
+    except (OSError, life.Unreadable):
+        holds = ""
+    kept = life._days_kept()
+    written, tried = float(kept.get("written_at") or 0), float(kept.get("tried_at") or 0)
+    last = ({"at": tried, "state": "failed", "how": "nothing_usable"} if tried > written else
+            {"at": written, "state": "written"} if written else None)
+    return {"on": life.days_on(), "holds": holds, "written": written or None, "last": last,
+            "place": dict(WORKING_PLACE if model else WORKING_NONE)}
 
 
 def _runs(where) -> dict:
@@ -211,6 +254,15 @@ def apply(want: dict) -> dict:
         own = next((c for c in cards.kept(PAGE).get("own", []) if c["id"] == card_id), None)
         if card_id not in by_id and own is None:
             return no("That cortex does not exist.")
+        if card_id in by_id and by_id[card_id]["hands_back"] == WORKING:
+            # (it writes itself on this Mac: its switch is My days ahead's own, kept only while off, as every default)
+            if set(change) - {"on"}:
+                return no("Working Memory writes itself on this Mac: here it is switched on or off.")
+            from settings import store
+            if "on" in change:
+                on = bool(change["on"])
+                store.remember(lambda s: s.pop("days_ahead", None) if on else s.__setitem__("days_ahead", False))
+            return {"ok": True, "state": show()}
         for field in ("when", "then", "name"):
             if field in change:
                 change[field] = str(change[field])[:LIMITS[field]]

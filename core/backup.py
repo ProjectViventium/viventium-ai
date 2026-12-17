@@ -21,6 +21,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -39,6 +40,11 @@ SKIP_FOLDERS = ("memory", "installs", "inbox")
 # made again each night), and the phone's keys (state/core/phone: a restore makes the phone pair again, G).
 SKIP_PATHS = ("core/night-copies/", "core/phone/root.key", "core/phone/doors.key", "core/call-live.d/")  # (and who holds a call)
 SKIP_NAMES = ("call-live",)
+# ...and, never saved, a pass's own temporary copies: Getting to know you's copy of Self (state/core/night/<routine>/self-*;
+# once a save copied a leftover one, 47 GB) and the copy of Life's text files Sleep, Dreaming and each pass make
+# (brain/night.COPIES, state/night-copies: never under core/, so the entry above never matched it). A backup made before
+# that keeps their names: it still restores.
+PASS_COPY = re.compile(r"(night-copies|core/night/[^/]+/self-[^/]*)(/|$)")
 SKIP_ENDINGS = (".lock", ".tmp")
 ALSO = ("logs/profile", "logs/telegram-bot.json")  # which profile it last ran; the connected bot's name
 UNDO = "before-restore"  # the name a restore gives to what it saved first
@@ -96,17 +102,31 @@ def place(root: Path, rel: str) -> Path:
     return _path(_base(root, top), rest)
 
 
+def _skipped(where: str) -> bool:
+    """A folder of state/ a backup never goes into (its own path inside state/, with a closing /)."""
+    return (where.split("/")[0] in SKIP_FOLDERS or bool(PASS_COPY.match(where))
+            or any(where.startswith(skip) for skip in SKIP_PATHS if skip.endswith("/")))
+
+
 def files(root: Path) -> list[str]:
-    """Every file that is kept, as its name in a backup (state/..., profiles/..., logs/...). Links are never followed."""
+    """Every file that is kept, as its name in a backup (state/..., profiles/..., logs/...). Links are never followed,
+    and a folder never kept is never even listed (a pass's copy of Self can hold tens of thousands of files)."""
     found = []
     state = place(root, "state/")
-    for path in sorted(state.rglob("*")) if state.is_dir() else []:
-        inside = path.relative_to(state).parts
-        where = "/".join(inside)
-        if (path.is_symlink() or not path.is_file() or inside[0] in SKIP_FOLDERS or path.name in SKIP_NAMES
-                or path.name.endswith(SKIP_ENDINGS) or any(where == skip or where.startswith(skip) for skip in SKIP_PATHS)):
-            continue
-        found.append("state/" + where)
+    for top, folders, names in os.walk(state, followlinks=False) if state.is_dir() else ():
+        here = Path(top)
+        folders[:] = [f for f in folders if not (here / f).is_symlink()
+                      and not _skipped((here / f).relative_to(state).as_posix() + "/")]
+        for name in names:
+            path = here / name
+            inside = path.relative_to(state).parts
+            where = "/".join(inside)
+            if (path.is_symlink() or not path.is_file() or inside[0] in SKIP_FOLDERS or path.name in SKIP_NAMES
+                    or path.name.endswith(SKIP_ENDINGS) or PASS_COPY.match(where)
+                    or any(where == skip or where.startswith(skip) for skip in SKIP_PATHS)):
+                continue
+            found.append(inside)
+    found = ["state/" + "/".join(inside) for inside in sorted(found)]  # (in the order of their parts, as before)
     profiles = _path(_base(root, "profiles"), "")
     found += ["profiles/" + p.name for p in sorted(profiles.glob("*.local.env")) if p.is_file() and not p.is_symlink()]
     found += [name for name in ALSO if place(root, name).is_file() and not place(root, name).is_symlink()]

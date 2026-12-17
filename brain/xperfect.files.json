@@ -1310,7 +1310,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/api.py": {
       "executable": false,
-      "sha256": "25604038353b6a2797f168b3303d5e0098ac28c63c2c8e7a08f952af7f65b4fb"
+      "sha256": "ad1a4a8eb84f7b8325f7a159a9c2128cbb087cf95dfbde9c0b47a69e8c193135"
     },
     "runtime_phase1/src/workers_projects_runtime/application_boundary.py": {
       "executable": false,
@@ -1346,7 +1346,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/claude_native_hooks.py": {
       "executable": false,
-      "sha256": "d7984e8ff2e0dbd565c7d0adc04e970d6849a14cad2902fa1ca92cde7bc33351"
+      "sha256": "880a84b0c11c03d617367b0a69c2e4f8d18d05e6624ab7df5deeef175111c9a4"
     },
     "runtime_phase1/src/workers_projects_runtime/codex_authority.py": {
       "executable": false,
@@ -1382,15 +1382,15 @@
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator.py": {
       "executable": false,
-      "sha256": "020c0bba19296078dccbc7373d60dc49675c6b6cba026cb709b5b03cc10c0823"
+      "sha256": "2180811df67fceaf6689be97dcff6d3f84f06b6ce1dd484aeeb5bb4961e3392d"
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator_api.py": {
       "executable": false,
-      "sha256": "a552ff1612525033db6e2c855ede79108d9b259e3884f150eb4b006e12ef2924"
+      "sha256": "e64ff665455657ffc3f0545a38a6541014c3120e0f5826ccfa4d1e88876d5b5e"
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator_config.py": {
       "executable": false,
-      "sha256": "34516f7a90ae431825c0926732b31466dbba785985f6eadb0f7aa81b20ea9477"
+      "sha256": "fbfeaf4a767be3c6dfb654233df8ef2e5bdf52510f6bd80d7f30d4ecbad6ba8a"
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py": {
       "executable": false,
@@ -1446,7 +1446,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/failure_classification.py": {
       "executable": false,
-      "sha256": "9618fcff0a36895f66d2f37d46ccf1abb6bcb1e33d309c420b1469d9d8a76005"
+      "sha256": "f6e1f164f93b1ea68fa2608f379567dff84d419b35c3af5fa19b2172c559aa74"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp.py": {
       "executable": false,
@@ -1466,7 +1466,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_control.py": {
       "executable": false,
-      "sha256": "0083ea2e8139ccca81efd00a80f4b9f4618999a6d185336e0309b632d8192614"
+      "sha256": "6f988acb05723989974f9a83e0a2ac489011b21027cedee6ab3dbd18d40cfad8"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_native_warm.py": {
       "executable": false,
@@ -1530,7 +1530,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/models.py": {
       "executable": false,
-      "sha256": "40a746dd49f46f44474ee011a168de4fb4038e22b1994848f6bbb0868533178b"
+      "sha256": "f4de5ba8c0cf0bc80bdcd450d2eda28e87aea0888ac02b9607c12d102a275ec6"
     },
     "runtime_phase1/src/workers_projects_runtime/native_api_keys.py": {
       "executable": false,
@@ -1550,7 +1550,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_input.py": {
       "executable": false,
-      "sha256": "3c0b35df03a9489e05c107e6a8981423109a47b7043841966f125ffef17c81c1"
+      "sha256": "df07c60720a012bccf8752e6e3d62173e639c36f738a0f1c923889e39d6e41d5"
     },
     "runtime_phase1/src/workers_projects_runtime/native_key_reader.py": {
       "executable": false,
@@ -1650,7 +1650,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "4edabdab668c62576c663e9b94ce4fc7e8f86bb6cb739be406b429fc877aba45"
+      "sha256": "84092807be18eb64f9b29abd62084b7a049f1f9f80f1813078b86ed1e090366d"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -1658,11 +1658,11 @@
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordinator-tools.json": {
       "executable": false,
-      "sha256": "f6f32a84486845ea0d5e626a0f523ef8c0b2bfd7176bf03f6b31ab19f462e7b3"
+      "sha256": "2a311b6f66f03a809d3fc589c5c9ca50ca84b42b3e935a32ed550a222e5b3dda"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordinator.md": {
       "executable": false,
-      "sha256": "1d65b8c46620f091dd43ca4b1bbac41777c50ceba10bb1e2e2d34f4ecab72b20"
+      "sha256": "fa007bbb803d39d3d18bb7147e3ab6c561fec0cdf92ce08813bef3595a16b7f0"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/personal-library-tools.json": {
       "executable": false,
@@ -1682,7 +1682,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/provider_accounts.py": {
       "executable": false,
-      "sha256": "078ebd868b70a18603a5f48ef7af5b16158f8198e2b735e1f6c2f6cfed4ee07d"
+      "sha256": "743d204f1ad8dc870a99d6b20c5adac67848d5bb17ec8c62edf7256ae20cf0c2"
     },
     "runtime_phase1/src/workers_projects_runtime/provider_credential_artifacts.py": {
       "executable": false,
@@ -1762,7 +1762,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/service.py": {
       "executable": false,
-      "sha256": "26c69c329d8c22953c2ffd8a01231f13259753dbbd6545f6cd2073f423f12e13"
+      "sha256": "c234b5889fc6383c968f60a0e0563388d78771d4222253449f0f8b7c603aed16"
     },
     "runtime_phase1/src/workers_projects_runtime/service_assertions.py": {
       "executable": false,
@@ -2122,7 +2122,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/store.py": {
       "executable": false,
-      "sha256": "7f8e7e6dbc84ac64180ae2385a8a767934bf0a8a77c6ccf2a5b1b6aa68b65c56"
+      "sha256": "855ff9dff6e52810b52c3198139da07990872d053b764bacf1a4c684ae2b4720"
     },
     "runtime_phase1/src/workers_projects_runtime/terminal_takeover.py": {
       "executable": false,
@@ -2294,7 +2294,7 @@
     },
     "runtime_phase1/tests/test_api.py": {
       "executable": false,
-      "sha256": "dfa247bc99f2b58a86967095d3c59d79174b96b31af3d64b686cee6a0a052d84"
+      "sha256": "e966f4fe33dbae17d8f5a2dd1927b449b3fc91950e4b3f3e141bd0e98a652f2d"
     },
     "runtime_phase1/tests/test_application_boundary.py": {
       "executable": false,
@@ -2350,7 +2350,7 @@
     },
     "runtime_phase1/tests/test_claude_native_hooks.py": {
       "executable": false,
-      "sha256": "d2e4d26bdf333b0d656676ba29d113f2e2eef5225d08fd2f3ecaf2bc05d70f38"
+      "sha256": "362736483655b81116d6df7f07fc830f7a40538d38f1350fb8cd38ef210a2dcf"
     },
     "runtime_phase1/tests/test_claude_native_tool_restriction.py": {
       "executable": false,
@@ -2394,7 +2394,7 @@
     },
     "runtime_phase1/tests/test_codex_native_midstream.py": {
       "executable": false,
-      "sha256": "63e9c703f88cf15c38092a9ff428873ee13870821c26e578d6dc61d860171c69"
+      "sha256": "0e723bdcd6737af848e1db5bee38862ecde54e5eba61c79c3b8824094f59288a"
     },
     "runtime_phase1/tests/test_codex_native_warm.py": {
       "executable": false,
@@ -2411,6 +2411,10 @@
     "runtime_phase1/tests/test_cold_session_noop_work.py": {
       "executable": false,
       "sha256": "5caba10b7d06944ca411c12b2b802edf5951ec74af869b40901484a36cb9b5f6"
+    },
+    "runtime_phase1/tests/test_collected_claude_failure_status.py": {
+      "executable": false,
+      "sha256": "db8863834f3852e6fe2aa300100080629e68772a9604d42358c9138c046b2f9e"
     },
     "runtime_phase1/tests/test_completion_contract_boundary.py": {
       "executable": false,
@@ -2472,21 +2476,29 @@
       "executable": false,
       "sha256": "8a8840240de75a41b30ec050141339daaf34cecf3cf654c5e2ec0bc17cf74716"
     },
+    "runtime_phase1/tests/test_conversation_slot_for_a_person.py": {
+      "executable": false,
+      "sha256": "ed5eb1f29a1d5353a961334f5f3a64597f5a5c314a7370deeca672ece0e4ea2b"
+    },
     "runtime_phase1/tests/test_coordination_toolset.py": {
       "executable": false,
       "sha256": "2dc09e74d013e1d0858f6238b78217091c14faf48c64dff2c722489851d3e1da"
     },
     "runtime_phase1/tests/test_coordinator.py": {
       "executable": false,
-      "sha256": "c752e771d7d11e36c0dc500a032454d78a08530915c125e4a5c07f9253250aec"
+      "sha256": "296e626e0fc494112306670d5d9ebf4de745a5401c98e6c5c4f0e7bd3a847d35"
     },
     "runtime_phase1/tests/test_coordinator_current_file_links.py": {
       "executable": false,
       "sha256": "9413692afd87c504e40c929be146f101e81baa171ce2bed2c58611fb5a3f35e0"
     },
+    "runtime_phase1/tests/test_coordinator_ended_turns.py": {
+      "executable": false,
+      "sha256": "7d57bf9ccc9b9f02cca5ad2955fd059dfcb1418f5e10d96c7c963525422ab56c"
+    },
     "runtime_phase1/tests/test_coordinator_existing_worker.py": {
       "executable": false,
-      "sha256": "55d95407979d37703b7db7b71f6eb739430dc84f63cae52b28fe4331872ee1c4"
+      "sha256": "91d56e2e43cb89a30ac7152ec173239a34f26dda7dfb4290cdc8a2a96e4d8b6b"
     },
     "runtime_phase1/tests/test_coordinator_result_files.py": {
       "executable": false,
@@ -2630,7 +2642,7 @@
     },
     "runtime_phase1/tests/test_grok_control.py": {
       "executable": false,
-      "sha256": "b97096fc6b4381d998f9fdbfe6c3b76a886191752b7046cea0263972adf8d950"
+      "sha256": "4e2f17428736961ece5a7c8e31249688e0781239fbe8883d7b69d97b89546268"
     },
     "runtime_phase1/tests/test_grok_conversation_skills.py": {
       "executable": false,
@@ -2690,7 +2702,7 @@
     },
     "runtime_phase1/tests/test_host_run_leases.py": {
       "executable": false,
-      "sha256": "ad46187be4e2705116fdd001085ed3ec316776b4e5b87301f457637cfb12b70a"
+      "sha256": "69712e419eb76feb39a498c7740bfbef76e6744fff850b58b8495d6e8e85c6e9"
     },
     "runtime_phase1/tests/test_host_workspace_admission.py": {
       "executable": false,
@@ -2727,6 +2739,14 @@
     "runtime_phase1/tests/test_linux_memory.py": {
       "executable": false,
       "sha256": "6169c11becea413efb5f202f0b6497d28066715adc2f157387fcbc5a4c783ace"
+    },
+    "runtime_phase1/tests/test_local_macos_claude_account_environment.py": {
+      "executable": false,
+      "sha256": "945c631e0c08038b5d5e266ad5f73677a862f456c125094d5b78721ed5f3acb6"
+    },
+    "runtime_phase1/tests/test_local_macos_claude_account_worker.py": {
+      "executable": false,
+      "sha256": "40c546d2a763d9fe330de531efd5bbab08ed6cfd14d4733b4fd48769df1d5d37"
     },
     "runtime_phase1/tests/test_local_qa_control.py": {
       "executable": false,
@@ -2796,6 +2816,10 @@
       "executable": false,
       "sha256": "d309b300c7dfeb63550a941b93069759c44b9a738e5afb8c24b02b6464c6658e"
     },
+    "runtime_phase1/tests/test_native_edit_output_files.py": {
+      "executable": false,
+      "sha256": "064a052ed3ab5506f4635823ca64177f641ce931e093d6b283ef9beb2a3cde5f"
+    },
     "runtime_phase1/tests/test_native_human_permission.py": {
       "executable": false,
       "sha256": "8deb7bdeb53c4b8beae82cd30ddfaf80beba7da85c4dba66c887636a596b395c"
@@ -2858,7 +2882,7 @@
     },
     "runtime_phase1/tests/test_native_provider_error_classification.py": {
       "executable": false,
-      "sha256": "f9adc927dfc85b144b4fd82005fa7fe45b31ccbadd588ab230075c8047f8e562"
+      "sha256": "ed5ac1d6dd5dca725d7f667845aa75901bc74a6e25fa2fd7d859111429cf9ef3"
     },
     "runtime_phase1/tests/test_native_result_link_metadata.py": {
       "executable": false,
@@ -3002,7 +3026,7 @@
     },
     "runtime_phase1/tests/test_profile_runtime.py": {
       "executable": false,
-      "sha256": "a83148409bcb0fb02ebad01d007ef9bf4991aa0b0e6bab3b521eab4e486dfd27"
+      "sha256": "3c355a539061e8a1d19d235e7eb6d6a000e9bbf271446e6fe4fa4eaca63d5e46"
     },
     "runtime_phase1/tests/test_provider_account_notice.py": {
       "executable": false,
@@ -3087,6 +3111,10 @@
     "runtime_phase1/tests/test_run_evidence.py": {
       "executable": false,
       "sha256": "14abb64b533b419c911d07c752ce992888482de28773228cc8431e8d2a4155a9"
+    },
+    "runtime_phase1/tests/test_run_output_files.py": {
+      "executable": false,
+      "sha256": "a256fbcc30a02be35e1d7fc63c57b675eb7407c26886c00a84265a46f60d4f10"
     },
     "runtime_phase1/tests/test_runtime_consumer_reliability.py": {
       "executable": false,
@@ -3407,6 +3435,69 @@
     },
     "xperfect-0023-inherited-sessions.patch": {
       "sha256": "54400665d8317bc0459bcc2e1e83805654860ebb589876fcb1ac8e61b5cd0614"
+    },
+    "xperfect-0024-local-macos-claude-account-owner-keychain.patch": {
+      "sha256": "46c90fb0e41d692700c81186062c4cd9717ff3f2367a45b89e52ccc04478ee1c"
+    },
+    "xperfect-0025-provider-reset-on-run.patch": {
+      "sha256": "012c373322ec3ba9424319815809d6a369c1c8dab93bcc5b52aa5c07cb76f088"
+    },
+    "xperfect-0026-collected-run-keeps-typed-status.patch": {
+      "sha256": "b7d6cc3ca3d6f9964371d1b2b44c8b15e73f9ad1cf84c153ce0685f34bab974f"
+    },
+    "xperfect-0027-native-input-by-capability.patch": {
+      "sha256": "8e5048852137a7556446d5f5e5160bd35078ea17644dcca050b291658ca60f5b"
+    },
+    "xperfect-0028-a-goal-joined-to-other-work.patch": {
+      "sha256": "b2161fa525a0c59c4a48eaec16d83b05b197b731dbcc47a1ae55083c60f7538e"
+    },
+    "xperfect-0029-existing-worker-work-and-opening-sessions.patch": {
+      "sha256": "3fd32c464e7d45fa3f90e8de8721891cd1b141093d95d89ba1fd7bbc893dd1ef"
+    },
+    "xperfect-0030-coordinator-on-another-assistant.patch": {
+      "sha256": "2eb8c9bf85aefa601b66272467d8626e6ad9648276ddb6825f908e85cdbe6ec6"
+    },
+    "xperfect-0031-local-macos-claude-account-worker-sign-in.patch": {
+      "sha256": "7b9697a13dfd238da8604a31535286db054fc58fa2816db8228545d7251f5d47"
+    },
+    "xperfect-0032-coordinator-scope-says-why.patch": {
+      "sha256": "c4643b02ad3a5334a85a8db857e5d5c11b959ae6f828a4023d4d44100f7f18b9"
+    },
+    "xperfect-0033-control-key-from-its-words.patch": {
+      "sha256": "6ba312068975ba51984c6f8a9ebd7aa138ce388ebef0dc669a6553eaf0be6ef5"
+    },
+    "xperfect-0034-idle-scheduler-backs-off.patch": {
+      "sha256": "d0a29c68ff30315a406ba4140bb837da20297130f767f0d51b6fa513035c1a63"
+    },
+    "xperfect-0035-sweep-confirms-ended-turns.patch": {
+      "sha256": "4f1d4af5bb4aa99b157f56750563af3e39983fadb86164808ad998432bec75e4"
+    },
+    "xperfect-0036-conversation-slot-for-a-person.patch": {
+      "sha256": "d4621e321c89d02b3a09f7c760c5a7b26b9d7e9c3f6ba80fcb5fdf977fea1cd9"
+    },
+    "xperfect-0037-run-output-files.patch": {
+      "sha256": "58418bfc44ca2d766557158e14a67cf5e136f1ca367b976792a982e30abe7911"
+    },
+    "xperfect-0038-coordinator-turn-account-refusals.patch": {
+      "sha256": "97a0626e688d544300d3ef5d7035184d3f0df7b079307420b773152d0b88114e"
+    },
+    "xperfect-0039-coordinator-turn-refusals-on-claude-codes-own-output.patch": {
+      "sha256": "17473994b0f2366a26ea729880a14cecb714b08ba128b4a2aaeba5a66b845a7a"
+    },
+    "xperfect-0040-claude-worker-owner-setup.patch": {
+      "sha256": "f5270f5f9242f03df4045749890873d86668fd9e5444c83205a382c9b5392adb"
+    },
+    "xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch": {
+      "sha256": "5d9532528041d196bfc5f48e0d1231318b989b6f17fc3c42489f733bc55afb70"
+    },
+    "xperfect-0042-a-keychain-token-is-not-handed-to-an-owner-setup-worker.patch": {
+      "sha256": "e864dc0decf83d51e776474f5749b66fa7f3d60bc7c12cb9296d6daaf762ba69"
+    },
+    "xperfect-0043-a-codex-worker-reaches-the-owners-plugin-sources-in-its-own-home.patch": {
+      "sha256": "8970916f05fc5f1f8295edb42333e041ea751c7d28570f7e3ca192d847a68495"
+    },
+    "xperfect-0044-a-claude-worker-that-links-no-file-delivers-the-files-its-tools-wrote.patch": {
+      "sha256": "35351eff3fea795bb2e4955bb02875e3d8047b67b19f6ff38548b99bd6c8ddc6"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

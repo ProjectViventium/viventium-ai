@@ -1,8 +1,9 @@
 'use client';
 
-// The same brain, flat (SVG): for a browser without WebGL 2, and when motion is reduced (lit regions, no sparks).
-import type { Region } from './brain';
-import { COLORS } from './brain';
+// Same scene in SVG when WebGL is unavailable. Reduced motion keeps each recorded light, without moving sparks.
+import { useCallback, useMemo } from 'react';
+import { COLORS, PULSE, type Region, type Signal } from './brain';
+import { controls, lattice } from './mesh';
 
 const W = 900;
 const H = 760;
@@ -11,7 +12,7 @@ const H = 760;
 const EYE = 10.6;
 const FOCAL = H / 2 / Math.tan((19 * Math.PI) / 180);
 type Spot = { x: number; y: number; r: number };
-function view(regions: Region[]): (r: Region) => Spot {
+function view(regions: Region[]): (r: Pick<Region, 'at' | 'size'>) => Spot {
   const out = Math.max(0.3, ...regions.map((r) => Math.abs(r.at[0]) / (EYE - r.at[2])));
   const f = Math.min(FOCAL, (W / 2 - 70) / out);
   return (r) => {
@@ -27,6 +28,7 @@ function view(regions: Region[]): (r: Region) => Spot {
 export default function Flat({
   regions,
   wires,
+  selection,
   lit,
   sparks,
   hovered,
@@ -35,19 +37,35 @@ export default function Flat({
 }: {
   regions: Region[];
   wires: [string, string][];
+  selection: Signal | null;
   lit: Record<string, { state: string; n: number }>; // region id -> how it last lit, and how many times
   sparks: { id: string; from: string; to: string; color: string }[];
   hovered: string | null; // (what a pointer is on: the page finds it, as in 3D)
   picked: string | null;
   still: boolean;
 }) {
-  const byId = new Map(regions.map((r) => [r.id, r]));
-  const spot = view(regions);
+  const byId = useMemo(() => new Map(regions.map((r) => [r.id, r])), [regions]);
+  const target = selection && byId.get(selection.to);
+  const spot = useMemo(() => view(regions), [regions]);
+  const xy = useCallback(
+    (at: Region['at']) => {
+      const p = spot({ at, size: 0 });
+      return p.x.toFixed(1) + ' ' + p.y.toFixed(1);
+    },
+    [spot]
+  );
   const path = (a: Region, b: Region) => {
-    const p = spot(a);
-    const q = spot(b);
-    return `M ${p.x} ${p.y} Q ${(p.x + q.x) / 2} ${(p.y + q.y) / 2 - 18} ${q.x} ${q.y}`;
+    const [c, d] = controls(a.at, b.at);
+    return 'M' + xy(a.at) + 'C' + xy(c) + ' ' + xy(d) + ' ' + xy(b.at);
   };
+  // Group the lightweight lattice by depth so a flight updates only a handful of SVG elements.
+  const fabric = useMemo(() => {
+    const groups: string[][] = [[], [], [], []];
+    lattice((a, b, w) => {
+      groups[(a[0] < 0 ? 0 : 2) + (w < 0.22 ? 0 : 1)].push('M' + xy(a) + 'L' + xy(b));
+    }, false);
+    return groups.map((group) => group.join(''));
+  }, [xy]);
   return (
     <svg
       className="vlx-flat"
@@ -56,6 +74,15 @@ export default function Flat({
       role="img"
       aria-label="Viventium's brain, region by region"
     >
+      {fabric.map((d, i) => (
+        <path
+          key={i}
+          d={d}
+          fill="none"
+          stroke={i < 2 ? '#a5a4ff' : '#84d8ff'}
+          opacity={i % 2 ? 0.42 : 0.18}
+        />
+      ))}
       {wires.map(([a, b]) => {
         const p = byId.get(a);
         const q = byId.get(b);
@@ -68,13 +95,34 @@ export default function Flat({
           />
         ) : null;
       })}
+      {selection && target && (
+        <g fill="none" stroke={selection.color} data-target={target.id}>
+          {selection.from.map((id) => {
+            const origin = byId.get(id);
+            if (!origin) return null;
+            const d = path(origin, target);
+            return (
+              <g key={id} data-from={id}>
+                <path d={d} strokeWidth={8} opacity={0.12} />
+                <path d={d} strokeWidth={2} opacity={0.86} />
+              </g>
+            );
+          })}
+          <circle
+            cx={spot(target).x}
+            cy={spot(target).y}
+            r={spot(target).r * 1.33}
+            strokeWidth={1.6}
+          />
+        </g>
+      )}
       {!still &&
         sparks.map((s) => {
           const p = byId.get(s.from);
           const q = byId.get(s.to);
           return p && q ? (
             <circle key={s.id} r={4} fill={s.color} className="vlx-flat-spark">
-              <animateMotion dur="0.5s" fill="freeze" path={path(p, q)} />
+              <animateMotion dur={PULSE + 's'} fill="freeze" path={path(p, q)} />
               <animate
                 attributeName="opacity"
                 values="1;1;0"

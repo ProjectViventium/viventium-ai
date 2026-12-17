@@ -9,7 +9,7 @@ inside your day is not put on the clock, and its status says why.
 A beat (beat(), called by the conscious mind when its moment comes: Queen.wake) is the same mind looking up. Where
 her mind decides its own tools and is the one answering (a per-mind flag; GPT-6.1 Sol, measured), it is
 one turn of hers, with her instructions, her conversation and her tools: she does as the heartbeat's words say (she comes
-alive, looks around, then says what she likes, starts work with hand_off_to, or lets the moment pass with no_reply and
+alive, looks around, then says what she likes, starts work with look_into, or lets the moment pass with no_reply and
 why). The beat runs on the conscious mind itself, so there is one voice, never a second one beside hers.
 Work counts as started only by its accepted job's receipt (accepted()).
 Where her mind needs a separate decision, its own native enum tool decides first
@@ -145,13 +145,16 @@ def ensure() -> None:
 # What a beat's own turn is told last, after the heartbeat's words and what she can see (the choice is hers).
 TURN = ("This is not a message from them, and nobody is waiting for an answer. Do as the words above say, by what you "
         "see in your conversation and above. What you say goes to them now, in your own voice. To start work you said "
-        "you would do for them, use hand_off_to and tell them in a few words that you have. To send a Worker to look, "
-        "as the words above allow, use hand_off_to too; you need not tell them, as what it finds comes back to you. A "
-        "moment like this starts no other work by itself. To let the moment pass, call no_reply, with why in a few words. The thought last "
-        "night's dreaming left you, when there is one, is for now, this first moment of the morning: say the thought "
-        "itself, what it noticed (the pattern or connection, not only a wish around it), as a statement rather than a "
-        "question, in a sentence or two in your own voice, unless they are in the middle of something or it no longer "
-        "fits (then keep it in mind).\nNever mention that you looked up or that this is a heartbeat.")
+        "you would do for them, use look_into and tell them in a few words that you have. To send a Worker to look, "
+        "as the words above allow, use look_into too; you need not tell them, as what it finds comes back to you. A "
+        "moment like this starts no other work by itself. To let the moment pass, call no_reply, with why in a few words."
+        "\nNever mention that you looked up or that this is a heartbeat.")
+# Said only at a beat that presents Dreaming's note (_own_turn, note=True): at every other beat the sentence asked for a
+# thought that was not there, and this Mac's model answering for her made one up.
+NIGHT_THOUGHT = ("The thought last night's dreaming left you is for now, this first moment of the morning: say the thought "
+                 "itself, what it noticed (the pattern or connection, not only a wish around it), as a statement rather "
+                 "than a question, in a sentence or two in your own voice, unless they are in the middle of something or it "
+                 "no longer fits (then keep it in mind).")
 # (No rubric here: this text comes last in her instructions, so a rule in it would override the heartbeat's words. What
 # she does at a beat is the words', editable on the Scheduling page: her own freedom, never a hardcoded rubric. A
 # moment starts only work she said she would do.)
@@ -501,11 +504,16 @@ def _first_after_night(night: str) -> bool:
 
 
 def _decides() -> tuple[bool, bool]:
-    """(her mind decides its own tools, her online mind is set aside now): the per-mind flag and LiveKit's own
-    availability event when they are there; else an online mind decides and nothing is known about its backup."""
+    """(the mind answering a request made now decides its own tools, her online mind is set aside now): the per-mind
+    flag and LiveKit's own availability event when they are there; else an online mind decides and nothing is known
+    about its backup."""
     import brain.queen as bq
     aside = bool(getattr(bq, "MIND", {}).get("aside", False))
-    flag = getattr(bq, "mind_decides", None)
+    # (whoever answers a request made now: a chosen mind that cannot take an unattended moment, the ChatGPT plan with
+    # none of its authority, hands it to her backup on this Mac (brain/queen.py request_decides), so the beat is that
+    # model's short path (_gate_turn). Before, it was her own turn of her whole conversation, about 47k tokens, on that
+    # model: slow, a third empty, and copying its own last check-in)
+    flag = getattr(bq, "request_decides", None) or getattr(bq, "mind_decides", None)
     if callable(flag):
         try:
             return bool(flag()), aside
@@ -557,7 +565,7 @@ def accepted(speech) -> list[str]:
     started = []
     for call in _calls(speech):
         out = outputs.get(_id(call))
-        if call.name != "hand_off_to" or out is None or getattr(out, "is_error", False):
+        if call.name not in ("hand_off_to", "look_into") or out is None or getattr(out, "is_error", False):
             continue
         job = _job(_id(call))
         if job.get("state") == "failed" or not (str(getattr(out, "output", "") or "").strip() or job):
@@ -593,7 +601,44 @@ def _nobody_waits(speech, slot: str = "", primary_failure: Exception | None = No
     person's turns, by the backup; slot="backup": by her backup on this Mac, asked alone (_own_turn). The speech, as given."""
     from brain.queen import reply_nobody_waits
     reply_nobody_waits(speech, CHECKIN_WAIT, later=False, slot=slot, primary_failure=primary_failure)
+    speech._checkin = True  # (her words are held whole and never sent when they were delivered today: brain/queen.py)
     return speech
+
+
+def _words_of(text: str) -> tuple[str, ...]:
+    """Words as a person reads them: letters and digits, any case, whatever spacing, punctuation or markup between."""
+    return tuple(re.sub(r"[\W_]+", " ", text or "").casefold().split())
+
+
+def delivered_today(text: str) -> bool:
+    """Whether these words are, word for word, words of hers already delivered today on any channel (her conversation
+    record keeps a reply once its channel delivered it; a notice of Light's is not hers). A check-in never says them
+    again: it stays quiet (repeated). On every mind, and before, this Mac's model answering for her copied its own last
+    check-in, the same message up to four times a day."""
+    words = _words_of(text)
+    if not words:
+        return False
+    from core import life, relationship
+    start = dt.datetime.combine(now().date(), dt.time()).timestamp()
+    for row in reversed(life.record_rows()):
+        at = relationship._time(row) if row else None
+        if at is None:
+            continue
+        if at < start - 3600:  # (the record is appended in time; an hour's margin for a write queued off a call's loop)
+            break
+        if at >= start and row.get("role") == "assistant" and not row.get("notice") and _words_of(row.get("text")) == words:
+            return True
+    return False
+
+
+def repeated(queen, item: dict, speech) -> dict | None:
+    """The outcome of a check-in whose words were held because they were delivered today: quiet, its reason logged."""
+    words = getattr(speech, "_repeated", "")
+    if not words:
+        return None
+    queen.record("beat_reply", routine=item["routine"], beat_id=f"{item['id']}:{item['occurrence']}" if item.get("id") and item.get("occurrence") else "",
+                 repeated=words[:300])
+    return {"how": "quiet", "why": "its words were ones already delivered today"}
 
 
 def _backup_here() -> bool:
@@ -673,13 +718,16 @@ async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, 
     for again in (False, True):
         if why := _not_now(item, started_turn, queen, note=note):
             return _stopped(why)
-        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n{TURN}"))
+        turn = TURN.replace("\nNever mention", f" {NIGHT_THOUGHT}\nNever mention", 1) if note else TURN
+        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n{turn}"))
         stopped = await _watched(queen, speech, item, started_turn)
         calls = _calls(speech)
         names = [c.name for c in calls]
         started = accepted(speech)
         if stopped:
             return _stopped(stopped, started)
+        if same := repeated(queen, item, speech):  # (work an earlier step of it started stands)
+            return _stopped(same["why"], started) if started else same
         words = _spoken(speech)
         if words or calls:  # (any word or tool call is her answer, no_reply's chosen silence included)
             break
@@ -700,7 +748,7 @@ async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, 
     heard = {"result": words, "delivery": got} if words else {}
     if started:
         return {"how": "work", "jobs": started, **heard}
-    if "hand_off_to" in names:  # (no receipt: nothing started, whatever she said)
+    if {"hand_off_to", "look_into"} & set(names):  # (no receipt: nothing started, whatever she said)
         return {"how": "failed", "why": "the work could not start", **heard}
     if words:
         return {"how": "told", **heard} if got != "refused" else {"how": "failed", "why": "the words could not be delivered", **heard}
@@ -714,6 +762,29 @@ async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, 
         return {"how": "quiet", "why": reason}
     # (she only scheduled, recalled or looked something up: nothing to say, and that is no failure)
     return {"how": "quiet", "why": f"it only used {', '.join(dict.fromkeys(names))}", "tools": list(dict.fromkeys(names))}
+
+
+def _next_ask(queen, item: dict, speech, slot: str, asked: int, asks: int) -> tuple | None:
+    """After a check-in reply with no words (`asked` asks of this mind so far), the next ask as (slot, primary_failure,
+    asked), or None: it failed. The same mind is asked again, fresh, while it has asks left (her chosen mind `asks`,
+    her backup two). When her chosen mind then failed before a word (refused, at a limit, not reached or timed out: the
+    error its request kept, never an empty answer) and her backup is on this Mac, the words are the backup's, asked
+    alone, nothing set aside for his turns, as when her choice itself failed (_gate_turn) and as _own_turn does; newly
+    asked, it has its own retry (it may still be loading). Before, words her chosen mind could not write failed the
+    check-in with her backup up and never asked."""
+    if asked < (2 if slot else asks):
+        _empty(queen, item)
+        return slot, (getattr(speech, "_waiting", None) or {}).get("primary_failure"), asked
+    failure = (getattr(speech, "_waiting", None) or {}).get("failed")
+    if failure is not None and not slot and _backup_here() and not _decides()[1]:
+        return "backup", failure, 0
+    return None
+
+
+def _no_words(said: str, speech, slot: str) -> str:
+    """Why a check-in's words never came (`said`); when her backup was asked and failed before a word, its error too."""
+    failure = (getattr(speech, "_waiting", None) or {}).get("failed")
+    return f"{said} (her backup failed: {type(failure).__name__})" if slot == "backup" and failure is not None else said
 
 
 def _empty(queen, item: dict) -> None:
@@ -926,7 +997,8 @@ async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int,
         if stale := _still(item, started_turn, queen):
             return _stopped(stale)
         return await _in_place(queen, hand, asked, item, started_turn)
-    for again in (False, True):
+    asked = 0
+    while True:
         if why := _not_now(item, started_turn, queen):
             return _stopped(why)
         speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n" + (f"{feels}\n\n" if feels else "") + SPEAK, tools=[]),
@@ -934,12 +1006,13 @@ async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int,
         stopped = await _watched(queen, speech, item, started_turn)
         if stopped:
             return _stopped(stopped)
+        if same := repeated(queen, item, speech):
+            return same
         if words := _spoken(speech):
             break
-        if not again:
-            _empty(queen, item)
-    else:
-        return {"how": "failed", "why": "chose to speak, and its reply was empty twice"}
+        if (after := _next_ask(queen, item, speech, slot, asked + 1, 2)) is None:
+            return {"how": "failed", "why": _no_words("chose to speak, and its reply was empty twice", speech, slot)}
+        slot, primary_failure, asked = after
     got = await _delivery(queen, speech)
     return {"how": "told", "result": words, "delivery": got} if got != "refused" else \
         {"how": "failed", "why": "the words could not be delivered", "result": words, "delivery": got}
@@ -1003,23 +1076,30 @@ async def _say_note(queen, note: dict, item: dict, started_turn: int) -> tuple[s
     if not queen.present() or (getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") != "talk"):
         return "kept", None  # (nobody to say it to now, or Wing or Listen: kept in mind, as her own thought)
     feels = await feelings.capsule(queen.call_id, queen.turn, "")
-    if why := _not_now(item, started_turn, queen, note=True):
-        return "refused", _stopped(why)  # (nothing went out: it waits for the next look that can say it)
-    try:
-        speech = _nobody_waits(queen._reply(instructions=(f"{feels}\n\n" if feels else "") + NOTE_SAY.format(thought=thought), tools=[]))
-    except Exception:  # noqa: BLE001 (no reply was made: nothing went out)
-        log.exception("morning note")
-        return "refused", {"how": "failed", "why": "the morning's thought could not be said (it broke)"}
-    try:
-        stopped = await _watched(queen, speech, item, started_turn)
-    except Exception:  # noqa: BLE001 (a reply that began and broke may have gone out: never again by itself)
-        log.exception("morning note")
-        return "unknown", {"how": "failed", "why": "the morning's thought broke while it was being said"}
-    if stopped:
-        return "refused", _stopped(stopped)
-    words = _spoken(speech)
-    if not words:
-        return "refused", {"how": "failed", "why": "the morning's thought was to be said, and nothing came"}
+    slot, primary_failure, asked = "", None, 0
+    while True:
+        if why := _not_now(item, started_turn, queen, note=True):
+            return "refused", _stopped(why)  # (nothing went out: it waits for the next look that can say it)
+        try:
+            speech = _nobody_waits(queen._reply(instructions=(f"{feels}\n\n" if feels else "") + NOTE_SAY.format(thought=thought), tools=[]),
+                                   slot, primary_failure)
+        except Exception:  # noqa: BLE001 (no reply was made: nothing went out)
+            log.exception("morning note")
+            return "refused", {"how": "failed", "why": "the morning's thought could not be said (it broke)"}
+        try:
+            stopped = await _watched(queen, speech, item, started_turn)
+        except Exception:  # noqa: BLE001 (a reply that began and broke may have gone out: never again by itself)
+            log.exception("morning note")
+            return "unknown", {"how": "failed", "why": "the morning's thought broke while it was being said"}
+        if stopped:
+            return "refused", _stopped(stopped)
+        if same := repeated(queen, item, speech):  # (the thought already said today: told, never twice)
+            return "told", same
+        if words := _spoken(speech):
+            break
+        if (after := _next_ask(queen, item, speech, slot, asked + 1, 1)) is None:  # (her chosen mind: asked once here)
+            return "refused", {"how": "failed", "why": _no_words("the morning's thought was to be said, and nothing came", speech, slot)}
+        slot, primary_failure, asked = after
     got = await _delivery(queen, speech)
     if got == "refused":
         return "refused", {"how": "failed", "why": "the words could not be delivered", "result": words, "delivery": got}

@@ -1,9 +1,14 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
+import { RoomEvent } from 'livekit-client';
 import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
+import type { Settings } from '@/app/settings/lib/api';
+import { LOOK_AGAIN } from '@/lib/live';
 import { cn } from '@/lib/shadcn/utils';
+import { type ConversationMind, conversationMind } from './conversation-state';
 
 // How she is with you on this call: Talk, Wing (quiet beside you, speaks when spoken to) or Listen only
 // (hears and remembers, never speaks). A call starts the way the settings page says; this switches it live by
@@ -22,23 +27,67 @@ const MODES: Mode[] = [
 export function useCallMode() {
   const [mode, setMode] = useState('talk');
   const [modes, setModes] = useState(MODES);
+  const [mind, setMind] = useState<ConversationMind>();
+  const [hasSettings, setHasSettings] = useState(false);
+  const here = usePathname() === '/';
   useEffect(() => {
-    fetch('/api/settings', { cache: 'no-store' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((s) => {
-        if (s?.call_mode) setMode(s.call_mode);
-        if (s?.call_modes?.length) setModes(s.call_modes);
-      })
-      .catch(() => undefined);
-  }, []);
-  return { mode, setMode, modes };
+    if (!here) return;
+    // A return from Settings keeps the room. Recheck only while a switch is pending.
+    let current: AbortController | undefined;
+    let retry: number | undefined;
+    let pending = false;
+    const refresh = () => {
+      window.clearTimeout(retry);
+      current?.abort();
+      if (document.hidden) return;
+      const request = new AbortController();
+      current = request;
+      fetch('/api/settings', { cache: 'no-store', signal: request.signal })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((s: Settings | null) => {
+          if (request.signal.aborted) return;
+          if (!s && pending) {
+            retry = window.setTimeout(refresh, 4000);
+            return;
+          }
+          const choice = s ? conversationMind(s) : undefined;
+          pending = choice?.state === 'pending';
+          setHasSettings(!!s?.parts?.mind);
+          setMind(choice);
+          if (pending) retry = window.setTimeout(refresh, 4000);
+          if (s?.call_mode) setMode(s.call_mode);
+          if (s?.call_modes?.length) setModes(s.call_modes);
+        })
+        .catch(() => {
+          if (!request.signal.aborted) {
+            if (pending) {
+              retry = window.setTimeout(refresh, 4000);
+              return;
+            }
+            setHasSettings(false);
+            setMind(undefined);
+          }
+        });
+    };
+    refresh();
+    window.addEventListener(LOOK_AGAIN, refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      window.clearTimeout(retry);
+      current?.abort();
+      document.removeEventListener('visibilitychange', refresh);
+      window.removeEventListener(LOOK_AGAIN, refresh);
+    };
+  }, [here]);
+  return { mode, setMode, modes, mind, hasSettings };
 }
 
 // While Wing or Listen only is on, each new thing he says (a new piece of his speech-to-text, or a turn her agent heard
-// and kept quiet: "viv.quiet", the mode and the turn, never the words) brings one short toast under the switch, so
+// and kept quiet: "viv.quiet", the mode and the turn, never the words) brings one short toast at the bottom left, so
 // someone waiting for an answer knows why none comes, shown only when new speech-to-text arrives. The switch follows
 // the mode told; the toast goes by itself, when she speaks, the mode changes to Talk
-// or the microphone goes off. One toast, never two: a new turn only starts its time again.
+// or the microphone goes off. One toast, never two: a new turn only starts its time again. Only while this page is
+// in view: with nobody looking there is nothing to show (and her agent sends none: call/agent.py quiet_heard).
 const SHOWN_MS = 4500;
 export const MODE_TOAST: Record<string, string> = {
   listen: "Listen only: I'm listening, not talking.",
@@ -54,7 +103,9 @@ export function useModeToast(
 ) {
   const { room } = useSessionContext();
   const [toast, setToast] = useState<{ mode: string; at: number } | null>(null);
-  const show = (quiet: string) => setToast({ mode: quiet, at: Date.now() });
+  const show = (quiet: string) => {
+    if (document.visibilityState !== 'hidden') setToast({ mode: quiet, at: Date.now() });
+  };
   useEffect(() => {
     if (!room) return;
     room.registerTextStreamHandler('viv.quiet', async (reader) => {
@@ -91,19 +142,62 @@ export function useModeToast(
 }
 
 export function ModeToast({ mode }: { mode: string }) {
+  // (the bottom left, 12px above the field, following it while it grows or the window changes; without a field, where
+  // it usually is)
+  const [above, setAbove] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    const field = document.querySelector('.vx-composer');
+    const place = () => {
+      const box = field?.getBoundingClientRect();
+      if (box && box.height) setAbove(Math.round(window.innerHeight - box.top + 12));
+    };
+    place();
+    const watch = field ? new ResizeObserver(place) : null;
+    if (field) watch?.observe(field);
+    window.addEventListener('resize', place);
+    return () => {
+      watch?.disconnect();
+      window.removeEventListener('resize', place);
+    };
+  }, []);
   return (
     <motion.div
       role="status"
       data-mode-toast={mode}
-      initial={{ opacity: 0, y: -4 }}
+      initial={{ opacity: 0, y: 4 }}
       animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, y: -4 }}
+      exit={{ opacity: 0, y: 4 }}
       transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
-      className="fixed top-[64px] left-1/2 z-50 w-max max-w-[calc(100vw-32px)] -translate-x-1/2 rounded-full bg-amber-400/15 px-4 py-1.5 text-xs leading-4 font-medium text-amber-800 backdrop-blur-md dark:bg-amber-300/12 dark:text-amber-200"
+      style={{ bottom: above ?? 'calc(max(24px, env(safe-area-inset-bottom)) + 76px)' }}
+      className={cn(
+        'fixed left-4 z-30 w-max max-w-[calc(100vw-32px)] rounded-full px-4 py-1.5 backdrop-blur-md',
+        'bg-amber-400/15 text-xs leading-4 font-medium text-amber-800 dark:bg-amber-300/12 dark:text-amber-200'
+      )}
     >
       {MODE_TOAST[mode]}
     </motion.div>
   );
+}
+
+// Whether this page is in view, told to her agent on the call's data channel (topic "viv.seen": "visible" or "hidden")
+// when it joins, when her agent joins, and at each change: a result told while it is out of view also goes to Telegram,
+// and is marked told only from there (call/agent.py away).
+export function useSeen() {
+  const { room, isConnected } = useSessionContext();
+  useEffect(() => {
+    if (!isConnected || !room) return;
+    const tell = () => {
+      const now = document.visibilityState === 'hidden' ? 'hidden' : 'visible';
+      room.localParticipant.sendText(now, { topic: 'viv.seen' }).catch(() => undefined);
+    };
+    tell();
+    document.addEventListener('visibilitychange', tell);
+    room.on(RoomEvent.ParticipantConnected, tell);
+    return () => {
+      document.removeEventListener('visibilitychange', tell);
+      room.off(RoomEvent.ParticipantConnected, tell);
+    };
+  }, [room, isConnected]);
 }
 
 // A choice made on the switch is saved as how the next call starts too, the way the menu bar's and the settings page's
@@ -138,7 +232,7 @@ export function CallMode({
     <div
       role="radiogroup"
       aria-label="How Viventium is on this call"
-      className="bg-muted/70 border-border fixed top-5 left-1/2 z-50 flex w-max -translate-x-1/2 rounded-full border p-1 backdrop-blur-md"
+      className="bg-muted/70 border-border relative z-10 mx-auto mt-2 flex w-max rounded-full border p-1 backdrop-blur-md"
     >
       {modes.map((m) => (
         <button

@@ -187,7 +187,7 @@ def reconnect(env: dict, has=in_keychain, signed=signed_in) -> list[str]:
     if env.get("QUEEN") in ("openai", "anthropic"):
         keys.append(f"{env['QUEEN'].upper()}_API_KEY")
     off = env.get("KEYS_OFF", "").split()
-    lines = [f"Your {KEY_NAMES[k]} key: Settings, System, Add API key." for k in dict.fromkeys(keys)
+    lines = [f"Your {KEY_NAMES[k]} key: Settings, Accounts, Add key." for k in dict.fromkeys(keys)
              if k not in off and not env.get(k) and not has(key_item(k, env))]
     from core.grok_sign_in import ITEM as GROK_ITEM, NEEDS as GROK
     grok_asked = env.get("QUEEN") == "xai_plan" and GROK not in off and not has(GROK_ITEM)

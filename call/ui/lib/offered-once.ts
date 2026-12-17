@@ -9,19 +9,78 @@ const OFFER = /^\[(?:\\.|[^\\[\]\n])*\]\(#viv-file-([a-f0-9]{32})\)$/;
 // (her code, where a link is her literal text, not a link)
 const CODE = /```[\s\S]*?(?:```|$)|`[^`\n]*`/g;
 
+// LiveKit may deliver a download destination a few characters at a time. Show the
+// label while Markdown still sees plain paragraph text. Only a complete FileLink
+// can turn the label into a download. Never change a caption or its saved bytes.
+export function fileLabel(text: string): string {
+  return text.replace(/\[([^\[\]\n]+)\]\((#[^\s)]*)$/, (source, label, href) =>
+    '#viv-file-'.startsWith(href) || href.startsWith('#viv-file-') ? label + '…' : source
+  );
+}
+
 type Said = { message: string; from?: { isLocal?: boolean } };
 
-/** The messages as shown: an offer row is left out when a later message of hers, before his next one, links the same
+/** A reply that consists entirely of a file reference must not silently disappear.
+ * Other standalone paragraphs in a longer report can still be omitted as before. */
+export function fileOnlyAnswer(messages: Said[], index: number): boolean {
+  const row = messages[index];
+  return Boolean(
+    messages[index - 1]?.from?.isLocal &&
+      !row.from?.isLocal &&
+      OFFER.test(row.message?.trim() ?? '') &&
+      (!messages[index + 1] || messages[index + 1].from?.isLocal)
+  );
+}
+
+/** The messages as shown: an offer row is left out when a later message of hers, before their next one, links the same named
  *  file outside code (her words carry it). An offer she does not repeat stays, as does every other message. */
 export function offeredOnce<T extends Said>(messages: T[]): T[] {
   return messages.filter((said, n) => {
     if (said.from?.isLocal) return true;
-    const id = OFFER.exec(said.message?.trim() ?? '')?.[1];
-    if (!id) return true;
+    const row = said.message?.trim() ?? '';
+    if (!OFFER.test(row)) return true;
     for (const later of messages.slice(n + 1)) {
       if (later.from?.isLocal) return true;
-      if ((later.message ?? '').replace(CODE, '').includes(`](#viv-file-${id})`)) return false;
+      // The same target under a different name is not a replacement for the real offer.
+      if ((later.message ?? '').replace(CODE, '').includes(row)) return false;
     }
     return true;
   });
+}
+
+// The agent sends a file row before its report. A second URL labelled with that same
+// filename is ambiguous. Keep the native download and render the other label as text.
+// Use the exact serialized offer (core.attachments.link) within this reply only.
+const DELIVERY = /^\[Download ((?:\\.|[^\\[\]\n])+)\]\(#viv-file-([a-f0-9]{32})\)$/;
+export type ReplyFiles = ReadonlyMap<string, string>;
+
+export function replyFiles<T extends Said>(messages: T[]): Map<T, ReplyFiles> {
+  const byReply = new Map<T, ReplyFiles>();
+  let files: Map<string, string> | undefined;
+  for (const line of messages) {
+    if (line.from?.isLocal) {
+      files = undefined;
+      continue;
+    }
+    const row = DELIVERY.exec(line.message?.trim() ?? '');
+    if (row) {
+      files ??= new Map();
+      files.set(row[1].replace(/\\([\\[\]])/g, '$1'), row[2]);
+    } else if (files) {
+      byReply.set(line, files);
+      files = undefined; // only the report immediately after this group of offers
+    }
+  }
+  return byReply;
+}
+
+export function repeatsDownload(
+  label: string,
+  files: ReplyFiles | undefined,
+  offered: { known: boolean; ids: ReadonlySet<string> }
+): boolean {
+  const id =
+    files?.get(label) ??
+    (label.startsWith('Download ') ? files?.get(label.slice('Download '.length)) : undefined);
+  return !!id && (!offered.known || offered.ids.has(id));
 }

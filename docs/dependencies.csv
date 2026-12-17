@@ -902,3 +902,6 @@ vendored: font,Commit Mono,otf,SIL OFL 1.1 (font licence beside the assets)
 copied: main Viventium,Feelings kernel and prompts; character prompts; Life template; viventium-media,the owner's project,main Viventium's licence (not read here)
 
 build-only framework,Sparkle,2.10.1,MIT (licence included in the official distribution)
+swift: phone app (ios),LiveKit client-sdk-swift,2.20.1,Apache-2.0
+swift: phone app (ios),LiveKitWebRTC (webrtc-xcframework),150.7871.8,MIT (package) AND BSD-3-Clause (WebRTC; licence inside the framework)
+swift: phone app (ios),LiveKitFFI (livekit-ffi-xcframework),0.13.4,Apache-2.0

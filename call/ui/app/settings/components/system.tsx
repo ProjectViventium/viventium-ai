@@ -1,141 +1,376 @@
 'use client';
 
-import { type ReactNode, useState } from 'react';
-import { ArrowRight, Check as CheckIcon, Plus, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowRight, ChevronRight, GripVertical, Plus, X } from 'lucide-react';
+import { Reorder, useDragControls } from 'motion/react';
 import type { Account, Added, Settings } from '../lib/api';
-import type { Save } from './choices';
+import { type Connection, type Uses, connectionUses } from '../lib/connection';
+import './accounts.css';
+import { OPEN_ACCOUNT, type Save } from './choices';
 import { Disc, Expand, Pane, Switch } from './glass';
 import { Install } from './install';
 
-// System: this Mac (the menu bar, starting with it), and every account in one place. A provider is shown once,
-// with the two ways it can be used: the subscription you already pay for (its own log-in, in your browser) and
-// an API key (kept in this Mac's Keychain; never shown again, never written to a file).
+// Show one row per connected provider, with its logo, name and status. Each row
+// opens in place, one at a time, to its plan and its API key, each with its own switch, and any further account. A
+// company not connected is under Add account. Nothing it could do before is gone: each is one click deeper.
 
-// How an account was last found when it is not answering (core/accounts.py), in a word or two.
+// How a line was last found when it is not answering (core/accounts.py), in a word or two.
 const FOUND: Record<string, string> = {
-  limited: 'Limited',
+  limited: 'Limit reached',
   sign_in: 'Log in again',
   refused: 'Refused',
   down: 'Not answering',
 };
 
-function Found({ on, state, ok }: { on: boolean; state: string; ok: string }) {
-  if (!on) return <span className="vs-off">Not used</span>;
-  if (state) return <span className="vs-warn">{FOUND[state] ?? 'Not answering'}</span>;
+// A subscription its provider refused (core/accounts "refused": most often a payment due): nothing to press here.
+const refusedBy = (name: string) =>
+  `Refused by ${name}, most often a payment due. Viventium tries it again by itself.`;
+
+// How the last sign-in for her chat ended, when it did not.
+const LAST: Record<string, string> = {
+  denied: 'The sign-in was refused.',
+  expired: 'The code expired before it was approved.',
+  failed: 'The sign-in could not finish.',
+  ended: 'The sign-in ended at its provider.',
+  keychain_locked:
+    'Your Mac’s Keychain is locked. Unlock it by logging in to your Mac, then try again.',
+};
+
+const CHATGPT_STATE: Record<string, string> = {
+  limited: 'Limit reached',
+  unavailable: 'Not answering',
+  refresh_unavailable: 'Sign-in could not refresh',
+  session_expired: 'Sign-in expired',
+  unauthorized: 'Sign-in rejected',
+  scope_missing: 'Plan access missing',
+  sign_in: 'Log in again',
+  refused: 'Plan access refused',
+  revoked: 'Disconnected',
+  revocation_unconfirmed: 'Revocation unconfirmed',
+  revoking: 'Disconnecting',
+};
+
+// A sign-in that does not let her in now, whatever it says: one to make again (ChatGPT's own words for it included).
+const OUT = new Set([
+  'sign_in',
+  'refused',
+  'revoked',
+  'revoking',
+  'revocation_unconfirmed',
+  'session_expired',
+  'unauthorized',
+  'scope_missing',
+]);
+const NOT_ANSWERING = new Set(['down', 'unavailable', 'refresh_unavailable']);
+// A sign-in that is gone (expired, logged out, revoked, rejected): its row says so on its one line and offers its one
+// Sign in where its switch was. A refused plan or missing access keeps its switch beside Sign in.
+const GONE = new Set(['sign_in', 'session_expired', 'unauthorized', 'revoked']);
+
+// An API's own name, where it is not its maker's (xAI's is Grok's).
+const KEY_NAME: Record<string, string> = { xai: 'Grok' };
+
+type Sub = 'mind' | 'plan';
+// Which of a subscription's two sign-ins, in plain words (ChatGPT and Grok: her chat's own, and her Workers').
+const WHICH: Record<Sub, string> = { mind: 'chat', plan: 'Workers' };
+
+// A subscription's sign-ins still to make, chat's first: the Workers' own (Claude Code, Codex, Grok Build) is missing
+// until its tool is installed and signed in. Never one while the Keychain has not said yet (mind.checking).
+function toSignIn(a: Account): Sub[] {
+  const out: Sub[] = [];
+  const { mind, plan } = a;
+  if (
+    mind &&
+    !mind.checking &&
+    (!mind.on || OUT.has(mind.state) || mind.last === 'keychain_locked')
+  )
+    out.push('mind');
+  if (plan && !plan.removed && (!plan.on || (OUT.has(plan.state) && plan.state !== 'refused')))
+    out.push('plan');
+  return out;
+}
+
+// The sign-in a subscription's one Sign in starts, closed or opened: the one something chosen uses, else chat's.
+function nextSignIn(a: Account, roles: Uses): Sub | undefined {
+  const missing = toSignIn(a);
+  return missing.find((line) => roles[line].length > 0) ?? missing[0];
+}
+
+type Closed = { word: string; warn?: boolean; act?: Sub | 'add' | 'replace' };
+
+// The names of her voice's two parts, as the page shows them (a use of a key: Talking, Listening).
+type VoiceParts = { talk: string; listen: string };
+
+// Whether what found a key's fault uses the key now: her voice's own provider (by "voice") while she
+// speaks through it; else a turn of her mind's (chat, its backup), while anything but her voice uses it. Before, a chat
+// turn's refusal asked to replace a key only her voice used, and it spoke all day.
+function keyFaultUsed(a: Account, roles: Uses, parts: VoiceParts) {
+  return a.key.by === 'voice'
+    ? roles.key.includes(parts.talk)
+    : roles.key.some((use) => use !== parts.talk && use !== parts.listen);
+}
+
+// What a company's closed row says: the one thing that needs you, as its button (a sign-in, a
+// key to add, or a refused key to replace), else Limit reached, Not answering, Off or Connected. Only lines something
+// chosen uses count: an old fault on a key nothing uses is said inside the row, never here. Its plan is fine while
+// one of its sign-ins that is on works (once Claude's first sign-in was refused, its second signed in, and the row said
+// Refused): what is wrong with another is said on its own line inside; only when none works is the worst said here.
+function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false): Closed {
+  if (waiting || a.mind?.setup?.url || a.mind?.pending || a.plan?.signing_in)
+    return { word: 'Signing in' };
+  const used = (line: Connection) => roles[line].length > 0;
+  const fault = keyFaultUsed(a, roles, parts);
+  const need = nextSignIn(a, roles);
+  if (need && used(need)) return { word: '', act: need };
+  if (used('key') && !a.key.on) return { word: '', act: 'add' };
+  if (used('key') && fault && (a.key.state === 'refused' || a.key.state === 'sign_in'))
+    return { word: '', act: 'replace' };
+  const lines = (['mind', 'plan', 'key'] as const).filter((line) => kept(a, line));
+  const planWorks =
+    (kept(a, 'plan') && !!a.plan?.use && !a.plan.state) ||
+    !!a.plan?.accounts.some((x) => x.status === 'ready' && x.use && !x.state);
+  const live = lines
+    .filter((line) => used(line) && a[line]!.use && (line !== 'key' || fault))
+    .map((line) => (line === 'plan' && planWorks ? '' : a[line]!.state));
+  if (live.includes('limited')) return { word: 'Limit reached', warn: true };
+  if (live.includes('refused')) return { word: 'Refused', warn: true };
+  if (live.some((state) => NOT_ANSWERING.has(state))) return { word: 'Not answering', warn: true };
+  const added = a.plan?.accounts.filter((x) => x.status === 'ready') ?? [];
+  if (
+    lines.some((line) => used(line) && !a[line]!.use) ||
+    (lines.length + added.length > 0 &&
+      lines.every((line) => !a[line]!.use) &&
+      added.every((x) => !x.use))
+  )
+    return { word: 'Off' };
+  return { word: lines.length + added.length ? 'Connected' : '' };
+}
+
+// A line of a company that is there to use: signed in or kept, and not removed from the page (this Mac's own sign-in).
+function kept(a: Account, line: 'mind' | 'plan' | 'key') {
+  return !!a[line]?.on && !(line === 'plan' && a.plan?.removed);
+}
+
+// A company is shown once anything of it is kept, chosen somewhere, or signing in; the rest wait under Add account.
+function connected(a: Account, roles: Uses) {
   return (
-    <span className="vs-ok">
-      <CheckIcon strokeWidth={3} />
-      {ok}
-    </span>
+    a.key.on ||
+    kept(a, 'plan') ||
+    !!a.mind?.on ||
+    !!a.plan?.accounts.length ||
+    !!a.plan?.signing_in ||
+    !!a.mind?.setup?.url ||
+    !!a.mind?.pending ||
+    roles.key.length + roles.mind.length + roles.plan.length > 0
   );
 }
 
-// One row of an account, read across as one: its name, how it is, its switch, then its × or +. The same columns on
-// every row, so the switches stand in one line down the list.
-function Line({
+// A subscription's plan and how much is left ("Max plan · 5 h: 60% left · ..."); "not known" is said as such.
+function planLine(plan?: string, line?: string) {
+  return [plan && `${plan} plan`, line].filter(Boolean).join(' · ');
+}
+
+// Use the first sign-in first. Each row announces its position.
+// Drag its handle or focus it and move it with the arrow keys.
+const PLACE = [
+  'first',
+  'second',
+  'third',
+  'fourth',
+  'fifth',
+  'sixth',
+  'seventh',
+  'eighth',
+  'ninth',
+  'tenth',
+];
+
+function Sub({
+  id,
   name,
-  state,
-  use,
-  end,
+  label,
+  at,
+  count,
+  move,
+  dropped,
+  handle,
+  children,
 }: {
-  name?: ReactNode;
-  state?: ReactNode;
-  use?: ReactNode;
-  end?: ReactNode;
+  id: string;
+  name: string;
+  label: string;
+  at: number;
+  count: number;
+  move: (id: string, by: number) => void;
+  dropped: () => void;
+  handle: (id: string, el: HTMLButtonElement | null) => void;
+  children: React.ReactNode;
+}) {
+  const controls = useDragControls();
+  const [dragged, setDragged] = useState(false);
+  return (
+    <Reorder.Item
+      as="li"
+      value={id}
+      className="vs-co-sub"
+      data-sub={id || 'own'}
+      data-dragged={dragged || undefined}
+      dragListener={false}
+      dragControls={controls}
+      onDragStart={() => setDragged(true)}
+      onDragEnd={() => {
+        setDragged(false);
+        dropped();
+      }}
+    >
+      {count > 1 && (
+        <button
+          type="button"
+          className="vs-co-handle"
+          ref={(el) => handle(id, el)}
+          aria-label={`${name}, ${label}, ${PLACE[at] ?? at + 1} of ${count}. Press up or down to move`}
+          onPointerDown={(e) => {
+            e.preventDefault();
+            controls.start(e);
+          }}
+          onKeyDown={(e) => {
+            if (e.key !== 'ArrowUp' && e.key !== 'ArrowDown') return;
+            e.preventDefault();
+            move(id, e.key === 'ArrowUp' ? -1 : 1);
+          }}
+        >
+          <GripVertical aria-hidden="true" />
+        </button>
+      )}
+      <div className="vs-co-sub-body">{children}</div>
+    </Reorder.Item>
+  );
+}
+
+// Removing a sign-in, asked once in place: what it does, in a line (an added one's sign-in here is deleted; this Mac's
+// own stays signed in, since their other apps use it).
+function Removing({
+  label,
+  said,
+  cancel,
+  remove,
+}: {
+  label: string;
+  said: string;
+  cancel: () => void;
+  remove: () => void;
 }) {
   return (
-    <div className="vs-account-line">
-      <span className="vs-line-name">{name}</span>
-      <span className="vs-line-state">{state}</span>
-      <span className="vs-line-use">{use}</span>
-      <span className="vs-line-end">{end}</span>
+    <div className="vs-plan-copy vs-confirm" role="group" aria-label={`Remove ${label}`}>
+      <span className="vs-kv" role="status">
+        {said}
+      </span>
+      <button type="button" className="vs-act" data-quiet="true" autoFocus onClick={cancel}>
+        Cancel
+      </button>
+      <button type="button" className="vs-act" onClick={remove}>
+        Remove
+      </button>
     </div>
   );
 }
 
-// Another account you added for a provider: its sign-in until it is done, then like any account (a switch, how it
-// was last found), and removed with one click (xPerfect's own copy of it; nothing of this Mac's).
+// Another account you added for a company (xPerfect's own sign-in, for her Workers): its sign-in until it is done, then
+// a line like the others (how it is, a switch), removed with its ×. One signed in as the same account as another is said
+// so: it is no backup.
 function AddedLine({ account, added, save }: { account: Account; added: Added; save: Save }) {
   const [code, setCode] = useState('');
+  const [removing, setRemoving] = useState(false);
+  const label = added.email || added.label;
   const ready = added.status === 'ready';
+  const signIn = (
+    <button
+      type="button"
+      className="vs-act"
+      aria-label={`Sign in to ${label}`}
+      onClick={() => save({ account_signin: { id: account.id, account: added.id } })}
+    >
+      Sign in
+    </button>
+  );
+  const said = !ready
+    ? added.setup?.url || added.setup?.again
+      ? ''
+      : added.checking
+        ? 'Checking'
+        : 'Signing in'
+    : added.same
+      ? `Same account as ${added.same}, so it is no backup.`
+      : !added.use
+        ? 'Off'
+        : added.state
+          ? added.state === 'refused'
+            ? refusedBy(account.product || account.name)
+            : (FOUND[added.state] ?? 'Not answering')
+          : planLine(added.plan_name, added.line) || 'Signed in';
   return (
     <>
-      <Line
-        name={added.label}
-        state={
-          ready ? (
-            <>
-              <Found on={added.use} state={added.state} ok="Logged in" />
-              {/* (found needing a log-in by Viventium, though its home still says ready: the way to do it, here) */}
-              {added.use && added.state === 'sign_in' && (
-                <button
-                  type="button"
-                  className="vs-act"
-                  aria-label={`Sign in to ${added.label}`}
-                  onClick={() => save({ account_signin: { id: account.id, account: added.id } })}
-                >
-                  Sign in
-                </button>
-              )}
-            </>
+      <div className="vs-co-line" data-route={`added-${added.id}`}>
+        <span className="vs-co-what">
+          <span className="vs-name">{label}</span>
+          {said && (
+            <small className={ready && added.use && added.state ? 'vs-warn' : 'vs-hint'}>
+              {said}
+            </small>
+          )}
+        </span>
+        <span className="vs-co-acts">
+          {ready ? (
+            added.use && added.state === 'sign_in' && signIn
           ) : added.setup?.url ? (
             <a className="vs-act" href={added.setup.url} target="_blank" rel="noreferrer">
               {added.setup.code ? added.setup.code : 'Finish in your browser'}
             </a>
-          ) : added.setup?.again ? (
-            <button
-              type="button"
-              className="vs-act"
-              aria-label={`Sign in to ${added.label}`}
-              onClick={() => save({ account_signin: { id: account.id, account: added.id } })}
-            >
-              Sign in
-            </button>
           ) : (
-            <span className="vs-off">Signing in</span>
-          )
-        }
-        use={
-          ready && (
-            <Switch
-              label={`Use ${added.label}`}
-              on={added.use}
-              onChange={(on) =>
-                save({ account: { id: account.id, line: 'account', account: added.id, use: on } })
-              }
-            />
-          )
-        }
-        end={
-          <button
-            type="button"
-            className="vs-x"
-            aria-label={`Remove ${added.label}`}
-            title="Remove"
-            onClick={() =>
-              // (gone from the page at once; put back with the reason if it could not be removed)
-              save({ remove_account: { id: account.id, account: added.id } }, (s) => ({
-                ...s,
-                accounts: s.accounts.map((a) =>
-                  a.id !== account.id || !a.plan
-                    ? a
-                    : {
-                        ...a,
-                        plan: {
-                          ...a.plan,
-                          accounts: a.plan.accounts.filter((x) => x.id !== added.id),
-                        },
-                      }
-                ),
-              }))
+            added.setup?.again && signIn
+          )}
+        </span>
+        {ready && (
+          <Switch
+            label={`Use ${label}`}
+            on={added.use}
+            onChange={(on) =>
+              save({ account: { id: account.id, line: 'account', account: added.id, use: on } })
             }
-          >
-            <X />
-          </button>
-        }
-      />
-      {ready && added.same && (
-        <p className="vs-hint vs-same">Same account as {added.same}, so it is no backup.</p>
+          />
+        )}
+        <button
+          type="button"
+          className="vs-x"
+          aria-label={`Remove ${label}`}
+          title="Remove"
+          onClick={() => setRemoving(true)}
+        >
+          <X />
+        </button>
+      </div>
+      {removing && (
+        <Removing
+          label={label}
+          said={`Remove ${label}? Its sign-in here is deleted.`}
+          cancel={() => setRemoving(false)}
+          remove={() =>
+            // (gone from the page at once; put back with the reason if it could not be removed)
+            save({ remove_account: { id: account.id, account: added.id } }, (s) => ({
+              ...s,
+              accounts: s.accounts.map((a) =>
+                a.id !== account.id || !a.plan
+                  ? a
+                  : {
+                      ...a,
+                      plan: {
+                        ...a.plan,
+                        accounts: a.plan.accounts.filter((x) => x.id !== added.id),
+                      },
+                    }
+              ),
+            }))
+          }
+        />
       )}
       <Expand open={!ready && !!added.setup?.input}>
         <form
@@ -149,7 +384,7 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
           <input
             className="vs-input"
             autoComplete="off"
-            aria-label={`The code for ${added.label}`}
+            aria-label={`The code for ${label}`}
             placeholder="Paste the code it shows you"
             value={code}
             onChange={(e) => setCode(e.target.value)}
@@ -163,223 +398,49 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
   );
 }
 
-// How the last sign-in for the conscious mind ended, when it did not.
-const LAST: Record<string, string> = {
-  denied: 'The sign-in was refused.',
-  expired: 'The code expired before it was approved.',
-  failed: 'The sign-in could not finish.',
-  ended: 'The sign-in ended at its provider.',
-  keychain_locked:
-    'Your Mac’s Keychain is locked. Unlock it by logging in to your Mac, then try again.',
-};
-
-// Light's Grok sign-in serves the mind and Grok Workers. The browser opens with the approval code filled in.
-function MindLine({
+// One company: its closed row (logo, name, one state or the one button it needs, an arrow), and in place under it its
+// lines: Plan (its sign-ins, one switch for both), the other accounts added for it, and its API key (Pay per use).
+function Company({
   account,
+  roles,
+  usageNote,
+  parts,
+  open,
+  onOpen,
   save,
-  use,
 }: {
   account: Account;
+  roles: Uses;
+  usageNote: string;
+  parts: VoiceParts;
+  open: boolean;
+  onOpen: (open: boolean) => void;
   save: Save;
-  use: (on: boolean) => void;
 }) {
-  const mind = account.mind!;
-  // (signed in but refused, or its sign-in needed again: one click signs in again, beside its switch)
-  const locked = mind.last === 'keychain_locked';
-  const again = mind.on && (mind.state === 'sign_in' || mind.state === 'refused' || locked);
-  const signIn = (
-    <button
-      type="button"
-      className="vs-act"
-      aria-label={`Connect ${account.product}`}
-      onClick={() => save({ sign_in: mind.id })}
-    >
-      {mind.last || again ? 'Retry' : 'Connect'}
-    </button>
-  );
-  return (
-    <>
-      <Line
-        name="Subscription"
-        state={
-          mind.setup?.url ? (
-            <a className="vs-act" href={mind.setup.url} target="_blank" rel="noreferrer">
-              {mind.setup.code || 'Finish in your browser'}
-            </a>
-          ) : mind.on ? (
-            <>
-              <Found on={mind.use} state={mind.state} ok="Signed in" />
-              {again && signIn}
-            </>
-          ) : mind.checking ? (
-            <span className="vs-off">Checking</span>
-          ) : (
-            signIn
-          )
-        }
-        use={
-          !mind.setup?.url &&
-          mind.on && (
-            <Switch
-              label={`Use your ${account.name} subscription for the mind and Grok Workers`}
-              on={mind.use}
-              onChange={use}
-            />
-          )
-        }
-        end={
-          mind.setup?.url && (
-            <button
-              type="button"
-              className="vs-x"
-              aria-label="Cancel this sign-in"
-              title="Cancel"
-              onClick={() => save({ sign_in_cancel: mind.id })}
-            >
-              <X />
-            </button>
-          )
-        }
-      />
-      {mind.setup?.url && <p className="vs-hint">Approve it in your browser with this code.</p>}
-      {(!mind.on || locked) && !mind.setup && mind.last && (
-        <p className="vs-hint">{LAST[mind.last] ?? LAST.failed}</p>
-      )}
-    </>
-  );
-}
-
-const CHATGPT_STATE: Record<string, string> = {
-  limited: 'Plan limit reached',
-  unavailable: 'Not responding',
-  refresh_unavailable: 'Sign-in could not refresh',
-  session_expired: 'Sign-in expired',
-  unauthorized: 'Sign-in rejected',
-  scope_missing: 'Plan access missing',
-  sign_in: 'Log in again',
-  refused: 'Plan access refused',
-  revoked: 'Disconnected',
-  revocation_unconfirmed: 'Revocation unconfirmed',
-  revoking: 'Disconnecting',
-};
-
-function ChatGPTConnection({ mind, save }: { mind: NonNullable<Account['mind']>; save: Save }) {
-  const [connecting, setConnecting] = useState(false);
-  const [registration, setRegistration] = useState('');
-  if (mind.pending) {
-    return (
-      <Line
-        name={<span className="vs-hint">Finish in browser</span>}
-        state={
-          <button
-            className="vs-act"
-            type="button"
-            onClick={() => save({ chatgpt: { action: 'cancel' } })}
-          >
-            Cancel
-          </button>
-        }
-      />
-    );
-  }
-  if (connecting) {
-    return (
-      <div className="vs-account-form">
-        <div className="vs-kv">
-          <span className="vs-hint">{mind.privacy}</span>
-          {!!mind.registrations?.length && (
-            <select
-              aria-label="ChatGPT account"
-              value={registration}
-              onChange={(event) => setRegistration(event.target.value)}
-            >
-              {mind.registrations.map((row) => (
-                <option key={row.account} value={row.account}>
-                  {[row.workspace, row.email].filter(Boolean).join(' · ') || 'ChatGPT account'}
-                </option>
-              ))}
-              <option value="">Use another account</option>
-            </select>
-          )}
-          <div className="vs-account-actions">
-            <button
-              className="vs-act"
-              type="button"
-              onClick={async () => {
-                if (
-                  await save({
-                    chatgpt: {
-                      action: 'connect',
-                      account: registration || undefined,
-                    },
-                  })
-                ) {
-                  setConnecting(false);
-                }
-              }}
-            >
-              Continue with ChatGPT
-            </button>
-            <button
-              className="vs-act"
-              type="button"
-              data-quiet="true"
-              onClick={() => setConnecting(false)}
-            >
-              Cancel
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-  return (
-    <Line
-      name={((mind.on || mind.state === 'scope_missing') && mind.email) || 'ChatGPT plan'}
-      state={
-        <>
-          {mind.state === 'limited' && mind.usage && (
-            <a className="vs-act" target="_blank" rel="noreferrer" href={mind.usage}>
-              ChatGPT Usage
-            </a>
-          )}
-          <button
-            className="vs-act"
-            type="button"
-            onClick={() => {
-              setRegistration(mind.account || '');
-              setConnecting(true);
-            }}
-          >
-            {mind.on && mind.state !== 'sign_in' && mind.state !== 'refused'
-              ? 'Switch account'
-              : mind.account
-                ? 'Reconnect'
-                : 'Connect'}
-          </button>
-          {(mind.on || mind.state === 'scope_missing') && (
-            <button
-              className="vs-act"
-              type="button"
-              data-quiet="true"
-              onClick={() => save({ chatgpt: { action: 'disconnect' } })}
-            >
-              Disconnect
-            </button>
-          )}
-        </>
-      }
-    />
-  );
-}
-
-function AccountTile({ account, save }: { account: Account; save: Save }) {
-  const [open, setOpen] = useState(false);
+  const keyInput = useRef<HTMLInputElement>(null);
+  const [keyOpen, setKeyOpen] = useState(false);
+  const [keyError, setKeyError] = useState('');
+  const [keeping, setKeeping] = useState(false);
   const [value, setValue] = useState('');
   const [asked, setAsked] = useState<string>();
   const [failed, setFailed] = useState(false);
-  // Turned off, Light stops using it (her Workers, her mind, her voice); the log-in and the Keychain item stay.
-  const use = (line: 'plan' | 'key' | 'mind', on: boolean) =>
+  const [connecting, setConnecting] = useState(false);
+  const [registration, setRegistration] = useState('');
+  // Turned off, Light stops using it (her Workers, her chat, her voice); the log-in and the Keychain item stay.
+  const [review, setReview] = useState<'sub' | 'key'>();
+  const { mind, plan, key } = account;
+  const chatgpt = mind?.id === 'chatgpt_mind' ? mind : undefined;
+  const name = account.product || account.name;
+  const keyName = KEY_NAME[account.id] ?? account.name;
+  const lines = (['plan', 'mind'] as const).filter((line) => kept(account, line));
+  const subOn = lines.length > 0;
+  const subUse = lines.some((line) => account[line]!.use);
+  const subRoles = [...new Set([...roles.mind, ...roles.plan])];
+  const missing = toSignIn(account);
+  const next = nextSignIn(account, roles);
+  const waiting = !!asked && asked === plan?.id && !plan.on;
+  const closed = closedState(account, roles, parts, waiting);
+  const set = (line: 'plan' | 'key' | 'mind', on: boolean) =>
     save({ account: { id: account.id, line, use: on } }, (s) => ({
       ...s,
       accounts: s.accounts.map((a) =>
@@ -392,10 +453,33 @@ function AccountTile({ account, save }: { account: Account; save: Save }) {
               : { ...a, plan: a.plan && { ...a.plan, use: on } }
       ),
     }));
-  const keep = async (key: string) => {
-    if (key.trim().length < 16) return;
-    if (await save({ key: { name: account.key.name, value: key.trim() } })) setOpen(false);
+  const turn = async (what: 'sub' | 'key', on: boolean, confirmed = false) => {
+    if (!on && !confirmed && (what === 'key' ? roles.key : subRoles).length) {
+      setReview(what);
+      return;
+    }
+    setReview(undefined);
+    if (what === 'key') return set('key', on);
+    // (its Workers' sign-in first: the one that can be refused, when it is her Workers' last way to run)
+    for (const line of lines) if (!(await set(line, on))) return;
+  };
+  const keep = async (typed: string) => {
+    if (keeping) return;
+    if (typed.trim().length < 16) {
+      setKeyError('Check that you pasted the full key.');
+      keyInput.current?.focus();
+      return;
+    }
+    setKeeping(true);
+    setKeyError('');
     setValue('');
+    const ok = await save({ key: { name: key.name, value: typed.trim() } });
+    setKeeping(false);
+    if (ok) setKeyOpen(false);
+    else {
+      setKeyError('The key was not saved. Check it and try again.');
+      keyInput.current?.focus();
+    }
   };
   const connect = async (id: string) => {
     setFailed(false);
@@ -403,192 +487,532 @@ function AccountTile({ account, save }: { account: Account; save: Save }) {
     if (!(await save({ sign_in: id }))) {
       setFailed(true);
       setAsked(undefined);
-    } else if (id === account.mind?.id) {
+    } else if (id === mind?.id) {
       setAsked(undefined);
     }
   };
-  const primary = account.mind ?? account.plan;
-  // (a subscription's own line; beside a mind's sign-in, it is the Workers' tool on that subscription)
-  const planName = account.mind
-    ? account.mind.id === 'chatgpt_mind'
-      ? 'Native Codex'
-      : 'Workers'
-    : 'Subscription';
-  const chatgpt = account.mind?.id === 'chatgpt_mind' ? account.mind : undefined;
-  const connectHere =
-    primary &&
-    !chatgpt &&
-    !primary.on &&
-    !account.mind?.setup &&
-    !account.mind?.checking &&
-    (account.mind || account.plan?.installed);
-  return (
-    <div className="vs-account" id={`account-${account.id}`}>
-      <div className="vs-account-top">
-        <Disc mark={account.mark} />
-        <span className="vs-kv">
-          <b className="vs-name">{account.product || account.name}</b>
-          {chatgpt ? (
-            <span className="vs-hint">
-              {(chatgpt.last && LAST[chatgpt.last]) ||
-                CHATGPT_STATE[chatgpt.state] ||
-                'Conversation mind'}
-            </span>
-          ) : failed ? (
-            <span className="vs-hint">Could not connect.</span>
-          ) : account.mind?.last && !account.mind.on && !account.mind.setup ? (
-            <span className="vs-hint">{LAST[account.mind.last] ?? LAST.failed}</span>
-          ) : account.mind ? (
-            <span className="vs-hint">Mind and Grok Workers</span>
-          ) : (
-            account.background &&
-            !account.key.on && <span className="vs-hint">Background work</span>
+  // ChatGPT's own sign-in: its account to choose first (the one in use, or a new one once it was revoked or refused).
+  const change = () => {
+    setRegistration(chatgpt?.reconnect ?? '');
+    setConnecting(true);
+  };
+  // One Sign in for a subscription, whichever is missing (chat's, then the Workers'): the same button goes on to the
+  // next once the first is there; never a second browser sign-in without a click.
+  const start = (which: Sub) => {
+    if (which === 'mind') return chatgpt ? change() : connect(mind!.id);
+    if (plan?.installed) connect(plan.id);
+  };
+  // The closed row's one button: the row opens, and what it needs starts (its key's field, or its sign-in).
+  const go = () => {
+    onOpen(true);
+    if (closed.act === 'add' || closed.act === 'replace') setKeyOpen(true);
+    else if (closed.act) start(closed.act);
+  };
+  const locked = mind?.last === 'keychain_locked';
+  const chatgptSaid = !!(chatgpt?.last && !chatgpt.on && !chatgpt.pending);
+  const said = chatgptSaid
+    ? (LAST[chatgpt!.last!] ?? LAST.failed)
+    : mind && !mind.setup && mind.last && (!mind.on || locked) && (LAST[mind.last] ?? LAST.failed);
+  const problem = failed
+    ? 'Could not connect'
+    : chatgpt
+      ? CHATGPT_STATE[chatgpt.state]
+      : (mind?.on && mind.state && (FOUND[mind.state] ?? 'Not answering')) ||
+        (plan?.on &&
+          plan.state &&
+          (plan.state === 'refused' ? refusedBy(name) : (FOUND[plan.state] ?? 'Not answering')));
+  const address =
+    chatgpt?.email ||
+    (plan?.on && plan.plan_name ? `${plan.plan_name} plan` : '') ||
+    (subOn ? 'Subscription' : 'Not signed in');
+  const both = !!(mind && plan);
+  const ask =
+    next &&
+    (both
+      ? missing.length === 2
+        ? next === 'mind'
+          ? 'Sign in for chat, then for Workers'
+          : 'Sign in for Workers, then for chat'
+        : `Sign in for ${WHICH[next]} too`
+      : subOn
+        ? 'Sign in again'
+        : '');
+  const off =
+    subOn && !subUse && subRoles.length ? `Off, still chosen for ${subRoles.join(', ')}` : '';
+  const signLabel = (which: Sub) => (both ? `Sign in for ${WHICH[which]}` : `Sign in to ${name}`);
+  const signIn = (which: Sub) => (
+    <button
+      type="button"
+      className="vs-act"
+      aria-label={signLabel(which)}
+      disabled={asked === (which === 'mind' ? mind?.id : plan?.id)}
+      onClick={() => start(which)}
+    >
+      Sign in
+    </button>
+  );
+  const planActs = mind?.setup?.url ? (
+    <>
+      <a className="vs-act" href={mind.setup.url} target="_blank" rel="noreferrer">
+        {mind.setup.code || 'Finish in your browser'}
+      </a>
+      <button
+        type="button"
+        className="vs-x"
+        aria-label="Cancel this sign-in"
+        title="Cancel"
+        onClick={() => save({ sign_in_cancel: mind.id })}
+      >
+        <X />
+      </button>
+    </>
+  ) : chatgpt?.pending ? (
+    <button
+      className="vs-co-link"
+      type="button"
+      onClick={() => save({ chatgpt: { action: 'cancel' } })}
+    >
+      Cancel
+    </button>
+  ) : next === 'plan' && (waiting || plan?.signing_in) ? (
+    <button type="button" className="vs-act" disabled>
+      Finish in browser
+    </button>
+  ) : (
+    <>
+      {chatgpt?.state === 'limited' && chatgpt.usage && (
+        <a className="vs-co-link" target="_blank" rel="noreferrer" href={chatgpt.usage}>
+          ChatGPT Usage
+        </a>
+      )}
+      {next === 'plan' && plan && !plan.installed ? (
+        <Install item={plan.install} quiet={false} />
+      ) : (
+        next && signIn(next)
+      )}
+    </>
+  );
+  const refused = key.on && key.state === 'refused';
+  const keyWord = refused
+    ? 'Pay per use · Last attempt refused'
+    : key.on && key.state
+      ? (FOUND[key.state] ?? 'Not answering')
+      : key.on && !key.use && roles.key.length
+        ? `Off, still chosen for ${roles.key.join(', ')}`
+        : 'Pay per use';
+  const reviewRoles = review === 'key' ? roles.key : subRoles;
+  const reviewTarget =
+    roles.targets[review === 'sub' ? (roles.mind.length ? 'mind' : 'plan') : (review ?? 'key')];
+  // The order of this subscription's sign-ins ("" this Mac's own, else an added account's id), held here while they drag
+  // (the page looks every two seconds) and kept on the server when they let go, or at each key press.
+  const ownListed = !!plan && !plan.removed;
+  const ownLabel = plan?.email || `${name} on this Mac`;
+  // Its second line, as every sign-in's: its plan if known, then how much is left; nothing known, "Signed in" (a problem
+  // is said on its own line instead). A ChatGPT sign-in named by its company says its address here.
+  const second = plan?.on
+    ? planLine(plan.plan_name || plan.job_plan_name, plan.line) ||
+      (chatgpt?.email && chatgpt.email !== ownLabel ? chatgpt.email : '') ||
+      (problem ? '' : 'Signed in')
+    : address;
+  const present = [...(ownListed ? [''] : []), ...(plan?.accounts ?? []).map((x) => x.id)];
+  const given = (plan?.order ?? []).filter((id) => present.includes(id));
+  const serverIds = [...given, ...present.filter((id) => !given.includes(id))];
+  const [ids, setIds] = useState(serverIds);
+  const dragging = useRef(false);
+  const handles = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [focusing, setFocusing] = useState<string>();
+  const serverKey = JSON.stringify(serverIds);
+  useEffect(() => {
+    if (!dragging.current) setIds(JSON.parse(serverKey));
+  }, [serverKey]);
+  useEffect(() => {
+    if (focusing !== undefined) handles.current[focusing]?.focus();
+  }, [focusing, ids]);
+  const keepOrder = (order: string[]) =>
+    save({ accounts_order: { id: account.id, order } }, (s) => ({
+      ...s,
+      accounts: s.accounts.map((a) =>
+        a.id !== account.id || !a.plan ? a : { ...a, plan: { ...a.plan, order } }
+      ),
+    }));
+  const dropped = () => {
+    dragging.current = false;
+    setIds((now) => {
+      if (JSON.stringify(now) !== serverKey) keepOrder(now);
+      return now;
+    });
+  };
+  const move = (id: string, by: number) => {
+    const from = ids.indexOf(id);
+    const to = from + by;
+    if (from < 0 || to < 0 || to >= ids.length) return;
+    const now = [...ids];
+    now.splice(to, 0, ...now.splice(from, 1));
+    setIds(now);
+    setFocusing(id);
+    keepOrder(now);
+  };
+  const [removingOwn, setRemovingOwn] = useState(false);
+  const signing =
+    !!next && GONE.has(account[next]?.state ?? '') && !mind?.setup?.url && !chatgpt?.pending;
+  const lineOf = signing ? problem || said || ask || second : '';
+  // Remove takes it out of her list, and ends the ChatGPT sign-in Viventium made for her chat; the sign-in of the app on
+  // this Mac is never touched, only no longer used. It says what stops using it.
+  const chatgptKept = !!chatgpt && (chatgpt.on || chatgpt.state === 'scope_missing');
+  const removable = (ownListed && !!plan?.on) || chatgptKept;
+  const users =
+    subRoles.length > 1
+      ? `${subRoles.slice(0, -1).join(', ')} and ${subRoles[subRoles.length - 1]}`
+      : subRoles[0];
+  const stopping = users ? `${users} will no longer use it` : 'Viventium stops using it';
+  const removeSaid =
+    `Remove ${ownLabel}? ${stopping}${chatgptKept ? ', and Viventium ends the ChatGPT sign-in it made' : ''}.` +
+    (ownListed && plan?.on ? ` You stay signed in to ${name} on this Mac.` : '');
+  // (this Mac's own sign-in of a company with a subscription; none for a key alone)
+  const ownLine = (mind || plan) && (
+    <>
+      <div
+        className="vs-co-line"
+        data-route={(next === 'plan' || !mind ? plan! : mind).id}
+        data-also={both ? (next === 'plan' ? mind!.id : plan!.id) : undefined}
+      >
+        <span className="vs-co-what">
+          <span className="vs-name">{ownLabel}</span>
+          {signing && lineOf && (
+            <small className={problem || said ? 'vs-warn' : 'vs-hint'}>{lineOf}</small>
           )}
+          {!signing && second && <small className="vs-hint">{second}</small>}
+          {mind?.setup?.url && (
+            <small className="vs-hint">Approve it in your browser with this code.</small>
+          )}
+          {chatgpt?.pending && <small className="vs-hint">Finish in your browser</small>}
+          {!signing && problem && <small className="vs-warn">{problem}</small>}
+          {!signing && said && <small className="vs-warn">{said}</small>}
+          {!signing && ask && !mind?.setup?.url && !chatgpt?.pending && (
+            <small className="vs-hint">{ask}</small>
+          )}
+          {!signing && off && <small className="vs-hint">{off}</small>}
+          {!signing && plan?.on && usageNote && <small className="vs-hint">{usageNote}</small>}
         </span>
-        <span className="vs-account-end vs-account-actions">
-          {connectHere && (
-            <button
-              type="button"
-              className="vs-act"
-              aria-label={`Connect ${account.product}`}
-              onClick={() => connect(primary.id)}
-              disabled={asked === primary.id}
-            >
-              {asked === primary.id
-                ? 'Finish in browser'
-                : failed || account.mind?.last
-                  ? 'Retry'
-                  : 'Connect'}
-            </button>
-          )}
-          {account.plan && !account.mind && !account.plan.installed && !account.plan.on && (
-            <Install item={account.plan.install} quiet={false} />
-          )}
-          {!account.key.on && !open && (
-            <button
-              type="button"
-              className="vs-act"
-              data-quiet="true"
-              onClick={() => setOpen(true)}
-            >
-              {account.connect ? 'or API key' : 'Add API key'}
-            </button>
-          )}
-        </span>
+        <span className="vs-co-acts">{planActs}</span>
+        {subOn && !signing && (
+          <Switch
+            label={`Use your ${name} subscription`}
+            on={subUse}
+            onChange={(on) => turn('sub', on)}
+          />
+        )}
+        {removable && (
+          <button
+            type="button"
+            className="vs-x"
+            aria-label={`Remove ${ownLabel}`}
+            title="Remove"
+            onClick={() => setRemovingOwn(true)}
+          >
+            <X />
+          </button>
+        )}
       </div>
-      {chatgpt && <ChatGPTConnection mind={chatgpt} save={save} />}
-      {account.plan && (account.plan.on || account.mind) && (
-        <Line
-          name={planName}
-          state={
-            account.plan.on ? (
-              <Found on={account.plan.use} state={account.plan.state} ok="Logged in" />
-            ) : account.plan.installed ? (
+      {removingOwn && (
+        <Removing
+          label={ownLabel}
+          said={removeSaid}
+          cancel={() => setRemovingOwn(false)}
+          remove={async () => {
+            setRemovingOwn(false);
+            if (chatgptKept && !(await save({ chatgpt: { action: 'disconnect' } }))) return;
+            if (!(ownListed && plan?.on)) return;
+            save({ remove_account: { id: account.id, account: '' } }, (s) => ({
+              ...s,
+              accounts: s.accounts.map((a) =>
+                a.id !== account.id || !a.plan
+                  ? a
+                  : { ...a, plan: { ...a.plan, removed: true, use: false } }
+              ),
+            }));
+          }}
+        />
+      )}
+      {chatgpt && (
+        <Expand open={connecting && !chatgpt.pending}>
+          <div className="vs-account-form">
+            <div className="vs-kv">
+              <span className="vs-hint">{chatgpt.privacy}</span>
+              {!!chatgpt.registrations?.length && (
+                <select
+                  aria-label="ChatGPT account"
+                  value={registration}
+                  onChange={(event) => setRegistration(event.target.value)}
+                >
+                  {chatgpt.registrations.map((row) => (
+                    <option key={row.account} value={row.account}>
+                      {[row.workspace, row.email].filter(Boolean).join(' · ') || 'ChatGPT account'}
+                    </option>
+                  ))}
+                  <option value="">Use another account</option>
+                </select>
+              )}
+              <div className="vs-account-actions">
+                <button
+                  className="vs-act"
+                  type="button"
+                  onClick={async () => {
+                    if (
+                      await save({
+                        chatgpt: { action: 'connect', account: registration || undefined },
+                      })
+                    )
+                      setConnecting(false);
+                  }}
+                >
+                  Continue with ChatGPT
+                </button>
+                <button
+                  className="vs-act"
+                  type="button"
+                  data-quiet="true"
+                  onClick={() => setConnecting(false)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </div>
+        </Expand>
+      )}
+    </>
+  );
+  const more = `account-${account.id}-more`;
+  return (
+    <div className="vs-co" id={`account-${account.id}`}>
+      <div className="vs-co-head">
+        <button
+          type="button"
+          className="vs-co-open"
+          aria-expanded={open}
+          aria-controls={open ? more : undefined}
+          onClick={() => onOpen(!open)}
+        >
+          <Disc mark={account.mark} />
+          <span className="vs-co-name">{name}</span>
+          <span className="vs-co-state" data-warn={closed.warn || undefined}>
+            {closed.word}
+          </span>
+          <ChevronRight className="vs-co-arrow" aria-hidden="true" />
+        </button>
+        {!open && closed.act === 'plan' && plan && !plan.installed ? (
+          <span className="vs-co-go">
+            <Install item={plan.install} quiet={false} />
+          </span>
+        ) : (
+          !open &&
+          closed.act && (
+            <button
+              type="button"
+              className="vs-act vs-co-go"
+              aria-label={
+                closed.act === 'add'
+                  ? `Add key for ${keyName}`
+                  : closed.act === 'replace'
+                    ? `Replace key for ${keyName}`
+                    : both
+                      ? `Sign in to ${name} for ${WHICH[closed.act]}`
+                      : `Sign in to ${name}`
+              }
+              onClick={go}
+            >
+              {closed.act === 'add'
+                ? 'Add key'
+                : closed.act === 'replace'
+                  ? 'Replace key'
+                  : 'Sign in'}
+            </button>
+          )
+        )}
+      </div>
+      <Expand open={open}>
+        <div className="vs-co-more" id={more}>
+          {!ownListed && mind && ownLine}
+          {ids.length > 0 && (
+            <Reorder.Group
+              as="ul"
+              axis="y"
+              values={ids}
+              onReorder={(now: string[]) => {
+                dragging.current = true;
+                setIds(now);
+              }}
+              className="vs-co-subs"
+              aria-label={`${name} subscriptions`}
+            >
+              {ids.map((id, at) => {
+                const added = plan?.accounts.find((x) => x.id === id);
+                return (
+                  <Sub
+                    key={id || 'own'}
+                    id={id}
+                    name={name}
+                    label={id ? added?.email || added?.label || '' : ownLabel}
+                    at={at}
+                    count={ids.length}
+                    move={move}
+                    dropped={dropped}
+                    handle={(key, el) => {
+                      handles.current[key] = el;
+                    }}
+                  >
+                    {id
+                      ? added && <AddedLine account={account} added={added} save={save} />
+                      : ownLine}
+                  </Sub>
+                );
+              })}
+            </Reorder.Group>
+          )}
+          <div className="vs-co-line" data-route="key">
+            <span className="vs-co-what">
+              <span className="vs-name">API key</span>
+              <small className={refused || (key.on && key.state) ? 'vs-warn' : 'vs-hint'}>
+                {keyWord}
+              </small>
+            </span>
+            <span className="vs-co-acts">
+              {!keyOpen && (
+                <button
+                  type="button"
+                  className={key.on ? 'vs-co-link' : 'vs-act'}
+                  aria-label={key.on ? 'Replace key' : 'Add key'}
+                  onClick={() => setKeyOpen(true)}
+                >
+                  {key.on ? 'Replace' : 'Add'}
+                </button>
+              )}
+            </span>
+            {key.on && (
+              <span data-refused={refused || undefined}>
+                <Switch
+                  label={`Use your ${keyName} API key${refused ? ' · Last attempt refused' : ''}`}
+                  on={key.use}
+                  onChange={(on) => turn('key', on)}
+                />
+              </span>
+            )}
+          </div>
+          <Expand open={keyOpen}>
+            <form
+              data-route="key-field"
+              className="vs-keyform"
+              onSubmit={(e) => {
+                e.preventDefault();
+                keep(value);
+              }}
+            >
+              <input
+                className="vs-input"
+                type="password"
+                ref={keyInput}
+                aria-invalid={!!keyError}
+                readOnly={keeping}
+                autoComplete="off"
+                autoFocus
+                aria-label={`Your ${account.name} API key`}
+                placeholder="Paste API key"
+                value={value}
+                onChange={(e) => {
+                  setKeyError('');
+                  setValue(e.target.value);
+                }}
+                onPaste={(e) => {
+                  const pasted = e.clipboardData.getData('text');
+                  if (!account.key.on && pasted.trim().length >= 16) {
+                    e.preventDefault();
+                    keep(pasted);
+                  }
+                }}
+              />
+              <button
+                type="submit"
+                disabled={keeping}
+                className={account.key.on ? 'vs-act' : 'vs-play'}
+                aria-label={account.key.on ? 'Replace this key' : 'Keep this key'}
+              >
+                {account.key.on ? 'Replace' : <ArrowRight />}
+              </button>
+              <button
+                type="button"
+                className="vs-x"
+                aria-label="Cancel API key"
+                disabled={keeping}
+                onClick={() => {
+                  setKeyError('');
+                  setValue('');
+                  setKeyOpen(false);
+                }}
+              >
+                <X />
+              </button>
+            </form>
+            {keyError && (
+              <p className="vs-warn" role="alert">
+                {keyError}
+              </p>
+            )}
+          </Expand>
+          {review && (
+            <div className="vs-plan-copy vs-confirm" role="group" aria-label="Review connection">
+              <span className="vs-kv" role="status">
+                {review === 'key' ? 'Pay per use' : 'Plan'} · {reviewRoles.join(' · ')}
+                <span className="vs-hint">
+                  These choices may stop working. Choose a replacement first.
+                </span>
+              </span>
+              <a
+                href={'#' + (reviewTarget ?? 'brain')}
+                className="vs-choose-model"
+                onClick={() => setReview(undefined)}
+              >
+                Show choices
+              </a>
+              <button
+                type="button"
+                className="vs-act"
+                autoFocus
+                onClick={() => setReview(undefined)}
+              >
+                Cancel
+              </button>
               <button
                 type="button"
                 className="vs-act"
                 data-quiet="true"
-                aria-label={chatgpt ? 'Connect native Codex' : 'Connect Workers'}
-                onClick={() => connect(account.plan!.id)}
+                onClick={() => turn(review, false, true)}
               >
-                {/* (the row's name says what: its button says only what it does) */}
-                {asked === account.plan.id ? 'Finish in browser' : 'Connect'}
+                Turn off anyway
               </button>
-            ) : (
-              <Install item={account.plan.install} quiet={false} />
-            )
-          }
-          use={
-            account.plan.on && (
-              <Switch
-                label={`Use your ${account.name} subscription`}
-                on={account.plan.use}
-                onChange={(on) => use('plan', on)}
-              />
-            )
-          }
-          end={
-            account.plan.on && (
-              <button
-                type="button"
-                className="vs-x"
-                aria-label={`Add another ${account.name} account`}
-                title="Add another account"
-                onClick={() => save({ add_account: { id: account.id } })}
-              >
-                <Plus />
-              </button>
-            )
-          }
-        />
-      )}
-      {account.plan?.accounts?.map((added) => (
-        <AddedLine key={added.id} account={account} added={added} save={save} />
-      ))}
-      {!chatgpt &&
-        account.mind &&
-        (account.mind.on || account.mind.setup || account.mind.checking) && (
-          <MindLine account={account} save={save} use={(on) => use('mind', on)} />
-        )}
-      {account.key.on && (
-        <Line
-          name="API key"
-          state={<Found on={account.key.use} state={account.key.state} ok="Ready" />}
-          use={
-            <Switch
-              label={`Use your ${account.name} API key`}
-              on={account.key.use}
-              onChange={(on) => use('key', on)}
-            />
-          }
-        />
-      )}
-      <Expand open={open && !account.key.on}>
-        <form
-          className="vs-keyform"
-          onSubmit={(e) => {
-            e.preventDefault();
-            keep(value);
-          }}
-        >
-          <input
-            className="vs-input"
-            type="password"
-            autoComplete="off"
-            autoFocus
-            aria-label={`Your ${account.name} API key`}
-            placeholder="Paste API key"
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            onPaste={(e) => {
-              const pasted = e.clipboardData.getData('text');
-              if (pasted.trim().length >= 16) {
-                e.preventDefault();
-                keep(pasted);
-              }
-            }}
-          />
-          <button type="submit" className="vs-play" aria-label="Keep this key">
-            <ArrowRight />
-          </button>
-          <button
-            type="button"
-            className="vs-x"
-            aria-label="Cancel API key"
-            onClick={() => {
-              setValue('');
-              setOpen(false);
-            }}
-          >
-            <X />
-          </button>
-        </form>
+            </div>
+          )}
+        </div>
       </Expand>
     </div>
   );
 }
 
-export function System({ settings, save }: { settings: Settings; save: Save }) {
+export function System({ settings, save }: { settings: Settings; save: Save; saving?: boolean }) {
+  const [adding, setAdding] = useState(false);
+  const [open, setOpen] = useState<string>();
+  // (a company not connected yet, chosen under Add account or called from elsewhere: shown while you set it up)
+  const [picked, setPicked] = useState<string[]>([]);
+  useEffect(() => {
+    // Another part of the page calls a company (Brain's "Needs your key", a link to #account-…): its row opens.
+    const called = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail;
+      setPicked([id]);
+      setOpen(id);
+    };
+    window.addEventListener(OPEN_ACCOUNT, called);
+    return () => window.removeEventListener(OPEN_ACCOUNT, called);
+  }, []);
   const row = (name: 'login' | 'menubar', title: string) => (
     <label className="vs-toggle">
       <Switch
@@ -601,10 +1025,131 @@ export function System({ settings, save }: { settings: Settings; save: Save }) {
       <span className="vs-name">{title}</span>
     </label>
   );
+  // How much is left, said once for the page: "No usage reported." only when no
+  // subscription has any report, so no report reads as zero left; a part not answering is said beside the reports.
+  const hasUsage = settings.accounts.some(
+    ({ plan }) => plan?.line || plan?.accounts.some((added) => added.line)
+  );
+  const usageNote =
+    settings.usage_status === 'partial' && hasUsage ? 'Some usage reports are unavailable.' : '';
+  const parts = { talk: settings.parts.talk.name, listen: settings.parts.listen.name };
+  const listed = settings.accounts.map((account) => ({
+    account,
+    roles: connectionUses(settings, account),
+  }));
+  const shown = listed.filter(
+    ({ account, roles }) => picked.includes(account.id) || connected(account, roles)
+  );
+  // (a company whose own sign-in was removed is offered back below, not set up again from here)
+  const hidden = listed
+    .filter((one) => !shown.includes(one) && !one.account.plan?.removed)
+    .map(({ account }) => account);
+  // (another account of a company whose subscription is signed in here: for her Workers, xPerfect's own sign-in)
+  const more = settings.accounts.filter((a) => a.plan?.on);
+  // One row open at a time. A company not connected stays only while its row is open: closed with nothing kept, it is
+  // back under Add account.
+  const openOne = (id: string, now: boolean) => {
+    setOpen(now ? id : undefined);
+    setPicked((ids) => (now ? ids.filter((x) => x === id) : ids.filter((x) => x !== id)));
+  };
   return (
-    <Pane title="System">
-      <div className="vs-system">
-        <div>
+    <Pane title="Accounts" id="accounts">
+      <div className="vs-accounts">
+        {shown.map(({ account, roles }) => (
+          <Company
+            key={account.id}
+            account={account}
+            roles={roles}
+            usageNote={usageNote}
+            parts={parts}
+            open={open === account.id}
+            onOpen={(now) => openOne(account.id, now)}
+            save={save}
+          />
+        ))}
+      </div>
+      {(hidden.length > 0 || more.length > 0) && (
+        <button
+          type="button"
+          className="vs-co-add"
+          aria-expanded={adding}
+          onClick={() => setAdding(!adding)}
+        >
+          <Plus size={16} aria-hidden="true" />
+          Add account
+        </button>
+      )}
+      <Expand open={adding}>
+        <div className="vs-co-adding" role="group" aria-label="Add account">
+          {hidden.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              className="vs-co-pick"
+              onClick={() => {
+                setAdding(false);
+                setPicked([a.id]);
+                setOpen(a.id);
+              }}
+            >
+              <Disc mark={a.mark} />
+              <span className="vs-name">{a.product || a.name}</span>
+            </button>
+          ))}
+          {more.length > 0 && <span className="vs-hint">Another account for your Workers</span>}
+          {more.map((a) => {
+            const product = a.product || a.name;
+            const another = () => {
+              setAdding(false);
+              openOne(a.id, true);
+              save({ add_account: { id: a.id } });
+            };
+            // This Mac's own sign-in, removed before: back with one press, nothing to sign in again.
+            return a.plan?.removed ? (
+              <div key={a.id} className="vs-co-back">
+                <button
+                  type="button"
+                  className="vs-co-pick"
+                  onClick={() => {
+                    setAdding(false);
+                    setPicked([a.id]);
+                    setOpen(a.id);
+                    save({ add_back: { id: a.id } }, (s) => ({
+                      ...s,
+                      accounts: s.accounts.map((x) =>
+                        x.id !== a.id || !x.plan
+                          ? x
+                          : { ...x, plan: { ...x.plan, removed: false, use: true } }
+                      ),
+                    }));
+                  }}
+                >
+                  <Disc mark={a.mark} />
+                  <span className="vs-name">
+                    {a.plan.email || `${product} on this Mac`}, already signed in on this Mac
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className="vs-co-pick"
+                  aria-label={`Sign in with another ${product} account`}
+                  onClick={another}
+                >
+                  <Disc mark={a.mark} />
+                  <span className="vs-name">Sign in with another account</span>
+                </button>
+              </div>
+            ) : (
+              <button key={a.id} type="button" className="vs-co-pick" onClick={another}>
+                <Disc mark={a.mark} />
+                <span className="vs-name">Another {product} account</span>
+              </button>
+            );
+          })}
+        </div>
+      </Expand>
+      <div id="system" className="vs-system">
+        <div id="this-mac">
           <div className="vs-col-head">
             <span className="vs-h3">This Mac</span>
           </div>
@@ -616,7 +1161,7 @@ export function System({ settings, save }: { settings: Settings; save: Save }) {
           )}
           <div className="vs-toggles">
             {row('menubar', 'Show in the menu bar')}
-            {row('login', 'Start when this Mac starts')}
+            {row('login', 'Open at login')}
           </div>
           {/* macOS asks once before a background program may read Documents, Desktop or Downloads */}
           <Expand open={settings.system.blocked}>
@@ -631,16 +1176,6 @@ export function System({ settings, save }: { settings: Settings; save: Save }) {
             </p>
           </Expand>
           {/* (the files you sent are kept and removed as before: their part of the page is hidden) */}
-        </div>
-        <div id="accounts">
-          <div className="vs-col-head">
-            <span className="vs-h3">Accounts and connections</span>
-          </div>
-          <div className="vs-accounts">
-            {settings.accounts.map((account) => (
-              <AccountTile key={account.id} account={account} save={save} />
-            ))}
-          </div>
         </div>
       </div>
     </Pane>

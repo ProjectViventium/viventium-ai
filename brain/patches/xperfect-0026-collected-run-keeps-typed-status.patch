@@ -1,0 +1,96 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 6aa0648..f24a712 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -6082,16 +6082,20 @@ class BaseCliWorkerRuntime:
+                 classification=classification,
+             )
+             failure_fields = classification.as_store_fields()
++            # As a run that ends in its own process: the typed status its harness reported
++            # (a 403 in Claude Code's result) is kept with the run.
++            private_fields = _private_cli_failure_classification(
++                classification, exit_code=exit_code, stdout=stdout, stderr=stderr,
++            ).as_store_fields()
++            for key in ("failure_status_code", "failure_status_source"):
++                failure_fields[key] = private_fields[key]
+             if classification.personal_account_reconnect:
+                 failure_fields[_PERSONAL_ACCOUNT_RECONNECT_MARKER] = True
+             if self.runtime_name == "claude-code":
+                 # stream-json stdout is the full model/tool transcript. It remains in the
+                 # operator-private run files, but must never become a durable/public job error.
+                 detail = classification.user_message
+-                failure_fields["failure_diagnostic_summary"] = compact_provider_failure_diagnostic(
+-                    stdout=stdout, stderr=stderr,
+-                    classification=classification, exit_code=exit_code,
+-                )
++                failure_fields["failure_diagnostic_summary"] = private_fields["failure_diagnostic_summary"]
+             else:
+                 detail = _redact_text((stderr or stdout or "").strip(), max_chars=2000)
+             recovered = {
+diff --git a/runtime_phase1/tests/test_collected_claude_failure_status.py b/runtime_phase1/tests/test_collected_claude_failure_status.py
+new file mode 100644
+index 0000000..dc69594
+--- /dev/null
++++ b/runtime_phase1/tests/test_collected_claude_failure_status.py
+@@ -0,0 +1,61 @@
++"""A Claude Code run collected after its process ended keeps the provider's typed status, as one that ends in its own
++process does (_private_cli_failure_classification): a 403 in its result stays a 403 on the run."""
++import json
++import subprocess
++
++from fastapi.testclient import TestClient
++
++from workers_projects_runtime.api import create_app
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime
++
++
++def _collected(tmp_path, monkeypatch, lines):
++    monkeypatch.setenv("WPR_API_TOKEN", "synthetic-token")
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    app = create_app(db_path=str(tmp_path / "runtime.db"), runtime=runtime, reconcile_on_startup=False)
++    store, service = app.state.store, app.state.service
++    project = store.create_project("owner", "Project", "Goal", "claude-code", tenant_id="local")
++    worker = store.create_worker(project_id=project["project_id"], owner_id="owner", name="Worker", role="worker",
++                                 profile="claude-code", backend="claude-code", runtime="claude-code",
++                                 model="claude-opus-5-5", execution_mode="host", tenant_id="local")
++    store.create_run(worker["worker_id"], project["project_id"], "Synthetic task")
++    run = store.claim_next_queued_run(worker["worker_id"])
++    lease = store.acquire_host_run_lease(runtime_family="claude", lane="mission", tenant_id="local", owner_id="owner",
++                                         worker_id=worker["worker_id"], run_id=run["run_id"], executor_id="x",
++                                         conversation_limit=2, mission_limit=64, account_mission_limit=64,
++                                         tenant_mission_limit=64, lease_ttl_s=300)
++    store.admit_claimed_run(run["run_id"], lease_id=lease["lease_id"], executor_id="x")
++    invoked = store.mark_run_runtime_invoked(run["run_id"], lease_id=lease["lease_id"], executor_id="x")
++    store.confirm_host_run_start(worker_id=worker["worker_id"], run_id=run["run_id"],
++                                 run_started_at=str(invoked["runtime_invoked_at"]), lease_id=lease["lease_id"],
++                                 startup_token=str(lease["startup_token"]), executor_id="x",
++                                 identity_kind="host_process", process_start_identity="synthetic-start",
++                                 pid=4242, process_group=4242, container_id="", session_id="synthetic-session")
++    store.update_worker_state(worker["worker_id"], "running")
++    run = store.get_run(run["run_id"])
++    root = runtime._attempt_run_root(worker["worker_id"], run["run_id"], str(run.get("active_attempt_id") or ""))
++    root.mkdir(parents=True, exist_ok=True)
++    claude = tmp_path / "claude"
++    claude.write_text("#!/bin/sh\ncat <<'EOF'\n" + "\n".join(json.dumps(line) for line in lines) + "\nEOF\nexit 1\n")
++    claude.chmod(0o755)
++    with (root / "stdout.log").open("w") as out, (root / "stderr.log").open("w") as err:
++        (root / "exit_code").write_text(str(subprocess.run([str(claude)], stdout=out, stderr=err).returncode))
++    worker = store.get_worker(worker["worker_id"])
++    recovered = service._collect_completed_run(worker, run)
++    assert recovered
++    service._apply_recovered_run(worker, run, recovered)
++    try:
++        return TestClient(app).get(f"/v1/runs/{run['run_id']}",
++                                   headers={"Authorization": "Bearer synthetic-token"}).json()
++    finally:
++        service.shutdown()
++
++
++def test_collected_claude_403_keeps_its_typed_status(tmp_path, monkeypatch):
++    run = _collected(tmp_path, monkeypatch, [
++        {"type": "system", "subtype": "init", "session_id": "s"},
++        {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 403,
++         "result": "API Error: 403 synthetic-private-transcript-marker", "session_id": "s"}])
++    assert run["failure_class"] == "provider_request_rejected"
++    assert run["failure_status_code"] == 403 and run["failure_status_source"] == "harness_reported"
++    assert "synthetic-private-transcript-marker" not in json.dumps(run)

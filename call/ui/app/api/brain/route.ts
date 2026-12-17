@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../../../lib/paths';
@@ -13,6 +14,20 @@ export const dynamic = 'force-dynamic';
 // test's own folder).
 const STATE = dataPath('state', ROOT);
 const LOGS = process.env.VX_LOGS ?? dataPath('logs', ROOT);
+const TURNS = process.env.VX_TURNS || path.join(LOGS, 'turns.jsonl');
+const FEELINGS = path.join(STATE, 'feelings', 'feelings.json');
+
+// Check both inputs before reading. A concurrent write is picked up on the next poll.
+// Retain no messages on the server and expose no file metadata to the browser.
+async function stamp(file: string) {
+  try {
+    const stat = await fs.stat(file, { bigint: true });
+    return [stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join('.');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '-';
+    throw error;
+  }
+}
 
 type Step = {
   region: string; // ears | gate | memory | feelings | mind | voice | hands | clock | subconscious | cortex:<id>
@@ -75,27 +90,44 @@ async function tail(file: string, lines: number): Promise<Row[]> {
         /* (a line still being written) */
       }
     }
+    if (!out.length && text.trim()) throw new Error('No readable turn records');
     return out;
-  } catch {
-    return [];
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
   }
 }
 
-async function feelings(): Promise<Felt[]> {
+// This optional trail can be replaced independently of the turn log. Keep every
+// intact record, never invent a movement for a bad entry, and never send file errors.
+async function feelings(): Promise<{ events: Felt[]; issue?: 'incomplete' | 'unavailable' }> {
+  const events: Felt[] = [];
   try {
-    const state = JSON.parse(
-      await fs.readFile(path.join(STATE, 'feelings', 'feelings.json'), 'utf8')
-    );
-    return (Array.isArray(state.trail) ? state.trail : [])
-      .filter((e: Record<string, unknown>) => e.sourceType !== 'manual')
-      .map((e: Record<string, unknown>) => ({
-        t: Date.parse(String(e.timestamp)) / 1000,
-        band: s(e.band, 20),
-        what: `${cap(s(e.band, 20))} ${e.direction === 'down' ? 'down' : 'up'}${e.strength ? `, ${s(e.strength, 12)}` : ''}`,
-      }))
-      .filter((e: Felt) => Number.isFinite(e.t));
-  } catch {
-    return [];
+    const state = JSON.parse(await fs.readFile(FEELINGS, 'utf8'));
+    if (
+      !state ||
+      typeof state !== 'object' ||
+      Array.isArray(state) ||
+      (state.trail !== undefined && !Array.isArray(state.trail))
+    )
+      return { events, issue: 'incomplete' };
+    let issue: 'incomplete' | undefined;
+    for (const entry of state.trail ?? []) {
+      if (entry?.sourceType === 'manual') continue;
+      const t = typeof entry?.timestamp === 'string' ? Date.parse(entry.timestamp) / 1000 : NaN;
+      const band = typeof entry?.band === 'string' && s(entry.band, 20);
+      if (!Number.isFinite(t) || !band || !['up', 'down'].includes(entry.direction)) {
+        issue = 'incomplete';
+        continue;
+      }
+      const strength =
+        typeof entry.strength === 'string' && entry.strength ? `, ${s(entry.strength, 12)}` : '';
+      events.push({ t, band, what: `${cap(band)} ${entry.direction}${strength}` });
+    }
+    return { events, issue };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { events };
+    return { events, issue: error instanceof SyntaxError ? 'incomplete' : 'unavailable' };
   }
 }
 
@@ -579,7 +611,25 @@ function traces(rows: Row[], felt: Felt[]): Trace[] {
 
 export async function GET(req: Request) {
   if (!allowed(req, false)) return new NextResponse('Not from here.', { status: 403 });
-  const rows = await tail(path.join(LOGS, 'turns.jsonl'), 6000);
-  const all = traces(rows, await feelings());
-  return NextResponse.json({ traces: all.slice(-40), now: Date.now() / 1000 }, { headers });
+  try {
+    const stamps = await Promise.all([stamp(TURNS), stamp(FEELINGS).catch(() => null)]);
+    const revision = createHash('sha256').update(stamps.join('/')).digest('hex');
+    if (req.headers.get('X-Brain-Revision') === revision)
+      return new NextResponse(null, { status: 204, headers });
+    const [rows, felt] = await Promise.all([
+      tail(TURNS, 6000),
+      stamps[1] === null ? { events: [], issue: 'unavailable' as const } : feelings(),
+    ]);
+    return NextResponse.json(
+      {
+        traces: traces(rows, felt.events).slice(-40),
+        feelingsIssue: felt.issue,
+        now: Date.now() / 1000,
+        revision: felt.issue === 'unavailable' ? null : revision,
+      },
+      { headers }
+    );
+  } catch {
+    return new NextResponse('Could not read the recorded activity.', { status: 503, headers });
+  }
 }

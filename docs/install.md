@@ -16,14 +16,10 @@ Open it. In System Settings › Privacy & Security, click Open Anyway and enter 
 
 ## 2. Let the Mac get ready
 
-It adds a few free system tools: click Continue, Agree and Install, and enter your password. Homebrew is a common,
-signed tool installer; Viventium uses it for the pieces every Mac lacks.
+It adds a few free system tools, with nothing to click and no password. A Mac with Homebrew, a common tool installer,
+keeps using Homebrew's; any other Mac gets Viventium's own, kept in Viventium's own folder.
 
-| Homebrew's installer | Your Mac password |
-| --- | --- |
-| ![Homebrew's installer](images/homebrew.jpg) | ![macOS asks for the Mac password](images/password.jpg) |
-
-The downloads then run by themselves. A thin line under the window shows how far they are.
+The downloads run by themselves. A thin line under the window shows how far they are.
 
 ## 3. Connect your AI
 
@@ -45,19 +41,28 @@ Some browsers keep a page silent until you click on it. If yours does, the page 
 into silence.
 
 For that first question, Viventium uses your name on the Mac (or your connected account's name), with the time, the
-time zone and the region your Mac is set to. It asks for no permission and opens no file. These go to the mind
-Viventium runs on (the one you connected, or the model on this Mac).
+time zone and the region your Mac is set to, and what it has learned about you so far (below). It asks for no
+permission. These go to the mind Viventium runs on (the one you connected, or the model on this Mac).
+
+While the Mac gets ready, Viventium starts getting to know you. In the background, a Claude Worker reads your recent
+Claude Code conversations and a Codex Worker your Codex ones, each on its own account, and they write what they learn
+into your Life folder. Your first question may name one recent thing from them. Your browser history is read only while
+Viventium runs fully on this Mac, by the model on this Mac. Installing Viventium is the yes to this: nothing is asked.
 
 ## Install from source
 
 The one command in the [README](../README.md#install-from-source) does everything from step 2 on by itself, in a
-terminal, and asks for your Mac password and your AI account there.
+terminal, and asks for your AI account there.
 
 ## The V in the menu bar
 
 The V opens a small panel. Point at any control and a line under the icons says what it does.
 
-![The V panel: point at a control and its explanation shows under the icons](images/menu-bar.jpg)
+Under **Voice**, choose Talk, Wing or Listen only and talk: her voice is right there in the menu bar, with no page to
+open. The V carries the mode's dot while she listens. Tap the lit mode again for chat only; otherwise your choice stays,
+even after a restart. The first time, macOS asks once to let Viventium AI use the microphone.
+
+![The V panel: point at a control and its name shows at the top](images/menu-bar.jpg)
 
 ## Work in the background
 

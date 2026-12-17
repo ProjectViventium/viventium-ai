@@ -11,7 +11,9 @@ import { type ReceivedMessage, useSessionContext } from '@livekit/components-rea
 type Said = {
   t: number;
   role: 'user' | 'assistant';
+  turn?: string;
   text: string;
+  interrupted?: boolean;
   files?: { name: string; type: string; bytes: number }[];
 };
 
@@ -29,10 +31,14 @@ export function useEarlier(on: boolean): ReceivedMessage[] {
           said.map(
             (item, n) =>
               ({
-                id: `earlier-${n}`,
+                id: item.turn ?? `earlier-${n}`,
                 timestamp: item.t * 1000,
                 // (what she put in a call's chat was simply shown there, as it is here)
                 message: item.text.replace(/^\(in the chat\) /, ''),
+                attributes:
+                  item.role === 'assistant' && item.interrupted === true
+                    ? { 'viv.speech.interrupted': '1' }
+                    : undefined,
                 attachedFiles: (item.files ?? []).map((f) => ({
                   name: f.name,
                   size: f.bytes,

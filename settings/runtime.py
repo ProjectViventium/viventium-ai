@@ -42,6 +42,7 @@ OFFLINE = os.environ.get("VX_SETTINGS_OFFLINE") == "1"  # tests: no Keychain, no
 BENCH = os.environ.get("VX_SETTINGS_BENCH") == "1"
 LOGS = data("logs", ROOT)
 CODE = Path(__file__).resolve().parents[1]  # (this checkout's code: her state is read from here, whatever the settings root)
+CALL_ON = 75  # vx restart's exit while a call is live: nothing was stopped (vx restart, call_on)
 SETTLE = float(os.environ.get("VX_SETTINGS_SETTLE", "4"))  # s: choices made in a row are applied together
 
 
@@ -98,22 +99,31 @@ def profile_now() -> str:
 
 _look: dict | None = None
 _look_lock = threading.Lock()
-_read: dict | None = None  # (each path the look read or went through: True; only asked about: False)
+_read: dict[str, tuple[bool, os.stat_result | None]] | None = None  # (read or only asked about, first observation)
+_stat = os.stat  # (the original, before look() starts tracking stat calls)
 _hooked = False
 
 
-def _asked_of(path, read: bool) -> None:
+def _asked_of(path, read: bool, seen: os.stat_result | None = None) -> None:
     if _read is None or path is None or isinstance(path, int):
         return
     try:
         where = os.path.abspath(os.fsdecode(path))
     except (TypeError, ValueError):
         return
-    _read[where] = read or _read.get(where, False)
+    # Keep the version at first access. A later stat could pair old contents with a newer file's timestamp.
+    if read and where not in _read:
+        try:
+            seen = _stat(where)
+        except OSError:
+            pass
+    was_read, first = _read.setdefault(where, (read, seen))
+    if read and not was_read:  # (a directory first checked for existence, then listed)
+        _read[where] = (True, first)
 
 
 def _opened(event: str, args: tuple) -> None:
-    if _read is None or not args:
+    if _look is None or not args:
         return
     if event in ("os.listdir", "os.scandir"):  # (a folder whose files it went through: one appearing there is seen)
         _asked_of(args[0], True)
@@ -138,8 +148,13 @@ def look():
     real = os.stat
 
     def asked_about(path, *args, **kwargs):
-        _asked_of(path, False)
-        return real(path, *args, **kwargs)
+        try:
+            seen = real(path, *args, **kwargs)
+        except OSError:
+            _asked_of(path, False)
+            raise
+        _asked_of(path, False, seen)
+        return seen
 
     os.stat = asked_about  # (Python's own imports use posix.stat, never this)
     try:
@@ -182,15 +197,13 @@ def watched() -> dict:
     temp = (Path(tempfile.gettempdir()), Path(tempfile.gettempdir()).resolve())
     roots = [ROOT, data("logs", ROOT), data("state", ROOT), data("profiles", ROOT)]
     out = {}
-    for name, read in sorted((_read or {}).items()):
+    for name, (read, seen) in sorted((_read or {}).items()):
         path = Path(name)
         if path.suffix in (".py", ".pyc", ".so", ".pth", ".dylib") or any(path.is_relative_to(c) for c in code):
             continue
         if not any(path.is_relative_to(r) for r in roots) and any(path.is_relative_to(t) for t in temp):
             continue  # (a passing folder of a look's own, cleared once read; her own root may be in there, as a test's)
-        try:
-            seen = path.stat()
-        except OSError:
+        if seen is None:
             out[name] = "-1"
             continue
         out[name] = "dir" if not read and stat.S_ISDIR(seen.st_mode) else str(seen.st_mtime_ns)
@@ -214,14 +227,33 @@ SIGN_IN_WAIT = float(os.environ.get("VX_SIGN_IN_WAIT") or 600)
 
 
 @contextlib.contextmanager
-def locked(name: str):
-    """One at a time across every process of hers that changes this (each page click is a process of its own)."""
+def locked(name: str, *, wait: bool = True):
+    """One at a time across every process of hers that changes this (each page click is a process of its own). A
+    caller that must not wait (wait=False) gets None when another holds it, and checks for it."""
     with private_open(LOGS / f"{name}.lock", "a") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+        except BlockingIOError:
+            if wait:
+                raise
+            yield None
+            return
+        try:
+            yield handle
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def saving():
+    """One Settings save at a time, from its look to its answer (a second quick click reads
+    what the first one kept, so two changes never cross. The quiet time before a switch-over counts from the end of the
+    last save (the lock file's time)."""
+    with locked("settings-save") as handle:
         try:
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            os.utime(handle.fileno(), None)
 
 
 def _sign_in_stamp(account_id: str) -> Path:
@@ -261,6 +293,14 @@ def end_sign_in(account_id: str, started: str, wait: float) -> None:
         _sign_in_stamp(account_id).unlink()
 
 
+class XPerfectError(RuntimeError):
+    """Keep the HTTP status separate from the service's own description."""
+
+    def __init__(self, status: int, detail: str):
+        super().__init__(detail)
+        self.status = status
+
+
 def xperfect(method: str, path: str, body: dict | None = None, timeout: float = 15) -> dict:
     """One call to the xPerfect her online Workers run on, whose Connections keep the accounts you add on this
     page: each its own sign-in, in its own home, apart from this Mac's own (which nothing here changes). Raises
@@ -283,7 +323,7 @@ def xperfect(method: str, path: str, body: dict | None = None, timeout: float = 
             detail = str(json.loads(detail).get("detail", detail))
         except (ValueError, AttributeError):
             pass
-        raise RuntimeError(detail) from None
+        raise XPerfectError(e.code, detail) from None
     except (urllib.error.URLError, OSError, ValueError, KeyError):
         raise RuntimeError("Her Workers' xPerfect is not answering.") from None
 
@@ -298,6 +338,12 @@ def _xperfect_stand_in(method: str, path: str, body: dict | None) -> dict:
         raise RuntimeError("not in the stand-in")
     if len(parts) == 2 and method == "GET":
         return {"items": items}
+    if parts[2:] == ["reported-limits"] and method == "GET":  # (tests: logs/xp-reported.json)
+        said = LOGS / "xp-reported.json"
+        reports = json.loads(said.read_text()) if said.exists() else {"this_mac": {}, "accounts": {}}
+        if isinstance(reports, dict) and isinstance(reports.get("http_status"), int):
+            raise XPerfectError(reports["http_status"], "Usage reports unavailable")
+        return reports
     if len(parts) == 2 and method == "POST":
         out = {"account_id": f"acct_{len(items) + 1}", "provider": body["provider"], "label": body["label"],
                "auth_method": body["auth_method"], "status": "disconnected", "created_at": f"2026-11-13T00:00:{len(items):02d}"}
@@ -327,7 +373,8 @@ def _xperfect_stand_in(method: str, path: str, body: dict | None) -> dict:
                 out = {"status": "connecting", "complete": False, "setup_url": "https://example.test/sign-in",
                        "setup_code": "", "input_required": False}
             else:
-                found["status"] = "ready" if found["status"] == "ready" else "action_required"
+                # (a test marks one a run marked to sign in again as still signed in at home: "signed")
+                found["status"] = "ready" if found["status"] == "ready" or found.pop("signed", False) else "action_required"
                 found.pop("ended", None)
                 out = {"status": found["status"], "complete": True}
         elif parts[3:] == ["setup", "input"]:
@@ -420,14 +467,14 @@ def recheck(plan: str) -> None:
     """A sign-in, sign-out or account change of this subscription made here: what was last found of it (signed in, who)
     is asked again at the next look, never kept for the rest of its minute."""
     with _cache_lock:
-        for path, mine in ((_sign_ins(), lambda k: k == plan), (LOGS / "settings-identities.json", lambda k: k.startswith(f"{plan}:"))):
+        for path, mine in ((_sign_ins(), lambda k: k == plan), (_identities(), lambda k: k.startswith(f"{plan}:"))):
             known = _kept(path)
             if any(mine(k) for k in known):
                 with contextlib.suppress(OSError):
                     private_write(path, json.dumps({k: v for k, v in known.items() if not mine(k)}))
 
 
-def signed_in(name: str) -> bool:
+def signed_in(name: str, *, setup: bool = False) -> bool:
     """Whether a Worker harness is signed in, asked of its own CLI (remembered for a minute: the page asks often; asked
     afresh while a sign-in started here is under way). A harness whose CLI has no sign-in status to tell (Grok Build:
     core/harness_status) is never asked: its answer could only be no (before, `grok models` went to xAI at every look)."""
@@ -435,31 +482,50 @@ def signed_in(name: str) -> bool:
         return name in os.environ.get("VX_SETTINGS_SIGNED_IN", "").split()
     if connection(name, 0) != Connection.CONNECTED:
         return False
-    return asked(("signed_in", name), lambda: _signed_in(name))
+    return asked(("signed_in", name, setup), lambda: _signed_in(name, setup=setup))
 
 
-def _tool_says(tool: str, args: list, env: dict) -> subprocess.CompletedProcess:
+def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subprocess.CompletedProcess:
     """A harness CLI's own answer, run once per look for the same question (`claude auth status` tells both whether it is
-    signed in and who: asked once). Raises as subprocess.run does."""
-    return asked(("tool", tool, *args, env.get("HOME", "")), lambda: subprocess.run(
-        [tool, *args], capture_output=True, text=True, timeout=20, env=env, cwd=ROOT))
+    signed in and who: asked once). Raises as subprocess.run does. (Per sign-in: an added Claude account has this Mac's own
+    HOME and is told apart by its folder.)"""
+    def ran() -> subprocess.CompletedProcess:
+        began = time.time()
+        done = subprocess.run([tool, *args], capture_output=True, text=True, timeout=timeout, env=env, cwd=ROOT)
+        done.began = began  # (when its answer was asked: the newest finding wins, core/accounts found_in)
+        return done
+    return asked(("tool", tool, *args, env.get("HOME", ""), env.get("CLAUDE_CONFIG_DIR", "")), ran)
 
 
-def _signed_in(name: str) -> bool:
+def _signed_in(name: str, *, setup: bool = False) -> bool:
     spec, waiting = catalog.SIGN_INS[name], signing_in(name)
     known = _kept(_sign_ins())
-    if not waiting and name in known and time.time() - known[name]["t"] < 60:
+    # The setup window looks every two seconds: a sign-in made in another app must not wait a minute, and a slow tool
+    # must not hold up finding another account (its rows are asked side by side: service.setup_accounts).
+    max_age = 4 if setup else 60
+    if not waiting and name in known and 0 <= time.time() - known[name]["t"] < max_age:
         return known[name]["ok"]
-    ok = False
+    ok, plan, unavailable, began = False, "", False, None
     if tool := install.tool_path(name):
         try:
-            done = _tool_says(tool, spec["check"][1:], clean_env())
-            ok = done.returncode == 0 and connection(name, done.returncode) == Connection.CONNECTED
+            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup else 20)
+            status = connection(name, done.returncode)
+            ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
+            plan = _plan_said(name, done.stdout) if ok else ""
+            began = getattr(done, "began", None)
         except (OSError, subprocess.TimeoutExpired):
-            ok = False
+            unavailable = True
+    if ok and not unavailable:  # (its program said signed in: an older "sign in" mark on this Mac's own no longer holds,
+        from core import accounts as found  # so a job waiting for it starts, as signing in again on its row promises)
+        with contextlib.suppress(OSError, ValueError):
+            found.found_in(f"plan:{name}", began)
+    if unavailable and name in known:  # (no answer this time: the last one stands, only not fresh; readers that trust a
+        ok, plan = known[name]["ok"], known[name].get("plan", "")  # minute never read a slow tool as signed out)
     with _cache_lock:
         known = _kept(_sign_ins())
-        known[name] = {"ok": ok, "t": time.time()}
+        known[name] = {"ok": ok, "t": time.time(), **({"plan": plan} if plan else {})}
+        if unavailable:
+            known[name]["unavailable"] = True
         private_write(_sign_ins(), json.dumps(known))
         if ok and waiting:  # (signed in: nothing is under way any more)
             stamps = _kept(_signing())
@@ -468,38 +534,141 @@ def _signed_in(name: str) -> bool:
     return ok
 
 
+def sign_in_unavailable(name: str) -> bool:
+    """The last check could not tell whether this tool is signed in (it did not answer in time, or cannot say)."""
+    return not (OFFLINE or BENCH) and _kept(_sign_ins()).get(name, {}).get("unavailable") is True
+
+
+def _plan_said(name: str, said: str) -> str:
+    """The plan in a sign-in check's own answer, in the tool's own word ("max"): Claude Code's `claude auth status` says
+    it (`subscriptionType`). Codex's `codex login status` does not, so its row keeps saying Subscription."""
+    if name != "claude":
+        return ""
+    try:
+        plan = json.loads(said or "").get("subscriptionType")
+    except (ValueError, AttributeError):
+        return ""
+    return plan.strip().lower() if isinstance(plan, str) else ""
+
+
+def plan_of(name: str) -> str:
+    """The plan of this Mac's own sign-in ("max"), as its sign-in check last said it (kept beside whether it is signed
+    in); "" when not known. Read only: it never runs a tool or starts a process."""
+    if OFFLINE or BENCH:  # (tests say what the check answered, in a file of theirs)
+        return _plan_said(name, json.dumps(_kept(LOGS / "tool-answers.json").get(name, {}).get("auth_status") or {}))
+    return str(_kept(_sign_ins()).get(name, {}).get("plan") or "")
+
+
+# -- How much is left: only what each harness itself reported while it ran a Worker job, kept by xPerfect from that
+# job's own records (settings/limits.py). Nothing is asked of any tool and nothing runs for it, so no sign-in is read
+# or renewed, his own or an added one.
+
+def reported_limits() -> dict:
+    """{"this_mac": {harness: ...}, "accounts": {account_id: ...}, "status": ...}: what each harness last reported while
+    it ran a job, on this Mac's own sign-in and on each account you added, read once per look. Its status tells an empty
+    report ("available") from an older xPerfect without the route ("unsupported"), one that did not answer
+    ("unavailable") and a broken part ("partial"), so the page never shows no report as zero left (from v051). Only
+    for the Settings page: never on her reply path."""
+    return asked("reported-limits", _read_reported_limits)
+
+
+def _read_reported_limits() -> dict:
+    reports = {"this_mac": {}, "accounts": {}, "status": "unavailable"}
+    try:
+        found = xperfect("GET", "/v1/provider-accounts/reported-limits", timeout=1.0)
+    except XPerfectError as exc:
+        return {**reports, "status": "unsupported"} if exc.status in (404, 405) else reports
+    except (RuntimeError, ValueError, OSError):
+        return reports
+    if not isinstance(found, dict):
+        return reports
+    partial = False
+    for part in ("this_mac", "accounts"):
+        group = found.get(part)
+        if not isinstance(group, dict):
+            partial = True
+            continue
+        reports[part] = {str(k): v for k, v in group.items() if isinstance(v, dict)}
+        partial |= len(reports[part]) != len(group)
+    if not partial:
+        reports["status"] = "available"
+    elif reports["this_mac"] or reports["accounts"]:
+        reports["status"] = "partial"
+    return reports
+
+
 def signed_in_as(name: str, account_id: str = "") -> str:
-    """Who a subscription sign-in is, as a short hash of the person and their workspace (the address itself is never
-    shown or kept): this Mac's own sign-in, or an account you added in xPerfect (its own home). Two sign-ins with the
-    same hash are one account, so the second is no backup: one limit stops both. Read from each tool's own record of
-    who signed in (Codex: its sign-in's identity token; Claude Code: `claude auth status`, which changes nothing);
-    "" when it cannot be told (Grok, or not signed in). Remembered for a minute: the page asks often."""
+    """Who a subscription sign-in is, as a short hash of the person and their workspace: this Mac's own sign-in, or an
+    account you added in xPerfect (its own home). Two sign-ins with the same hash are one account, so the second is no
+    backup: one limit stops both. Read from each tool's own record of who signed in (Codex: its sign-in's identity token;
+    Claude Code: `claude auth status`, which changes nothing); "" when it cannot be told (Grok, or not signed in).
+    Remembered for a minute: the page asks often."""
+    return identity(name, account_id)["who"]
+
+
+def email_of(name: str, account_id: str = "") -> str:
+    """The address a subscription sign-in is signed in with, for the Accounts page to name it by ("" when it cannot be told:
+    Grok, or not signed in). The same answer signed_in_as reads, and for an added Claude account its own config file
+    (<its folder>/.claude.json): no process, no Keychain. Shown on the page only: never in a log, a receipt or a message."""
+    return identity(name, account_id)["email"]
+
+
+def identity(name: str, account_id: str = "") -> dict:
+    """{"who", "email"} of a sign-in, asked once per look and kept for a minute in her state (0600; never in her logs)."""
     key = f"{name}:{account_id or 'own'}"
-    if OFFLINE or BENCH:  # (tests say who each sign-in is, in a file)
+    if OFFLINE or BENCH:  # (tests say who each sign-in is, in a file; its address in one of her state, or its own config)
         try:
-            return str(json.loads((LOGS / "xp-identities.json").read_text()).get(key, ""))
+            who = str(json.loads((LOGS / "xp-identities.json").read_text()).get(key, ""))
         except (OSError, ValueError):
-            return ""
-    return asked(("who", key), lambda: _signed_in_as(name, account_id, key))
+            who = ""
+        home = account_home(account_id) if account_id else None
+        email = _claude_email(home) if name == "claude" and home else str(_kept(_emails_said()).get(key, ""))
+        return {"who": who, "email": email}
+    return asked(("who", key), lambda: _identity(name, account_id, key))
 
 
-def _signed_in_as(name: str, account_id: str, key: str) -> str:
-    cache = LOGS / "settings-identities.json"
+def _identities() -> Path:
+    return store.state_file().with_name("settings-identities.json")
+
+
+def _emails_said() -> Path:  # (tests: the address each sign-in's own tool would say)
+    return store.state_file().with_name("xp-emails.json")
+
+
+def _identity(name: str, account_id: str, key: str) -> dict:
+    cache = _identities()
     known = _kept(cache)
     if key in known and time.time() - known[key]["t"] < 60:
-        return known[key]["who"]
-    home = None
-    if account_id:  # (xPerfect keeps each account's home under its own state: data/provider_accounts/<tenant>/<owner>/<id>)
-        home = next(iter(sorted((data("brain/state-cloud", ROOT) / "data" / "provider_accounts").glob(f"*/*/{account_id}"))), None)
-    who = "" if account_id and home is None else _who(name, home)
+        return {"who": str(known[key].get("who") or ""), "email": str(known[key].get("email") or "")}
+    home = account_home(account_id) if account_id else None
+    who, email = ("", "") if account_id and home is None else _who(name, home)
     with _cache_lock:
         known = _kept(cache)
-        known[key] = {"who": who, "t": time.time()}
+        known[key] = {"who": who, "email": email, "t": time.time()}
         private_write(cache, json.dumps(known))
-    return who
+    return {"who": who, "email": email}
 
 
-def _who(name: str, home: Path | None) -> str:
+def account_home(account_id: str) -> Path | None:
+    """The home xPerfect keeps for an account you added, under its own state (data/provider_accounts/<tenant>/<owner>/
+    <id>); None when there is none."""
+    if not account_id:
+        return None
+    found = next(iter(sorted((data("brain/state-cloud", ROOT) / "data" / "provider_accounts").glob(f"*/*/{account_id}"))), None)
+    return found.resolve() if found else None  # (xPerfect names it resolved: its Keychain item is named by this exact path)
+
+
+def _claude_email(home: Path) -> str:
+    """The address an added Claude account signed in with, as Claude Code keeps it in its own config (oauthAccount)."""
+    try:
+        said = (json.loads((home / "claude" / ".claude.json").read_text()).get("oauthAccount") or {}).get("emailAddress")
+    except (OSError, ValueError, AttributeError):
+        return ""
+    return said.strip() if isinstance(said, str) else ""
+
+
+def _who(name: str, home: Path | None) -> tuple[str, str]:
+    """(who, email) of a sign-in: who as a short hash of the person and their workspace, and the address it says."""
     def short(*parts: str) -> str:  # ("" unless every part is known: a guess would call two accounts one)
         return hashlib.sha256("|".join(parts).encode()).hexdigest()[:12] if all(parts) else ""
     if name == "codex":
@@ -509,19 +678,26 @@ def _who(name: str, home: Path | None) -> str:
             part = token.split(".")[1]
             claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
         except (OSError, ValueError, IndexError, AttributeError):
-            return ""
-        return short(str(claims.get("email") or "").lower(),
-                     str((claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id") or ""))
-    if name == "claude" and (tool := install.tool_path("claude")):
-        env = clean_env()
-        if home:  # (as xPerfect runs it for that account: its own home and its own Keychain item)
-            env.update(HOME=str(home), CLAUDE_CONFIG_DIR=str(home / "claude"), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(home / "claude"))
+            return "", ""
+        email = str(claims.get("email") or "").strip()
+        return short(email.lower(), str((claims.get("https://api.openai.com/auth") or {}).get("chatgpt_account_id") or "")), email
+    if name == "claude":
+        email = _claude_email(home) if home else ""
+        if not (tool := install.tool_path("claude")):
+            return "", email
+        from core.helpers import account_env
+        # (an added account as a Worker runs it: this Mac's own HOME and user, so macOS finds his login keychain and
+        # never asks for a missing one, and only its two folders to select it)
+        env = account_env(str(home)) if home else clean_env()
         try:
             said = json.loads(_tool_says(tool, ["auth", "status"], env).stdout)
         except (OSError, ValueError, subprocess.TimeoutExpired):
-            return ""
-        return short(str(said.get("email") or "").lower(), str(said.get("orgId") or "")) if said.get("loggedIn") else ""
-    return ""
+            return "", email
+        if not said.get("loggedIn"):
+            return "", email
+        address = str(said.get("email") or "").strip()
+        return short(address.lower(), str(said.get("orgId") or "")), email or address
+    return "", ""
 
 
 def installed(name: str) -> bool:
@@ -637,9 +813,37 @@ def _chatgpt_status() -> dict:
     if health == "connected":
         found = accounts.states().get(accounts.route(sign_in.NEEDS), {}).get("state")
         status["state"] = {"down": "unavailable", "sign_in": "sign_in", "refused": "refused"}.get(found, health)
+    # Reconnect starts from the registration in use, or from a new one ("Use another account") once that one was revoked
+    # or its sign-in refused: its old registration can be refused for good (sent again after a revocation,
+    # the old one is refused as not a member of its workspace)
+    ended = status["state"] in ("revoked", "revocation_unconfirmed", "refused") or status.get("last") in ("denied", "failed")
     return {**status, "on": health in ("connected", "limited", "refresh_unavailable", "unauthorized")
             or health == "unavailable" and bool(status.get("account")),
+            "reconnect": "" if ended else status.get("account") or "",
             "privacy": catalog.CHATGPT_PRIVACY, "registrations": registrations}
+
+
+def chatgpt_check(turning_on: bool = False) -> str:
+    """Before her mind moves onto the ChatGPT plan (chosen, or its use turned on again: turning_on): its sign-in, asked by
+    a refresh alone, never a model turn (core/chatgpt_sign_in Connection.check). "" when it signs in; else why nothing
+    changed, in plain words. A sign-in found dead is kept as a log-in needed, as a plan turn keeps it
+    (core/chatgpt_responses _auth_error), so the page asks for it; one that could not be asked (OpenAI not reached)
+    changes nothing either."""
+    from core import accounts, chatgpt_sign_in as sign_in
+
+    if OFFLINE:
+        return ""
+    try:
+        sign_in.connection.check(off_too=turning_on)
+    except sign_in.NotSignedIn as error:
+        if error.state != "off":
+            with contextlib.suppress(OSError):
+                accounts.down(sign_in.NEEDS, accounts.failure_of(401), seen=time.time())
+        return (f"{sign_in.STOP_WORDS.get(error.state, sign_in.STOP_WORDS['signed_out'])} "
+                "Nothing changed: connect ChatGPT again first.")
+    except (OSError, ValueError, sign_in.SignInError):
+        return "ChatGPT could not be reached right now, so nothing changed. Try again in a moment."
+    return ""
 
 
 def connect_chatgpt(account: str | None) -> str:
@@ -704,10 +908,11 @@ def own_sign_in_done(name: str) -> None:
     own_known(name)  # (a running call or Telegram drops its old token at its next request: grok_sign_in's stamp)
     accounts.up(name)
     from settings import service, store
-    now = service.show()
-    env = store.values(now["profile"], service.KEYS)
-    if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env):
-        apply_when_idle(now["profile"])
+    with saving():
+        now = service.show()
+        env = store.values(now["profile"], service.KEYS)
+        if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env):
+            apply_when_idle(now["profile"], f"{name} sign-in")
 
 
 def sign_in(name: str) -> str:
@@ -914,8 +1119,9 @@ def phone_address() -> dict:
         name = os.environ.get("VX_SETTINGS_LAN_NAME", "Test-Mac")
         host = f"{name.lower()}.local"
         ip = os.environ.get("VX_SETTINGS_LAN_IP", "")
+        page, call = (os.environ.get(f"VX_SETTINGS_LAN_{d}_PORT") or str(p) for d, p in (("PAGE", 3443), ("CALL", 7443)))
         return {"name": name, "host": host, "ip": ip, "network": os.environ.get("VX_SETTINGS_LAN_NETWORK", "a1b2c3d4e5f60718" if ip else ""),
-                "page": f"https://{host}:3443", "call": f"wss://{host}:7443"}
+                "page": f"https://{host}:{page}", "call": f"wss://{host}:{call}"}  # (the bench's own doors: its press_env)
     from call import phone
     return phone.address()
 
@@ -1015,14 +1221,22 @@ def phone_renewed() -> bool:
 
 
 def phone_paired() -> bool:
-    """Whether a phone has been paired on this Mac since paired phones were last forgotten: the page keeps the root each
-    paired phone trusts, from its pairing on (call/ui/app/api/token/pairing.ts keepTrusted), and Forget paired phones
-    clears it (forget_phones). None kept, or unreadable: no phone is set up yet."""
+    """Whether a phone is paired on this Mac now, as the page would let it in (call/ui/app/api/token/pairing.ts): the
+    round of pairings there is now ("paired": made with the first pairing, made new by Forget paired phones), a pairing
+    kept in that round (trusted.json, written at each pairing since the round began) whose phone trusts the root this
+    Mac has now. A record left from an earlier setup, round or root, or one that cannot be read: no phone is set up
+    (a record left from before would otherwise open /call's 10 minutes)."""
+    home = phone_state()
     try:
-        kept = json.loads((phone_state() / "trusted.json").read_text())
+        if len((home / "paired").read_text().strip()) < 16:
+            return False
+        if (home / "trusted.json").stat().st_mtime < (home / "paired").stat().st_mtime:
+            return False  # (kept before this round began: an earlier round's)
+        kept = json.loads((home / "trusted.json").read_text())
     except (OSError, ValueError):
         return False
-    return isinstance(kept, dict) and bool(kept)
+    now = phone_fingerprint().replace(" ", "")[:16]
+    return bool(now) and isinstance(kept, dict) and any(str(mark) == now for mark in kept.values())
 
 
 def forget_phones() -> str:
@@ -1091,9 +1305,17 @@ def applying() -> dict:
     return {"state": "failed", "why": RESTART_FAILED + ("" if BENCH else RESTART_AGAIN)}
 
 
-def apply_when_idle(profile: str) -> None:
-    """Note that she must restart on this profile, and make sure one quiet helper is waiting to do it."""
-    private_write(LOGS / "settings-pending.json", json.dumps({"profile": profile, "at": time.time(), "state": "waiting", "for": "settling"}))
+def apply_when_idle(profile: str, why: str = "") -> None:
+    """Note that she must restart on this profile, and make sure one quiet helper is waiting to do it. `why` names what
+    asked (the settings that changed, never their values): kept with every choice still waiting, and written in
+    logs/restarts.log by the restart it leads to (vx's VX_ASKED_BY)."""
+    try:
+        asked = json.loads((LOGS / "settings-pending.json").read_text()).get("asked", [])
+    except (OSError, ValueError, AttributeError):
+        asked = []
+    asked = [*asked, *([why] if why and why not in asked else [])]
+    store.write(LOGS / "settings-pending.json", json.dumps({"profile": profile, "at": time.time(), "state": "waiting",
+                                                             "for": "settling", "asked": asked}))
     (LOGS / "settings-restart.code").unlink(missing_ok=True)
     if alive(LOGS / "settings-apply.pid"):
         return
@@ -1101,22 +1323,36 @@ def apply_when_idle(profile: str) -> None:
                                                          "VX_STATE") if k in os.environ}}
     child = subprocess.Popen([sys.executable, "-m", "settings", "applier"], cwd=Path(__file__).resolve().parents[1], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    private_write(LOGS / "settings-apply.pid", str(child.pid))
+    store.write(LOGS / "settings-apply.pid", str(child.pid))
 
 
 def applier() -> None:
     """The quiet helper: waits for a calm moment, restarts her once, and goes. A change saved meanwhile is
     picked up before it leaves."""
     pending_file = LOGS / "settings-pending.json"
-    while True:
+
+    def current():
         try:
-            pending = json.loads(pending_file.read_text())
+            return json.loads(pending_file.read_text())
         except (OSError, ValueError):
-            return
-        wait = "settling" if time.time() - pending["at"] < SETTLE else busy()
+            return {}
+
+    def settling(handle, record):
+        return time.time() - max(record["at"], os.fstat(handle.fileno()).st_mtime) < SETTLE
+
+    while True:
+        with locked("settings-save") as handle:
+            pending = current()
+            if not pending:
+                return
+            wait = "settling" if settling(handle, pending) else ""
+        wait = wait or busy()
         if wait:
             if pending.get("for") != wait:
-                private_write(pending_file, json.dumps({**pending, "state": "waiting", "for": wait}))
+                with locked("settings-save"):
+                    if current().get("at") != pending["at"]:
+                        continue
+                    store.write(pending_file, json.dumps({**pending, "state": "waiting", "for": wait}))
             time.sleep(0.5 if wait == "settling" else 3)
             continue
         from core.update_gate import closed, descriptor
@@ -1125,23 +1361,30 @@ def applier() -> None:
             # The final quiet check and restart share one kernel boundary with call claims.
             if busy():
                 continue
-            private_write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
+            # A phone save can itself need admission. Never wait for its lock while
+            # holding admission, or hold the save lock during the restart.
+            with locked("settings-save", wait=False) as handle:
+                if handle is None or current().get("at") != pending["at"] or settling(handle, pending):
+                    continue
+                store.write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
             with private_open(LOGS / "settings-restart.log") as log:
                 command = [sys.executable, '-c', GUARDIAN, str(os.getpid()), '180', '1',
                            '/bin/bash', str(ROOT / 'vx'), 'restart', pending['profile']]
+                asked = "settings: " + (", ".join(pending.get("asked") or []) or "a saved change")
                 code = subprocess.run(command, cwd=ROOT, pass_fds=(descriptor(ROOT),),
-                                      env={**clean_env(), "VX_NO_OPEN": "1", "VX_KEEP_UI": "1",
+                                      env={**clean_env(), "VX_NO_OPEN": "1", "VX_KEEP_UI": "1", "VX_ASKED_BY": asked,
                                            "VX_START_ADMITTED": "1", "VX_UPDATE_ROOT": str(ROOT)},
                                       stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT).returncode
-        try:
-            newer = json.loads(pending_file.read_text())
-        except (OSError, ValueError):
-            newer = pending
-        if newer.get("at") != pending["at"]:  # another choice was saved while she restarted: once more, for it
-            continue
-        if code != 0:  # (its own words, whole, stay in settings-restart.log; their end goes to her settings log too)
-            logged(f"switching over to {pending['profile']}", f"exit {code}\n" + "\n".join(read(LOGS / "settings-restart.log").splitlines()[-12:]))
-        private_write(LOGS / "settings-restart.code", str(code))
-        pending_file.unlink(missing_ok=True)
-        (LOGS / "settings-apply.pid").unlink(missing_ok=True)
-        return
+        with locked("settings-save"):
+            if current().get("at") != pending["at"]:
+                continue  # A newer save already owns the pending record and this helper.
+            if code == CALL_ON:
+                store.write(pending_file, json.dumps({**pending, "state": "waiting", "for": "call"}))
+            else:
+                if code != 0:  # (its own words, whole, stay in settings-restart.log; their end goes to her settings log too)
+                    logged(f"switching over to {pending['profile']}", f"exit {code}\n" + "\n".join(read(LOGS / "settings-restart.log").splitlines()[-12:]))
+                store.write(LOGS / "settings-restart.code", str(code))
+                pending_file.unlink(missing_ok=True)
+                (LOGS / "settings-apply.pid").unlink(missing_ok=True)
+                return
+        time.sleep(3)

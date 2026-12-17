@@ -2,9 +2,10 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Room, TokenSource } from 'livekit-client';
-import { useSession } from '@livekit/components-react';
+import { useRemoteParticipants, useSession } from '@livekit/components-react';
 import { WarningIcon } from '@phosphor-icons/react/dist/ssr';
 import { AgentSessionProvider } from '@/components/agents-ui/agent-session-provider';
+import { ConversationDraft } from '@/components/app/conversation-draft';
 import { MindLine } from '@/components/app/mind-line';
 import { SoundOn } from '@/components/app/sound-on';
 import { ViewController } from '@/components/app/view-controller';
@@ -12,7 +13,9 @@ import { Toaster } from '@/components/ui/sonner';
 import { useSpeakerOff } from '@/hooks/use-speaker';
 import { useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
-import { open, ready } from '@/lib/start-call';
+import { legIn } from '@/lib/native-call';
+import { SAY, claimResult, open, ready } from '@/lib/start-call';
+import './conversation.css';
 
 const IN_DEVELOPMENT = process.env.NODE_ENV !== 'production';
 
@@ -36,9 +39,16 @@ interface AppProps {
   tokenEndpoint: string;
   agentName?: string;
   isVideoInputSupported: boolean;
+  onTalkingChange?: (talking: boolean) => void;
 }
 
-export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSupported }: AppProps) {
+export function App({
+  tokenServerId,
+  tokenEndpoint,
+  agentName,
+  isVideoInputSupported,
+  onTalkingChange,
+}: AppProps) {
   const tokenSource = useMemo(
     () =>
       tokenServerId
@@ -64,13 +74,16 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
   const { start, end, room, connectionState } = session;
   const [problem, setProblem] = useState('');
   const [round, setRound] = useState(0); // (each try to join; a failed one schedules the next)
-  const joining = useRef(false);
+  const joining = useRef<AbortController | null>(null);
+  const [checking, setChecking] = useState(false);
   const mounted = useRef(true);
+  const retryTimer = useRef<number | undefined>(undefined);
   const joined = useRef(false); // (it was in the room before: a rejoin after a restart waits a moment first)
   const failures = useRef(0); // (her side failed to start this many times in a row: each rejoin waits longer)
   const wasFull = useRef(false); // (the last answer was that every conversation she takes at once is open)
   const onFailed = useCallback(() => {
     failures.current += 1;
+    setProblem('Viventium could not join. Trying again…');
   }, []);
   const onHere = useCallback(() => {
     failures.current = 0;
@@ -79,6 +92,10 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
     mounted.current = true;
     return () => {
       mounted.current = false;
+      joining.current?.abort();
+      joining.current = null;
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
     };
   }, []);
   useEffect(() => {
@@ -86,33 +103,46 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
       if (connectionState === 'connected') joined.current = true;
       return;
     }
-    if (joining.current) return;
+    if (joining.current || retryTimer.current !== undefined) return;
     if (failures.current >= MOST_FAILURES) {
       setProblem('Viventium could not answer. Try now, or open Settings.');
       return;
     }
-    joining.current = true;
-    const later = () =>
-      setTimeout(() => {
+    // A single timer owns both startup retries and reconnects. An explicit retry replaces
+    // that timer. Navigation and ordinary room updates cannot start a second join.
+    const later = (delay = AGAIN_MS) => {
+      retryTimer.current = window.setTimeout(() => {
+        retryTimer.current = undefined;
         if (mounted.current) setRound((n) => n + 1);
-      }, AGAIN_MS);
+      }, delay);
+    };
+    if (joined.current) {
+      joined.current = false;
+      later((AGAIN_MS / 3) * 2 ** failures.current);
+      return;
+    }
+    // Keep the last result readable through the next check. The server waits up
+    // to 45 seconds for the agent. A stalled connection must not strand the draft.
+    const request = new AbortController();
+    joining.current = request;
+    setChecking(true);
+    const deadline = window.setTimeout(() => request.abort(), 60_000);
+    const { signal } = request;
     (async () => {
-      if (joined.current) {
-        joined.current = false;
-        // (after a restart, a moment; after failed starts, longer each time: 1, 2, 4 s)
-        await new Promise((resolve) => setTimeout(resolve, (AGAIN_MS / 3) * 2 ** failures.current));
-      }
       const said = await ready(true, {
         microphone: async () => undefined, // (the microphone is asked for only when he turns it on)
         claim: async () => {
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
-          const look = await fetch('/api/token', { cache: 'no-store' })
-            .then((reply) => reply.json())
-            .catch(() => null);
+          const probe = await fetch('/api/token', { cache: 'no-store', signal });
+          const look = await probe.json().catch(() => null);
+          signal.throwIfAborted();
           if (look?.here === 'unpaired') {
             window.location.replace('/pair');
             return false;
           }
+          if (!probe.ok) return claimResult(probe.status);
+          if (typeof look?.ready !== 'boolean') return 'failed';
+          if (!look.ready) setProblem((previous) => previous || SAY.waiting);
           // Every conversation she takes at once is open (app/api/token: her agent's own load): said, nothing claimed, and
           // asked again by itself. She is up and answering, so a room she did not join before this is no failure of hers.
           const busy = () => {
@@ -127,17 +157,20 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
             wasFull.current = false;
             await new Promise((resolve) => setTimeout(resolve, 2000));
           }
-          return fetch('/api/token', { method: 'PUT' }).then((reply) =>
-            reply.status === 429 ? busy() : reply.ok
-          );
+          signal.throwIfAborted();
+          const reply = await fetch('/api/token', { method: 'PUT', signal });
+          signal.throwIfAborted();
+          return reply.status === 429 ? busy() : claimResult(reply.status);
         },
       });
-      if (!mounted.current) return;
+      window.clearTimeout(deadline);
+      if (joining.current !== request) return;
       if (said) {
         setProblem(said);
         later();
         return;
       }
+      setProblem('');
       const failed = await open(true, {
         connect: () => start({ tracks: { microphone: { enabled: false } } }),
         microphoneOn: async () => undefined,
@@ -152,35 +185,49 @@ export function App({ tokenServerId, tokenEndpoint, agentName, isVideoInputSuppo
           }
         },
       });
-      if (!mounted.current) return;
+      if (joining.current !== request) return;
       // A room that could not open is a failed start too: after a few in a row the page stops asking, so a join that
       // keeps failing at once never keeps her call mark (app/api/token claim) and with it a settings restart held.
       if (failed) failures.current += 1;
       setProblem(failed);
       if (failed) later();
     })().finally(() => {
-      joining.current = false;
+      if (joining.current !== request) return;
+      joining.current = null;
+      setChecking(false);
     });
   }, [connectionState, round, start, end, room]);
 
+  function retry() {
+    if (joining.current || connectionState !== 'disconnected') return;
+    window.clearTimeout(retryTimer.current);
+    retryTimer.current = undefined;
+    failures.current = 0;
+    joined.current = false;
+    setProblem('');
+    setRound((n) => n + 1);
+  }
+
   const speakerOff = useSpeakerOff(); // (the bar's speaker: off, nothing of hers plays here)
+  // (their phone's app has the call: this page's own leg is in, so her voice plays there, never twice: lib/native-call.ts)
+  const others = useRemoteParticipants({ room: ownRoom });
+  const onPhone = legIn(ownRoom.localParticipant.identity, others);
   return (
-    <AgentSessionProvider session={session} muted={speakerOff}>
+    <AgentSessionProvider session={session} muted={speakerOff || onPhone}>
       <AppSetup onFailed={onFailed} onHere={onHere} />
-      <main className="grid h-svh grid-cols-1 place-content-center">
-        <ViewController
-          isVideoInputSupported={isVideoInputSupported}
-          problem={problem}
-          onRetry={() => {
-            failures.current = 0;
-            setRound((n) => n + 1);
-          }}
-        />
+      <main className="vx-chat">
+        {/* These warnings have their own space, even at large text sizes or in a short window. */}
+        <MindLine />
+        <SoundOn />
+        <ConversationDraft>
+          <ViewController
+            isVideoInputSupported={isVideoInputSupported}
+            onTalkingChange={onTalkingChange}
+            problem={problem}
+            onRetry={checking || connectionState !== 'disconnected' ? undefined : retry}
+          />
+        </ConversationDraft>
       </main>
-      {/* Sound off in this browser until a click: one plain control, and her first hello waits for it */}
-      <SoundOn />
-      {/* The last start found her mind cannot answer: one line at the top, whatever else shows */}
-      <MindLine />
       <Toaster
         icons={{
           warning: <WarningIcon weight="bold" />,

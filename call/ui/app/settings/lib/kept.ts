@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Option } from './api';
+import { recall, remember } from './last';
 
 // The two pages of their own (Subconscious, Scheduling): what each shows and the one small change it saves.
 // Each page has its own module in the settings package and its own kept file; this is their one adapter.
@@ -14,7 +15,7 @@ export type Cortex = {
   does: string;
   sign: string;
   system: boolean; // comes with Viventium: switched on or off, never removed
-  hands_back: 'thought' | 'feelings';
+  hands_back: 'thought' | 'feelings' | 'working_memory'; // working_memory: writes itself on this Mac, never in a round
   when: string; // empty: it runs every turn, and the coordinator is not asked
   then: string;
   runs_on: string;
@@ -23,6 +24,8 @@ export type Cortex = {
   on: boolean;
   place?: Place; // where it runs on the profile now (Local: this Mac, whatever it chose)
   last?: LastRun | null; // what it did last (brain/rounds.py keeps it)
+  holds?: string; // Working Memory: what it holds now, as her mind reads it in every conversation
+  written?: number | null; // Working Memory: when that was written (seconds since the epoch)
 };
 // Where a part runs now (brain/rounds.place): on a Worker harness, on this Mac's model, or on her quick helpers, at the
 // effort it really thinks at; `note` says why that is not exactly what was chosen ("" when it is).
@@ -35,7 +38,7 @@ export type Place = {
 // One part's last outcome: a thought, nothing to add, Feelings moved, or could not run (`how` says why).
 export type LastRun = {
   at: number; // seconds since the epoch
-  state?: 'thought' | 'nothing' | 'feelings' | 'failed';
+  state?: 'thought' | 'nothing' | 'feelings' | 'failed' | 'written';
   ms?: number;
   where?: string;
   how?: string;
@@ -146,12 +149,23 @@ type Answer<T> = { ok: boolean; why?: string; warning?: string; state?: T; added
 
 // A page's state, live. A change shows at once, saves itself, and is put back with a plain reason if it
 // cannot be kept. The page looks again now and then (a reminder may have come due meanwhile).
-export function useKept<T>(page: 'subconscious' | 'scheduling' | 'memory') {
-  const [state, setState] = useState<T | null>(null);
+export function useKept<T>(
+  page: 'subconscious' | 'scheduling' | 'memory',
+  follow?: (state: T) => string | undefined
+) {
+  const [state, setState] = useState<T | null>(() => recall<T>(page)); // (what it last showed, at once)
   const [notice, setNotice] = useState('');
   const [saved, setSaved] = useState(0);
+  useEffect(() => {
+    remember(page, state);
+  }, [page, state]);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
+  // A poll started before a save can finish after it, including after a permission was revoked.
+  const reading = useRef(false);
+  const retry = useRef(false);
+  const readSequence = useRef(0);
+  const accepted = useRef(0);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const say = useCallback((text: string) => {
@@ -160,29 +174,59 @@ export function useKept<T>(page: 'subconscious' | 'scheduling' | 'memory') {
     if (text) timer.current = setTimeout(() => setNotice(''), 7000);
   }, []);
 
-  const look = useCallback(async () => {
-    if (pending.current) return;
-    try {
-      const reply = await fetch(`/api/settings/${page}`, { cache: 'no-store' });
-      if (!reply.ok) throw new Error();
-      const fresh = (await reply.json()) as T;
-      if (!pending.current) setState(fresh);
-    } catch {
-      setState((had) => {
-        if (!had) say('It could not be read. Is Viventium running?');
-        return had;
-      });
-    }
-  }, [page, say]);
+  const look = useCallback(
+    async function readPage() {
+      if (pending.current || reading.current) return;
+      reading.current = true;
+      const read = ++readSequence.current;
+      try {
+        const reply = await fetch(`/api/settings/${page}`, { cache: 'no-store' });
+        if (!reply.ok) throw new Error();
+        const fresh = (await reply.json()) as T;
+        if (read <= accepted.current) return;
+        accepted.current = read;
+        setState(fresh);
+      } catch {
+        if (read <= accepted.current) return;
+        // (what it last showed stays, but never as if current: nothing read since this page opened says so)
+        if (!accepted.current) say('It could not be read. Is Viventium running?');
+      } finally {
+        reading.current = false;
+        if (retry.current) {
+          retry.current = false;
+          void readPage();
+        }
+      }
+    },
+    [page, say]
+  );
 
   useEffect(() => {
-    look();
-    const again = setInterval(look, 15000);
-    return () => clearInterval(again);
+    void look();
   }, [look]);
+
+  // Only Memory follows a short preparation. A long wait returns to the ordinary pace.
+  const stage = state && follow?.(state);
+  useEffect(() => {
+    const poll = () => {
+      if (!document.hidden) return look();
+    };
+    let again = setInterval(poll, stage ? 2500 : 15000);
+    const backoff =
+      stage &&
+      setTimeout(() => {
+        clearInterval(again);
+        again = setInterval(poll, 15000);
+      }, 30000);
+    return () => {
+      clearInterval(again);
+      if (backoff) clearTimeout(backoff);
+    };
+  }, [look, stage]);
 
   const save = useCallback(
     (change: Record<string, unknown>, now?: (s: T) => T) => {
+      accepted.current = ++readSequence.current;
       pending.current += 1;
       if (now) setState((had) => (had ? now(had) : had));
       const run = queue.current.then(async (): Promise<Answer<T>> => {
@@ -204,7 +248,11 @@ export function useKept<T>(page: 'subconscious' | 'scheduling' | 'memory') {
           return answer;
         }
         say([answer.why || 'That could not be saved.', answer.warning].filter(Boolean).join(' '));
-        if (!pending.current) await look();
+        if (!pending.current) {
+          // A read older than this failed save cannot restore its original value.
+          if (reading.current) retry.current = true;
+          else await look();
+        }
         return answer;
       });
       queue.current = run.catch(() => undefined);

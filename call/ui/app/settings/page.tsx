@@ -1,22 +1,24 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
-import { ArrowLeft } from 'lucide-react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { Filaments } from '@/components/app/filaments';
 import { Mark } from '@/components/app/mark';
+import './approved-settings.css';
 import { Brain } from './components/brain';
 import { Channels } from './components/channels';
 import { Character } from './components/character';
-import { goToAccount } from './components/choices';
+import { goToAccount, restsAt } from './components/choices';
 import { Field } from './components/field';
 import { Segmented } from './components/glass';
 import { System } from './components/system';
 import { Media, Voice } from './components/voice';
+import { chatStatus, selectedMind } from './lib/connection';
 import { useSettings } from './lib/use-settings';
 
 // Settings. One calm column under the mark: where Viventium runs, then channels, voice, photos and videos, the
-// brain, character and system. There is no Edit and no Save: a setting is its own editor, and a change keeps itself.
+// brain, personality and accounts. There is no Edit and no Save: a setting is its own editor, and a change keeps itself.
 
 const WAITING: Record<string, string> = {
   settling: 'Saved.',
@@ -25,24 +27,38 @@ const WAITING: Record<string, string> = {
 };
 
 export default function SettingsPage() {
-  const { settings, save, notice, saved } = useSettings();
+  const { settings, save, notice, saved, saving } = useSettings();
+  const [media, setMedia] = useState(false);
   const [flash, setFlash] = useState(false);
   useEffect(() => {
     if (!saved) return;
+    window.dispatchEvent(new Event('viv:look'));
     setFlash(true);
     const timer = setTimeout(() => setFlash(false), 1800);
     return () => clearTimeout(timer);
   }, [saved]);
-  // Opened at one part (/settings#brain: the app's "Choose another mind"; #accounts: a place that needs a key): taken
-  // there once the page is drawn, which is after it has read the settings, so the browser's own jump finds nothing.
+  // Settings arrive after the first paint. Handle both a direct link and later toolbar searches.
   const drawn = !!settings;
   useEffect(() => {
     if (!drawn) return;
-    const target = window.location.hash.slice(1);
-    if (target === 'accounts' || target.startsWith('account-'))
-      goToAccount(target === 'accounts' ? undefined : target.slice(8));
-    else if (target) document.getElementById(target)?.scrollIntoView({ block: 'start' });
+    function jump(arriving: boolean) {
+      const target = window.location.hash.slice(1);
+      if (target === 'accounts' || target.startsWith('account-')) {
+        goToAccount(target === 'accounts' ? undefined : target.slice(8), undefined, arriving);
+        return;
+      }
+      const part = document.getElementById(target);
+      if (!part) return;
+      if (target === 'media') setMedia(true);
+      window.scrollTo({ top: target === 'channels' ? 0 : restsAt(part) });
+    }
+    jump(true); // (opened at a part: a link from another page, a reload)
+    const again = () => jump(false); // (the toolbar's search, on this page)
+    window.addEventListener('hashchange', again);
+    return () => window.removeEventListener('hashchange', again);
   }, [drawn]);
+  const mind = settings && selectedMind(settings);
+  const chat = settings && chatStatus(settings);
   const applying = settings?.applying;
   const profile = settings?.profiles.find((p) => p.id === settings.profile);
   const line = notice
@@ -62,7 +78,7 @@ export default function SettingsPage() {
     <MotionConfig reducedMotion="user">
       <Field />
       <AnimatePresence>
-        {(line.tone || flash) && (
+        {(line.tone || (!saving && flash)) && (
           <motion.div
             key={line.tone ? line.text : 'saved'}
             className="vs-toast"
@@ -75,13 +91,18 @@ export default function SettingsPage() {
           </motion.div>
         )}
       </AnimatePresence>
-      <main className="vs-col">
-        {/* (not fetched ahead: the call page's scripts are 1.5 MB this page never runs) */}
-        <Link href="/" prefetch={false} className="vs-back" aria-label="Back to the call">
-          <ArrowLeft size={18} />
-        </Link>
-        <header className="vs-top">
-          <Mark busy={applying?.state === 'restarting'} />
+      <main className="vs-col vs-desktop">
+        <header className="vs-top" id="channels">
+          <Filaments />
+          <a
+            className="vs-brand-link"
+            href="https://viventium.ai"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Visit Viventium AI"
+          >
+            <Mark featured size={92} busy={applying?.state === 'restarting'} />
+          </a>
           <span className="vs-word">Viventium AI</span>
           {settings && (
             <>
@@ -97,9 +118,19 @@ export default function SettingsPage() {
                   id !== 'mix' && save({ profile: id }, (s) => ({ ...s, profile: id, mix: false }))
                 }
               />
-              <p className="vs-line" data-tone={line.tone} role="status" aria-live="polite">
-                {line.text}
-              </p>
+              <div className="vs-routing" role="status" aria-live="polite">
+                <span className="vs-line" data-tone={line.tone}>
+                  {line.text}
+                </span>
+                {chat && !line.tone && (
+                  <a href="#brain">
+                    <b>{mind?.model ?? 'Chat'}</b>
+                    <span>· {saving ? 'Saving…' : chat.label}</span>
+                    {!saving && chat.warn && <span className="vs-warn">· {chat.warn}</span>}
+                    <ChevronRight size={14} />
+                  </a>
+                )}
+              </div>
             </>
           )}
           {!settings && (
@@ -113,10 +144,23 @@ export default function SettingsPage() {
           <>
             <Channels settings={settings} save={save} />
             <Voice settings={settings} save={save} />
-            <Media settings={settings} save={save} />
+            <div className="vs-media" id="media">
+              <button
+                type="button"
+                className="vs-more-btn"
+                aria-expanded={media}
+                aria-controls="media-choices"
+                onClick={() => setMedia(!media)}
+              >
+                Photos and videos <ChevronDown />
+              </button>
+              <div id="media-choices" hidden={!media}>
+                <Media settings={settings} save={save} />
+              </div>
+            </div>
             <Brain settings={settings} save={save} />
             <Character settings={settings} save={save} />
-            <System settings={settings} save={save} />
+            <System settings={settings} save={save} saving={saving} />
           </>
         )}
       </main>

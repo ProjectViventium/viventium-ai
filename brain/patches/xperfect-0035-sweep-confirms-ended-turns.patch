@@ -1,0 +1,229 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index f400a72..895da50 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -343,6 +343,8 @@ class CoordinatorService:
+                 ("coordinator_turns", "retry_after_at", "TEXT NOT NULL DEFAULT ''"),
+                 ("coordinator_turns", "retry_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                 ("coordinator_turns", "library_json", "TEXT NOT NULL DEFAULT '{}'"),
++                # When maintenance found this turn's request over for good (_confirm_turn_ended).
++                ("coordinator_turns", "end_confirmed_at", "TEXT NOT NULL DEFAULT ''"),
+                 ("coordinator_goals", "restore_hold", "INTEGER NOT NULL DEFAULT 0"),
+             ):
+                 columns = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+@@ -1908,6 +1910,24 @@ class CoordinatorService:
+                              "WHERE run_id=?", (current["run_id"],))
+         return self.store.get_provider_request(record["request_id"]) or record
+ 
++    def _request_may_resume(self, record: dict) -> bool:
++        """A failed request whose run waits for input: the provider reopens it when that input comes."""
++        check = getattr(self.provider, "_failed_request_has_resumable_run", None)
++        return bool(callable(check) and check(record))
++
++    def _confirm_turn_ended(self, conversation_id: str, turn_id: str = "") -> None:
++        """Record that a turn's request is over for good, so the recovery sweep takes it no more.
++
++        Without a turn, every turn of a stopped conversation whose Stop is confirmed. A later Stop
++        clears it (stop_conversation), and the sweep confirms that Stop again.
++        """
++        with self.store._connect() as conn:
++            conn.execute(
++                f"UPDATE coordinator_turns SET end_confirmed_at=? WHERE conversation_id=? AND {_UNSETTLED_TURN} "
++                "AND request_id<>'' AND end_confirmed_at='' AND (?='' OR turn_id=?)",
++                (now(), conversation_id, turn_id, turn_id),
++            )
++
+     def refresh(self, tenant: str, owner: str, conversation_id: str) -> dict:
+         from .conversation_provider import ChatCompletionRequest
+ 
+@@ -1920,7 +1940,14 @@ class CoordinatorService:
+                 continue
+             record = self.store.get_provider_request(turn["request_id"])
+             if not record:
++                # Kept only until its retention ended: nothing here can change it any more.
++                self._confirm_turn_ended(conversation_id, turn["turn_id"])
+                 continue
++            # A failed or cancelled request does not start again (_sync returns it as it is), unless
++            # its run waits for input (reopened when that input comes); its one repair
++            # (_repair_turn_output_identity) runs in the first pass that sees it ended.
++            ended = (bool(turn["blocker"]) and record["state"] in {"failed", "cancelled"}
++                     and not self._request_may_resume(record))
+             record = self._repair_turn_output_identity(tenant, owner, conversation_id, turn["turn_id"], record)
+             record = self.provider._sync(record)
+             if record["state"] == "completed":
+@@ -1937,6 +1964,8 @@ class CoordinatorService:
+                         blocker = run["failure_class"]
+                 with self.store._connect() as conn:
+                     conn.execute("UPDATE coordinator_turns SET blocker=? WHERE conversation_id=? AND turn_id=?", (blocker, conversation_id, turn["turn_id"]))
++                if ended and not self._request_may_resume(record):
++                    self._confirm_turn_ended(conversation_id, turn["turn_id"])
+         for goal in snapshot["goals"]:
+             if goal["state"] == "restore_held":
+                 continue
+@@ -2078,7 +2107,7 @@ class CoordinatorService:
+             close_workers = conn.execute("SELECT stop_scope FROM coordinator_conversations WHERE conversation_id=?",
+                                          (conversation_id,)).fetchone()[0] == "workers"
+             conn.execute("UPDATE coordinator_goals SET intent_state='cancelled' WHERE conversation_id=?", (conversation_id,))
+-            conn.execute("UPDATE coordinator_turns SET blocker='cancelled',retry_after_at='' WHERE conversation_id=?", (conversation_id,))
++            conn.execute("UPDATE coordinator_turns SET blocker='cancelled',retry_after_at='',end_confirmed_at='' WHERE conversation_id=?", (conversation_id,))
+             conn.execute("UPDATE coordinator_events SET delivered_turn_id='stopped' WHERE conversation_id=? AND delivered_turn_id=''", (conversation_id,))
+             conn.execute("UPDATE coordinator_actions SET response_json=? WHERE conversation_id=? AND response_json=''",
+                          (canonical({"state": "cancelled", "blocker": "conversation_stopped"}), conversation_id))
+@@ -2409,7 +2438,7 @@ class CoordinatorService:
+             rows = conn.execute(f"""
+                 WITH priority AS (
+                     SELECT conversation_id FROM coordinator_turns WHERE {_UNSETTLED_TURN}
+-                    AND ((request_id<>'' AND blocker='') OR ({_READY_TURN}))
++                    AND ((request_id<>'' AND blocker='' AND end_confirmed_at='') OR ({_READY_TURN}))
+                     UNION
+                     SELECT e.conversation_id FROM coordinator_events e
+                     JOIN coordinator_conversations c USING(conversation_id)
+@@ -2430,7 +2459,7 @@ class CoordinatorService:
+                   AND c.conversation_id NOT IN (SELECT conversation_id FROM first)
+                   AND (
+                     EXISTS (SELECT 1 FROM coordinator_turns WHERE conversation_id=c.conversation_id
+-                            AND {_UNSETTLED_TURN} AND (request_id<>'' OR ({_READY_TURN})))
++                            AND {_UNSETTLED_TURN} AND ((request_id<>'' AND end_confirmed_at='') OR ({_READY_TURN})))
+                     OR c.conversation_id IN (SELECT conversation_id FROM priority)
+                     OR EXISTS (
+                         SELECT 1 FROM coordinator_goals g
+@@ -2474,7 +2503,10 @@ class CoordinatorService:
+             scope = conversation["tenant_id"], conversation["owner_id"], conversation["conversation_id"]
+             try:
+                 if self._conversation(*scope).get("stop_scope"):
+-                    self.stop_conversation(*scope)
++                    # A turn that ended stopped or failed is swept until its end is confirmed, and
++                    # then no more: a Stop when it is confirmed, any other turn in refresh.
++                    if not self.stop_conversation(*scope).get("confirmation_pending"):
++                        self._confirm_turn_ended(scope[2])
+                     continue
+                 self.recover_dispatches(*scope)
+                 self.recover_retry_actions(*scope)
+diff --git a/runtime_phase1/tests/test_coordinator_ended_turns.py b/runtime_phase1/tests/test_coordinator_ended_turns.py
+new file mode 100644
+index 0000000..054de80
+--- /dev/null
++++ b/runtime_phase1/tests/test_coordinator_ended_turns.py
+@@ -0,0 +1,122 @@
++"""A turn that ended stopped or failed is swept until its end is confirmed, then no more; work that comes after
++it is still taken."""
++import pytest
++from test_coordinator_existing_worker import existing, dispatch  # noqa: F401
++from workers_projects_runtime.conversation_provider import ConversationProvider
++from workers_projects_runtime.coordinator import Dispatch
++
++
++def native(core, cid, turn_id, worker_id):
++    """The turn's native request, recorded as start_turn records it."""
++    worker = core.store.get_worker(worker_id)
++    session = core.store.upsert_provider_session(
++        tenant_id='local', owner_id='owner', conversation_id=cid, agent_id='coordinator',
++        model_id='exact-native-model', project_id=worker['project_id'], worker_id=worker_id,
++        workspace_dir='/workspace', access_mode='workspace')
++    request, _ = core.store.create_provider_request(
++        tenant_id='local', owner_id='owner', session_id=session['session_id'], idempotency_key=f'{cid}:{turn_id}',
++        message_id=turn_id, stream_id=turn_id, requested_history_count=1)
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET request_id=? WHERE conversation_id=? AND turn_id=?",
++                     (request['request_id'], cid, turn_id))
++    return request['request_id']
++
++
++def taken(core, rounds):
++    """Conversations the sweep takes in each of its rounds."""
++    seen = []
++    refresh, stop = core.refresh, core.stop_conversation
++    core.refresh = lambda *scope: seen.append(scope[2]) or refresh(*scope)
++    core.stop_conversation = lambda *scope, **kwargs: seen.append(scope[2]) or stop(*scope, **kwargs)
++    counts = []
++    try:
++        for _ in range(rounds):
++            before = len(seen)
++            core.reconcile_once()
++            counts.append(len(seen) - before)
++    finally:
++        del core.refresh, core.stop_conversation
++    return counts
++
++
++@pytest.fixture
++def ended(existing):
++    core, cid, worker_id, _ = existing
++    core.provider = ConversationProvider(core.store, core.service)
++    return core, cid, worker_id
++
++
++@pytest.mark.parametrize('shape,expected', [
++    ('cancelled', [1, 0, 0, 0]),  # its turn stopped (cancel_turn): the request is over at once
++    ('failed', [1, 1, 0, 0]),     # the first round records the blocker, the next confirms it
++    ('pruned', [1, 0, 0, 0]),     # its request removed after its retention
++    ('stopped', [1, 0, 0, 0]),    # the whole conversation stopped, and the Stop confirmed
++    ('stopping', [1, 1, 1, 1]),   # a cancel that has not taken effect: its request may still answer
++])
++def test_ended_turn_leaves_the_sweep_once_its_end_is_confirmed(ended, shape, expected):
++    core, cid, worker_id = ended
++    request_id = native(core, cid, 'turn', worker_id)
++    if shape == 'cancelled':
++        core.cancel_turn('local', 'owner', cid, 'turn')
++    elif shape == 'failed':
++        core.store.update_provider_request(request_id, state='failed')
++    elif shape == 'pruned':
++        with core.store._connect() as conn:
++            conn.execute("UPDATE coordinator_turns SET request_id='pruned-request',blocker='cancelled' "
++                         "WHERE conversation_id=? AND turn_id='turn'", (cid,))
++    elif shape == 'stopped':
++        assert core.stop_conversation('local', 'owner', cid)['confirmation_pending'] is False
++    elif shape == 'stopping':
++        with core.store._connect() as conn:
++            conn.execute("UPDATE coordinator_turns SET blocker='cancelled' WHERE conversation_id=?", (cid,))
++    assert taken(core, 4) == expected
++    turn = core.snapshot('local', 'owner', cid)['turns'][0]
++    assert turn['response_json'] == ''
++    assert turn['blocker'] == ('failed' if shape == 'failed' else 'cancelled')
++
++
++def test_a_failed_turn_whose_run_waits_for_input_stays_until_that_run_ends(ended):
++    core, cid, worker_id = ended
++    request_id = native(core, cid, 'turn', worker_id)
++    worker = core.store.get_worker(worker_id)
++    run = core.store.create_run(worker_id, worker['project_id'], 'Synthetic turn', state='needs_input')
++    core.store.update_provider_request(request_id, run_id=run['run_id'], state='failed')
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET blocker='failed' WHERE conversation_id=?", (cid,))
++    # The provider reopens this request when the input comes (reopen_direct_provider_needs_input).
++    assert taken(core, 3) == [1, 1, 1]
++    core.store.update_run(run['run_id'], state='cancelled')
++    assert taken(core, 3) == [1, 0, 0]
++
++
++def test_a_later_stop_is_swept_until_it_is_confirmed(ended):
++    core, cid, worker_id = ended
++    native(core, cid, 'turn', worker_id)
++    core.cancel_turn('local', 'owner', cid, 'turn')
++    assert taken(core, 2) == [1, 0]
++    stops = []
++    stop = core.stop_conversation
++    def pending(*scope, **kwargs):
++        stops.append(scope[2])
++        return {**stop(*scope, **kwargs), 'confirmation_pending': len(stops) < 3}
++    core.stop_conversation = pending
++    pending('local', 'owner', cid)
++    for _ in range(4):
++        core.reconcile_once()
++    assert len(stops) == 3  # the explicit Stop, then the sweep until it is confirmed, then no more
++
++
++def test_a_result_after_the_turn_ended_still_wakes_the_conversation(ended, monkeypatch):
++    core, cid, worker_id = ended
++    run_id = core.dispatch('local', 'owner', cid, Dispatch(
++        goal_id='followup', worker_id=worker_id, instruction='Continue exact work'))['run_id']
++    native(core, cid, 'turn', worker_id)
++    core.cancel_turn('local', 'owner', cid, 'turn')
++    assert taken(core, 2) == [1, 0]
++    core.store.update_run(run_id, state='completed', output_text='FINAL REPORT:\nSynthetic result')
++    started = []
++    monkeypatch.setattr(core.provider, 'start', lambda payload, **kwargs: started.append(payload) or
++                        {'request_id': 'result-wake', 'state': 'queued'})
++    assert [outcome.get('request_id') for outcome in core.reconcile_once()] == ['result-wake']
++    assert len(started) == 1
++    assert core.snapshot('local', 'owner', cid)['turns'][-1]['origin'] == 'worker_results'

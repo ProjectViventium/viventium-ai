@@ -1,12 +1,11 @@
 'use client';
 
 import { type ReactNode, useEffect, useRef, useState } from 'react';
-import Link from 'next/link';
 import {
   Activity,
   Archive,
-  ArrowLeft,
   Calculator,
+  CalendarClock,
   ChevronRight,
   CloudMoon,
   HeartPulse,
@@ -42,6 +41,7 @@ const SIGNS: Record<string, React.ComponentType<{ strokeWidth?: number }>> = {
   shapes: Shapes,
   route: Route,
   calculator: Calculator,
+  'calendar-clock': CalendarClock,
   telescope: Telescope,
   sparkles: Sparkles,
   activity: Activity,
@@ -100,12 +100,10 @@ export function Sheet({
         )}
       </AnimatePresence>
       <main className="vs-col" data-wide={wide || undefined}>
-        <Link href="/settings" className="vs-back" aria-label="Back to settings">
-          <ArrowLeft size={18} />
-        </Link>
+        {/* (one way back: the toolbar's "Settings", as in the approved pictures) */}
         <header className="vs-top">
           <Mark size={96} />
-          <span className="vs-word">viventium</span>
+          <span className="vs-word">Viventium AI</span>
           <h1 className="vsx-title">{title}</h1>
           <p className="vsx-lede">{lede}</p>
           {note && (

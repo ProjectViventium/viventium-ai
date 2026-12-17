@@ -14,7 +14,7 @@
 #                           ./vx restore [name] puts one back (./vx backup list shows them)
 #   ./vx install NAME       get a model or tool this Mac lacks (what "Install" on the settings page does)
 #   ./vx autostart on|off   start her at login; any part that stops comes back within 2 minutes
-#   ./vx menubar on|off     her mark in the menu bar (on unless switched off): her ears, eyes, Wing, Listen, where she runs
+#   ./vx menubar on|off     her mark in the menu bar (on unless switched off): Talk, Wing, Listen only, where she runs
 #   ./vx subscriptions [name] the subscriptions this Mac can sign in to, or one's own sign-in started (the app's logos)
 #   ./vx app                the app "Viventium AI" in Applications, made new if its source changed (./vx up does too)
 #   ./vx test [scenario|all] real-browser call tests (synthetic voice); flags double speech, latencies
@@ -60,6 +60,14 @@ if [[ "${1:-}" =~ ^(update-(adopt|recover)|update)$ ]]; then
   VX_EXEC_PYTHON=1 update_python -m core.updates "$action" "$@"
   exit $?
 fi
+# Who asked for a lifecycle command, named before the lock below runs it in a child: a caller that says nothing
+# (VX_ASKED_BY) is named by its own process, so every restart in logs/restarts.log says what asked for it.
+case "${1:-}" in
+  up|down|restart) if [ -z "${VX_ASKED_BY:-}" ]; then
+      asker=$(ps -o command= -p "$PPID" 2>/dev/null | cut -c1-160) || true
+      export VX_ASKED_BY="parent: ${asker:-unknown}"
+    fi ;;
+esac
 # Only lifecycle operations take the stable kernel lock. Data stays outside releases.
 case "${1:-}" in
   up|down|keep|restart|restore|doors-off|agent-again|telegram|setup|setup-hearing|setup-memory)
@@ -103,6 +111,9 @@ esac
 # These exemptions belong to this startup, never to the services it launches.
 START_ADMITTED=${VX_START_ADMITTED:-}; UPDATE_RECOVERING=${VX_UPDATE_RECOVERING:-}
 unset VX_START_ADMITTED VX_UPDATE_RECOVERING
+# Who asked, for this run's own line only: never passed on to a part it starts, so a later ./vx run from one of them is
+# named by its own parent, not by this one's asker.
+ASKED_BY=${VX_ASKED_BY:-}; unset VX_ASKED_BY
 # Native adapter for core.paths: all private paths enter through data_path.
 data_path() {
   local home="${VX_HOME:-$ROOT}"
@@ -125,6 +136,8 @@ RELEASE=""
 [ ! -s "$ROOT/.vx-release" ] || RELEASE=$(cat "$ROOT/.vx-release")
 unset LK_KEY LK_SECRET PHONE_SECRET  # (Light's own secrets: read from the Keychain by this run, never inherited)
 export PATH="$ROOT/tools/grok-build:$ROOT/tools/harnesses/bin:$ROOT/tools/node_modules/.bin:$PATH"  # (this project's CLIs)
+TOOLS_HOME="$(data_path system-tools)"  # her system tools on a Mac without Homebrew (user_tools): her own folder, no
+# password; never the source's own tools/ folder. On the PATH first, after every other PATH line (tools_first).
 # Keep established developer paths. A stock Mac must find Homebrew before Apple's installer stubs.
 if ! xcode-select -p >/dev/null 2>&1; then
   export PATH="$ROOT/tools/grok-build:$ROOT/tools/harnesses/bin:$ROOT/tools/node_modules/.bin:$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:$PATH"
@@ -564,8 +577,9 @@ sha256() {
   [ -f "$1" ] && /usr/bin/openssl dgst -sha256 <"$1" | awk '{print $NF}'
 }
 
-fetch() {  # fetch FILE URL LABEL SHA256: keep the partial across attempts and restarts
-  local file=$1 partial="$1.part" before after rc status misses=0
+fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attempts and restarts
+  local file=$1 partial="$1.part" before after rc status misses=0 header=()
+  [ -z "${5:-}" ] || header=(-H "$5")
   if [ "$(sha256 "$file")" = "$4" ]; then return 0; fi
   progress "$3"
   mkdir -p "$(dirname "$file")"
@@ -574,7 +588,7 @@ fetch() {  # fetch FILE URL LABEL SHA256: keep the partial across attempts and r
     rc=0
     # A fresh curl invocation recalculates the Range offset. Its built-in retry reuses the original offset.
     status=$(curl -qfsSL --connect-timeout 15 --speed-limit 1 --speed-time "${VX_DOWNLOAD_STALL:-30}" \
-      -C - -o "$partial" -w '%{http_code}' "$2" 2>>"$LOGS/setup.log") || rc=$?
+      ${header[@]+"${header[@]}"} -C - -o "$partial" -w '%{http_code}' "$2" 2>>"$LOGS/setup.log") || rc=$?
     after=$(stat -f %z "$partial" 2>/dev/null || echo 0)
     if [ "$rc" = 0 ] || { [ "$before" -gt 0 ] && { [ "$rc" = 33 ] || [ "$status" = 416 ]; }; }; then
       if [ "$(sha256 "$partial")" = "$4" ]; then
@@ -903,6 +917,14 @@ start() {  # start NAME PORT COMMAND...  (background, own process group, log + p
   echo "  $name: started"
 }
 
+open_workspace() {  # her page, in her own window (the app's), never a browser; VX_NO_OPEN=1 opens nothing
+  if helper >>"$LOGS/menubar-build.log" 2>&1 && [ -x "$APP/Contents/MacOS/Viventium" ]; then
+    open "$APP"
+  else
+    echo "The Mac window could not start. Open http://localhost:$UI_PORT or check $LOGS/menubar-build.log." >&2
+  fi
+}
+
 start_ui() {  # start_ui NEXT UI: the page only needs to know if a room can publish audio.
   local next="$1" ui="$2" voice=on
   [ "$STT" != off ] || voice=off
@@ -1185,7 +1207,7 @@ xperfect_env() {  # xperfect_env ENV PROJECT [FINAL_ROOT]: xPerfect reads files 
   # prompts, its package record), so it is installed linked to its source in place. An update prepares it beside the
   # install: its link then names the place the source has once the folders are exchanged (a copied
   # install would not find workstation-requirements.lock, so xPerfect's API would not start and first use would fail).
-  UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --quiet || return 1
+  UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --compile-bytecode --quiet || return 1
   [ -n "${3:-}" ] || return 0
   "$1/bin/python" - "$ROOT" "$3" <<'EOF'
 import os, pathlib, sys, sysconfig
@@ -1227,6 +1249,8 @@ coordinator() {  # coordinator [STATE HARNESS local|signed-in]: an xPerfect stat
     python3 - "$state/config.json" "${2:-${WORKER_PROFILE:-codex-cli}}" "${3:-${WORKERS:-signed-in}}" "$ROOT" "${LOGS:-$(data_path "logs")}" $(xp_ports "$state") <<'EOF'
 import json, os, platform, sys
 path, profile, workers, root, logs = sys.argv[1:6]
+sys.path.insert(0, root)
+from brain.manager import LOCAL_CATALOG, configuration  # (the coordinator's own: its brief is brain/manager.md)
 ports = dict(zip(("api", "ui", "mcp"), map(int, sys.argv[6:9])))  # (xPerfect reads them when it starts)
 c = json.load(open(path)); env = dict(c["env"]); was_managed = c.get("managed_environments", False)
 if os.path.isfile(os.path.join(root, '.vx-release')):
@@ -1236,7 +1260,7 @@ if os.path.isfile(os.path.join(root, '.vx-release')):
         c['service_launcher'] = [os.path.realpath(sys.executable), root + '/core/processes.py', 'launch', logs, 'xperfect-' + os.path.basename(os.path.dirname(path))]
     c['managed_environments'] = all(os.path.islink(os.path.join(os.path.dirname(path), 'venvs', kind)) for kind in ('runtime', 'ui'))
 if workers == "local":  # the local model is not in xPerfect's model catalog: a catalog id on the local route
-    model = {"claude-code": "claude-code:opus", "codex-cli": "codex-cli:native-default"}[profile]
+    model = LOCAL_CATALOG[profile]
     env["WPR_CLAUDE_CODE_PROVIDER_MODEL"] = c["models"]["claude-code"]
     # One GPU serves her and the work: one job at a time keeps her fast (two at once took her replies from
     # 2.7 to 4.4 s and timed one out). Both lanes: a job's coordinator turn and its Worker (the
@@ -1253,11 +1277,6 @@ else:  # your own Codex / Claude Code sign-in, with this state's exact model (xP
         env.pop(key, None)
     if os.environ.get("VX_TEST_BREAK_CLAUDE") == "1":
         env.update(WPR_CLAUDE_CODE_AUTH_TOKEN="broken-for-a-test", WPR_CLAUDE_CODE_BASE_URL="https://api.anthropic.com")
-facts = ("You manage one job of Viventium's background work while Viventium keeps talking with the user. The "
-         "job's work already runs on its own Worker. The request names the Worker and its access. Your own "
-         "session reaches only its workspace, so do not redo the work there. If the user's later turns change the "
-         "job, steer that Worker; add helpers only for parts that are independent. Report its result faithfully, "
-         "naming each file made or changed by its full path. A tool that was denied or failed is a block, never done.")
 # A Worker's browser and computer use are its own harness's (the requirement: the native harnesses provide them):
 # Claude Code its own Chrome (Claude in Chrome, Anthropic's extension: no remote debugging), Codex its computer use
 # (xPerfect's own list of the tool servers a Worker keeps: computer-use, node_repl, cua_repl). Nothing of Light's own
@@ -1297,6 +1316,12 @@ if workers == "signed-in" and os.environ.get("WORKER_GROK_SIGN_IN") == "1":
         env["WPR_GROK_MANAGED_BINARY_SHA256"] = json.load(pin)["sha256"][platform.machine()]
     env["WPR_GROK_MANAGED_BINARY"] = env["WPR_GROK_BIN"] = binary
     models.setdefault("grok-build", "grok-4.7")  # xPerfect's existing Grok Build route
+elif os.environ.get("WORKER_GROK_SIGN_IN") == "0":  # the install or verification failed on this start
+    env.pop("WPR_GROK_MANAGED_BINARY", None)
+    env.pop("WPR_GROK_MANAGED_BINARY_SHA256", None)
+    env["WPR_GROK_BIN"] = os.devnull  # do not fall back to a binary on PATH
+elif env.get("WPR_GROK_BIN") == os.devnull:
+    env.pop("WPR_GROK_BIN")
 for harness, (name, effort_key) in names.items():
     env[effort_key] = os.environ.get(f"WORKER_EFFORT_{name}") or "high"
     if workers != "local" and os.environ.get(f"WORKER_MODEL_{name}"):
@@ -1311,9 +1336,9 @@ if workers != "local":
     model = f"{manager}:{models[manager]}"
 effort = (workers != "local" and os.environ.get("MANAGER_EFFORT")) or (env[names[manager][1]] if manager in names else "high")
 # An attended Grok job reports through its own Worker. A second Grok run could ask outside its approval path.
-wake = workers != "local" and not (manager == "grok-build" and "WPR_GROK_AUTH_PROVIDER_COMMAND" in env)
-env["GLASSHIVE_COORDINATOR_CONFIG_JSON"] = json.dumps({"model": model, "effort": effort,
-                                                       "wake_on_results": wake, "developer_instructions": facts})
+wake = workers != "local" and os.environ.get("WORKER_PROFILE") != "" and not (
+    manager == "grok-build" and "WPR_GROK_AUTH_PROVIDER_COMMAND" in env)
+env["GLASSHIVE_COORDINATOR_CONFIG_JSON"] = json.dumps(configuration(model, effort, wake=wake))
 if env != c["env"] or models != c["models"] or ports != c["ports"] or c.get("managed_environments", False) != was_managed:
     c["env"], c["models"], c["ports"] = env, models, ports
     with open(path + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as h:
@@ -1332,8 +1357,8 @@ first_choice() {  # the first run, no place chosen yet: Hybrid when one of your 
     if have_key grok_mind; then exit 0; fi
     for harness in $WORKER_PROFILE ${fallback//,/ }; do if signed_in_now "$harness"; then exit 0; fi; done; exit 1 ) || return 0
   load_profile hybrid; ask_keys; sign_in
-  if [ "${WORKER_GROK_SIGN_IN:-}" = 1 ]; then grok_harness; fi
-  echo "  hybrid: your subscription does the work"
+  if [ "${WORKER_GROK_SIGN_IN:-}" = 1 ]; then grok_at_start; fi
+  [ "${WORKER_GROK_SIGN_IN:-}" = 0 ] || echo "  hybrid: your subscription does the work"
 }
 
 app_first_choice() {
@@ -1411,8 +1436,7 @@ test_life() {  # test_life SCRIPT [ARGS]: the agent on a fresh copy of the synth
   fi
   # Never under a call of yours: the run swaps her agent for one on a test state, and your call would land there.
   # A call touches state/core/call-live every 20 s (call/agent.py).
-  local live="$(data_path "state/core/call-live")"
-  if [ -f "$live" ] && [ $(( $(date +%s) - $(stat -f %m "$live") )) -lt 60 ]; then
+  if call_on; then
     echo "A call is on right now; run the tests when it ends."; exit 1
   fi
   # One test run at a time, decided before anything is touched: two would swap the same agent under each other,
@@ -1546,9 +1570,13 @@ prepare_hearing() {
       1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
     fetch "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin hearing \
       29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf
-    start stt 8930 whisper-server -m "$HOME/.cache/whisper/ggml-large-v3-turbo.bin" --host 127.0.0.1 \
-      --port 8930 --inference-path /v1/audio/transcriptions -l en -nt -sns -mc 0 -t 6 \
-      --vad --vad-model "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin"  # no "Thank you." on noise; -mc 0: no loops
+    # -nlp: no language guess in its answer (her hearing asks verbose_json): on a sound its voice filter left nothing of,
+    # that guess failed and whisper-server crashed. core/again.py starts it again at once after a crash.
+    # -vp 200: its voice filter keeps 200 ms around speech (30 by default cut the start of short words: of 240 spoken
+    # short words, 192 right at 30 ms, 232 at 200; "Pause." 3 of 24, then 24). A made-up filler: call/ears.py.
+    start stt 8930 python3 "$ROOT/core/again.py" whisper-server -m "$HOME/.cache/whisper/ggml-large-v3-turbo.bin" \
+      --host 127.0.0.1 --port 8930 --inference-path /v1/audio/transcriptions -l en -nt -sns -mc 0 -t 6 -nlp \
+      --vad --vad-model "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" -vp 200  # no "Thank you." on noise; -mc 0: no loops
 }
 
 up() {
@@ -1577,7 +1605,7 @@ up() {
       brewed
       if [ ! -x "$ROOT/.venv/bin/python" ]; then
         progress "Viventium's parts"
-        (cd "$ROOT" && fetching "her Python parts" uv sync --locked --group test --quiet)
+        (cd "$ROOT" && fetching "her Python parts" uv sync --locked --group test --compile-bytecode --quiet)
       fi
     fi
     preflight up
@@ -1598,7 +1626,7 @@ up() {
   require_small_mac_sign_in
   small_voice
   ask_keys; sign_in
-  grok_harness
+  grok_at_start
   # Update every existing install before xPerfect can recover saved work (including retired plan jobs).
   prepare_xperfect
   livekit_keys; phone_key; own_folders  # (before anything starts: no part of a call on a published key, no open state)
@@ -1664,7 +1692,8 @@ up() {
   xp_before=$(xp_supervisor "$XPERFECT_STATE" || true); xp_source=$(source_identity)
   if "$ROOT/brain/xperfect/xperfect" start --state-dir "$XPERFECT_STATE" --unlock-password-stdin \
       < "$XPERFECT_STATE/unlock-password" >"$LOGS/xperfect.log" 2>&1; then
-    echo "  workers: ready"; xp_record "$XPERFECT_STATE" "$xp_before" "$xp_source"
+    if [ "${WORKER_GROK_SIGN_IN:-}" != 0 ] || [ -n "$WORKER_PROFILE" ]; then echo "  workers: ready"; fi
+    xp_record "$XPERFECT_STATE" "$xp_before" "$xp_source"
   else echo "  her Workers did not start; see logs/xperfect.log"; exit 1; fi
   if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then  # (its own settings: never the online Workers' efforts or manager)
     if [ "$(WORKER_EFFORT_CLAUDE_CODE= WORKER_EFFORT_CODEX_CLI= WORKER_EFFORT_GROK_BUILD= MANAGER_PROFILE= MANAGER_EFFORT= \
@@ -1725,17 +1754,22 @@ up() {
   if [ "$unanswered" != 0 ]; then
     rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
     if [ "$unanswered" = 5 ]; then
-      [ "${VX_NO_OPEN:-}" = 1 ] || open "http://localhost:$UI_PORT"
+      [ "${VX_NO_OPEN:-}" = 1 ] || open_workspace
       return 0
     fi
     exit "$unanswered"
+  fi
+  # (the app's first run: her first line waits at most 20 s more while Getting to know you's first pass reads, so it
+  # can name what that pass learned: brain/greeting.settle; nothing is said of it)
+  if [ -n "${VX_FROM_APP:-}" ] && [ ! -e "$LOGS/.first-ready" ] && running first-greeting; then
+    "$ROOT/.venv/bin/python" -m brain.greeting settle >>"$LOGS/first-greeting.log" 2>&1 || true
   fi
   echo "Ready: http://localhost:$UI_PORT"  # (her page opens in the conversation: nothing to press first, one path)
   if running chat; then echo "  Telegram: on"; else echo "  Telegram: not connected (./vx telegram)"; fi
   echo "  Its Workers, to watch or steer: http://127.0.0.1:$(xp_ports "$XPERFECT_STATE" ui)"
   [ -z "${XPERFECT_LOCAL_STATE:-}" ] || echo "  The ones on this Mac: http://127.0.0.1:$(xp_ports "$XPERFECT_LOCAL_STATE" ui)"
   rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
-  [ "${VX_NO_OPEN:-}" = 1 ] || open "http://localhost:$UI_PORT"
+  [ "${VX_NO_OPEN:-}" = 1 ] || open_workspace
 }
 
 stamp_page() {
@@ -1925,12 +1959,29 @@ xp_stop() {  # xp_stop STATE_DIR: stop that xPerfect; then end any of its own se
   done
 }
 
+call_on() {  # someone is on a call now: the mark a call's agent and the page touch (core/state.py call_live)
+  local live="$(data_path "state/core/call-live")"
+  [ -f "$live" ] && [ $(( $(date +%s) - $(stat -f %m "$live") )) -lt 60 ]
+}
+
+asked() {  # asked COMMAND [PROFILE]: one line per restart, stop or start in logs/restarts.log, with what asked for it
+  printf '%s %s %s asked by %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "${2:--}" "${ASKED_BY:-unknown}" >>"$LOGS/restarts.log"
+  chmod 600 "$LOGS/restarts.log" 2>/dev/null || true
+}
+
 restart() {  # restart [PROFILE]: checked first, once, before anything stops (what keeps it from starting is said, and
   # nothing stops; before, it was asked twice), and another program on LiveKit's or the page's port too; then only
   # what changes stops (settle) and she starts on it. A new mind that then does not answer leaves her new parts up with
   # the reason (mind_answers, exit 3 or 4): never half.
   recover_restore
   local profile="${1:-$(cat "$LOGS/profile" 2>/dev/null || echo local)}" said
+  # Never under a live call: whoever asked (a landing, a session's ./vx restart) waits for its end. The settings applier
+  # looks first, and reads this exit (75) as "still busy" for a call that began after its look. Nothing has stopped.
+  if call_on; then
+    asked "restart refused (a call is on)" "$profile"
+    echo "A call is on right now: Viventium restarts when it ends (nothing was stopped)."; exit 75
+  fi
+  asked restart "$profile"
   said=$(VX_START_ADMITTED=1 "$ROOT/vx" ready "$profile" 2>&1) || { echo "$said"; exit 1; }
   if held_by_other; then exit 1; fi
   load_profile "$profile"; livekit_keys; phone_key; own_folders; settle; up "$profile"
@@ -2169,6 +2220,13 @@ if [ -n "$RELEASE" ]; then
   KEEPER=ai.viventium-light.package.keep
   export PATH="$HOME/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
 fi
+tools_first() {  # her own system tools (user_tools) first on the PATH: only her bin/ folder, which holds one link per
+  # named tool and nothing else of their set (its own curl or openssl never reach the PATH). Nothing in /usr/local/bin,
+  # ~/.local/bin or /opt/homebrew/bin then stands in front of one of hers. A Mac with Homebrew has no such folder.
+  [ -d "$TOOLS_HOME/bin" ] || return 0
+  case "$PATH:" in "$TOOLS_HOME/bin:"*) ;; *) export PATH="$TOOLS_HOME/bin:$PATH" ;; esac
+}
+tools_first  # (after every PATH line above, the developer tools' stand-in and a release's own folders too)
 kept() { [ -f "$HOME/Library/LaunchAgents/$KEEPER.plist" ]; }  # launchd runs the app (she starts with this Mac)
 
 app_path() {  # the PATH the app and launchd give vx: this one, each folder once, only folders that exist and are not
@@ -2260,6 +2318,7 @@ helper() {  # the app, built once and again only when its source changed (a new 
   <key>NSDownloadsFolderUsageDescription</key><string>$why</string>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
   <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Viventium uses your microphone when you turn on voice in a conversation or the menu bar.</string>
 </dict></plist>
 EOF
   codesign --force -s - "$APP" >>"$LOGS/menubar-build.log" 2>&1 || return 1
@@ -2297,7 +2356,7 @@ menubar() {  # menubar on|off|start|menu: her mark in the menu bar, there whenev
   local bin="$APP/Contents/MacOS/Viventium"
   case "${1:-}" in
     on) helper || exit 1; rm -f "$LOGS/menubar.off"; menubar start; echo "Menu bar: on." ;;
-    off) touch "$LOGS/menubar.off"; rm -f "$LOGS/menubar.on"; kept || stop menubar; echo "Menu bar: off." ;;  # (the keeper takes its own mark down)
+    off) touch "$LOGS/menubar.off"; rm -f "$LOGS/menubar.on" "$LOGS/voice-here"; kept || stop menubar; echo "Menu bar: off." ;;  # (the keeper takes its own mark down; her voice here is kept on no more, also when the app is stopped before it reads this: his setting wins)
     menu) if [ -x "$bin" ]; then UI_PORT="$UI_PORT" "$bin" "$ROOT" --menu; else echo "Not built yet: ./vx app"; fi ;;  # its panel as it would open now
     start) if kept; then launchctl kickstart "gui/$(id -u)/$KEEPER" >/dev/null 2>&1 || true  # (launchd's; started if it is not running)
       elif [ ! -f "$LOGS/menubar.off" ] && [ -x "$bin" ] && ! running menubar; then start menubar - env UI_PORT="$UI_PORT" "$bin" "$ROOT" >/dev/null; fi ;;
@@ -2421,7 +2480,9 @@ migrate_setup_marker() {  # Before replacing the profile that an older setup mar
 needs_setup() {  # the first run for this profile, or an update changed what setup installs
   local marker; marker=$(setup_marker)
   [ ! -f "$marker" ] || [ -n "$(find "$ROOT/uv.lock" "$ROOT/speech/tts/uv.lock" "$ROOT/call/ui/pnpm-lock.yaml" \
-    "$ROOT/brain/patches" "$ROOT/core/downloads.json" "$ROOT/brain/xperfect.files.json" -newer "$marker" 2>/dev/null | head -1)" ]
+    "$ROOT/brain/patches" "$ROOT/core/downloads.json" "$ROOT/brain/xperfect.files.json" "$ROOT/tools/system/pixi.lock" \
+    "$ROOT/tools/system/livekit-server.sha256.txt" -newer "$marker" 2>/dev/null | head -1)" ] \
+    || { own_tools_mac && tools_changed; }  # (her own tools also by their contents: a release can keep its files' times)
 }
 
 fetching() {  # fetching WHAT COMMAND...: one of setup's downloads, in a subshell of its own. When it fails (no connection,
@@ -2503,14 +2564,40 @@ homebrew_package() {
   pkgutil --check-signature "$pkg" >>"$LOGS/setup.log" 2>&1 || download_failed "The system tools"
 }
 
-brewed() {  # the tools this Mac lacks, installed with Homebrew (nothing to choose or configure): the one part of setup
-  # that may need Terminal, for Homebrew itself and this Mac's password
+missing_tools() {  # the system tools this Mac lacks, by the names Homebrew knows them by (whisper.cpp only when hearing
+  # runs on this Mac)
   local need="" pair
   for pair in uv:uv pnpm:pnpm npm:node python3:python livekit-server:livekit whisper-server:whisper.cpp \
       ffmpeg:ffmpeg rg:ripgrep git:git; do
     if [ "${STT:-}" != whisper_local ] && [ "$pair" = whisper-server:whisper.cpp ]; then continue; fi
     tool_ready "${pair%%:*}" || need="$need ${pair##*:}"
   done
+  echo "$need"
+}
+
+own_tools_mac() {  # an Apple silicon Mac without Homebrew: her system tools are her own (user_tools), with no password
+  [ "$(uname -m)" = arm64 ] && ! command -v brew >/dev/null && [ ! -x /opt/homebrew/bin/brew ] && [ ! -x /usr/local/bin/brew ]
+}
+
+brewed() {  # the system tools this Mac lacks (nothing to choose or configure). A Mac with Homebrew gets them from
+  # Homebrew, as before: the one part of setup that may need Terminal, for Homebrew itself and this Mac's password.
+  # An Apple silicon Mac without Homebrew gets her own set in her own folder instead (user_tools), with no password,
+  # and a release whose set or livekit-server changed brings its own. Each tool is looked for again after that: one
+  # still missing stops setup with a line that names it, never a silent pass.
+  local need
+  need=$(missing_tools)
+  if own_tools_mac; then
+    if [ -n "$need" ] || tools_changed; then
+      user_tools
+      need=$(missing_tools)
+      if [ -n "$need" ]; then
+        echo "  Her system tools are still missing:$need."
+        download_failed "The system tools"
+      fi
+    fi
+    hash -r
+    return 0
+  fi
   if [ -n "$need" ]; then
     command -v brew >/dev/null || homebrew
     # (never a question, never a wait on a terminal: Homebrew 7 asks y/n in one by default, and Terminal waited on it;
@@ -2522,6 +2609,119 @@ brewed() {  # the tools this Mac lacks, installed with Homebrew (nothing to choo
     fi
   fi
   hash -r  # discard any system stub cached before Homebrew installed its tools
+}
+
+livekit_pin() {  # livekit-server for her own tools (conda-forge has none): Homebrew's own bottle, a Go program that needs
+  # no Homebrew, by its sha256, kept beside her lock so a new pin reruns setup as a new lock does (needs_setup).
+  # The macOS 15 (Sequoia) bottle: the macOS 26 one's program does not start on macOS 15, which Viventium AI supports.
+  cat "$ROOT/tools/system/livekit-server.sha256.txt"
+}
+
+tools_changed() {  # her own set is here, but from another lock or another livekit-server than this release's
+  [ -e "$TOOLS_HOME/current" ] || return 1
+  [ "$(sha256 "$TOOLS_HOME/current/pixi.lock")" != "$(sha256 "$ROOT/tools/system/pixi.lock")" ] \
+    || [ "$(cat "$TOOLS_HOME/bin/.livekit-server.sha256" 2>/dev/null)" != "$(livekit_pin)" ]
+}
+
+tools_failed() {  # her system tools did not install this time: said plainly, and what she has stays as it is (a
+  # download's partial file and pixi's cache stay too, so the next try goes on from where this one stopped)
+  if [ -e "$TOOLS_HOME/current" ]; then echo "  Her system tools could not download. The tools she has stay in place."
+  else echo "  Her system tools could not download."; fi
+  download_failed "The system tools"
+}
+
+user_tools() {  # her system tools on an Apple silicon Mac without Homebrew, with no administrator, password or Installer
+  # window, in her own folder (TOOLS_HOME): this release's set installed (tools_install: nothing to do when an update's
+  # preparation already installed it), then made the one she uses (tools_swap).
+  tools_install
+  tools_swap
+  tools_first
+  hash -r
+}
+
+tools_install() {  # this release's set, installed beside the one she uses, which stays as it is. pixi (one pinned program)
+  # installs tools/system/pixi.lock, where every conda-forge package is pinned by its sha256, into a set of its own
+  # (sets/ID, ID from the lock's sha256). A set is never moved: its programs know their own folder. A set that installed
+  # whole is marked so (.whole) and is never installed again; this release's livekit-server waits beside (livekit/PIN).
+  # An update installs this before its switch (update-prepare), with no time limit, so the first start after the switch
+  # only swaps, well inside the update's 90 s. A try that fails keeps current, the tools she has and pixi's cache.
+  local lock="$ROOT/tools/system/pixi.lock" pixi_pin=ea7b162dc8be92d8d7aa104cf8e4a8f53864535dc4c06f9c00d8ae302012414f
+  local id new each tool file pin part="$TOOLS_HOME/.part"
+  id=$(sha256 "$lock"); id=${id:0:12}; new="$TOOLS_HOME/sets/$id"
+  mkdir -p -m 700 "$TOOLS_HOME"; mkdir -p "$TOOLS_HOME/bin" "$TOOLS_HOME/pixi" "$new"
+  if [ ! -f "$new/.whole" ]; then
+    progress "the system tools"
+    if [ ! -x "$TOOLS_HOME/pixi/pixi" ] || [ "$(cat "$TOOLS_HOME/pixi/.pin" 2>/dev/null)" != "$pixi_pin" ]; then
+      # (a download that fails is said in her words, by tools_failed, instead of fetch's own line)
+      ( download_failed() { exit 1; }
+        fetch "$TOOLS_HOME/pixi.tar.gz" https://github.com/prefix-dev/pixi/releases/download/v0.86.0/pixi-aarch64-apple-darwin.tar.gz \
+          "the system tools" "$pixi_pin" ) || tools_failed
+      tar -xzf "$TOOLS_HOME/pixi.tar.gz" -C "$TOOLS_HOME/pixi" pixi 2>>"$LOGS/setup.log" || tools_failed
+      echo "$pixi_pin" >"$TOOLS_HOME/pixi/.pin"
+      rm -f "$TOOLS_HOME/pixi.tar.gz"
+    fi
+    cp "$ROOT/tools/system/pixi.toml" "$lock" "$new/"
+    PIXI_HOME="$TOOLS_HOME/pixi" PIXI_CACHE_DIR="$TOOLS_HOME/cache" PIXI_NO_UPDATE_CHECK=1 \
+      "$TOOLS_HOME/pixi/pixi" install --frozen --manifest-path "$new/pixi.toml" </dev/null >>"$LOGS/setup.log" 2>&1 \
+      || tools_failed
+    for tool in uv pnpm npm python3 ffmpeg rg git whisper-server; do  # (the tool check: only a whole set is used)
+      if [ ! -x "$new/.pixi/envs/default/bin/$tool" ]; then
+        echo "The system tools' new set has no $tool" >>"$LOGS/setup.log"; tools_failed
+      fi
+    done
+    : >"$new/.whole"
+    rm -rf "$TOOLS_HOME/cache"  # (pixi's download cache: only a try that stopped part-way needs it)
+  fi
+  pin=$(livekit_pin)
+  if { [ ! -x "$TOOLS_HOME/bin/livekit-server" ] || [ "$(cat "$TOOLS_HOME/bin/.livekit-server.sha256" 2>/dev/null)" != "$pin" ]; } \
+    && [ ! -x "$TOOLS_HOME/livekit/$pin/livekit-server" ]; then
+    ( download_failed() { exit 1; }
+      fetch "$TOOLS_HOME/livekit.tar.gz" "https://ghcr.io/v2/homebrew/core/livekit/blobs/sha256:$pin" "the system tools" "$pin" \
+        "Authorization: Bearer QQ==" ) || tools_failed
+    rm -rf "$part"; mkdir -p "$part"; file=""
+    if tar -xzf "$TOOLS_HOME/livekit.tar.gz" -C "$part" 2>>"$LOGS/setup.log"; then
+      for each in "$part"/livekit/*/bin/livekit-server; do
+        if [ -x "$each" ]; then file=$each; fi
+      done
+    fi
+    if [ -z "$file" ]; then rm -rf "$part"; tools_failed; fi
+    mkdir -p "$TOOLS_HOME/livekit/$pin"
+    mv -f "$file" "$TOOLS_HOME/livekit/$pin/livekit-server"
+    rm -rf "$part" "$TOOLS_HOME/livekit.tar.gz"
+  fi
+}
+
+tools_swap() {  # this release's set (installed whole by tools_install) made the one she uses, and its livekit-server
+  # moved in, each in one step: what she has stays usable until then. The set and livekit-server she used before stay,
+  # so a release that goes back to them (an update rolled back) only swaps again, with no download; older ones go.
+  local id new old="" each pin had=""
+  id=$(sha256 "$ROOT/tools/system/pixi.lock"); id=${id:0:12}; new="$TOOLS_HOME/sets/$id"
+  [ -f "$new/.whole" ] || tools_failed
+  if [ -L "$TOOLS_HOME/current" ]; then
+    old="$TOOLS_HOME/$(readlink "$TOOLS_HOME/current")"
+    if [ -d "$old" ]; then : >"$old/.whole"; fi  # (the set she used was whole: it was current)
+  fi
+  for tool in uv uvx pnpm node npm npx python3 ffmpeg ffprobe rg git whisper-server whisper-cli; do
+    if [ -x "$new/.pixi/envs/default/bin/$tool" ]; then ln -sfn "../current/.pixi/envs/default/bin/$tool" "$TOOLS_HOME/bin/$tool"
+    else rm -f "$TOOLS_HOME/bin/$tool"; fi
+  done
+  ln -sfn "sets/$id" "$TOOLS_HOME/current"
+  for each in "$TOOLS_HOME"/sets/*; do  # (its mark first: a set half removed is never taken for whole)
+    if [ "$each" != "$new" ] && [ "$each" != "$old" ]; then rm -f "$each/.whole"; rm -rf "$each"; fi
+  done
+  pin=$(livekit_pin)
+  if [ -x "$TOOLS_HOME/livekit/$pin/livekit-server" ] \
+    && { [ ! -x "$TOOLS_HOME/bin/livekit-server" ] || [ "$(cat "$TOOLS_HOME/bin/.livekit-server.sha256" 2>/dev/null)" != "$pin" ]; }; then
+    if [ -x "$TOOLS_HOME/bin/livekit-server" ]; then had=$(cat "$TOOLS_HOME/bin/.livekit-server.sha256" 2>/dev/null || true); fi
+    if [ -n "$had" ] && [ "$had" != "$pin" ]; then  # (kept by a second name first, so bin/ is never without one)
+      mkdir -p "$TOOLS_HOME/livekit/$had"; ln -f "$TOOLS_HOME/bin/livekit-server" "$TOOLS_HOME/livekit/$had/livekit-server"
+    fi
+    mv -f "$TOOLS_HOME/livekit/$pin/livekit-server" "$TOOLS_HOME/bin/livekit-server"
+    echo "$pin" >"$TOOLS_HOME/bin/.livekit-server.sha256"
+    for each in "$TOOLS_HOME"/livekit/*; do
+      if [ "$each" != "$TOOLS_HOME/livekit/$had" ]; then rm -rf "$each"; fi
+    done
+  fi
 }
 
 hand_off() {  # the first run, started in Terminal: once what needs Terminal is done (Homebrew and
@@ -2583,14 +2783,18 @@ try:
         for patch in reversed(patches):
             present.append(apply(probe, "--reverse", "--whitespace=nowarn", patch, check=False).returncode == 0)
         present.reverse()
-        if present != sorted(present, reverse=True):
-            sys.exit("  The Workers' patches are out of order; their files were left unchanged.")
         # Prove the whole series before changing the install; do not mistake a conflict for an applied patch.
         for patch in patches:
             apply(probe, "--whitespace=nowarn", patch)
-        for patch, installed in zip(patches, present):
-            if not installed:
-                apply(xp, "--whitespace=nowarn", patch)
+        # A release may put new patches between ones already on (0027 to 0030 below an installed 0031): the
+        # patches on after the first one missing come off, newest first, as they came off the probe, and the
+        # series goes on from there, as it went on the probe.
+        gap = present.index(False) if False in present else len(patches)
+        for patch, installed in reversed(list(zip(patches, present))[gap:]):
+            if installed:
+                apply(xp, "--reverse", "--whitespace=nowarn", patch)
+        for patch in patches[gap:]:
+            apply(xp, "--whitespace=nowarn", patch)
 except subprocess.CalledProcessError as error:
     sys.exit(f"  The Workers' patches could not be prepared: {error.stderr.decode(errors='replace').strip()}")
 EOF
@@ -2674,6 +2878,27 @@ f.writeFileSync(process.argv[2], z.brotliDecompressSync(f.readFileSync(process.a
   return 1
 }
 
+grok_at_start() {
+  [ "${WORKER_GROK_SIGN_IN:-}" = 1 ] || return 0
+  # An optional download must return to the installer for cleanup and leave no start blocker.
+  ( download_failed() { return 1; }; blocked() { :; }; grok_harness ) 2>>"$LOGS/setup.log" || {
+    local worker fallback="${WORKER_FALLBACK:-}" path=":$PATH:"
+    export WORKER_GROK_SIGN_IN=0
+    while [[ "$path" == *":$ROOT/tools/grok-build:"* ]]; do path="${path/":$ROOT/tools/grok-build:"/:}"; done
+    path="${path#:}"; export PATH="${path%:}"
+    [ "$WORKER_PROFILE" != grok-build ] || WORKER_PROFILE=""
+    WORKER_FALLBACK=""
+    for worker in ${fallback//,/ }; do
+      [ "$worker" != grok-build ] || continue
+      if [ -z "$WORKER_PROFILE" ]; then WORKER_PROFILE="$worker"
+      else WORKER_FALLBACK="${WORKER_FALLBACK:+$WORKER_FALLBACK,}$worker"; fi
+    done
+    export WORKER_PROFILE WORKER_FALLBACK
+    [ "${MANAGER_PROFILE:-}" != grok-build ] || export MANAGER_PROFILE=""
+    echo "  Grok Build could not be installed. Viventium will try again at the next start."
+  }
+}
+
 setup() {  # idempotent: install what's missing, create private xPerfect states
   brewed
   harnesses
@@ -2681,13 +2906,16 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   if [ ! -x "$OLLAMA_BIN" ] && [ "${MEMORY_EMBED:-}" != off ]; then install_ollama; fi
   echo "Setting up (a few minutes the first time)…"
   progress "Viventium's parts"
-  fetching "her Python parts" sh -c 'cd "$1" && uv sync --locked --group test --quiet' sh "$ROOT"
+  # (compiled at install, --compile-bytecode in every uv sync here: vx runs her with PYTHONDONTWRITEBYTECODE=1, so a
+  # part never compiled is compiled again by every process at every start, and her call process can then use much of
+  # LiveKit's 10 s to start; compiled once here, it costs some disk space and a few seconds of setup)
+  fetching "her Python parts" sh -c 'cd "$1" && uv sync --locked --group test --compile-bytecode --quiet' sh "$ROOT"
   if [ "${1:-}" != background ] && { [ "${STT:-off}" != off ] || [ "${STT_AUTO:-}" = 1 ]; }; then
     python3 "$ROOT/core/downloads.py" hearing || download_failed "Hearing"
   fi
   if [ -z "${SMALL_MAC_TIER:-}" ] || local_voice; then
     progress "the voice"
-    fetching "her voice's parts" sh -c 'cd "$1/speech/tts" && uv sync --locked --quiet' sh "$ROOT"
+    fetching "her voice's parts" sh -c 'cd "$1/speech/tts" && uv sync --locked --compile-bytecode --quiet' sh "$ROOT"
     if [ "${1:-}" != background ]; then voice_files; fi
   fi
   progress "the page"
@@ -2747,10 +2975,13 @@ case "${1:-}" in
     profile=$(cat "$LOGS/profile" 2>/dev/null || echo local)
     load_profile "$profile" assess
     prepare_xperfect
+    # (her own system tools, on a Mac without Homebrew: this release's set installed beside hers now, with no time limit,
+    # so the first start after the switch only swaps them, inside its 90 s)
+    if own_tools_mac && [ -e "$TOOLS_HOME/current" ]; then tools_install; fi  # (a Mac whose tools are from elsewhere: none)
     for project in "$ROOT" "$ROOT/speech/tts"; do
       [ "$project" = "$ROOT" ] && envname=main || envname=voice
       if [ "$envname" = voice ] && [ -n "${SMALL_MAC_TIER:-}" ] && ! local_voice; then continue; fi
-      UV_PROJECT_ENVIRONMENT="$VX_UPDATE_ENVS/$envname" uv sync --link-mode clone --project "$project" --locked --no-editable --quiet
+      UV_PROJECT_ENVIRONMENT="$VX_UPDATE_ENVS/$envname" uv sync --link-mode clone --project "$project" --locked --no-editable --compile-bytecode --quiet
       rm -rf "$project/.venv"; ln -s "$VX_UPDATE_ENVS/$envname" "$project/.venv"
     done
     for folder in tools/harnesses tools/grok-build; do
@@ -2809,15 +3040,19 @@ case "${1:-}" in
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-accounts) ;;
   setup) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check
     migrate_setup_marker; shared record; trap 'shared check' EXIT; setup ;;
-  up) up "${2:-}" ;;  # (no profile: the one she last ran; on the first run, Local or Hybrid: first_choice)
+  up) asked up "${2:-}"; up "${2:-}" ;;  # (no profile: the one she last ran; on the first run, Local or Hybrid: first_choice)
   telegram) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)"; telegram ;;
   # (--session-ends: the app, as this Mac logs out, restarts or shuts down. Her parts stop, but no rest is marked and
   # Telegram is not told she rests: the keeper brings her back at login. Plain ./vx down is a rest you chose: it stays
   # until ./vx up, the app, or the keeper's first look after this Mac starts again, keep.)
-  down) if [ "${2:-}" = --session-ends ]; then down; else touch "$LOGS/stopped"; resting; down; fi ;;
+  down) asked "down${2:+ $2}"; if [ "${2:-}" = --session-ends ]; then down; else touch "$LOGS/stopped"; resting; down; fi ;;
   keep) keep "${2:-}" ;;
   autostart) autostart "${2:-}" ;;
   menubar) menubar "${2:-}" ;;
+  # Her voice in the menu bar (call/mac_voice.py): started by the app as its own child, so macOS counts its microphone as
+  # the app's; this process becomes it (exec), so the app's stop reaches it. Never a device from a terminal: it refuses
+  # unless the app (or a test, with files) says where its sound goes (VX_MAC_VOICE).
+  voice) cd "$ROOT" && exec "$ROOT/.venv/bin/python" call/mac_voice.py ;;
   app) helper build && echo "Viventium AI: $APP (open it from Applications, Launchpad or Spotlight)" ;;
   life) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check; echo "$LIFE" ;;
   preflight) load_profile "${2:-local}" assess; preflight; echo "Profile: $PROFILE." ;;

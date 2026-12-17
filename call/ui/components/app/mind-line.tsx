@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from 'react';
 import Link from 'next/link';
+import './mind-line.css';
 
 // The last start's verdict on her mind (app/api/token: mind.ts), looked at when the page opens, every half minute and
 // when the page is back in view: her mind answering, or a later start that hears her, takes the line away by itself.
@@ -48,9 +49,10 @@ export function MindLine() {
   // (on the page's own ground, as the bar below is: a message scrolled under it never shows through its words; above her
   // presence, and clear of the header's corners)
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-2 z-[60] flex justify-center px-4 md:top-5">
+    <div className="pointer-events-none relative z-10 flex justify-center px-4 pt-2">
       <p
         role={down ? 'alert' : 'status'}
+        data-mind-down={down || undefined}
         className="text-muted-foreground bg-background max-w-md rounded-xl px-3 py-1 text-center text-xs leading-4 md:text-sm md:leading-5"
       >
         {!down ? (

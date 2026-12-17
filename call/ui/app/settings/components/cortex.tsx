@@ -30,13 +30,15 @@ export function lastWords(last: LastRun | null | undefined, on: boolean): string
       ? 'had a thought'
       : last.state === 'feelings'
         ? 'Feelings reacted'
-        : last.state === 'failed'
-          ? `could not run${last.how ? ` (${last.how.replace(/_/g, ' ')})` : ''}`
-          : last.picked
-            ? last.picked.length
-              ? `picked ${last.picked.length}`
-              : 'picked none'
-            : 'nothing to add';
+        : last.state === 'written'
+          ? 'written'
+          : last.state === 'failed'
+            ? `could not run${last.how ? ` (${last.how.replace(/_/g, ' ')})` : ''}`
+            : last.picked
+              ? last.picked.length
+                ? `picked ${last.picked.length}`
+                : 'picked none'
+              : 'nothing to add';
   return `Last: ${what}, ${ago(last.at)}`;
 }
 
@@ -73,6 +75,9 @@ export function CortexCard({
   remove: () => void;
 }) {
   const always = !cortex.when.trim();
+  // Working Memory writes itself on this Mac: its When says its real trigger and its Then the prompt in force, both
+  // shown as they are; what it holds now is shown above them. Its switch is the only thing changed here.
+  const itself = cortex.hands_back === 'working_memory';
   const options = [...(helpers ? [helpers] : []), ...allWorkers(settings)];
   const option = onThisMac(
     options.find((o) => o.id === cortex.runs_on),
@@ -118,7 +123,13 @@ export function CortexCard({
           {cortex.does && <span className="vsx-does">{cortex.does}</span>}
           {!open && (
             <span className="vsx-glance" data-glance={cortex.id}>
-              <span>{always ? 'Every turn' : 'When the coordinator picks it'}</span>
+              <span>
+                {itself
+                  ? 'By itself, in the background'
+                  : always
+                    ? 'Every turn'
+                    : 'When the coordinator picks it'}
+              </span>
               <span title={why || undefined}>{now ? `Runs now: ${now}` : runs}</span>
               <span data-last={cortex.last?.state ?? 'none'}>
                 {lastWords(cortex.last, cortex.on)}
@@ -129,6 +140,12 @@ export function CortexCard({
         <span className="vsx-tools">
           {cortex.hands_back === 'feelings' ? (
             open && <span className="vsx-quiet">Changes Feelings; hands back no thought</span>
+          ) : itself ? (
+            open && (
+              <span className="vsx-quiet">
+                Kept in mind in every conversation; hands back no thought
+              </span>
+            )
           ) : (
             <button
               type="button"
@@ -177,71 +194,133 @@ export function CortexCard({
         </span>
       </div>
       <Expand open={open}>
-        <div className="vsx-body">
-          <div className="vsx-flow">
-            <div className="vsx-box">
-              <span className="vsx-box-name">
-                When
-                <em>
-                  {always ? 'empty: it runs on every turn' : 'the coordinator decides, from this'}
-                </em>
-              </span>
-              <Prompt
-                label={`When ${called} runs`}
-                field="when"
-                whole
-                value={cortex.when}
-                placeholder="Leave empty to run on every turn, without asking the coordinator."
-                onSave={(when) => change({ when })}
-              />
+        {itself ? (
+          <div className="vsx-body">
+            <div>
+              <div className="vsx-box">
+                <span className="vsx-box-name">
+                  Holds now
+                  <em>
+                    {cortex.written
+                      ? `written ${ago(cortex.written)}; Viventium reads this in every conversation`
+                      : cortex.holds
+                        ? 'Viventium reads this in every conversation'
+                        : 'not written yet'}
+                  </em>
+                </span>
+                <pre className="vsx-pre" data-holds="true">
+                  {cortex.holds ||
+                    (cortex.on
+                      ? 'Nothing yet.'
+                      : 'Off: nothing of your coming days is kept in mind.')}
+                </pre>
+              </div>
+              <div className="vsx-flow">
+                <div className="vsx-box">
+                  <span className="vsx-box-name">
+                    When<em>by itself; the coordinator does not pick it</em>
+                  </span>
+                  <pre className="vsx-pre" data-field="when">
+                    {cortex.when}
+                  </pre>
+                </div>
+                <div className="vsx-wire" aria-hidden="true">
+                  <span>when due</span>
+                  <i />
+                  <span>then</span>
+                </div>
+                <div className="vsx-box">
+                  <span className="vsx-box-name">
+                    Then<em>the prompt that writes it</em>
+                  </span>
+                  <pre className="vsx-pre" data-field="then">
+                    {cortex.then}
+                  </pre>
+                </div>
+              </div>
             </div>
-            <div className="vsx-wire" data-always={always} aria-hidden="true">
-              <span>{always ? 'every turn' : 'if so'}</span>
-              <i />
-              <span>then</span>
-            </div>
-            <div className="vsx-box">
-              <span className="vsx-box-name">
-                Then<em>what this cortex is told to do</em>
+            <div className="vsx-run">
+              <span className="vsx-set">
+                <span className="vsx-lab">
+                  Runs on{cortex.place?.note && <em>{cortex.place.note}</em>}
+                </span>
+                <span className="vsx-plain">{cortex.place?.kind === 'none' ? '' : runs}</span>
               </span>
-              <Prompt
-                label={`What ${called} does`}
-                field="then"
-                whole
-                value={cortex.then}
-                placeholder="What should it think about, and what should it hand back?"
-                onSave={(then) => change({ then })}
-              />
+              <span className="vsx-set">
+                <span className="vsx-lab">Last</span>
+                <span className="vsx-plain" data-last={cortex.last?.state ?? 'none'}>
+                  {lastWords(cortex.last, cortex.on).replace(/^Last: /, '')}
+                </span>
+              </span>
             </div>
           </div>
-          <div className="vsx-run">
-            <Who
-              name={called}
-              value={cortex.runs_on}
-              options={options}
-              aside={
-                now && (why || now !== runs)
-                  ? `Runs now: ${now}${why ? `. ${why}` : ''}`
-                  : undefined
-              }
-              onChange={(runs_on) => change({ runs_on })}
-            />
-            <Thinking
-              name={called}
-              option={option}
-              value={cortex.effort}
-              names={settings.effort_names}
-              onChange={(effort) => change({ effort })}
-            />
-            <span className="vsx-set">
-              <span className="vsx-lab">Last</span>
-              <span className="vsx-plain" data-last={cortex.last?.state ?? 'none'}>
-                {lastWords(cortex.last, cortex.on).replace(/^Last: /, '')}
-                {cortex.last?.words ? `: “${cortex.last.words}”` : ''}
+        ) : (
+          <div className="vsx-body">
+            <div className="vsx-flow">
+              <div className="vsx-box">
+                <span className="vsx-box-name">
+                  When
+                  <em>
+                    {always ? 'empty: it runs on every turn' : 'the coordinator decides, from this'}
+                  </em>
+                </span>
+                <Prompt
+                  label={`When ${called} runs`}
+                  field="when"
+                  whole
+                  value={cortex.when}
+                  placeholder="Leave empty to run on every turn, without asking the coordinator."
+                  onSave={(when) => change({ when })}
+                />
+              </div>
+              <div className="vsx-wire" data-always={always} aria-hidden="true">
+                <span>{always ? 'every turn' : 'if so'}</span>
+                <i />
+                <span>then</span>
+              </div>
+              <div className="vsx-box">
+                <span className="vsx-box-name">
+                  Then<em>what this cortex is told to do</em>
+                </span>
+                <Prompt
+                  label={`What ${called} does`}
+                  field="then"
+                  whole
+                  value={cortex.then}
+                  placeholder="What should it think about, and what should it hand back?"
+                  onSave={(then) => change({ then })}
+                />
+              </div>
+            </div>
+            <div className="vsx-run">
+              <Who
+                name={called}
+                value={cortex.runs_on}
+                options={options}
+                aside={
+                  now && (why || now !== runs)
+                    ? `Runs now: ${now}${why ? `. ${why}` : ''}`
+                    : undefined
+                }
+                onChange={(runs_on) => change({ runs_on })}
+              />
+              <Thinking
+                name={called}
+                option={option}
+                value={cortex.effort}
+                names={settings.effort_names}
+                onChange={(effort) => change({ effort })}
+              />
+              <span className="vsx-set">
+                <span className="vsx-lab">Last</span>
+                <span className="vsx-plain" data-last={cortex.last?.state ?? 'none'}>
+                  {lastWords(cortex.last, cortex.on).replace(/^Last: /, '')}
+                  {cortex.last?.words ? `: “${cortex.last.words}”` : ''}
+                </span>
               </span>
-            </span>
+            </div>
           </div>
-        </div>
+        )}
       </Expand>
     </article>
   );

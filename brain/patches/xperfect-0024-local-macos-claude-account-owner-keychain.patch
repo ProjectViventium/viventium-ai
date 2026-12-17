@@ -1,0 +1,145 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+index 46e6e4f..b85a0fa 100644
+--- a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
++++ b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+@@ -223,6 +223,20 @@ def _local_macos_claude_accounts() -> bool:
+     )
+ 
+ 
++def _owner_identity() -> dict[str, str]:
++    """The signed-in user's own HOME, USER and LOGNAME, as a terminal of theirs has them. On macOS the login Keychain is
++    found by them: a provider CLI started with another HOME, or with no user name, cannot find it and the system asks
++    the person for a keychain that does not exist ("Keychain Not Found ... unknown")."""
++    import pwd
++
++    entry = pwd.getpwuid(os.getuid())
++    return {
++        "HOME": os.environ.get("HOME") or entry.pw_dir,
++        "USER": os.environ.get("USER") or entry.pw_name,
++        "LOGNAME": os.environ.get("LOGNAME") or entry.pw_name,
++    }
++
++
+ def provider_platform_support(
+     *,
+     provider: str,
+@@ -808,9 +822,21 @@ class ProviderSetupManager:
+             if key in PROVIDER_SETUP_ENV_ALLOWLIST
+         }
+         environment.update(self.homes.runtime_environment(provider=provider, account_home=account_home))
+-        # Provider CLIs sometimes consult HOME even when their documented config-home override is
+-        # present. Keep every incidental login file inside the same private account tree.
+-        environment["HOME"] = str(account_home)
++        if (
++            provider in {"claude", "anthropic"}
++            and sys.platform == "darwin"
++            and _local_macos_claude_accounts()
++            and self.homes.native_launcher is None
++        ):
++            # A named Claude account on the owner's own Mac is selected by CLAUDE_CONFIG_DIR and
++            # CLAUDE_SECURESTORAGE_CONFIG_DIR alone, as a host Worker on it is; its sign-in is the login
++            # Keychain item Claude Code names for that folder. Sign-in, status and sign-out keep the owner's
++            # own HOME, USER and LOGNAME so macOS finds that keychain.
++            environment.update(_owner_identity())
++        else:
++            # Provider CLIs sometimes consult HOME even when their documented config-home override is
++            # present. Keep every incidental login file inside the same private account tree.
++            environment["HOME"] = str(account_home)
+         environment["NO_COLOR"] = "1"
+         if provider in {"grok", "xai"}:
+             environment.update(GROK_HOME=str(account_home / "grok"), GROK_DISABLE_AUTOUPDATER="1",
+diff --git a/runtime_phase1/tests/test_local_macos_claude_account_environment.py b/runtime_phase1/tests/test_local_macos_claude_account_environment.py
+new file mode 100644
+index 0000000..9635657
+--- /dev/null
++++ b/runtime_phase1/tests/test_local_macos_claude_account_environment.py
+@@ -0,0 +1,89 @@
++"""A named Claude account on the owner's own Mac (the local host of _local_macos_claude_accounts): its sign-in, status
++and sign-out keep the owner's HOME, USER and LOGNAME and select the account only by CLAUDE_CONFIG_DIR and
++CLAUDE_SECURESTORAGE_CONFIG_DIR, as a host Worker on it does, so macOS finds the login Keychain and never asks for a
++missing one. Every other provider and deployment keeps the account's own HOME, as before."""
++from __future__ import annotations
++
++import subprocess
++
++import pytest
++
++from workers_projects_runtime import provider_accounts as pa
++from workers_projects_runtime.control_plane import ControlPlaneStore
++from workers_projects_runtime.provider_accounts import ProviderSetupManager
++
++OWNER = {"HOME": "/Users/owner-synthetic", "USER": "owner-synthetic", "LOGNAME": "owner-synthetic"}
++
++
++@pytest.fixture
++def local_mac(monkeypatch, tmp_path):
++    for name in ("GLASSHIVE_PROVIDER_ACCOUNT_ISOLATION", "GLASSHIVE_ENABLE_HOSTED_MODE", "GLASSHIVE_ENTERPRISE_MODE",
++                 "WPR_ENTERPRISE_MODE"):
++        monkeypatch.delenv(name, raising=False)
++    for key, value in {"GLASSHIVE_SECURITY_MODE": "local", "GLASSHIVE_AUTH_MODE": "local",
++                       "WPR_DEFAULT_EXECUTION_MODE": "host", "GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS": "1",
++                       **OWNER}.items():
++        monkeypatch.setenv(key, value)
++    monkeypatch.setattr(pa.sys, "platform", "darwin")
++    binary = tmp_path / "claude"
++    binary.write_text("#!/bin/sh\nexit 0\n")
++    binary.chmod(0o755)
++    monkeypatch.setenv("WPR_CLAUDE_CODE_PATH", str(binary))
++    store = ControlPlaneStore(str(tmp_path / "runtime.db"))
++    setup = ProviderSetupManager(store=store, home_root=tmp_path / "provider-homes")
++
++    def account(provider: str) -> tuple[dict, object]:
++        made = store.create_provider_account(tenant_id="local", owner_id="owner", provider=provider,
++                                             label=f"{provider} 2", auth_method="subscription",
++                                             platform_support="supported", secret_locator="native-home://auto",
++                                             status="ready")
++        home = setup.homes.ensure_home(tenant_id="local", owner_id="owner", account_id=made["account_id"],
++                                       provider=provider)
++        return made, home
++
++    return setup, account
++
++
++def owner_selected(environment: dict, home) -> bool:
++    folder = str(home / "claude")
++    return (all(environment.get(k) == v for k, v in OWNER.items())
++            and environment["CLAUDE_CONFIG_DIR"] == folder == environment["CLAUDE_SECURESTORAGE_CONFIG_DIR"])
++
++
++def test_sign_in_keeps_the_owner_and_selects_the_account_by_its_folders(local_mac):
++    setup, account = local_mac
++    _, home = account("claude")
++    assert owner_selected(setup._environment(provider="claude", account_home=home), home)
++
++
++def test_status_and_sign_out_run_with_the_same_environment(local_mac, monkeypatch):
++    setup, account = local_mac
++    made, home = account("claude")
++    ran: list[tuple[list[str], dict]] = []
++
++    def run(command, **options):
++        ran.append((list(command), dict(options.get("env") or {})))
++        return subprocess.CompletedProcess(args=command, returncode=0)
++
++    monkeypatch.setattr(subprocess, "run", run)
++    assert setup._verify(provider="claude", environment=setup._environment(provider="claude", account_home=home),
++                         account_home=home)
++    result = setup.disconnect(account_id=made["account_id"], tenant_id="local", owner_id="owner")
++    assert result["provider_logout_confirmed"] is True
++    assert [command[1:] for command, _ in ran] == [["auth", "status", "--json"], ["auth", "logout"]]
++    assert all(owner_selected(environment, home) for _, environment in ran)
++
++
++def test_other_providers_and_deployments_keep_the_account_home(local_mac, monkeypatch):
++    setup, account = local_mac
++    for provider in ("codex", "grok"):
++        _, home = account(provider)
++        environment = setup._environment(provider=provider, account_home=home)
++        assert environment["HOME"] == str(home) and "USER" not in environment and "LOGNAME" not in environment
++    _, home = account("claude")
++    monkeypatch.delenv("GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS")
++    environment = setup._environment(provider="claude", account_home=home)
++    assert environment["HOME"] == str(home) and "USER" not in environment
++    monkeypatch.setenv("GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS", "1")
++    monkeypatch.setattr(pa.sys, "platform", "linux")
++    assert setup._environment(provider="claude", account_home=home)["HOME"] == str(home)

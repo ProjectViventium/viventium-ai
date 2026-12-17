@@ -24,6 +24,10 @@ export async function POST(req: Request) {
 
 export async function PUT(req: Request) {
   if (!fromPhone(req, true)) return new NextResponse('Not from here.', { status: 403 });
+  // Never through the doors /call opened on another Wi-Fi for 10 minutes (call/phone.py marks all they carry, and takes
+  // the mark off whatever a phone sends): a phone already paired may call there, and nothing pairs, nor is a code spent.
+  if (req.headers.has('x-viventium-visit'))
+    return new NextResponse('Pair your phone on your home Wi-Fi.', { status: 403, headers });
   let body: { code?: unknown; trusted?: unknown } = {};
   try {
     body = await req.json();

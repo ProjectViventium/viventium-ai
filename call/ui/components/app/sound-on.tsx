@@ -51,7 +51,7 @@ export function SoundOn() {
 
   // In the person's own click or key press: LiveKit plays every attached track now, then the page tries hers again.
   const turnOn = useCallback(() => {
-    if (!room || !silent.current) return;
+    if (!room || !silent.current || window.location.pathname !== '/') return;
     const started = room.startAudio();
     const unlocked = sample().play(); // (the same gesture: a page with no track of hers yet is allowed too)
     void Promise.allSettled([started, unlocked]).then(async () => {
@@ -84,11 +84,11 @@ export function SoundOn() {
 
   if (!off) return null;
   return (
-    <div className="pointer-events-none fixed inset-x-0 top-1/2 z-50 flex justify-center px-4">
+    <div className="vx-audio-unlock pointer-events-none relative z-10 flex justify-center px-4 pt-2">
       <button
         type="button"
         onClick={turnOn}
-        className="bg-foreground text-background pointer-events-auto inline-flex h-11 items-center gap-2 rounded-full px-6 text-sm font-medium shadow-lg transition-opacity hover:opacity-90 focus-visible:outline-none"
+        className="pointer-events-auto inline-flex min-h-10 items-center gap-2 rounded-full px-4 text-sm font-medium transition-opacity hover:opacity-90"
       >
         <Volume2 className="size-4" aria-hidden />
         Turn on sound

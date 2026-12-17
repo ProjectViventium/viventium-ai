@@ -66,17 +66,33 @@ AUTO_SKIP = life.SEARCH_SKIP | set(filter(None, os.environ.get(
 ASK = ("Instruct: Given what was just said in a conversation, retrieve the user's own notes and past "
        "conversations that bear on it\nQuery: ")  # (this model family expects the task with the query)
 CHUNK, MAX_FILE, BATCH = 900, 1_000_000, 32
+LEAST = 40  # characters a passage needs to be searched by meaning; a shorter one ("Dog: Rex") by its words
+# Her search by words reads the same index (an FTS5 table over the passages already there, kept in
+# step by triggers as Hermes Agent keeps its messages_fts (NousResearch/hermes-agent, persistence/sqlite/_schema_ddl.py
+# _FTS_TRIGGERS, MIT); words first and kept, then meaning, words alone when meaning is down, as OpenClaw does
+# (openclaw/openclaw, extensions/memory-core/src/memory/manager-search-orchestration.ts, MIT). Before, every question
+# ran ripgrep over all of Life (174,000 files) and gave up at 6 s on 4 of 23 real searches.
+TEXT_FORM = "1"  # the text layer's own form (meta 'text'): another form is made again from the passages there, never
+# by embedding again (CHUNKER is the vectors')
+# Found by words only, never by meaning, so never brought up unasked (per_turn, deep): the sensitive folders, and a
+# note too big to embed. Recall reaches them when she looks.
+WORDS_ONLY = tuple(sorted(AUTO_SKIP - life.SEARCH_SKIP))
+TEXT_MAX = 20_000_000  # bytes of one note her words search reads, at most
+FRESH = 120.0  # s: new and changed notes reach her search by words this soon after a turn (a text-only refresh)
+WORD_ROWS = 2000  # passages one search by words weighs, at most (the best by BM25)
 QUERY = 6000  # characters searched as one (about 1,500 tokens; its server reads 8,192, vx serve_embed): longer, in parts
 # Seconds her turn waits for the per-turn search by meaning; later than this, words only. A warm server answers in tens
 # of milliseconds, so the wait ends as soon as it does: the bound binds only on a server waking from idle, which can
 # take a few tenths of a second. At 0.15 s, the first message after a long quiet spell lost its meaning half.
 TURN_WAIT = float(os.environ.get("MEMORY_TURN_WAIT", "0.8"))
 TURN_ASK = 5.0  # seconds the per-turn request itself may take: never hung up at her turn's wait (it finishes, warm)
-MEANING_ROOM = 400  # characters of a passage found by meaning in her search (its section and corrections kept whole)
 ANSWER_ROOM = 900  # characters a found conversation summary may add: what came of it (life.answer_lines), at most
 ANSWERED_FILES = 3  # summaries found by words whose answering parts recall adds, at most (with ANSWER_ROOM each)
 NEAR = float(os.environ.get("MEMORY_NEAR", "0.60"))        # per turn: how alike a passage must be to be shown
-DEEP_NEAR = float(os.environ.get("MEMORY_DEEP_NEAR", "0.40"))  # Deep Memory: candidates; a model then weighs them
+# How alike a passage must be for the memory page's own look (_inspect). Deep Memory has no line: a score on
+# their bare words cannot tell what matters to them (a key fact ranked below nine loosely related notes), so
+# its helper is given the nearest few on every turn and judges them, and looks again in its own words when they miss.
+DEEP_NEAR = float(os.environ.get("MEMORY_DEEP_NEAR", "0.40"))
 # Her conversation record in the same index: each message as it stands now, its place SAID and its line its row (never a
 # Life file: only a search that asks for the record is given them, so they never take a Life passage's place).
 SAID = "@conversation"
@@ -85,6 +101,8 @@ SAID_TOP_UP = 2.0  # s a top-up of the record in the index embeds for, at most, 
 SAID_ROOM = 700    # characters of one message found in the record, with the messages just before and after it
 SAID_HITS = 4      # messages of the record her recall shows, at most
 CLOSE = 0.05       # finds by meaning this close count as alike: then his words and Workers' results first, then the newest
+OLDER = 0.05       # a message found by meaning weighs this much less per e-fold of its age in days before the question
+SEEN = 0.05        # and this much less when her conversation carries it in full (she reads it already)
 _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="memory")
 _loaded: tuple | None = None  # (index mtime and Life, matrix, rows, how many passages, the last one's id)
 
@@ -104,27 +122,54 @@ def folders(root: Path) -> list[Path]:
     return [d for d in sorted(root.iterdir()) if d.is_dir() and d.name[:1].isupper() and d.name not in AUTO_SKIP]
 
 
+def words_only(rel: str) -> bool:
+    """A Life file found by her words alone, never by meaning (WORDS_ONLY folders)."""
+    return rel.split("/", 1)[0] in WORDS_ONLY
+
+
 def _files(root: Path) -> dict[str, tuple[int, int]]:
     with life.one_pass():  # (each summary judged once, the change list and the record read once)
         return _files_now(root)
 
 
 def _files_now(root: Path) -> dict[str, tuple[int, int]]:
+    """Every note her index holds: the notes of Life's own folders (minus SEARCH_SKIP) and its CURRENT.md, each by its
+    time and size; the sensitive folders' and the big ones (over MAX_FILE) by their words alone."""
     found = {}
-    for folder in folders(root):
-        for path in folder.rglob("*"):
-            if path.suffix.lower() in (".md", ".txt") and path.is_file() and not any(p.startswith(".") for p in path.parts):
-                if life.source(str(path.relative_to(root)), root).get("unreadable"):
+    tops = [d for d in sorted(root.iterdir()) if d.is_dir() and d.name[:1].isupper() and d.name not in life.SEARCH_SKIP]
+    for folder in tops:
+        for at, dirs, names in os.walk(folder):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in names:
+                if name.startswith(".") or os.path.splitext(name)[1].lower() not in (".md", ".txt"):
                     continue
-                stat = path.stat()
-                if 0 < stat.st_size <= MAX_FILE:
-                    found[str(path.relative_to(root))] = (stat.st_mtime_ns, stat.st_size)
+                path = Path(at, name)
+                rel = str(path.relative_to(root))
+                try:
+                    stat = path.stat()
+                except OSError:
+                    continue
+                if not (0 < stat.st_size <= TEXT_MAX) or not path.is_file() or life.source(rel, root).get("unreadable"):
+                    continue
+                found[rel] = (stat.st_mtime_ns, stat.st_size)
+    current = root / "CURRENT.md"  # (what is going on now: by meaning too, Deep Memory's first place)
+    try:
+        if current.is_file() and 0 < (stat := current.stat()).st_size <= TEXT_MAX:
+            found["CURRENT.md"] = (stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        pass
     return found
 
 
-def pieces(text: str) -> list[tuple[int, str]]:
+def _wants_vectors(rel: str, size: int) -> bool:
+    """Whether a note's passages are searched by meaning too (else by its words alone)."""
+    return not words_only(rel) and size <= MAX_FILE
+
+
+def pieces(text: str, least: int = LEAST) -> list[tuple[int, str]]:
     """A file as passages of about CHUNK characters, cut at blank lines, each with the number of its first line with
-    words on it (a passage starting after blank lines was numbered from the blank)."""
+    words on it (a passage starting after blank lines was numbered from the blank); `least` characters each, at least
+    (1: every passage with words, as her search by words reads them)."""
     out, block, start, size = [], [], 1, 0
 
     def put() -> None:
@@ -160,7 +205,7 @@ def pieces(text: str) -> list[tuple[int, str]]:
             block, size = [], 0
     if block:
         put()
-    return [(n, piece) for n, piece in out if len(piece) >= 40]
+    return [(n, piece) for n, piece in out if len(piece) >= max(least, 1)]
 
 
 _MAKING = threading.Lock()
@@ -188,14 +233,59 @@ def _open() -> sqlite3.Connection:
     return db
 
 
-def refresh(seconds: float | None = None) -> dict:
-    """Bring the index up to date with Life: new and changed files are embedded, removed ones dropped.
+def _text_layer(db: sqlite3.Connection, root: Path) -> None:
+    """The index's words, under the writer's lock: the FTS5 table over the passages there (external content, its
+    triggers keep it in step with every write: Hermes Agent's _FTS_TRIGGERS), and the files' two marks (embedded: 0
+    while a file's vectors wait for the embedding server; words: 0 while its short passages are not in yet). Made once;
+    another TEXT_FORM makes the table again from the passages, never the vectors."""
+    columns = {row[1] for row in db.execute("PRAGMA table_info(files)")}
+    with db:
+        if "embedded" not in columns:
+            db.execute("ALTER TABLE files ADD COLUMN embedded INTEGER DEFAULT 1")
+        if "words" not in columns:
+            db.execute("ALTER TABLE files ADD COLUMN words INTEGER DEFAULT 0")
+        if (db.execute("SELECT value FROM meta WHERE key='text'").fetchone() or [""])[0] != TEXT_FORM:
+            db.execute("DROP TABLE IF EXISTS chunks_fts")
+            for name in ("chunks_fts_in", "chunks_fts_out", "chunks_fts_up"):
+                db.execute(f"DROP TRIGGER IF EXISTS {name}")
+            db.executescript("""
+                CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id',
+                                                           tokenize='unicode61 remove_diacritics 2');
+                CREATE TRIGGER chunks_fts_in AFTER INSERT ON chunks BEGIN
+                    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                CREATE TRIGGER chunks_fts_out AFTER DELETE ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+                END;
+                CREATE TRIGGER chunks_fts_up AFTER UPDATE OF text ON chunks BEGIN
+                    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+                    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+                END;""")
+            db.execute("INSERT INTO chunks_fts(chunks_fts) VALUES ('rebuild')")
+            db.execute("INSERT OR REPLACE INTO meta VALUES('text', ?)", (TEXT_FORM,))
+
+
+def _server() -> bool:
+    """Whether the embedding server answers now (a refresh then embeds; else it keeps words only, for later)."""
+    if os.environ.get("MEMORY_EMBED") == "off":
+        return False
+    try:
+        embed(["ready"], timeout=10.0)
+        return True
+    except Exception:  # noqa: BLE001  (away, slow or refusing: words only this time)
+        return False
+
+
+def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
+    """Bring the index up to date with Life: new and changed files in, removed ones dropped. Words first: every note's
+    passages are searchable by words when this ends, with their vectors when the embedding server answered (else
+    later: the next refresh that can embeds them). vectors False: words only (the quick refresh after a turn).
     One refresh at a time (a second caller returns at once); `seconds` stops a long first build early, and
     the next refresh continues where it stopped."""
     root = life.life()
     if not root:
         return {"life": False}
-    began, done = time.monotonic(), {"embedded": 0, "removed": 0, "files": 0}
+    began, done = time.monotonic(), {"embedded": 0, "removed": 0, "files": 0, "words": 0}
     with closed_file(INDEX.with_suffix(".lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -212,24 +302,63 @@ def refresh(seconds: float | None = None) -> dict:
             db.execute("INSERT OR REPLACE INTO meta VALUES('model', ?)", (EMBED_MODEL,))
             db.execute("INSERT OR REPLACE INTO meta VALUES('life', ?)", (str(root),))
             db.execute("INSERT OR REPLACE INTO meta VALUES('chunker', ?)", (CHUNKER,))
-        now, had = _files(root), dict((p, (m, s)) for p, m, s in db.execute("SELECT path, mtime_ns, size FROM files"))
-        for path in [p for p in had if now.get(p) != had[p]]:
+        _text_layer(db, root)
+        with closed_file(INDEX.with_suffix(".fresh"), "w"):
+            pass  # (its time: when the notes were last looked at, fresh_words)
+        now = _files(root)
+        had = {p: ((m, s), e, w) for p, m, s, e, w in db.execute("SELECT path, mtime_ns, size, embedded, words FROM files")}
+        for path in [p for p in had if now.get(p) != had[p][0]]:
             with db:
                 db.execute("DELETE FROM chunks WHERE path=?", (path,)); db.execute("DELETE FROM files WHERE path=?", (path,))
             done["removed"] += path not in now
-        for path in sorted(p for p in now if now[p] != had.get(p)):
+        server = vectors and _server()
+        if vectors and not server:
+            done["vectors"] = "later: the embedding server did not answer"
+        new = [p for p in now if now[p] != had.get(p, (None,))[0]]
+        waiting = [p for p in now if p in had and had[p][0] == now[p] and not had[p][1] and server]  # (vectors owed)
+        short = [p for p in now if p in had and had[p][0] == now[p] and not had[p][2] and p not in waiting]
+        # (words first: the notes that need no embedding, then the rest, each in its folder's order)
+        for path in sorted(new + waiting, key=lambda p: (_wants_vectors(p, now[p][1]) and server, p)) + sorted(short):
             if seconds is not None and time.monotonic() - began > seconds:
                 done["more"] = True
                 break
-            parts = pieces((root / path).read_text(errors="replace"))
-            vectors = [embed([f"{path}\n{text}" for _, text in parts[i:i + BATCH]]) for i in range(0, len(parts), BATCH)]
+            try:
+                text = (root / path).read_text(errors="replace")
+            except OSError:
+                continue
+            every = pieces(text, least=1)
+            if path in short:  # (an older index: its short passages added, its vectors kept as they are)
+                with db:
+                    for line, piece in every:
+                        if len(piece) < LEAST:
+                            db.execute("INSERT INTO chunks(path, line, text, vec) VALUES(?,?,?,NULL)", (path, line, piece))
+                    db.execute("UPDATE files SET words=1 WHERE path=?", (path,))
+                done["words"] += 1
+                continue
+            wanted = server and _wants_vectors(path, now[path][1])
+            vectors_of: dict[int, bytes] = {}
+            if wanted:
+                long = [i for i, (_, piece) in enumerate(every) if len(piece) >= LEAST or _short_line(piece)]
+                try:
+                    for i in range(0, len(long), BATCH):
+                        batch = long[i:i + BATCH]
+                        for at, vector in zip(batch, embed([f"{path}\n{_heading(every, j)}{every[j][1]}" for j in batch])):
+                            vectors_of[at] = vector.tobytes()
+                except Exception as e:  # noqa: BLE001  (its server went away: words now, vectors on a later refresh)
+                    server, wanted, vectors_of = False, False, {}
+                    done["vectors"] = f"later: {why_not(e)}"
             with db:  # a file's passages and its row land together: a stopped build never half-knows a file
-                for (line, text), vector in zip(parts, (v for batch in vectors for v in batch)):
-                    db.execute("INSERT INTO chunks(path, line, text, vec) VALUES(?,?,?,?)", (path, line, text, vector.tobytes()))
-                db.execute("INSERT OR REPLACE INTO files VALUES(?,?,?)", (path, *now[path]))
-            done["embedded"] += len(parts)
+                db.execute("DELETE FROM chunks WHERE path=?", (path,))
+                for i, (line, piece) in enumerate(every):
+                    db.execute("INSERT INTO chunks(path, line, text, vec) VALUES(?,?,?,?)",
+                               (path, line, piece, vectors_of.get(i)))
+                db.execute("INSERT OR REPLACE INTO files(path, mtime_ns, size, embedded, words) VALUES(?,?,?,?,1)",
+                           (path, *now[path], int(wanted or not _wants_vectors(path, now[path][1]))))
+            done["embedded"] += len(vectors_of)
             done["files"] += 1
-        if not done.get("more"):
+        if not done.get("more") and server:
+            done["short"] = _short_vectors(db, began, seconds)
+        if not done.get("more") and server:
             try:  # (her conversation record, newest first, in the time left)
                 done.update(_refresh_said(db, began, seconds))
             except life.Unreadable:
@@ -238,6 +367,72 @@ def refresh(seconds: float | None = None) -> dict:
                 done["said"] = f"not now: {why_not(e)}"
         db.close()
     return {**done, "seconds": round(time.monotonic() - began, 1)}
+
+
+def _short_line(piece: str) -> bool:
+    """A passage under LEAST with a line that is no heading ("# Diet / - I am lactose intolerant."): searched by meaning
+    too, with its note's heading beside it when it has none of its own (_heading); she is shown the passage itself."""
+    return len(piece) < LEAST and any(line.strip() and not line.lstrip().startswith("#") for line in piece.split("\n"))
+
+
+def _heading(every: list[tuple[int, str]], at: int) -> str:
+    """The heading a short passage stands under, for its vector alone ("# Diet\n"); nothing for a long passage or one
+    that holds its heading."""
+    if len(every[at][1]) >= LEAST or every[at][1].lstrip().startswith("#"):
+        return ""
+    return next((piece.split("\n")[0] + "\n" for _, piece in reversed(every[:at]) if piece.lstrip().startswith("#")), "")
+
+
+def _short_vectors(db: sqlite3.Connection, began: float, seconds: float | None) -> int:
+    """An index from before short lines had vectors: theirs now, in the time left, each with its note's heading. Only
+    rows with none; every vector there is kept, nothing is built again. A search's copy then reads it all again."""
+    away = " ".join("AND c.path NOT LIKE ?" for _ in WORDS_ONLY)  # (a note searched by its words alone keeps none)
+    rows = [(row, path, line, text) for row, path, line, text, size in db.execute(
+        "SELECT c.id, c.path, c.line, c.text, f.size FROM chunks c JOIN files f ON f.path = c.path WHERE c.vec IS NULL "
+        f"AND f.embedded=1 AND f.size <= ? AND length(c.text) < ? {away}",
+        (MAX_FILE, LEAST, *(f"{folder}/%" for folder in WORDS_ONLY))).fetchall()
+        if _wants_vectors(path, size) and _short_line(text)][:4000]
+    added = 0
+    for i in range(0, len(rows), BATCH):
+        if seconds is not None and time.monotonic() - began > seconds:
+            break
+        batch = rows[i:i + BATCH]
+        heads = [(db.execute("SELECT text FROM chunks WHERE path=? AND line<? AND ltrim(text) LIKE '#%' ORDER BY line DESC "
+                             "LIMIT 1", (path, line)).fetchone() or [""])[0].split("\n")[0]
+                 if not text.lstrip().startswith("#") else "" for _, path, line, text in batch]
+        try:
+            vectors = embed([f"{path}\n{head}\n{text}" if head else f"{path}\n{text}"
+                             for (_, path, _, text), head in zip(batch, heads)])
+        except Exception:  # noqa: BLE001  (its server away: on a later refresh)
+            break
+        with db:
+            for (row, *_), vector in zip(batch, vectors):
+                db.execute("UPDATE chunks SET vec=? WHERE id=? AND vec IS NULL", (vector.tobytes(), row))
+            db.execute("INSERT OR REPLACE INTO meta VALUES('taken', COALESCE((SELECT value FROM meta WHERE key='taken'), 0) + 1)")
+        added += len(batch)
+    return added
+
+
+def deep_words(words: str, seen: tuple[str, ...] = (), limit: int = 5) -> list[dict]:
+    """Deep Memory's second look by words too (her recall's word search, B.3), as passages its helper reads: only what
+    comes up by itself (never the folders found only when asked for), as the files stand now (forgets and corrections
+    held), none it was shown already. Each with all its lines: they are bounded already (life.RECALL_LINE_ROOM and
+    life.LABEL_ROOM each); cut at 900 in the file's order, the best of four lines, when last, fell out."""
+    try:
+        hits, _ = life.search_hits(words, files=limit, until=time.monotonic() + 0.85)
+    except life.Unreadable:
+        return []
+    out, seen = [], frozenset(seen)
+    for hit in hits:
+        path = hit["path"]
+        keys = [f"{path}:{n}" for n, _ in hit.get("lines") or []]
+        if words_only(path) or not keys or not is_new({"path": path, "keys": keys}, seen):
+            continue
+        body = "\n".join(f"{line}" for _, line in hit["lines"])
+        out.append({"path": path, "line": hit["lines"][0][0], "source": hit["source"], "keys": keys,
+                    "text": f"({hit['source']}) {body}",
+                    "score": 0.0, "by": "words"})
+    return out
 
 
 def _who(row: dict) -> str:
@@ -293,6 +488,11 @@ def searched() -> dict[int, tuple[dict, str]]:
 
 
 def withheld_rows() -> frozenset[int]:
+    """Once per pass (one recall, one turn's look: life.one_pass), as below; outside a pass, worked out each time."""
+    return life._once(("memory", "withheld_rows"), _withheld_rows_now)
+
+
+def _withheld_rows_now() -> frozenset[int]:
     """The rows of the record no reader carries, besides what the change list takes out: the stretch of a summary that
     is there and cannot be read (nobody can tell what a change carried from it: it fails closed). A summary whose file
     was changed or deleted withholds nothing: nothing typed tells his hand edit from her own night routine's rewrite of
@@ -312,9 +512,36 @@ def withheld_rows() -> frozenset[int]:
     state = _summaries_state(root)  # (read before the rows are worked out: a change meanwhile is seen next time)
     key = (state, record, life.revision(), str(relationship.LOG))
     if _HIDDEN.get("key") != key:
+        if _HIDDEN.get("key") and _appended(_HIDDEN["key"], key, _HIDDEN.get("tail", b"")):
+            _HIDDEN["key"], _HIDDEN["tail"] = key, _tail(relationship.LOG, record)
+            return _HIDDEN["rows"]  # (only new messages since: none of them is in a summary that is there)
         _HIDDEN.update(key=None, rows=_hidden(root))
-        _HIDDEN["key"] = key
+        _HIDDEN["key"], _HIDDEN["tail"] = key, _tail(relationship.LOG, record)
     return _HIDDEN["rows"]
+
+
+def _tail(log: Path, record) -> bytes:
+    """The record's last bytes as they were when withheld_rows was worked out (what an append keeps as it was)."""
+    if not record:
+        return b""
+    try:
+        with log.open("rb") as f:
+            f.seek(max(0, record[4] - 256))
+            return f.read(min(256, record[4]))
+    except OSError:
+        return b""
+
+
+def _appended(old: tuple, new: tuple, tail: bytes) -> bool:
+    """Whether the record only grew since `old` (the record is only ever appended to: core/relationship.append): the
+    same summaries, change list and file, longer, its earlier last bytes where they were. Then the rows withheld are the
+    same (B.3: before, every new message made each recall read every summary again, about 0.4 s on 3,200 of them)."""
+    (state, record, revision, log), (state2, record2, revision2, log2) = old, new
+    if state != state2 or revision != revision2 or log != log2 or not record or not record2 or not tail:
+        return False
+    if record[:2] != record2[:2] or record2[4] < record[4]:
+        return False
+    return _tail(Path(log2), record) == tail
 
 
 _HIDDEN: dict = {}  # (withheld_rows, and the state it was worked out from)
@@ -439,7 +666,10 @@ def top_up() -> None:
     turn's search uses what is there, and says what is not). Only into an index that exists (refresh builds it), and
     only when the record or its changes moved since the last one ended whole."""
     global _topped
-    if os.environ.get("MEMORY_EMBED") == "off" or not life.life() or not INDEX.exists():
+    if not life.life() or not INDEX.exists():
+        return
+    fresh_words()
+    if os.environ.get("MEMORY_EMBED") == "off":
         return
     try:
         from core import relationship
@@ -468,8 +698,106 @@ def top_up() -> None:
     threading.Thread(target=run, name="memory-said", daemon=True).start()
 
 
+_fresh: dict = {"run": None}
+
+
+def fresh_words() -> None:
+    """New and changed notes into her search by words, at most every FRESH seconds: a refresh of words alone in a
+    process of its own, at low priority, never waited for (a walk of a large Life in her own process would take turns
+    from her). The embedding of what changed waits for the next whole refresh."""
+    if os.environ.get("MEMORY_FRESH") == "off" or (_fresh["run"] is not None and _fresh["run"].poll() is None):
+        return
+    try:  # (every refresh marks its start: FRESHED)
+        if time.time() - INDEX.with_suffix(".fresh").stat().st_mtime < FRESH:
+            return
+    except OSError:
+        pass  # (no refresh marked yet: one now)
+    try:
+        _fresh["run"] = subprocess.Popen(
+            [os.sys.executable, "-m", "core.memory", "refresh", "--words"], cwd=str(Path(__file__).resolve().parents[1]),
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            preexec_fn=lambda: os.nice(10))
+    except OSError as e:
+        logging.getLogger("viventium.memory").info("the quick refresh of her words could not start: %s", e)
+
+
+def _fold(text: str) -> str:
+    """Text as her search by words compares it: lower case, accents and marks taken off (as unicode61 with
+    remove_diacritics reads it), so a line found by the index is found again in its file."""
+    if text.isascii():  # (most lines: nothing to take off; the long way spent most of a word search's time)
+        return text.lower()
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower()) if not unicodedata.combining(c))
+
+
+def word_pattern(words: list[str]) -> re.Pattern:
+    """Where any of these words starts a word in folded text ("book" finds "booking"; "e-bike" finds "e-bike")."""
+    return re.compile(r"(?<!\w)(" + "|".join(life.word_regex(_fold(w)) for w in words) + ")")
+
+
+def _match(words: list[str]) -> str:
+    """An FTS5 query for any of these words, each a quoted phrase matched as a prefix (a hyphen, a quote or a word
+    FTS5 keeps for itself is never read as its syntax: Hermes Agent's _sanitize_fts5_query, MIT)."""
+    return " OR ".join('"' + w.replace('"', '""') + ('"' if life.whole_word(w) else '"*') for w in words if w.strip())
+
+
+def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0) -> list[tuple] | None:
+    """The passages of her index holding any of these words, best first by BM25: (path, line, text, the file's time),
+    at most WORD_ROWS, never a message of the record (said_words reads those as they stand). `within`: only below
+    those Life folders. None when the index has no words of this Life yet (the caller searches the files themselves)."""
+    root = life.life()
+    if not root or not words or not INDEX.exists():
+        return None
+    try:
+        db = sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True, timeout=max(0.05, wait))
+    except sqlite3.Error:
+        return None
+    try:
+        meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN ('life', 'text')").fetchall())
+        if meta.get("life") != str(root) or meta.get("text") != TEXT_FORM:
+            return None
+        where, args = "", [_match(words)]
+        if within:
+            where = " AND (" + " OR ".join("substr(c.path, 1, ?) = ?" for _ in within) + ")"
+            for folder in within:
+                prefix = folder.rstrip("/") + "/"
+                args += [len(prefix), prefix]
+        rows = db.execute(
+            "SELECT c.path, c.line, c.text, COALESCE(f.mtime_ns, 0) FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid "
+            f"LEFT JOIN files f ON f.path = c.path WHERE chunks_fts MATCH ? AND c.path != ?{where} ORDER BY rank LIMIT ?",
+            [args[0], SAID, *args[1:], WORD_ROWS]).fetchall()
+        return rows
+    except sqlite3.Error as e:  # (no table yet, busy past its wait, a query it cannot read: the files themselves)
+        logging.getLogger("viventium.memory").info("her search by words fell back to the files: %s", e)
+        return None
+    finally:
+        db.close()
+
+
+_index_lock = threading.Lock()  # (one load at a time: a search that comes while one runs waits for it, never a second)
+
+
+def warm() -> None:
+    """Her start: the index loaded in the background, so her first search finds it ready. Nothing waits for it; a
+    search that comes while it loads waits for that load (_index_lock), never starts a second one."""
+    if life.life() and os.environ.get("MEMORY_EMBED") != "off":
+        _pool.submit(_warm)
+
+
+def _warm() -> None:
+    try:
+        _index()
+    except Exception as e:  # (a search later says what is wrong, in its own words; the start never fails on it)
+        logging.getLogger("viventium.memory").info("the index was not loaded at the start: %s", type(e).__name__)
+
+
 def _index() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
     """The whole index in memory (a few thousand passages), reloaded when a refresh has changed it."""
+    with _index_lock:
+        return _index_now()
+
+
+def _index_now() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
     global _loaded
     root = life.life()
     try:
@@ -489,7 +817,8 @@ def _index() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
         # reads listed its passages twice on the next reload
         kept = _loaded if _loaded is not None and _loaded[0][1] == stamp[1] and _loaded[2] and _loaded[3] == taken else None
         since = kept[4] if kept else 0
-        rows = db.execute("SELECT id, path, line, text, vec FROM chunks WHERE id > ?", (since,)).fetchall() if mine else []
+        rows = db.execute("SELECT id, path, line, text, vec FROM chunks WHERE id > ? AND vec IS NOT NULL",
+                          (since,)).fetchall() if mine else []  # (a passage found by words alone has no vector)
         db.close()
         matrix = np.frombuffer(b"".join(r[4] for r in rows), dtype=np.float32).reshape(len(rows), -1) if rows \
             else np.zeros((0, 1), dtype=np.float32)
@@ -539,14 +868,15 @@ def windows(text: str) -> list[str]:
 
 
 def nearest(query: str | list[str], k: int = 6, under: tuple[str, ...] = (), timeout: float = 5.0,
-            spans: bool = False, said: tuple[int, int] | None = None) -> Near:
+            spans: bool = False, said: tuple | None = None) -> Near:
     """The passages closest in meaning to `query` (all of it: a long one in parts, each passage scored by the part it
     is closest to; a list: each of its texts so, the closest of all of them scoring a passage): (how alike 0..1, file, line, text), best first, each as it stands now (core/life.current, by the
     passages a change names; a conversation forgotten whole is not searched). `under` keeps it to files below those
     Life folders. spans: each with the last line of the file it runs to, too (a look offers the passage by its own
     lines, never its first line alone). Empty and not answered (Near) when there is no index or the embedding server did not answer, with why. One pass: the change list, her index and each summary read once for all of it (before,
     with line forgets carried, every passage had read them again, and the search took seconds).
-    said: (how many, below which row; 0 for all) the messages of her conversation record closest to it too, from the
+    said: (how many, below which row; 0 for all[, rows never found, rows weighed SEEN less]) the messages of her
+    conversation record closest to it too (_said_near), from the
     same query, in `.said`: (how alike, SAID, row, the piece found), each message once and as it stands now; `.unsaid`
     counts the messages the index does not hold yet (the result is not whole)."""
     with life.one_pass():
@@ -559,7 +889,7 @@ def nearest(query: str | list[str], k: int = 6, under: tuple[str, ...] = (), tim
 
 
 def _nearest(query: str | list[str], k: int, under: tuple[str, ...], timeout: float,
-             said: tuple[int, int] | None = None) -> Near:
+             said: tuple | None = None) -> Near:
     if os.environ.get("MEMORY_EMBED") == "off":
         return Near(answered=False)
     matrix, rows = _index()
@@ -606,11 +936,14 @@ def _nearest(query: str | list[str], k: int, under: tuple[str, ...], timeout: fl
     return found
 
 
-def _said_near(scores: np.ndarray, in_record: np.ndarray, rows: list, k: int, below: int) -> tuple[list, int]:
+def _said_near(scores: np.ndarray, in_record: np.ndarray, rows: list, k: int, below: int,
+               skip: frozenset[int] = frozenset(), last: frozenset[int] = frozenset()) -> tuple[list, int]:
     """The record's messages closest to the query (its scores), below row `below` (0: all), each once and only while
     its index piece is still one of its pieces as it stands now (a message forgotten or changed since its top-up is
-    not found until it is embedded again): best first, alike ones (CLOSE) his and Workers' first, then the newest. And
-    how many messages the index does not hold as they stand now (not yet in it, or changed since)."""
+    not found until it is embedded again): best first, each weighed by how long before the question it was said
+    (OLDER), alike ones (CLOSE) his and Workers' first, then the newest. And
+    how many messages the index does not hold as they stand now (not yet in it, or changed since). Never the rows in
+    `skip`; the rows in `last` (what her conversation carries) weigh SEEN less."""
     said, cache = searched(), {}  # (Unreadable: the caller says it)
 
     def now(n: int) -> tuple[dict | None, list[str]]:
@@ -623,22 +956,40 @@ def _said_near(scores: np.ndarray, in_record: np.ndarray, rows: list, k: int, be
         held.setdefault(rows[i][1], []).append(rows[i][2])
     unsaid = sum(1 for n, (_, text) in said.items() if (not below or n < below) and held.get(n) != (
         [text] if len(text) <= 2 * CHUNK else _said_pieces(text)))
-    best: dict[int, tuple[float, str]] = {}
+    # When it was asked: the record's newest message (his words this turn are in it). A message weighs less the longer
+    # before that it was said (OLDER), so his own words of an hour before outrank a near copy of a talk from ten days
+    # back: typed time, never what the words say. Its date goes with it (said_block), for her mind to judge.
+    asked = max((_when(row) or 0.0 for row, _ in said.values()), default=0.0)
+
+    def weight(n: int, score: float) -> float:
+        when = _when(now(n)[0] or {}) or asked  # (a message with no readable time: no age weight)
+        return score - OLDER * float(np.log1p(max(0.0, asked - when) / 86400)) - (SEEN if n in last else 0.0)
+    best: dict[int, tuple[float, str, float]] = {}
     keep = in_record & (scores > 0)
     if below:
         keep &= np.array([line < below for _, line, _ in rows])
+    if skip:  # (before the shortlist: a long message skipped never fills it with its own pieces)
+        keep &= np.array([line not in skip for _, line, _ in rows])
     places = np.flatnonzero(keep)
-    for i in places[np.argsort(-scores[places])][:k * 4]:
+    for i in places[np.argsort(-scores[places])][:k * 16]:  # (wide: a newer find may stand far down by meaning alone)
         n, piece = rows[i][1], rows[i][2]
-        if n in best or piece not in now(n)[1]:
+        if n in best or n in skip or piece not in now(n)[1]:
             continue
-        best[n] = (float(scores[i]), piece)
-    ranked, rest = [], sorted(best.items(), key=lambda kv: -kv[1][0])
+        best[n] = (float(scores[i]), piece, weight(n, float(scores[i])))
+    ranked, rest = [], sorted(best.items(), key=lambda kv: -kv[1][2])
     while rest:  # (the finds within CLOSE of the best one left, as one band)
-        band = [kv for kv in rest if rest[0][1][0] - kv[1][0] <= CLOSE]
+        band = [kv for kv in rest if rest[0][1][2] - kv[1][2] <= CLOSE]
         rest = rest[len(band):]
         ranked += sorted(band, key=lambda kv: (_later(now(kv[0])[0]), -kv[0]))
-    return [(score, SAID, n, piece) for n, (score, piece) in ranked[:k]], unsaid
+    return [(score, SAID, n, piece) for n, (score, piece, _) in ranked[:k]], unsaid
+
+
+def _when(row: dict) -> float | None:
+    """A message's time, or None when it has none that reads as one."""
+    try:
+        return float(row.get("t"))
+    except (TypeError, ValueError):
+        return None
 
 
 def _later(row: dict) -> int:
@@ -717,9 +1068,9 @@ _turns = ThreadPoolExecutor(max_workers=2, thread_name_prefix="memory-turn")  # 
 
 
 def per_turn(text: str, limit_chars: int = 700, below: int | None = None) -> tuple[str, list[str]]:
-    """This turn's memory note and the files it came from: the word match (core/life.related_hits) and the
-    nearest passage by meaning from the same folders, in the space the word match had alone, each saying where it
-    comes from. Her turn waits TURN_WAIT for the meaning search; if it has not answered by then the turn goes on
+    """This turn's memory note and what of Life it showed, by line (passage_keys): the word match
+    (core/life.related_hits) and the nearest passage by meaning from the same folders, in the space the word match had
+    alone, each saying where it comes from. Her turn waits TURN_WAIT for the meaning search; if it has not answered by then the turn goes on
     with words only (the request itself finishes: never hung up at her wait), and the log says why.
     The whole note gets NOTE_WAIT: her reply never waits on it longer (nothing on her reply path
     waits unbounded); without it she answers from the conversation, and recall is still hers to call.
@@ -745,7 +1096,12 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
         except OSError:
             below = 0
     below = below or 1  # (nothing carried: every message is older; none at all: nothing of the record)
-    meaning = _pool.submit(nearest, text, 3, life.SEARCH_DIRS, TURN_ASK, False, (3, below) if below > 1 else None)
+    try:  # (lines only heard nearby are never in the note: they never take its places among the finds by meaning)
+        heard = frozenset(n for n, (row, _) in said_rows().items() if row.get("heard"))
+    except life.Unreadable:
+        heard = frozenset()
+    meaning = _pool.submit(nearest, text, 3, life.SEARCH_DIRS, TURN_ASK, False,
+                           (3, below, heard) if below > 1 else None)
     try:
         words = life.related_hits(text)
         said = said_words(text, below, least=2, most=3) if below > 1 else []
@@ -783,33 +1139,36 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
             block = said_block(place[0], room, ref=False, heard=False, words=text, piece=place[1], below=below)
         elif kind == "near":
             score, path, line, passage = place[0]
-            block = life.note_block(path, shown(path, line, passage, room), room)
+            block = life.note_block(path, body := shown(path, line, passage, room), room)
         else:
             block = life.note_block(place[0], place[1], room)
         # (never past its size, whatever a correction or a long passage holds: a place that does not fit is left out)
         if block and len("\n\n".join([*blocks, block])) <= limit_chars:
             blocks.append(block)
-            if kind != "said":  # (the Life files it came from)
-                named.append(place[0] if kind == "file" else place[0][1])
+            if kind == "file":  # (what of Life it showed, by line: its lines begin with their number)
+                named += [f"{place[0]}:{m[1]}" for m in re.finditer(r"(?m)^(\d+):", block)]
+            elif kind == "near":
+                named += passage_keys(path, line, passage, body)
     return "\n\n".join(blocks), named
 
 
-def said_words(text: str, below: int = 0, least: int = 1, most: int = 3, skip=()) -> list[tuple[int, int, str]]:
+def said_words(text: str, below: int = 0, least: int = 1, most: int = 3, skip=(), last=()) -> list[tuple[int, int, str]]:
     """The messages of her conversation record that hold the most of these words (life._keywords), as they stand now
     (a word a forget took out is not found), before row `below` (0: all), never the rows in `skip` (his words this
     turn): (how many of the words, row, its words), at least `least` of them, the most first, then his words and
-    Workers' results, then the newest. A word is found at the start of a word ("book" finds "booking")."""
+    Workers' results, then the newest; among as many words, the rows in `last` (what her conversation carries in full)
+    after the others. A word is found at the start of a word ("book" finds "booking")."""
     words = life._keywords(text)
     if len(words) < least:
         return []
-    pattern = re.compile(r"(?<!\w)(" + "|".join(map(re.escape, words)) + ")", re.IGNORECASE)
+    pattern = re.compile(r"(?<!\w)(" + "|".join(map(life.word_regex, words)) + ")", re.IGNORECASE)
     said, found = searched(), []
     for n, (row, text) in said.items():
         if (below and n >= below) or n in skip:
             continue
         if len(held := {m.lower() for m in pattern.findall(text)}) >= least:
             found.append((len(held), n, text))
-    found.sort(key=lambda hit: (-hit[0], _later(said[hit[1]][0]), -hit[1]))
+    found.sort(key=lambda hit: (-hit[0], hit[1] in last, _later(said[hit[1]][0]), -hit[1]))
     return found[:most]
 
 
@@ -864,7 +1223,7 @@ def _found_in(text: str, room: int, words: str = "", piece: str = "") -> str:
         return ""
     at = rest.find(piece) if piece else -1
     if at < 0 and (keys := life._keywords(words)):
-        found = re.search(r"(?<!\w)(" + "|".join(map(re.escape, keys)) + ")", rest, re.IGNORECASE)
+        found = re.search(r"(?<!\w)(" + "|".join(map(life.word_regex, keys)) + ")", rest, re.IGNORECASE)
         at = found.start() if found else -1
     start = max(0, min(max(at, 0) - room // 3, len(rest) - room))
     part = rest[start:start + room]
@@ -877,9 +1236,9 @@ def related(text: str, limit_chars: int = 700) -> str:
 
 def deep(talk: list[tuple[str, str]], seen: tuple[str, ...] = (), limit: int = 5, each: int = 900) -> Near:
     """Deep Memory's candidates: what in Life is nearest in meaning to the last few turns (role, words), each message
-    on its own (talk_parts; a long one in parts: nearest), beyond the files she was already shown. Up to `limit` passages, the
-    closest first, one per file, each starting with where it comes from and when. Candidates only: the cortex decides
-    which of them bear on the talk. Not answered (Near) when its search could not run, with why: never "nothing
+    on its own (talk_parts; a long one in parts: nearest), beyond what she was already shown (by line: is_new). Up to
+    `limit` passages, the closest first, DEEP_PER_FILE per file, each starting with where it comes from and when.
+    Candidates only: the cortex decides which of them bear on the talk. Not answered (Near) when its search could not run, with why: never "nothing
     found". One pass, as nearest."""
     with life.one_pass():
         return _deep(talk, seen, limit, each)
@@ -894,33 +1253,83 @@ def talk_parts(talk: list[tuple[str, str]]) -> list[str]:
     return list(dict.fromkeys(words.strip() for _, words in talk[-4:] if words.strip()))
 
 
+DEEP_SAID = 4  # messages of the record Deep Memory may find, at most (beside its Life passages)
+DEEP_PER_FILE = 1  # passages of one file in one search by meaning (variety); over a look's searches, more may come
+
+
+def said_key(n: int) -> str:
+    """How a message of the record is named among what she was shown (Queen._shown, Deep Memory's `seen`): by its row,
+    so one message found never hides another."""
+    return f"{SAID}:{n}"
+
+
+def passage_keys(path: str, line: int, text: str, body: str | None = None) -> list[str]:
+    """How a passage of Life is named among what she was shown: each of its nonblank lines, "path:line" (recorded: by
+    file, one passage handed back, or two lines in the per-turn note, hid the whole file for the rest of the
+    conversation; Deep Memory found a fact of the old saved memory 4 times in 31, her first look 25). body: what of it
+    she was shown, when cut to its room (a passage runs to 1,785 characters): a line not in it whole is not shown. A
+    file changed since moves its line numbers: at worst a passage is shown again."""
+    flat = " ".join(body.split()) if body is not None else None
+    keys = [f"{path}:{line + i}" for i, words in enumerate(text.split("\n"))
+            if words.strip() and (flat is None or " ".join(words.split()) in flat)]
+    if not keys and flat:  # (one line longer than the room, shown cut: that line)
+        keys = [f"{path}:{line + i}" for i, words in enumerate(text.split("\n")) if words.strip()][:1]
+    return keys
+
+
+def is_new(find: dict, seen) -> bool:
+    """Whether a find shows something not shown yet: one of its lines (a message of the record: its row). A path alone
+    among `seen` is that whole file, as before."""
+    return find["path"] not in seen and any(key not in seen for key in find.get("keys") or [find["path"]])
+
+
 def _deep(talk: list[tuple[str, str]], seen: tuple[str, ...], limit: int, each: int) -> Near:
+    # (B.4) Life, CURRENT.md among it, and every message between them by meaning, from the same query: never a message
+    # her conversation carries now (she reads it already, his words this turn among them), never one only heard nearby
     try:  # (the talk comes from her conversation as it stands: by row, where it is kept; never by its words here)
-        near = nearest(talk_parts(talk), k=12)
+        try:
+            skip = in_view() | frozenset(n for n, (row, _) in said_rows().items() if row.get("heard"))
+        except life.Unreadable:
+            skip = None
+        near = nearest(talk_parts(talk), k=12, said=(DEEP_SAID, 0, skip) if skip is not None else None)
     except life.Unreadable as e:
         return Near(answered=False, why=f"Life could not be read ({e})")
     if not near.answered:
         return Near(answered=False, why=near.why)
-    found, files = [], set(seen)
-    for score, path, line, text in near:
-        if score < DEEP_NEAR or path in files:
+    found, files, seen = [], {}, frozenset(seen)
+    for score, path, line, text in near:  # (best first: past `limit` of them none can be among the last `limit`)
+        if len(found) >= limit:
+            break
+        if files.get(path, 0) >= DEEP_PER_FILE or path in seen:
             continue
         where = life.cite(path, her=True)
         if each <= len(where) + 3:
             continue
         body = shown(path, line, text, each - len(where) - 3)
-        if not body:
+        keys = passage_keys(path, line, text, body) if body else []
+        if not keys or not is_new({"path": path, "keys": keys}, seen):  # (what it would show again, shown already)
             continue
         try:  # (what came of it, when the find is in a conversation summary: its own room, beside the passage)
             more = answers(path, line, line + text.count("\n"))
         except life.Unreadable:
             more = ""
-        files.add(path)
-        found.append({"path": path, "line": line, "source": where,
+        files[path] = files.get(path, 0) + 1
+        found.append({"path": path, "line": line, "source": where, "keys": keys,
                       "text": f"({where}) " + body + (f"\n…\n{more}" if more else ""), "score": round(score, 3)})
-        if len(found) == limit:
-            break
-    return Near(found)
+    for score, _, n, piece in near.said:  # (a message: who said it, where and when, and the messages around it)
+        if said_key(n) in seen or said_key(n) in files:
+            continue
+        try:
+            block, row = said_block(n, each, ref=False, heard=False, piece=piece), searched().get(n, ({}, ""))[0]
+        except life.Unreadable:
+            continue
+        if not block:
+            continue
+        files[said_key(n)] = 1
+        found.append({"path": said_key(n), "line": 0, "name": "a past message", "source": "a past conversation with them",
+                      "text": block, "score": round(score, 3), "ref": {"row": n, "digest": row.get("digest")}})
+    found.sort(key=lambda f: -f["score"])
+    return Near(found[:limit])
 
 
 def _with_answers(hits: list[dict]) -> None:
@@ -939,14 +1348,19 @@ def _with_answers(hits: list[dict]) -> None:
             hit["lines"] = sorted([*hit.get("lines", []), *extra])
 
 
-def search(question: str, only: tuple[str, ...] = (), wait: float | None = None, words: str = "", now=()) -> str:
+def search(question: str, only: tuple[str, ...] = (), wait: float | None = None, words: str = "", now=(),
+           far: float | None = None) -> str:
     """The recall tool: the word search over all of Life (core/life.search), or only the folders his words limit it to,
     then the nearest passages by meaning from files it did not already show, each with where it comes from and when;
     and, unless it is limited to folders, the messages of her conversation record that hold its words or are nearest
     in meaning, each with who said it, when and where, and the messages around it. The search by meaning reads the
     question; the word search its exact words (`words`), else the question's. now: the rows of his words this turn
-    (never a find: they are the question). She asked for it, so she reads and judges the result; what it could not
-    search is said, never taken as "nothing there"."""
+    (never a find: they are the question); the messages her conversation carries weigh a little less (in_view: she
+    has them in front of her); the messages it finds are weighed by how long before the question they were said
+    (_said_near), each with its date. She asked for it, so she reads and judges the result; what it could not search
+    is said, never taken as "nothing there". wait: one deadline from here through the written result (B.3): what each
+    half found by then is given, a half that did not finish is said."""
+    end = None if wait is None else time.monotonic() + wait
     try:
         within = life.folders_named(only) if only else ()
     except OSError:
@@ -954,17 +1368,46 @@ def search(question: str, only: tuple[str, ...] = (), wait: float | None = None,
     if only and not within:
         return f"There is no folder called {', '.join(only)} in their Life: nothing was searched."
     with life.one_pass():  # (one recall: the change list, the record and each summary read once)
-        return _search(question, within, wait, words or question, set(now))
+        return _search(question, within, end, words or question, set(now), far)
 
 
-def _by_words(words: str, within: tuple[str, ...], issues: set[str]) -> tuple[list[dict], int]:
-    hits, matched = life.search_hits(words, only=within, issues=issues)
+def in_view() -> frozenset[int]:
+    """The record's messages a new conversation carries (relationship.carried_from, as the per-turn note reads it; whole
+    or as an excerpt, and an open session's own window may differ): her mind has them in front of her, so in her
+    recall's record half they weigh a little less (SEEN) than what it does not hold, and are still found. Read only
+    (never relationship.recent, which writes the excerpts' files); anything unreadable: no weight at all."""
+    from core import relationship
+    try:
+        first = relationship.carried_from()
+        return frozenset(n for n in searched() if n >= first) if first else frozenset()
+    except Exception:  # noqa: BLE001 (a soft weight: never what stops a recall)
+        return frozenset()
+
+
+def _by_words(words: str, within: tuple[str, ...], issues: set[str], until: float | None = None) -> tuple[list[dict], int]:
+    hits, matched = life.search_hits(words, only=within, issues=issues, until=until)
     _with_answers(hits)
     return hits, matched
 
 
-def _search(question: str, within: tuple[str, ...], wait: float | None = None, words: str = "",
-            now: set[int] = frozenset()) -> str:
+# Said when her recall found nothing (before she says she does not know, a Worker looks further).
+# (a question is already the ask: she looks, never offers to look and waits for a yes)
+LOOK_FURTHER = ("Their question already asks you to find it: send a Worker now to look further for it (their Life "
+                "folder, files, apps and everything it can access), never an offer to look and never a question back, "
+                "before you say you do not have it. Then, if it is still not found, say only that you do not have it.")
+RENDER_ROOM = 0.15  # s of a recall's deadline kept for writing its result
+WORDS_FAR = 4.0  # s: the far limit of her recall's words and record halves, only against a real fault (they finish;
+#                    reached, it is said as the half that did not finish)
+
+
+def _viewed(fn, *args):
+    """One half of her recall, with what her conversation carries worked out in its own thread (in_view: inside the
+    recall's deadline, never before it starts)."""
+    return fn(*args, in_view())
+
+
+def _search(question: str, within: tuple[str, ...], end: float | None = None, words: str = "",
+            now: set[int] = frozenset(), far_s: float | None = None) -> str:
     """Her recall's halves at once, each in its own thread on this recall's pass: the word search over all of Life, the
     word search over her conversation record, and the search by meaning (of both). In sequence, a word search slowed
     by a busy Mac took all of recall's time, and the search by meaning (tens of milliseconds) never ran. With `wait`,
@@ -973,24 +1416,29 @@ def _search(question: str, within: tuple[str, ...], wait: float | None = None, w
     words = words or question
     issues: set[str] = set()
     record = not within  # (a limit to his folders leaves the conversation out)
-    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="recall")
-    try:
-        words_half = pool.submit(contextvars.copy_context().run, _by_words, words, within, issues)
-        meaning_half = pool.submit(contextvars.copy_context().run, nearest, question, k=6, under=within,
-                                   timeout=2.0 if wait is None else max(0.1, min(2.0, wait)),
-                                   said=(SAID_HITS, 0) if record else None)
-        said_half = pool.submit(contextvars.copy_context().run, said_words, words, 0, 1, SAID_HITS, now) if record \
-            else None
-    finally:
-        pool.shutdown(wait=False)
-    end = None if wait is None else time.monotonic() + wait
+    halves = None if end is None else end - RENDER_ROOM  # (the meaning half ends in time for the result to be written)
+    # (the words and the record always finish: they are what must never be lost; only a real fault meets WORDS_FAR)
+    far = None if end is None else time.monotonic() + (WORDS_FAR if far_s is None else far_s)
 
     def left() -> float | None:
-        return None if end is None else max(0.0, end - time.monotonic())
+        return None if halves is None else max(0.0, halves - time.monotonic())
+
+    def left_far() -> float | None:
+        return None if far is None else max(0.0, far - time.monotonic())
+    pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="recall")
     try:
-        hits, matched = words_half.result(timeout=left())
-    except TimeoutError:
-        hits, matched, issues = [], 0, {"it did not finish in time"}  # (a set of its own: the late half still writes)
+        words_half = pool.submit(contextvars.copy_context().run, _by_words, words, within, issues, far)
+        meaning_half = pool.submit(contextvars.copy_context().run, _viewed, lambda view: nearest(
+            question, k=6, under=within, timeout=2.0 if halves is None else max(0.1, min(2.0, left() or 0.1)),
+            said=(SAID_HITS, 0, frozenset(now), view) if record else None))
+        said_half = pool.submit(contextvars.copy_context().run, _viewed, lambda view: said_words(
+            words, 0, 1, SAID_HITS, now, view)) if record else None
+    finally:
+        pool.shutdown(wait=False)
+    try:
+        hits, matched = words_half.result(timeout=left_far())
+    except TimeoutError:  # (a set of its own: the late half still writes)
+        hits, matched, issues = [], 0, {"it did not finish in time"}
     except life.Unreadable as e:
         return life.UNREADABLE_NOTE.format(why=e)
     try:
@@ -1000,7 +1448,7 @@ def _search(question: str, within: tuple[str, ...], wait: float | None = None, w
     except life.Unreadable as e:
         return life.UNREADABLE_NOTE.format(why=e)
     try:
-        said = said_half.result(timeout=left()) if said_half else []
+        said = said_half.result(timeout=left_far()) if said_half else []
     except TimeoutError:
         said, issues = [], issues | {"the conversation's messages were not all read in time"}
     except life.Unreadable as e:
@@ -1014,8 +1462,11 @@ def _search(question: str, within: tuple[str, ...], wait: float | None = None, w
                          sum(len(f"{n}: {line}") + 1 for n, line in h["lines"]) + 2 for h in hits))
     by_word = life.render(hits, matched, limit_chars=room) if life.life() and life._keywords(words) else life.search(words)
     def recalled(path, line, text):
+        # A passage found by meaning whole, as the index cut it (at most 2 x CHUNK characters), with its section; a
+        # corrected one whole whatever its length. Past that cut only the lines a heading brings after it are left out.
         label = life.section_at(life._file_lines(path) or [], line, path)
-        room = max(MEANING_ROOM, len(text) + len(label) + 12) if life.FIX in text or life.FIX in label else MEANING_ROOM
+        whole = len(text) if life.FIX in text or life.FIX in label else min(len(text), 2 * CHUNK)
+        room = whole + len(label) + 12
         more = answers(path, line, line + text.count("\n"))  # (what came of it, when it is a conversation summary)
         return shown(path, line, text, room) + (f"\n…\n{more}" if more else "")
     by_meaning = "\n\n".join(f"[{life.name_of(path)}] {life.cite(path, her=True)}\n{recalled(path, line, text)}"
@@ -1046,8 +1497,10 @@ def _search(question: str, within: tuple[str, ...], wait: float | None = None, w
     unanswered = (
         "If the results do not answer the question, tell the user about the search limit."
         if issues else
-        "What it shows is what you have on it: when nothing here answers what they ask, say only that you do not have "
-        "it, not where you looked, and never that a note or a conversation lacks it."
+        "What it shows is what you have on it. When nothing here answers what they ask: their question already asks "
+        "you to find it: send a Worker now to look further for it (their Life folder, files, apps and everything it can "
+        "access), never an offer to look and never a question back, before you say you do not have it; then say only "
+        "that you do not have it, not where you looked, and never that a note or a conversation lacks it."
     )
     # (said with every result, whatever it holds: never a hint of a forget, and never a claim on his notes)
     head = ("From the user's Life memory" + (f", only {', '.join(within)}, as they asked" if within else
@@ -1058,6 +1511,8 @@ def _search(question: str, within: tuple[str, ...], wait: float | None = None, w
             + (', as is a message marked "you said": what they said, or a Worker found, comes before it' if record
                else "") + ". " + unanswered + "\n\n")
     if not by_meaning and not from_record:
+        if not hits:  # (nothing at all: a Worker looks before she says she does not know)
+            return (notice + by_word + limit + "\n\n" + LOOK_FURTHER).strip()
         return (head if hits or issues else "") + (notice + by_word + limit).strip()
     out = head + notice + (by_word if hits else "")
     if from_record:
@@ -2035,7 +2490,7 @@ def stats() -> dict:
 if __name__ == "__main__":  # python -m core.memory refresh | stats | search "<query>"
     import sys
     if sys.argv[1] == "refresh":
-        print(json.dumps(refresh()))
+        print(json.dumps(refresh(seconds=60, vectors=False) if "--words" in sys.argv else refresh()))
     elif sys.argv[1] == "stats":
         print(json.dumps(stats()))
     elif sys.argv[1] == "search":

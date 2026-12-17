@@ -18,6 +18,8 @@ unused fonts. See [dependencies.csv](dependencies.csv) for the dependency invent
 | --- | --- |
 | LiveKit starter code | MIT. See [LiveKit's licence](../call/ui/LICENSE). Viventium AI removes the Polyform Non-Resale Aura visualizer. |
 | Inter Tight, Public Sans and Commit Mono | SIL OFL 1.1. The full notices are [beside the fonts](../call/ui/fonts/), including the [Commit Mono font licence](../call/ui/fonts/CommitMono-OFL.txt). |
+| Brain surface | [Colin 27, 2008](https://www.bic.mni.mcgill.ca/ServicesAtlases/Colin27Highres). Copyright (C) 1993–2009 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University. The licence permits modification and redistribution with the copyright notice. The authors provide no warranty. We extracted the grey and white matter surface, simplified it and added lighting data and illustrative paths. The [model](../call/ui/lib/soul/bodies/colin27.glb) embeds the notice. |
+| Brain regions | [CerebrA](https://doi.gin.g-node.org/10.12751/g-node.be5e62/), Manera, Dadar, Fonov and Collins (2020), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), accessed through [TemplateFlow](https://github.com/templateflow/tpl-MNI152NLin2009cSym). The simplified overlay uses the thalamus, caudate, putamen, hippocampus, amygdala and brainstem. The surface groups the four outer lobes, cerebellum, brainstem, cingulate and insula using atlas labels and [FreeSurfer lobe conventions](https://surfer.nmr.mgh.harvard.edu/fswiki/CorticalParcellation). The two reference brains differ. This is an illustration. |
 | Provider marks | See [mark provenance](../call/ui/public/marks/PROVENANCE.md) and the [LobeHub MIT notice](notices/LobeHub-MIT.txt). Brand rights remain with the mark holders. |
 | Viventium AI and copied Viventium code, prompts, Life template and media package | FSL-1.1-ALv2 for Viventium AI; permission to distribute copied parts remains to be confirmed. |
 
@@ -34,6 +36,11 @@ Viventium AI downloads and verifies the pinned [official Homebrew installer](htt
 macOS Installer handles approval. The Mac’s Homebrew owner installs and upgrades formulae in the normal Homebrew prefix.
 Viventium AI’s maintainers update the installer pin and checksum. Apple owns updates to any Command Line Tools the Mac needs.
 The apps and formulae carry notices for their bundled dependencies.
+
+On an Apple silicon Mac without Homebrew, the same tools come from conda-forge through
+[pixi](https://pixi.sh) (BSD-3-Clause), as `tools/system/pixi.lock` pins them, and LiveKit server
+from Homebrew's bottle. They go into Viventium AI's own data folder, with each package's own licence; conda-forge's
+FFmpeg is its GPL build. There, the upgrade owner in the table below is Viventium AI's maintainers, through that lock.
 
 | Tool | Licence | Upgrade owner |
 | --- | --- | --- |

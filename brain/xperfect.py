@@ -19,6 +19,7 @@ proven: every refusal and every wait now carries xPerfect's class, dimension and
 job that waits says why (reason)."""
 import logging
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -26,6 +27,7 @@ import os
 import re
 import stat
 import time
+import weakref
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -38,8 +40,24 @@ log = logging.getLogger("xperfect")
 DONE = {"completed", "failed", "cancelled", "interrupted", "needs_input", "blocked"}
 TERMINAL_RUN = {"completed", "failed", "cancelled", "interrupted"}
 PROJECT_TITLE = "Viventium voice"
+_PROJECT_LOCKS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # (per event loop, then per xPerfect
+# and title: one project lookup at a time; a closed loop's go with it)
 THINKING_TITLE = "Viventium subconscious"  # the cortices' own project: never mixed with your jobs (brain/rounds.py)
 GOAL = "job"  # each job conversation's one goal, run on the job's own Worker
+SEP = "#"  # a job on her one coordinator (brain/coordinator.py) is "<conversation>#<its goal>": split() reads it
+_HANDLE = re.compile(r"(/v1/coordinator/conversations/[^/#?]+)#[^/?]*")
+
+
+def split(conversation: str) -> tuple[str, str]:
+    """A job's conversation and its own goal: a job on her one coordinator names both in its handle; a job with a
+    conversation of its own (made before then, a backup run, this Mac's Worker) has GOAL."""
+    real, _, goal = conversation.partition(SEP)
+    return real, goal or GOAL
+
+
+def coordinator_nowhere() -> str:
+    from brain import coordinator
+    return coordinator.NOWHERE
 REPORT_WAIT = 60.0  # s: after a job's Workers finish, how long its coordinator has to report them
 START_READS, START_READ_EVERY = 3, 2.0  # a refused first dispatch: its goal read this often, s apart, before the start fails (_refused)
 CLOSE_KEY = "light-unstarted"  # the key of Light's own stop of a goal its coordinator only recorded (XPerfect._close)
@@ -63,10 +81,15 @@ TURN_BYTES = 128 * 1024
 RESULT_PAGE = 64_000  # the most of a result xPerfect gives at once (read_result); a longer one is read page by page
 # xPerfect's typed marks of a run that waits for room (its queue of host capacity waiters, store.py)
 CAPACITY_WAIT = {"host_capacity", "host_worker_busy"}
+# xPerfect's typed classes for a turn start refused for room (its coordinator.py _RETRYABLE_ADMISSION_CODES): not a
+# refusal of the message. xPerfect keeps the turn and tries it again by itself; after its 7th refusal it tries no more,
+# and Light puts the same turn to it again (brain/coordinator.py start_again). It starts when there is room.
+ROOM = frozenset({"host_capacity", "provider_account_busy", "shared_capacity_busy",
+                  "shared_resource_authority_unavailable"})
 PREPARE_WAIT = 300.0  # s: how long a job's Worker may be refused for room (xPerfect without patch 0007 refuses it)
 ROOM_WAIT = 120.0  # s: the most a run of Light's own waits for room (never more than its own time), then PlaceBusy
-# His live xPerfect (vx xp_ports): the Workers online, the Workers on this Mac. A process with a state of its own (a
-# test, a probe, an eval, the bench) never makes Workers there: they would run on his real accounts and records.
+# Their live xPerfect (vx xp_ports): the Workers online, the Workers on this Mac. A process with a state of its own (a
+# test, a probe, an eval, the bench) never makes Workers there: they would run on their real accounts and records.
 LIVE_APIS = {8866, 8876}
 LIVE_STATES = {"state-cloud", "state-local"}
 GROK_APPROVAL_EXPIRED = "The Grok Worker stopped because its approval request expired."
@@ -104,11 +127,21 @@ class SteerRefused(RuntimeError):
     a goal that ended while another of the job runs, or an xPerfect that did not answer."""
 
 
-def refusal(status: int, text: str = "") -> RuntimeError:
+def refusal(status: int, text: str = "", typed: bool = False) -> RuntimeError:
     """xPerfect's own error answer to a request, as _call raises it: the RuntimeError it always was (the same words), its
-    HTTP status kept with it for a caller that decides by the status (status_of), never by the words."""
+    HTTP status kept with it for a caller that decides by the status (status_of), never by the words. typed (a Worker's
+    creation, _worker: nothing was made): its typed class too, when its answer gives one at its top ({"status":
+    "blocked", "failure_class": ...}: its provider's sign-in missing), read from its whole answer, not the words kept:
+    failure_class_of. Never for a request after a Worker exists, so a class never moves a job that already ran."""
     error = RuntimeError(f"xPerfect {status}: {text[:300]}")
     error.status = status
+    if typed:
+        try:
+            answer = json.loads(text) if text else {}
+        except ValueError:
+            answer = {}
+        if isinstance(answer, dict) and isinstance(answer.get("failure_class"), str):
+            error.failure_class = answer["failure_class"]
     return error
 
 
@@ -116,6 +149,26 @@ def status_of(error: BaseException) -> int:
     """The HTTP status of xPerfect's own error answer (refusal), or 0 for any other error."""
     status = getattr(error, "status", 0)
     return status if isinstance(status, int) else 0
+
+
+def failure_class_of(error: BaseException) -> str:
+    """xPerfect's typed class of its own error answer (refusal), or "" for any other error or an answer without one."""
+    found = getattr(error, "failure_class", "")
+    return found if isinstance(found, str) else ""
+
+
+def forbidden(run: dict) -> bool:
+    """A run its provider refused for this account, by the provider's own typed status: xPerfect's
+    provider_request_rejected with the provider's 403 kept on the run (failure_status_code, as the harness reported it).
+    Its plan or its project will not serve it (Claude Code answers so for a payment past due): the route is down, its
+    account refused (core/accounts REFUSED), and the job moves on (FORBIDDEN). A 400 is the request's own fault: it
+    stays the job's failure. Never read from words."""
+    status = run.get("failure_status_code") if isinstance(run, dict) else None
+    return run.get("failure_class") == "provider_request_rejected" and type(status) is int and status == 403
+
+
+FORBIDDEN = "provider_forbidden"  # (Light's class for a forbidden run: core/accounts REFUSED; xPerfect gives it only as
+# her coordinator's turn blocker, by this same rule: brain/patches/xperfect-0038)
 
 
 STEER_PAUSES = (1.0, 2.0)  # s before a steer xPerfect answered with a 5xx is tried again (it may be passing): then refused
@@ -127,6 +180,11 @@ STEERED = ("queued", "running", "settling")  # the states of a run xPerfect take
 # coordinator goal carries none of its own: think(owned=True) gives its Worker the effort it was asked for).
 EFFORT_ENV = {"claude-code": "WPR_CLAUDE_CODE_EFFORT", "codex-cli": "WPR_CODEX_CLI_REASONING_EFFORT",
               "grok-build": "WPR_GROK_REASONING_EFFORT"}
+# A job's Worker on Claude Code with this Mac's own sign-in starts as Claude Code starts by itself: the person's own
+# settings, plugins, skills, agents and servers, xPerfect's own on top (patch 0040's switch; a standing product rule:
+# no limitation on the Workers' tools and skills). Never her coordinator, an added account (its own folder selects
+# its sign-in), a key, nor Light's own runs (cortices, routines): xPerfect keeps those as they are.
+OWNER_SETUP = {"WPR_CLAUDE_CODE_OWNER_SETUP": "1"}
 THINK_GOAL = "think"  # an owned run's one goal (think(owned=True))
 # The held Grok grant path remains available to stand-in tests. The proof
 # binds the Worker, expiry and deny list to xPerfect's private grant key.
@@ -147,6 +205,7 @@ def _grant_proof(key: bytes, worker: str, expires_at: float, rules: list[str]) -
 # What a run used, as xPerfect reports it (RunResponse)
 USAGE = ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "total_tokens")
 CORTEX_ROLE = "One of Viventium's background cortices: it thinks about one turn of conversation and changes nothing"
+COORDINATING = ("codex-cli", "claude-code")  # (the AIs a conversation can be named on, patch 0030's own list less Grok)
 
 
 # xPerfect's own failure classes (typed, never read from text) that mean the route failed, not the task: a
@@ -157,6 +216,8 @@ ROUTE_DOWN = {"provider_rate_limited", "provider_quota_exhausted", "provider_aut
               "provider_unavailable", "provider_unavailable_before_adapter_call", "provider_upstream_unavailable",
               "provider_temporarily_unavailable", "provider_response_failed", "provider_response_deadline_exceeded",
               "provider_progress_stalled", "provider_model", "provider_readiness", "provider_native",
+              "model_configuration_required",  # (the chosen model is not there for this account: another route may have it)
+              "provider_forbidden",  # (a run its provider refused with its typed 403: forbidden(); a turn: patch 0038)
               *GROK_START_STOPS}  # xPerfect emits these auth codes only before prompting Grok.
 
 
@@ -558,7 +619,8 @@ def fallbacks() -> list[str]:
 def harnesses() -> list[str]:
     """Every Worker a job may go to: the one you prefer first, then the others you chose. With Workers on this
     Mac beside online ones, the one on this Mac is named LOCAL."""
-    online = [os.environ.get("WORKER_PROFILE", "codex-cli"), *fallbacks()]
+    first = os.environ.get("WORKER_PROFILE", "codex-cli")
+    online = ([first] if first else []) + fallbacks()
     if not mixed():
         return online
     return [LOCAL, *online] if os.environ["WORKERS_LOCAL"] == "first" else [*online, LOCAL]
@@ -589,6 +651,23 @@ def parts(token: str) -> tuple[str, str]:
     """A route as (harness, account id), the account "" for this Mac's own sign-in."""
     harness, _, account = (token or "").partition("@")
     return harness, account
+
+
+def route_state(token: str, failure_class: str, cooldown_until: str = "") -> dict:
+    """One route a job or a routine tried and found down, typed, as her note and the record carry it: the route, its
+    harness, the account it ran on ("this_mac": this Mac's own sign-in), xPerfect's failure class, what that class
+    means for the account (core/accounts.kind: limited, sign_in, refused, down), and when xPerfect said its route's
+    cooldown ends (its run's provider_route_cooldown_until), only when it said so."""
+    from core import accounts as found
+    harness, account = parts(token)
+    return {"route": token, "harness": harness, "account": account or "this_mac", "failure_class": failure_class,
+            "state": found.kind(failure_class), **({"cooldown_until": str(cooldown_until)} if cooldown_until else {})}
+
+
+def _cooldown(run: dict) -> dict:
+    """When xPerfect's record of a run says its route's cooldown ends ({"cooldown_until"}), else nothing."""
+    until = run.get("provider_route_cooldown_until") if isinstance(run, dict) else None
+    return {"cooldown_until": str(until)} if until else {}
 
 
 def turned_off() -> set[str]:
@@ -630,6 +709,40 @@ def keep_text(job: str, part: str, text: str) -> Path:
     return path
 
 
+def close_unpicked(job: str) -> None:
+    """As a job leaves (core/jobs.LEAVING, before forget_texts): the Workers prepared for it and not picked are closed
+    (records only, kept until the job closes). In the background: a job's leaving never waits on xPerfect."""
+    try:
+        kept = json.loads(job_text(job, "unpicked").read_text())
+        workers = [str(w) for w in kept.get("workers") or [] if w]
+    except (OSError, ValueError, AttributeError):
+        return
+    if not workers:
+        return
+
+    async def close() -> None:
+        xp = XPerfect(local=bool(kept.get("local")))
+        try:
+            for worker in workers:
+                if not await xp.close(worker):
+                    log.warning("job %s: its unpicked Worker %s could not be closed", job, worker)
+        finally:
+            await xp.http.aclose()
+    import threading
+    threading.Thread(target=lambda: asyncio.run(close()), name=f"unpicked-{job}", daemon=True).start()
+
+
+NAMES = {"claude-code": "Claude Code", "codex-cli": "Codex", "grok-build": "Grok Build"}  # (names only: none better)
+BRIEF_NOTE = ("Your brief for this job is this file, whole and exact ({n:,} characters): read all of it first, then do "
+              "what it gives you to do.\n{path}")
+
+
+def brief_line(job: str, worker: str, brief: str) -> str:
+    """The one line a prepared Worker's start carries: its own brief, kept whole in this job's file (its {worker}, its
+    own tools), so the coordinator never retypes the conversation or their words: the file is them, byte for byte."""
+    return BRIEF_NOTE.format(n=len(brief), path=keep_text(job, f"brief-{worker}", brief))
+
+
 def forget_texts(job: str) -> int:
     """Remove what was kept for a job once it is told (its brief, a long request, each answer's record and texts): how
     many files went."""
@@ -662,7 +775,7 @@ def exact(text: str, limit: int, job: str, part: str, max_bytes: int = 0, note: 
     """A job's words as one request to xPerfect carries them: whole when they fit its limit (always, but for a very
     long dictation with a very long conversation); else saved whole in this job's own file and referred to by its full
     path, with as much of the beginning as fits. Never cut without saying where the rest is (a Worker's goal was
-    cut at 4,000 characters, and his words after that never reached it). max_bytes: a limit in UTF-8 bytes as well
+    cut at 4,000 characters, and their words after that never reached it). max_bytes: a limit in UTF-8 bytes as well
     (a coordinator's turn: TURN_BYTES). note: the line that names the file ({n} characters, {path}), as its reader
     should take it (EXACT_NOTE: the work itself; MESSAGE_NOTE: one message of a conversation)."""
     if len(text) <= limit and (not max_bytes or len(text.encode("utf-8")) <= max_bytes):
@@ -713,7 +826,7 @@ def _owner_only(path: Path, files: tuple[str, ...] = (), tree: bool = False) -> 
 
 
 def _private_states(state: Path) -> None:
-    """His Workers' records and xPerfect's secrets stay his: this xPerfect's state, and the Codex home the Workers on
+    """Their Workers' records and xPerfect's secrets stay their: this xPerfect's state, and the Codex home the Workers on
     this Mac use (its sessions are their conversations)."""
     _owner_only(state, files=("secrets.json", "unlock-password", "config.json"))
     from core.paths import data
@@ -776,12 +889,12 @@ def reason(facts: dict) -> str:
 
 def _refuse_live_for_tests(api: str, state: Path) -> None:
     """Workers of a test (any process with its own state folder: a test, a probe, an eval, the bench) are made only on
-    an xPerfect of its own, never on his live one (its ports, or the live state folders vx sets up). His live Light is
-    named, never inferred from folders: VX_RUNTIME=live, which vx exports to the processes it starts for his live
+    an xPerfect of its own, never on their live one (its ports, or the live state folders vx sets up). Their live Light is
+    named, never inferred from folders: VX_RUNTIME=live, which vx exports to the processes it starts for their live
     Light; tests, probes, benches and clones never carry it. (Combined with core.state.live_reason where it is
     there.) Checked before anything else is done."""
     if os.environ.get("VX_RUNTIME") == "live":
-        return  # (his live Light)
+        return  # (their live Light)
     where = urlsplit(api)
     if (where.hostname in ("127.0.0.1", "localhost", "::1") and where.port in LIVE_APIS) \
             or (state.name in LIVE_STATES and state.parent.name == "brain"):
@@ -797,10 +910,11 @@ def slots(local: bool = False) -> int:
         return 3
 
 
-def _pending(turn: dict) -> bool:  # not answered yet: queued, running, or blocked for a retry
+def _pending(turn: dict) -> bool:  # not answered yet: queued, running, blocked for a retry, or held for room
     if turn.get("blocker") in ROUTE_DOWN:  # its route is down: its Workers' own results stand, no waiting on it
         return False
-    return not turn.get("response_json") and (not turn.get("blocker") or bool(turn.get("retry_after_at")))
+    return not turn.get("response_json") and (not turn.get("blocker") or bool(turn.get("retry_after_at"))
+                                              or (turn.get("blocker") in ROOM and not turn.get("request_id")))
 
 
 def reports(local: bool = False) -> bool:
@@ -845,7 +959,7 @@ def _reported(turns: list[dict]) -> set[str] | None:
     return runs
 
 
-def unstarted(snap: dict, own: tuple[str, ...] = (GOAL,)) -> list[dict]:
+def unstarted(snap: dict, own: tuple[str, ...] = ()) -> list[dict]:
     """The goals of a job that its coordinator recorded and never gave to a Worker, once the job is otherwise over: the
     ones Light closes (XPerfect._close), so the job can end and nothing starts after it is told. (Without it, a second
     goal the coordinator records for the same request would hold a finished, reported job open.)
@@ -860,10 +974,12 @@ def unstarted(snap: dict, own: tuple[str, ...] = (GOAL,)) -> list[dict]:
     Never a goal Light made itself (own: the job; and any goal named as their answer to its Worker is, GOAL-key: one
     whose dispatch did not land is sent again by answer, never closed)."""
     turns, goals = snap.get("turns") or [], snap.get("goals") or []
+    base = snap.get("own_goal") or GOAL  # (a job on her one coordinator: its own goal, brain/coordinator.py view)
+    own = own or (base,)
 
     def stray(goal: dict) -> bool:
         name = str(goal.get("goal_id") or "")
-        return recorded_only(goal) and name not in own and not name.startswith(GOAL + "-")
+        return recorded_only(goal) and name not in own and not name.startswith(base + "-")
     left = [g for g in goals if stray(g)]
     rest = [g for g in goals if not stray(g) and not _never_ran(g)]
     if not left or not rest or not turns:
@@ -899,20 +1015,36 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     if any(_pending(t) for t in turns) or any(g.get("state") not in DONE for g in goals):
         return None
     last = turns[-1]
+    # (with no report of the coordinator's, the Workers' own results stand: a job none of whose goals completed, one of
+    # them failed, ended failed, never "completed" with no result)
+    failed = [g for g in goals if g.get("state") in ("failed", "blocked")]
+    if goals and failed and not any(g.get("state") == "completed" for g in goals):
+        # (its reason in a person's words when its Worker's run gave one, xPerfect's failure_user_message; else its class)
+        why = failed[-1].get("failure_user_message") or failed[-1].get("failure_class") or "failed"
+        stands = {"state": "failed", "error_text": f"its background work ended: {why}"}
+    else:
+        stands = {"state": "completed", "goals": goals, "output_text": ""}
     if goals and last.get("origin") != "worker_results":
         if quiet_since is None or (now or time.time()) - quiet_since < (REPORT_WAIT if wait is None else wait):
             return None  # the coordinator has not reported its Workers' results yet
-        return {"state": "completed", "goals": goals, "output_text": ""}
+        return stands
     if goals and not last.get("response_json"):
         # Its Workers finished, and the coordinator's report of them failed (its own route down: a file
         # made on the backup was told as "failed"): the Workers' own results stand.
-        return {"state": "completed", "goals": goals, "output_text": ""}
+        return stands
     if last.get("response_json"):
         reply = json.loads(last["response_json"])["choices"][0]["message"].get("content") or ""
         return {"state": "completed", "output_text": reply}
     return {"state": "cancelled" if last.get("blocker") == "cancelled" else "failed",
             "error_text": f"its background work ended: {last.get('blocker')}",
             **({"failure_class": last["blocker"]} if last.get("blocker") in ROUTE_DOWN else {})}
+
+
+async def found_verified(found, account_id: str, at) -> None:
+    """core/accounts verified: remembered at once (her routes no longer rest it on an older "sign in" mark), its file
+    written within a question's own short time; when that time passes, the next look writes it."""
+    found.verified(account_id, at, write=False)
+    await found.during_question_async(found.verified, account_id, at)
 
 
 class XPerfect:
@@ -938,32 +1070,70 @@ class XPerfect:
         self.recovery_every = recovery_every(local)  # (a goal only recorded is closed after CLOSE_CYCLES of these)
 
     async def _call(self, method: str, path: str, body: dict | None = None) -> dict:
+        real = _HANDLE.sub(r"\1", path)  # (a job's handle on her one coordinator: its conversation's own address)
+        if real != path and re.fullmatch(r"/v1/coordinator/conversations/[^/?]+/stop", real):
+            raise RuntimeError("A job on her one coordinator is stopped by its own goals, never the conversation (its "
+                               "stop would cancel every later turn): XPerfect.stop")
+        path = real
         response = await self.http.request(method, path, json=body)
         if response.is_error:
             raise refusal(response.status_code, response.text)
         return response.json()
 
     async def _project(self) -> str:
-        if not self.project:
-            self.owner = (await self._call("GET", "/v1/me"))["user_id"]
-            items = (await self._call("GET", "/v1/projects"))["items"]
-            found = next((p for p in items if p.get("title") == self.title), None)
-            if found is None:
-                found = await self._call("POST", "/v1/projects", {
-                    "owner_id": self.owner, "title": self.title,
-                    "goal": "Work the Queen hands off during voice calls" if self.title == PROJECT_TITLE
-                    else "Viventium's background cortices: each run thinks about one turn and changes nothing"})
-            self.project = found["project_id"]
+        """This place's one project for these Workers, by its title: the same for every caller, so every Worker
+        prepared for her coordinator is in the project its conversation names (a Worker in another is outside its
+        scope). Looked up one at a time in this process (Workers prepared at one
+        moment on a fresh xPerfect made one project each); where several carry the title (two processes at one moment,
+        or such a moment before), the oldest, every time."""
+        if self.project:
+            return self.project
+        lock = _PROJECT_LOCKS.setdefault(asyncio.get_running_loop(), {}).setdefault(
+            (str(self.http.base_url), self.title), asyncio.Lock())
+        async with lock:
+            if not self.project:
+                self.owner = (await self._call("GET", "/v1/me"))["user_id"]
+                found = await self._oldest()
+                if found is None:
+                    made = await self._call("POST", "/v1/projects", {
+                        "owner_id": self.owner, "title": self.title,
+                        "goal": "Work the Queen hands off during voice calls" if self.title == PROJECT_TITLE
+                        else "Viventium's background cortices: each run thinks about one turn and changes nothing"})
+                    found = await self._oldest() or made  # (one made elsewhere at the same moment: the older, for both)
+                self.project = found["project_id"]
         return self.project
+
+    async def _oldest(self) -> dict | None:
+        items = [p for p in (await self._call("GET", "/v1/projects"))["items"] if p.get("title") == self.title]
+        return min(items, key=lambda p: (str(p.get("created_at") or ""), str(p.get("project_id") or "")), default=None)
 
     slots = staticmethod(slots)  # (of the main place, or with True the mix's place on this Mac)
 
     async def accounts(self, *, require_known: bool = False) -> list[dict]:
-        """The accounts connected in this xPerfect that are ready (Connections), oldest first; remembered 30 s."""
+        """The accounts connected in this xPerfect that are ready (Connections), oldest first; remembered 30 s. One a
+        run marked to sign in again is asked its own status check (xPerfect's, as after a sign-in) at most every
+        core/accounts RECHECK, one clock with the settings page: still signed in, it is ready again by itself, its own
+        "sign in again" cleared (recorded: an added Claude account answered and was marked minutes later by a Worker
+        that could not reach its sign-in)."""
         now = time.monotonic()
         if self._accounts is None or now - self._accounts[0] > 30:
             try:
                 items = (await self._call("GET", "/v1/provider-accounts")).get("items") or []
+                from core import accounts as found
+                for item in items:
+                    account_id = str(item.get("account_id") or "")
+                    if str(item.get("status") or "").lower() == "ready":
+                        await found_verified(found, account_id, item.get("last_verified_at"))
+                    if (str(item.get("status") or "").lower() != "action_required"
+                            or str(item.get("auth_method") or "subscription") != "subscription"
+                            or not await found.during_question_async(found.recheck_due, account_id, default=False)):
+                        continue
+                    with contextlib.suppress(httpx.HTTPError, RuntimeError, TimeoutError, OSError):
+                        began = time.time()
+                        checked = await self._call("GET", f"/v1/provider-accounts/{account_id}/setup")
+                        item["status"] = str(checked.get("status") or item["status"])
+                        if item["status"].lower() == "ready":  # (its own check, begun then, found it signed in)
+                            await found_verified(found, account_id, began)
             except (httpx.HTTPError, RuntimeError):
                 self._accounts = (now, None)
             else:
@@ -974,18 +1144,20 @@ class XPerfect:
         return self._accounts[1] or []
 
     async def routes(self, order: list[str]) -> list[str]:
-        """Every way a job can run, in order: for each harness, this Mac's own sign-in, then each account you
-        connected for that provider; none you turned off. LOCAL (the Worker on this Mac) stays as it is. A route Light
+        """Every way a job can run, in order: for each harness, its sign-ins in their order on the Accounts page
+        (core/accounts.ordered: this Mac's own, then each account you connected, until they move one); none you turned off. LOCAL (the Worker on this Mac) stays as it is. A route Light
         last found needing a log-in or at its limit, and still resting (core/accounts.resting), goes after all the
         others, in the same order: tried only when they are not there or fail."""
         from core import accounts as found
         off, accounts, out = turned_off(), await self.accounts(), []
         for harness in order:
+            if not harness or (harness == "grok-build" and os.environ.get("WORKER_GROK_SIGN_IN") == "0"):
+                continue
             if harness == LOCAL or harness not in PROVIDER:
                 out.append(harness)
                 continue
             mine = [route(harness, str(a["account_id"])) for a in accounts if a.get("provider") == PROVIDER[harness]]
-            out += [t for t in [harness, *mine] if t not in off]
+            out += [t for t in found.ordered([harness, *mine]) if t not in off]
         resting = {t for t in out if t != LOCAL and found.resting(t)}
         return [t for t in out if t not in resting] + [t for t in out if t in resting]
 
@@ -1010,16 +1182,21 @@ class XPerfect:
         turn = f"{job}-{route(profile, account)}" if again else job  # (a second admission of the same job needs its own key)
         brief = brief.replace("{worker}", worker)
         keep_text(job, "brief", brief)  # (a follow-up run reads it: answer)
+        # (a backup's conversation is on the backup's own AI and account, named (patch 0030): its coordinator sits out,
+        # and the configured one, whose account may be the refused one, never holds it back)
+        on = {**({"account_id": account} if account else {}), **({"profile": profile} if profile in COORDINATING else {})}
         conversation = (await self._call("POST", "/v1/coordinator/conversations",
-                                         {"scope": {"project_id": project},
-                                          "owned_worker_ids": [worker]}))["conversation_id"]
+                                         {"scope": {"project_id": project}, "owned_worker_ids": [worker],
+                                          **(on if again else {})}))["conversation_id"]
         if created is not None:
             created(conversation, worker)
         admitted = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns", {
             "idempotency_key": turn, "goals": [{"id": GOAL, "text": exact(request, GOAL_LIMIT, job, "request")}],
             "message": turn_message(worker, brief, job)})
-        if admitted.get("state") == "blocked":
-            raise RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")
+        if admitted.get("state") == "blocked" and not await self.held(conversation, turn, admitted.get("blocker")):
+            refused = RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")  # (its typed class with
+            refused.failure_class = str(admitted.get("blocker") or "")  # it: a refused account moves on)
+            raise refused
         try:
             await self._call("POST", f"/v1/coordinator/conversations/{conversation}/dispatch",
                              {"goal_id": GOAL, "worker_id": worker, "instruction": exact(brief, MESSAGE_LIMIT, job, "brief")})
@@ -1148,7 +1325,7 @@ class XPerfect:
             return approval["goal_id"]
         snap = await self.job(conversation)
         goals, turns = snap.get("goals") or [], snap.get("turns") or []
-        goal = f"{GOAL}-{key}"[:160]
+        goal = f"{split(conversation)[1]}-{key}"[:160]
         mine = next((g for g in goals if g.get("goal_id") == goal), None)
         if mine and mine.get("run_id"):
             return goal  # (sent and dispatched already)
@@ -1214,7 +1391,7 @@ class XPerfect:
         own state in xPerfect when this returned ("none": no run was dispatched): a "failed" outcome whose run still
         waits there (its route cooling down) is no run over.
         instruction may be a callable: it is made once the Worker exists, right before its run is dispatched (a cortex's
-        words as they stand by his change list then, after any wait for room). started() returning False (its place was
+        words as they stand by their change list then, after any wait for room). started() returning False (its place was
         taken back for your work meanwhile: brain/rounds.Lane.started) dispatches nothing: "cancelled", gave_way.
         dispatched(worker), asked right after the dispatch returns: False (its place was taken back, or what it read was
         forgotten, meanwhile) stops the run there, and its stop is waited for like any end."""
@@ -1245,8 +1422,11 @@ class XPerfect:
                 got = await self._call("GET", f"/v1/runs/{run['run_id']}")
                 if got.get("state") in ("completed", "failed", "cancelled", "interrupted"):
                     outcome = {"state": got["state"], "run_state": got["state"], "output_text": got.get("output_text") or "",
-                               "failure_class": got.get("failure_class") or "", "error_text": got.get("error_text") or "",
-                               "effort": got.get("effort") or "", "usage": {k: got.get(k) or 0 for k in USAGE}}
+                               # (refused by its provider for this account, its typed 403: its route down, FORBIDDEN)
+                               "failure_class": FORBIDDEN if forbidden(got) else got.get("failure_class") or "",
+                               "error_text": got.get("error_text") or "",
+                               "effort": got.get("effort") or "", "usage": {k: got.get(k) or 0 for k in USAGE},
+                               **_cooldown(got)}
                     if outcome["state"] == "completed" and (marks := unframed(outcome["output_text"],
                                                                                await self._framing(deadline))):
                         log.warning("%s: run %s: its model's own markup (%s) is in its answer: kept, said (unframed)", name,
@@ -1263,7 +1443,7 @@ class XPerfect:
                     await self.interrupt(worker)
                     outcome = {"state": "failed", "output_text": "", "failure_class": got["failure_class"],
                                "error_text": f"its route is down ({got['failure_class']})",
-                               "run_state": "queued"}  # (its run still waits in xPerfect, behind the cooldown)
+                               "run_state": "queued", **_cooldown(got)}  # (its run still waits, behind the cooldown)
                     return outcome
                 if time.monotonic() > deadline:
                     await self.interrupt(worker)
@@ -1331,15 +1511,21 @@ class XPerfect:
         pace, and says there is none (PlaceBusy) after `room` seconds, instead of asking every 2 s for five minutes.
         env: this Worker's own settings (its thinking effort, EFFORT_ENV). patient: whether a refusal is waited out
         (your work, PREPARE_WAIT) or said after `room` seconds (Light's own runs); unset, as prepare.
-        attended (submit): the local Grok sign-in is eligible only on a followed host job.
+        attended (a job's own Worker: submit, and its backups): the local Grok sign-in is eligible only on a followed
+        host job, and Claude Code on this Mac's own sign-in starts with the person's own setup (OWNER_SETUP).
         access (submit, think owned): the held grant path, when enabled in a test."""
+        harness = profile or self.profile
+        if not harness or (harness == "grok-build" and os.environ.get("WORKER_GROK_SIGN_IN") == "0"):
+            raise RuntimeError("No Worker is available for this route.")
         project = await self._project()
+        if attended and harness == "claude-code" and not account:
+            env = {**(env or {}), **OWNER_SETUP}
         bundle = {**({"provider_account": {"policy": "personal_required", "account_id": account}} if account else {}),
                   **({"env": dict(env)} if env else {}),
                   **({"attended_external_auth": True}
-                     if attended and not account and (profile or self.profile) == "grok-build" else {})}
+                     if attended and not account and harness == "grok-build" else {})}
         body = {"owner_id": self.owner, "name": name[:60], "role": role,
-                "profile": profile or self.profile, "execution_mode": "host",
+                "profile": harness, "execution_mode": "host",
                 **({"start_synchronously": False} if prepare else {}), **({"bootstrap_bundle": bundle} if bundle else {})}
         patient = prepare if patient is None else patient
         deadline, said = time.monotonic() + (PREPARE_WAIT if patient else room), False
@@ -1347,10 +1533,10 @@ class XPerfect:
             response = await self.http.post(f"/v1/projects/{project}/workers", json=body)
             refused = _refusal(response)
             if refused is None:
-                if response.is_error:
-                    raise RuntimeError(f"xPerfect {response.status_code}: {response.text[:300]}")
+                if response.is_error:  # (the same words, its status and its typed class kept: status_of, failure_class_of)
+                    raise refusal(response.status_code, response.text, typed=True)
                 worker = response.json()["worker_id"]
-                if (WORKER_ACCESS_GRANTS_ENABLED and access and (profile or self.profile) in WORKER_ACCESS_PROFILES
+                if (WORKER_ACCESS_GRANTS_ENABLED and access and harness in WORKER_ACCESS_PROFILES
                         and os.environ.get("WORKER_GROK_SIGN_IN") != "1"):
                     try:
                         await self._grant(worker, name)
@@ -1404,7 +1590,8 @@ class XPerfect:
             return ""
 
     async def deliverables(self, goal: dict) -> list[dict] | None:
-        """File identities from the run's publication record. None means the lookup failed."""
+        """File identities from the run's publication record, as xPerfect lists them for the run's attempt
+        (GET /v1/workers/{worker}/runs/{run}/output-files). None means the lookup failed."""
         worker, run = goal.get("worker_id") or "", goal.get("run_id") or ""
         if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,160}", identifier) for identifier in (worker, run)):
             return []
@@ -1413,7 +1600,9 @@ class XPerfect:
                 record = await self._call("GET", f"/v1/workers/{worker}")
                 if not isinstance(record, dict) or record.get("worker_id") != worker or not record.get("owner_id"):
                     return None
-                return await asyncio.to_thread(self._deliverables, record, run, goal.get("active_attempt_id") or "")
+                attempt = quote(goal.get("active_attempt_id") or "", safe="")
+                published = await self._call("GET", f"/v1/workers/{worker}/runs/{run}/output-files?attempt_id={attempt}")
+                return await asyncio.to_thread(self._deliverables, record, published)
         except FileNotFoundError:
             return []
         except (httpx.HTTPError, OSError, ValueError, RuntimeError) as error:
@@ -1432,34 +1621,19 @@ class XPerfect:
         return {"published_runs": runs, "deliverables": files, "pending_publications": pending}
 
     @staticmethod
-    def _deliverables(worker: dict, run: str, attempt: str) -> list[dict]:
+    def _deliverables(worker: dict, published: dict) -> list[dict]:
+        """The files xPerfect lists as the run's, on the Worker's own workspace. Light never reads xPerfect's run
+        folder : xPerfect checks its own manifest for this Worker, owner, run and attempt."""
         workspace = Path(worker.get("workspace_dir") or "")
-        state = Path(worker.get("state_dir") or "")
-        if not workspace.is_absolute() or not state.is_absolute():
+        if (not workspace.is_absolute() or not isinstance(published, dict)
+                or Path(published.get("workspace_dir") or "") != workspace
+                or not isinstance(items := published.get("files"), list)):
             return []
-        # Host runtime _run_root() keeps its output_files manifest beside the
-        # reported state directory. Its root_path is relative to workspace_dir.
-        manifest = state.parent / "home" / ".glasshive-runs" / run
         with attachments.worker_directory(workspace) as directory:
             identity = attachments.worker_directory_identity(directory)
-        with attachments.worker_directory(manifest) as directory:
-            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            with os.fdopen(os.open("native-image-scope.json", flags, dir_fd=directory), "rb") as source:
-                info = os.fstat(source.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    return []
-                scope = json.load(source)
-        expected = {"worker_id": worker["worker_id"], "owner_id": worker["owner_id"], "run_id": run,
-                    "attempt_id": attempt, "workspace_dir": str(workspace), "file_output_transport": "artifact_sha256"}
-        if not isinstance(scope, dict) or any(scope.get(k, "") != v for k, v in expected.items()):
-            return []
-        if not isinstance(items := scope.get("output_files"), list):
-            return []
         files = []
         for item in items:
-            if not isinstance(item, dict) or item.get("source_root", "workspace") != "workspace":
-                continue
-            name = item.get("root_path") or item.get("workspace_path")
+            name = item.get("path") if isinstance(item, dict) else None
             if not isinstance(name, str) or "\x00" in name:
                 continue
             relative = Path(name)
@@ -1470,6 +1644,18 @@ class XPerfect:
                               "relative": relative.as_posix(), "sha256": digest})
         return files
 
+    async def held(self, conversation: str, turn: str, blocker) -> bool:
+        """Whether a turn xPerfect answered "blocked" was only refused at its start for room (a ROOM class; its record
+        with no request and no answer, as brain/coordinator.py _held reads it): xPerfect keeps the turn and its goal and
+        starts the turn by itself when there is room, so the job was taken, and its goal goes to its Worker, whose run
+        waits in xPerfect's queue. (recorded, a burst on this Mac's model: a job refused host_capacity at its start was
+        told as failed while xPerfect kept it.) Anything else is a refusal."""
+        if str(blocker or "") not in ROOM:
+            return False
+        record = await self._call("GET", f"/v1/coordinator/conversations/{conversation}")
+        mine = next((t for t in record.get("turns") or [] if t.get("turn_id") == turn), {})
+        return not mine.get("response_json") and not mine.get("request_id") and mine.get("blocker") in ROOM
+
     async def say(self, conversation: str, key: str, message: str) -> None:
         """One more turn for a job's background Queen (a change, or the next request), saved at once."""
         admitted = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns",
@@ -1478,7 +1664,14 @@ class XPerfect:
             raise RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")
 
     async def job(self, conversation: str) -> dict:
-        return await self._call("GET", f"/v1/coordinator/conversations/{conversation}")
+        """A job's conversation as xPerfect holds it; for a job on her one coordinator, its own part of it, and the net
+        once (brain/coordinator.py One.net: a message placed nowhere is put to the coordinator once more)."""
+        snap = await self._call("GET", f"/v1/coordinator/conversations/{conversation}")
+        if SEP not in conversation:
+            return snap
+        from brain import coordinator
+        real, goal = split(conversation)
+        return await coordinator.One(self).net(real, goal, snap)
 
     async def working(self, conversation: str) -> bool:
         snap = await self.job(conversation)
@@ -1502,7 +1695,11 @@ class XPerfect:
     async def wait_reason(self, conversation: str) -> dict | None:
         """Whether a job's work waits for room now, and why, from xPerfect's own record of its latest waiting run:
         {"state": "waiting", "reason": "this Mac is low on disk: …", "facts": {…}, "goal_id"}, else None."""
-        for goal in reversed((await self.job(conversation)).get("goals") or []):
+        snap = await self.job(conversation)
+        if held := snap.get("held"):  # (her coordinator's turn for it held for room: its message not read yet)
+            return {"state": "waiting", "reason": reason(held), "facts": {"class": held["class"]},
+                    "goal_id": snap.get("own_goal") or GOAL}
+        for goal in reversed(snap.get("goals") or []):
             if (info := await self._goal_wait(goal)) is not None:
                 return info
         return None
@@ -1556,7 +1753,7 @@ class XPerfect:
         return None
 
     async def settle(self, conversation: str, own_words: bool = False, goal_id: str = "", waiting=None,
-                     prior_runs: list[str] = (), grok_worker: str = "", seen_approval: tuple[str, ...] = ()) -> dict:
+                     prior_runs: list[str] = (), grok_worker: str = "", seen_approval: tuple[str, ...] = (), activity=None) -> dict:
         """Wait for a job's outcome (see settled): {"state", "output_text" or "error_text"}. A job whose work
         failed because its route is down ends at once with its failure class and run id, so it can
         run on the declared fallback instead of waiting on a provider. own_words: its coordinator sits out.
@@ -1566,6 +1763,15 @@ class XPerfect:
         waiting(info): told once each time its work starts waiting for room, with the reason (wait_reason), so the job
         is said to be waiting, never "underway"; the wait is logged once, never per poll. An `approval` outcome carries
         a live native request. The caller shows it and resumes settlement with its request id."""
+        def observed(snapshot: dict) -> None:
+            # An observer must never change the outcome. Report only Worker identities from this observation.
+            if activity is not None:
+                with contextlib.suppress(Exception):
+                    foreground = {run.get("run_id") for run in snapshot.get("foreground_native_runs") or []}
+                    activity(frozenset(g["worker_id"] for g in snapshot.get("goals") or [] if g.get("state") == "running"
+                                       and g.get("run_id") and g["run_id"] not in foreground
+                                       and isinstance(g.get("worker_id"), str) and g["worker_id"].strip()))
+
         failures, quiet_since, waiting_now = 0, None, set()
         closing: dict = {}  # (goals its coordinator only recorded: seen since when, asked to stop when: _close)
         while True:
@@ -1573,6 +1779,7 @@ class XPerfect:
                 snap = await self.job(conversation)
                 failures = 0
             except (httpx.HTTPError, RuntimeError) as e:  # a restarting xPerfect is not a failed job
+                observed({})  # no current evidence of running work
                 failures += 1
                 closing.pop("seen", None)  # (xPerfect may have restarted: what is to close is counted from its return)
                 if failures > 60:
@@ -1580,14 +1787,39 @@ class XPerfect:
                 await asyncio.sleep(1.0)
                 continue
             whole = snap  # (every goal and turn of the job, as xPerfect holds them)
+            if snap.get("joined"):  # (its words went to work already running: its result is told with that work's)
+                return {"state": "joined", "joined": snap["joined"]}
+            if snap.get("nowhere"):  # (put to her coordinator twice, placed with no Worker: said so)
+                return {"state": "failed", "failure_class": "placed_nowhere", "error_text": coordinator_nowhere(),
+                        "no_replay": True}
+            if snap.get("moved"):  # (her coordinator's own account refused it: put again on the next account)
+                return {"state": "moved", "handle": snap["moved"]}
+            if snap.get("accounts_out"):  # (refused there, and every account her coordinator can run on is out)
+                return {"state": "accounts_out", "failure_class": snap["accounts_out"]}
+            held = snap.get("held") or {}  # (her coordinator's turn for it refused at its start for room: it waits)
+            if held.get("given_up"):  # (xPerfect tried it 7 times and tries no more: the same turn again, never lost)
+                from brain import coordinator
+                await coordinator.start_again(self, split(conversation)[0], held)
+                return {"state": "room_out", "failure_class": held["class"], "error_text": reason(held)}
+            if snap.get("blocked"):  # (her coordinator's turn ended on its own blocker before placing it: that class)
+                return {"state": "failed", "failure_class": snap["blocked"],
+                        "error_text": f"her coordinator could not take it in: {snap['blocked']}"}
             if goal_id:
                 snap = {**snap, "goals": [g for g in snap.get("goals") or [] if g.get("goal_id") == goal_id],
                         "turns": [t for t in snap.get("turns") or [] if t.get("origin") != "worker_results"]}
                 own_words = True
             goals = snap.get("goals") or []
-            held = [g for g in goals if g.get("state") == "queued" and g.get("failure_class") in CAPACITY_WAIT]
-            now_held = {(g.get("goal_id"), g.get("run_id")) for g in held}
-            for goal in held:
+            observed(snap)
+            queued = [g for g in goals if g.get("state") == "queued" and g.get("failure_class") in CAPACITY_WAIT]
+            now_held = {(g.get("goal_id"), g.get("run_id")) for g in queued} | (
+                {("turn", held["turn_id"])} if held else set())
+            if held and ("turn", held["turn_id"]) not in waiting_now:  # (its message not read yet: it waits for room)
+                info = {"state": "waiting", "goal_id": snap.get("own_goal") or GOAL, "facts": {"class": held["class"]},
+                        "reason": reason(held)}
+                log.warning("job %s waits for room: %s (%s)", conversation, info["reason"], held["class"])
+                if waiting is not None:
+                    waiting(info)
+            for goal in queued:
                 if (goal.get("goal_id"), goal.get("run_id")) not in waiting_now:  # (each wait said once, its own reason)
                     info = await self._goal_wait(goal) or {"state": "waiting", "goal_id": goal.get("goal_id"),
                                                            "facts": {"class": goal["failure_class"]},
@@ -1600,14 +1832,14 @@ class XPerfect:
                 # While a route cools down xPerfect holds its Worker's run queued, with the class that put it there
                 # (a job sat 3 minutes behind Claude's limit, then failed): that is the route down too.
                 if goal.get("failure_class") in ROUTE_DOWN and goal.get("state") in ("queued", "claimed"):
-                    return {"state": "route_down", "failure_class": goal["failure_class"],
-                            "run_id": goal.get("control_run_id") or goal.get("run_id")}
+                    return await self._route_down(goal["failure_class"], goal)
                 if goal.get("state") in ("failed", "blocked"):
                     failure = goal.get("failure_class") or (await self._call(
                         "GET", f"/v1/coordinator/conversations/{conversation}/goals/{goal['goal_id']}/result?max_chars=200")).get("failure_class")
                     if failure in ROUTE_DOWN:
-                        return {"state": "route_down", "failure_class": failure,
-                                "run_id": goal.get("control_run_id") or goal.get("run_id")}
+                        return await self._route_down(failure, goal)
+                    if failure == "provider_request_rejected" and (down := await self._forbidden(goal)):
+                        return down  # (its provider refused this account, by its typed 403: the next route)
                     if failure == "native_input_expired":
                         return {"state": "failed", "failure_class": failure, "error_text": GROK_APPROVAL_EXPIRED}
                 if grok_worker and goal.get("worker_id") == grok_worker and goal.get("state") == "running":
@@ -1615,6 +1847,10 @@ class XPerfect:
                         return offer
             quiet_since = (quiet_since or time.time()) if goals and all(g.get("state") in DONE for g in goals) else None
             if (outcome := settled(snap, quiet_since, wait=None if self.reporting and not own_words else 0)) is not None:
+                if snap.get("shared_report") and outcome["state"] == "completed" and "goals" not in outcome:
+                    # (her coordinator reported other jobs in the same words: this job's own Workers' results, told once)
+                    outcome = {"state": "completed", "output_text": "",
+                               "goals": [g for g in goals if g.get("state") == "completed" and g.get("run_id")]}
                 said = [await self.goal_result(conversation, goal["goal_id"])  # a Worker's own words: its question,
                         for goal in outcome.pop("goals", [])]                   # or an unreported result
                 if outcome["state"] == "completed":
@@ -1622,12 +1858,16 @@ class XPerfect:
                             and goal.get("worker_id") and goal["run_id"] not in prior_runs]
                     if runs:
                         outcome.update(await self.publications(runs))
-                if named := never_run(whole.get("goals") or [], (GOAL, goal_id) if goal_id else (GOAL,)):
+                base = whole.get("own_goal") or GOAL
+                if named := never_run(whole.get("goals") or [], (base, goal_id) if goal_id else (base,)):
                     outcome["unstarted"] = named  # (recorded, stopped before any Worker had them: kept in its row)
+                if whole.get("unplaced"):  # (a later message of it placed with no Worker after the net: said so)
+                    outcome["unplaced"] = whole["unplaced"]
                 return await self._framed(conversation, outcome, said)
             if not goal_id:  # (their answer's goal is read alone: the job's other goals are not its outcome)
                 await self._close(conversation, snap, closing)
-            await asyncio.sleep(1.5)
+            # (every Worker done and only her coordinator's report missing: looked at every 0.3 s, so it is told sooner)
+            await asyncio.sleep(0.3 if quiet_since is not None else 1.5)
 
     def close_after(self) -> float:
         """How long a goal must have been seen as only recorded before it is stopped: CLOSE_CYCLES of this place's
@@ -1667,6 +1907,33 @@ class XPerfect:
                 if not again:  # (said once: it is asked again quietly)
                     log.warning("job %s: goal %s was recorded and never given to a Worker; it could not be closed "
                                 "(%s): the job waits on", conversation, name, str(e)[:120])
+
+    async def _route_down(self, failure: str, goal: dict) -> dict:
+        """A goal's route down (settle), with when its route's cooldown ends when xPerfect's record of its run says so
+        (provider_route_cooldown_until); a record that cannot be read says nothing, and no time is made up."""
+        run_id = goal.get("control_run_id") or goal.get("run_id")
+        try:
+            run = await self._call("GET", f"/v1/runs/{run_id}") if run_id else {}
+        except (httpx.HTTPError, RuntimeError):
+            run = {}
+        mine = isinstance(run, dict) and run.get("run_id") == run_id
+        # (and its run's own words for why, when its record has them: a job whose backup then cannot start keeps them,
+        # Workers._fall_back)
+        why = run.get("error_text") if mine else ""
+        return {"state": "route_down", "failure_class": failure, "run_id": run_id, **(_cooldown(run) if mine else {}),
+                **({"error_text": str(why)[:300]} if why else {})}
+
+    async def _forbidden(self, goal: dict) -> dict | None:
+        """A goal whose run its provider refused (forbidden(): its typed 403) as its route down (FORBIDDEN), read from
+        xPerfect's record of that run; None when it was not that, or the record cannot be read."""
+        run_id = goal.get("control_run_id") or goal.get("run_id")
+        try:
+            run = await self._call("GET", f"/v1/runs/{run_id}") if run_id else {}
+        except (httpx.HTTPError, RuntimeError):
+            return None
+        if not (isinstance(run, dict) and run.get("run_id") == run_id and forbidden(run)):
+            return None
+        return {"state": "route_down", "failure_class": FORBIDDEN, "run_id": run_id, **_cooldown(run)}
 
     def here(self) -> bool:
         """Whether this place's Workers run on this Mac's own model, by its declared kind: the place on this Mac beside
@@ -1720,11 +1987,16 @@ class XPerfect:
                     else f"(its result could not be read: {str(e)[:120]})")
 
     async def stop(self, conversation: str, *, run_id: str = "") -> dict | None:
-        """Request stop and return the snapshot only once the coordinator and its Workers cannot act."""
-        # The runtime closes only workers whose native ownership records prove
-        # exclusivity. Existing/shared workers keep exact conversation/run scope.
-        final = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/stop",
-                                 {"close_workers": True})
+        """Request stop and return the snapshot only once the coordinator and its Workers cannot act. A job on her one
+        coordinator stops its own goals only, never the conversation (its stop would cancel every later turn: every
+        other job and her next message go on)."""
+        if SEP in conversation:
+            final = await self._stop_goals(conversation)
+        else:
+            # The runtime closes only workers whose native ownership records prove
+            # exclusivity. Existing/shared workers keep exact conversation/run scope.
+            final = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/stop",
+                                     {"close_workers": True})
         if final.get("state") != "stopped" or final.get("confirmation_pending") is not False:
             return None
         if run_id and not any(g.get("run_id") == run_id for g in final.get("goals") or []):
@@ -1735,6 +2007,25 @@ class XPerfect:
             final["prior_run"] = prior
         return final
 
+    async def _stop_goals(self, conversation: str) -> dict:
+        """Each goal of this job still at work (or not placed yet) stopped by xPerfect's own goal control on its exact
+        run; then its part read again: stopped once none of them can act."""
+        for goal in (await self.job(conversation)).get("goals") or []:
+            if goal.get("state") in (*TERMINAL_RUN, "cancelled"):
+                continue
+            target = goal.get("control_run_id") or goal.get("run_id") or ""
+            try:
+                await self._call("POST", f"/v1/coordinator/conversations/{conversation}/goals/"
+                                 f"{quote(str(goal['goal_id']), safe='')}/control",
+                                 {"action": "stop", "run_id": target,
+                                  "idempotency_key": f"stop-{goal['goal_id']}-{target}"[:160]})
+            except RuntimeError as e:
+                if status_of(e) != 409:  # (it ended or moved on meanwhile: read again below)
+                    raise
+        part = await self.job(conversation)
+        still = [g for g in part.get("goals") or [] if g.get("state") not in (*TERMINAL_RUN, "cancelled")]
+        return {**part, "state": "stopped" if not still else "stopping", "confirmation_pending": bool(still)}
+
     async def continuation(self, conversation: str, stopped: dict) -> dict:
         """The prior runs' own results and run-scoped receipts, for a replacement Worker. Each event is kept, but not
         a message that is the instruction Light gave that run (_event_receipt)."""
@@ -1742,7 +2033,7 @@ class XPerfect:
         goals = list(stopped.get("goals") or [])
         if prior := stopped.get("prior_run"):
             if not any(g.get("control_run_id") == prior["run_id"] for g in goals):
-                goals.append({"goal_id": GOAL, **prior})
+                goals.append({"goal_id": split(conversation)[1], **prior})
         for goal in goals:
             worker = goal.get("worker_id")
             for run in dict.fromkeys(filter(None, (goal.get("run_id"), goal.get("control_run_id")))):

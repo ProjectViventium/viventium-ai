@@ -1,4 +1,5 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { useTheme } from 'next-themes';
 import { Track } from 'livekit-client';
 import { AnimatePresence, type MotionProps, motion } from 'motion/react';
 import {
@@ -9,8 +10,9 @@ import {
   useVoiceAssistant,
 } from '@livekit/components-react';
 import { Mark } from '@/components/app/mark';
-import { Soulface, usePresence } from '@/components/app/presence';
+import { Soulface, type usePresence } from '@/components/app/presence';
 import { cn } from '@/lib/shadcn/utils';
+import { soulBodyPreference } from '@/lib/soul-choice';
 import { AudioVisualizer } from './audio-visualizer';
 
 const ANIMATION_TRANSITION: MotionProps['transition'] = {
@@ -26,7 +28,7 @@ const tileViewClassNames = {
   grid: [
     'h-full w-full',
     'grid gap-x-2 place-content-center',
-    'grid-cols-[1fr_1fr] grid-rows-[90px_1fr_90px]',
+    'grid-cols-[1fr_1fr] grid-rows-[100%_0_0]',
   ],
   // Agent
   // chatOpen: true,
@@ -70,6 +72,8 @@ export function useLocalTrackRef(source: Track.Source) {
 }
 
 interface TileLayoutProps {
+  presence: ReturnType<typeof usePresence>;
+  joined: boolean;
   isChatOpen: boolean;
   /** His microphone is on: a call (Soulface listens and hushes by how she is with him: Talk, Wing, Listen only). */
   talking?: boolean;
@@ -86,6 +90,8 @@ interface TileLayoutProps {
 }
 
 export function TileLayout({
+  presence,
+  joined,
   isChatOpen,
   talking = false,
   mode = 'talk',
@@ -99,7 +105,10 @@ export function TileLayout({
   audioVisualizerGridColumnCount,
   audioVisualizerWaveLineWidth,
 }: TileLayoutProps) {
-  const { videoTrack: agentVideoTrack } = useVoiceAssistant();
+  // Keep the session subscription on the persistent tile. Unmounting a second
+  // useAgent inside the face resets LiveKit's shared join timeout during a call.
+  const voice = useVoiceAssistant();
+  const { videoTrack: agentVideoTrack } = voice;
   const [screenShareTrack] = useTracks([Track.Source.ScreenShare]);
   const cameraTrack: TrackReference | undefined = useLocalTrackRef(Track.Source.Camera);
 
@@ -109,17 +118,25 @@ export function TileLayout({
 
   const animationDelay = isChatOpen ? 0 : 0.15;
   const isAvatar = agentVideoTrack !== undefined;
-  // Her presence: the dots, or Soulface where it was chosen and added (components/app/presence.tsx); the dots again
+  // Her presence: the dots, or Soulface when enabled (components/app/presence.tsx); the dots again
   // whenever Soulface cannot be shown here.
-  const presence = usePresence();
+  const { resolvedTheme } = useTheme();
   const [soulfaceFailed, setSoulfaceFailed] = useState(false);
-  const soulface = presence.shown === 'soulface' && Boolean(presence.entry) && !soulfaceFailed;
+  // A new choice can recover from a missing asset or lost context. Routine
+  // Feelings reads must not repeatedly retry WebGL on unsupported hardware.
+  useEffect(() => {
+    if (soulfaceFailed) return soulBodyPreference.subscribe(() => setSoulfaceFailed(false));
+  }, [soulfaceFailed]);
+  useEffect(() => {
+    if (presence.shown === 'dots') setSoulfaceFailed(false);
+  }, [presence.shown]);
+  const soulface = presence.shown === 'soulface' && !soulfaceFailed;
   const videoWidth = agentVideoTrack?.publication.dimensions?.width ?? 0;
   const videoHeight = agentVideoTrack?.publication.dimensions?.height ?? 0;
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-8 bottom-32 z-50 md:top-12 md:bottom-40">
-      <div className="relative mx-auto h-full max-w-2xl px-4 md:px-0">
+    <div className="vx-tile pointer-events-none">
+      <div className="relative mx-auto h-full max-w-2xl">
         <div className={cn(tileViewClassNames.grid)}>
           {/* Agent */}
           <div
@@ -135,7 +152,9 @@ export function TileLayout({
                 // Audio Agent
                 <motion.div
                   key="agent"
-                  layoutId="agent"
+                  // The stage sizes one face directly. Projecting its old center
+                  // into the new row clips the face when a message arrives.
+                  layoutId={hasSecondTile ? 'agent' : undefined}
                   initial={{ opacity: 0 }}
                   animate={{ opacity: 1 }}
                   transition={{
@@ -146,17 +165,19 @@ export function TileLayout({
                 >
                   {soulface ? (
                     <Soulface
-                      entry={presence.entry!}
+                      voice={voice}
+                      joined={!!joined}
+                      themeMode={resolvedTheme === 'light' ? 'light' : 'dark'}
                       talking={talking}
                       mode={mode}
                       bands={presence.bands}
                       onFailed={() => setSoulfaceFailed(true)}
-                      className="absolute top-1/2 left-1/2 size-[136px] -translate-x-1/2 -translate-y-1/2"
+                      className="vx-soul absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
                     />
                   ) : !talking ? (
                     // (while he types: Viventium's own mark; the dots show her voice once he talks)
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
-                      <Mark size={46} />
+                    <div className="vx-identity absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2">
+                      <Mark size={156} />
                     </div>
                   ) : (
                     <AudioVisualizer
@@ -177,9 +198,7 @@ export function TileLayout({
                       audioVisualizerGridColumnCount={audioVisualizerGridColumnCount}
                       audioVisualizerWaveLineWidth={audioVisualizerWaveLineWidth}
                       isChatOpen={isChatOpen}
-                      // (her dots sit on the page itself, as part of it: no outline, shadow or patch of their own,
-                      // with the conversation open or not. The page's top fade is solid behind them:
-                      // agent-session-block.tsx)
+                      // The dots have their own row above the transcript, with no patch or shadow.
                       className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
                       style={{ color: audioVisualizerColor }}
                     />

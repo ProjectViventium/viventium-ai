@@ -1,0 +1,74 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 1074e90..60fe9a4 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1000,19 +1000,24 @@ class CoordinatorService:
+ 
+     def _scoped_worker(self, tenant: str, owner: str, scope: dict, worker_id: str) -> dict:
+         worker = self.store.get_worker(worker_id)
+-        if (not worker or not scope.get("project_id")
+-                or worker.get("tenant_id") != tenant or worker.get("owner_id") != owner
+-                or worker.get("project_id") != scope["project_id"]
+-                or (scope.get("workspace_id") and worker.get("workspace_id") != scope["workspace_id"])
+-                or worker.get("workspace_kind") == "ephemeral"
+-                or worker.get("catalog_state", "active") != "active"
+-                or worker.get("trusted_run_lane") == "conversation"
+-                or self.store.get_provider_session_by_worker(worker_id)):
+-            raise CoordinatorScopeError("Worker outside this conversation's available project scope")
+-        with self.store._connect() as conn:
+-            delegated = conn.execute("SELECT 1 FROM delegations WHERE worker_id=? LIMIT 1", (worker_id,)).fetchone()
+-        if delegated:
+-            raise CoordinatorScopeError("Worker outside this conversation's available project scope")
++        # (the refusal names its condition, so whoever prepared the Worker can see what to change; a Worker of
++        # another owner reads as not found, as one that does not exist)
++        why = ("it was not found" if not worker or worker.get("tenant_id") != tenant or worker.get("owner_id") != owner
++               else "this conversation names no project" if not scope.get("project_id")
++               else "it is in another project" if worker.get("project_id") != scope["project_id"]
++               else "it is in another workspace" if (scope.get("workspace_id")
++                                                     and worker.get("workspace_id") != scope["workspace_id"])
++               else "its workspace is ephemeral" if worker.get("workspace_kind") == "ephemeral"
++               else "it was removed" if worker.get("catalog_state", "active") != "active"
++               else "it is a conversation's own Worker" if (worker.get("trusted_run_lane") == "conversation"
++                                                            or self.store.get_provider_session_by_worker(worker_id))
++               else "")
++        if not why:
++            with self.store._connect() as conn:
++                if conn.execute("SELECT 1 FROM delegations WHERE worker_id=? LIMIT 1", (worker_id,)).fetchone():
++                    why = "it carries delegated work"
++        if why:
++            raise CoordinatorScopeError(f"Worker outside this conversation's available project scope: {why}")
+         if worker.get("state") in CLOSED_WORKER_STATES:
+             raise CoordinatorWorkerBlocked("worker_unavailable")
+         return worker
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index f176166..69268bf 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -551,6 +551,27 @@ def test_scope_and_route_ceiling_fail_before_dispatch(coordinator):
+         coordinator.create('local', 'owner', CoordinatorConfig(model='alias', effort='high'))
+ 
+ 
++def test_scope_refusal_names_its_condition(coordinator):
++    # A Worker made in another project of the same owner (two projects made at one moment) is refused, and the
++    # refusal says so; one of another owner reads as not found; one in the conversation's project passes this check.
++    cid = create(coordinator)
++    project_id = coordinator.snapshot('local', 'owner', cid)['scope']['project_id']
++    other = coordinator.store.create_project('owner', 'Same title', 'goal', 'codex-cli')['project_id']
++    scope = {'project_id': project_id}
++
++    def made(project, owner='owner'):
++        return coordinator.store.create_worker(project, owner, 'Job', 'Job', 'codex-cli', 'codex-cli', 'codex-cli',
++                                               'exact-worker-model', execution_mode='host')['worker_id']
++    with pytest.raises(CoordinatorScopeError, match='available project scope: it is in another project'):
++        coordinator._scoped_worker('local', 'owner', scope, made(other))
++    with pytest.raises(CoordinatorScopeError, match='available project scope: it was not found'):
++        theirs = coordinator.store.create_project('someone-else', 'Theirs', 'goal', 'codex-cli')['project_id']
++        coordinator._scoped_worker('local', 'owner', scope, made(theirs, owner='someone-else'))
++    with pytest.raises(CoordinatorScopeError, match='available project scope: it was not found'):
++        coordinator._scoped_worker('local', 'owner', scope, 'wrk_invented')
++    assert coordinator._scoped_worker('local', 'owner', scope, ours := made(project_id))['worker_id'] == ours
++
++
+ def test_each_failed_admission_remains_visible_and_siblings_are_attempted(coordinator):
+     cid = create(coordinator)
+     coordinator.accept_turn('local', 'owner', cid, 'turn', 'raw', [Goal(id=str(i), text=str(i)) for i in range(10)])

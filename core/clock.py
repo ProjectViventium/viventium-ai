@@ -83,13 +83,10 @@ class Upkeep:
                 if job := "days" if held else "" if call_live() else "core" if life.core_is_stale() else "days" if days else "":
                     self.core_job = subprocess.Popen([sys.executable, "-m", "core.life", job], cwd=ROOT,
                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            from brain import acquaint  # (Getting to know you: off until its evals pass; a pass in its own process,
-            if acquaint.due():           # its first at .first-ready on Hybrid, after the first conversation on Local)
+            from brain import acquaint  # (Getting to know you: on unless switched off; a pass in its own process,
+            if acquaint.due():           # its first as setup starts on Hybrid, after the first conversation on Local)
                 acquaint.start()
-            if acquaint.ask_due():       # (its one question, once, after the first conversation: the menu bar asks)
-                acquaint.ask()
-            else:                        # (taken back while it waits, if a call began or they spoke again)
-                acquaint.unask()
+            acquaint.unask()             # (nothing is asked: a moment an earlier build left is taken back)
         except Exception:
             log.exception("upkeep")
 
@@ -236,6 +233,7 @@ def woken(queen, item: dict) -> asyncio.Task:
             return
         queen.record("woken", schedule={k: item.get(k) for k in ("id", "what", "when", "repeat", "occurrence")})
         queen._woken_for = (item["id"], occurrence)  # (the hand-off keeps it with the job: never run twice)
+        queen._woken_text = str(item.get("what") or "")  # (the flag's words at a moment: what was set, v051)
         at = schedules.instant(occurrence)
         behind = (schedules.instant(dt.datetime.now()) - at).total_seconds()
         late = (f" It came due at {schedules.local(at).strftime('%H:%M')}" + (f" ({item['late']})" if item.get("late") else "")
@@ -261,7 +259,7 @@ def woken(queen, item: dict) -> asyncio.Task:
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "unknown", why="the reply broke after it began")
             return
         finally:
-            queen._woken_for = None
+            queen._woken_for, queen._woken_text = None, ""
         calls = {getattr(i, "name", "") for i in speech.chat_items if i.type == "function_call"}
         started = accepted(speech)
         if started:  # its work is accepted (its receipt): settled now, whatever becomes of the message

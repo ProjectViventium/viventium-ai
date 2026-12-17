@@ -78,6 +78,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>LSUIElement</key><true/>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
   <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Viventium uses your microphone when you turn on voice in a conversation or the menu bar.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>
@@ -107,13 +108,15 @@ ln -s /Applications "$layout/Applications"
 identity=${VX_SIGN_IDENTITY:--}
 sign_options=()
 app_options=()
-# Under the hardened runtime the app reads Calendar only with its entitlement (My days ahead's calendar note).
+# Under the hardened runtime the app reads Calendar only with its entitlement (My days ahead's calendar note), and asks
+# for the microphone only with its own (her voice in the menu bar: call/mac_voice.py, the app's child).
 calendar_entitlement='<key>com.apple.security.personal-information.calendars</key><true/>'
+microphone_entitlement='<key>com.apple.security.device.audio-input</key><true/>'
 if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
   cat >"$tmp/app.entitlements" <<APP
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>$calendar_entitlement</dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement</dict></plist>
 APP
   app_options=(--entitlements "$tmp/app.entitlements")
 elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
@@ -123,7 +126,7 @@ elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
   cat >"$tmp/standin.entitlements" <<STANDIN
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>$calendar_entitlement$library</dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$library</dict></plist>
 STANDIN
   app_options=(--entitlements "$tmp/standin.entitlements")
 fi

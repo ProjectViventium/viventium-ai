@@ -23,6 +23,7 @@ import fcntl
 import functools
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -685,6 +686,46 @@ ANNOTATION = re.compile(r'^((?:\d+:\s?)?\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\
                         r'asked not to bring it back\)\s?)+)')  # (whole, also when what followed it was cut: "…")
 
 
+def _asked(words) -> re.Pattern:
+    from core import memory
+    return memory.word_pattern(list(words))
+
+
+def _around(line: str, room: int, around: re.Pattern) -> str:
+    """cut's stretch around the asked words ("" when none of them stands past what is kept whole)."""
+    from core import memory
+    m = ANNOTATION.match(line)
+    keep = m.end() if m else LIST_LEAD.match(line).end()
+    body = line[keep:]
+    width = room - keep - 2  # (room for the two "…")
+    if width < 40 or not body:
+        return ""
+    folded, at = [], []  # (folded text, and each folded character's place in the line: folding may change lengths)
+    for i, c in enumerate(body):
+        f = memory._fold(c)
+        folded.append(f)
+        at += [i] * len(f)
+    hits = [(at[h.start()], at[h.end() - 1] + 1, h.group(1)) for h in around.finditer("".join(folded)) if h.group(1)]
+    if not hits:
+        return ""
+    best = None
+    for first, _, _ in hits:
+        start = max(0, first - AROUND_LEAD)
+        held = {w for a, b, w in hits if a >= start and b <= start + width}
+        if best is None or len(held) > best[0]:
+            best = (len(held), start)
+    start = best[1]
+    if start:  # (begun at a word's start)
+        space = body.rfind(" ", 0, start + 1)
+        start = space + 1 if space >= 0 and start - space < AROUND_LEAD else start
+    if len(body) - start < width:  # (near its end: as much before it as fits)
+        start = max(0, len(body) - width)
+        space = body.find(" ", start)
+        start = space + 1 if start and 0 <= space < start + AROUND_LEAD else start
+    part = body[start:start + width].rstrip()
+    return line[:keep] + ("…" if start else "") + part + ("…" if start + width < len(body) else "")
+
+
 def tagged(line: str, fix: dict) -> str:
     """The line with what is true now first (the user's words: their own double quotes become single ones)."""
     lead = LEAD.match(line).group(0)
@@ -692,10 +733,20 @@ def tagged(line: str, fix: dict) -> str:
     return f'{lead}[the user corrected this on {_day(fix["at"])}: "{said}"] {line[len(lead):]}'
 
 
-def cut(line: str, room: int) -> str:
-    """A line within `room` characters, its correction and its left-out mark whole whatever the room."""
+LIST_LEAD = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?")
+AROUND_LEAD = 30  # characters shown before the first asked word, when a long line is shown around what matched
+
+
+def cut(line: str, room: int, around: re.Pattern | None = None) -> str:
+    """A line within `room` characters, its correction and its left-out mark whole whatever the room. around (her
+    search: the asked words, as core/memory.word_pattern makes them, over folded text): a longer line is shown around
+    what matched, not from its start: the stretch that holds the most different asked words, from a word's start a
+    little before the first of them, "…" where something is left out (recorded: a fact 2,005 characters into a line of
+    the old saved memory never showed). Where none of the words stands in it, from its start, as before."""
     if len(line) <= room:
         return line
+    if around is not None and (shown := _around(line, room, around)):
+        return shown
     m = ANNOTATION.match(line)
     keep = m.end() if m else 0
     return (line[:keep] if keep >= room and keep else line[:max(0, room - 1)]).rstrip() + ("…" if room > 0 or keep else "")
@@ -1054,7 +1105,8 @@ def _llm(prompt: str, max_tokens: int = 1200) -> str:
     from core import chatgpt_authorization as auth, helpers
     with auth.use(None):
         if helpers.online():  # (Hybrid and Cloud: Claude, then OpenAI, then this Mac; each thinks before it writes)
-            return helpers.ask([{"role": "user", "content": prompt}], max_tokens=max_tokens, wait=900, think=True).text
+            answer = helpers.ask([{"role": "user", "content": prompt}], max_tokens=max_tokens, wait=900, think=True)
+            return helpers._said(answer.text, getattr(answer, "cut", False) if getattr(answer, "told", False) else None)
     from openai import OpenAI
     client = OpenAI(base_url=os.environ["MEMORY_URL"], api_key="local", timeout=900)
     for effort, budget in (("high", max_tokens + 8000), ("none", max_tokens)):
@@ -1062,7 +1114,8 @@ def _llm(prompt: str, max_tokens: int = 1200) -> str:
             model=os.environ.get("MEMORY_MODEL", "qwen3.6:latest"), max_tokens=budget,
             messages=[{"role": "user", "content": prompt}], extra_body={"reasoning_effort": effort})
         if text := (reply.choices[0].message.content or "").strip():
-            return text
+            finish = reply.choices[0].finish_reason
+            return helpers._said(text, None if finish is None else finish == "length")  # (its own finish reason, if any)
     return ""
 
 
@@ -1084,6 +1137,7 @@ def core(forgets: bool = False) -> str:
     except Unreadable as e:
         return UNREADABLE_NOTE.format(why=e) if root else ""
     text = days_shown(current(text, 0.0, changes, f"Views/{CORE_NAME}", first=1), changes).strip() if text else ""
+    text = re.sub(r"^## [^\n]*\n+(?=## |\Z)", "", text, flags=re.M).strip()  # (a title with nothing under it: not shown)
     known = learned(changes, root) if text else ""  # (after the view: its five and its days stay the start a cache keeps)
     return "\n\n".join(part for part in (text, known, changes_note(changes, forgets=forgets)) if part)
 
@@ -1107,6 +1161,17 @@ def core_version() -> float:
 def _core_stamp() -> Path:
     from core import state
     return state.STATE_ROOT / "memory" / "core-built"
+
+
+def _core_form_stamp() -> Path:
+    """The parts the view was last written whole for (their titles, one a line), beside the built stamp and never in
+    it: an older Light reads core-built as one number after a way back."""
+    from core import state
+    return state.STATE_ROOT / "memory" / "core-form"
+
+
+def core_form() -> str:
+    return "\n".join(CORE_SECTIONS)
 
 
 def _core_changes_stamp() -> Path:
@@ -1143,16 +1208,66 @@ def core_applied(path: Path) -> float:
 
 
 def _core_whole_due(path: Path) -> bool:
-    """Whether the standing view is due to be written whole: none yet, a day old, or within the hour after a
-    conversation it has not learned from (a new summary updates its month's folder)."""
+    """Whether the standing view is due to be written whole: none yet, last written whole for other parts than
+    CORE_SECTIONS (_core_form_stamp), a day old, or within the hour after a conversation it has not learned from (a new
+    summary updates its month's folder)."""
     root = life()
     if not root or not path.exists():
+        return True
+    try:  # (recorded: an update that changed its parts left the four new ones for a day: written whole once, at once,
+        form = _core_form_stamp().read_text()  # by the titles themselves; a stamp without it counts as another form)
+    except OSError:
+        form = ""
+    if form != core_form():
         return True
     now, built = dt.datetime.now(), _core_built(path)
     if now.timestamp() - built > CORE_MAX_AGE_H * 3600:
         return True
     month = root / "Memory" / "Conversations" / f"{now:%Y}" / f"{now:%m}"
-    return now.timestamp() - built > CORE_LEARN_H * 3600 and month.exists() and month.stat().st_mtime > built
+    if now.timestamp() - built <= CORE_LEARN_H * 3600:
+        return False
+    if month.exists() and month.stat().st_mtime > built:
+        return True
+    # (B.1: or a note it is written from changed since, as Sleep's of the night: the page holds it the same morning)
+    return any(at > built for _, at in _core_notes(root))
+
+
+def _core_notes(root: Path) -> list[tuple[str, float]]:
+    """The notes the page is written from besides AGENTS.md and the summaries: Self/ and CORE_FROM, as (path, time),
+    the most recently changed first, at most CORE_MOST_FILES (stats alone: it runs every 20 s on the clock's loop)."""
+    found: list[tuple[str, float]] = []
+
+    def walk(folder: str) -> None:
+        try:
+            with os.scandir(folder) as listed:
+                entries = sorted(listed, key=lambda e: e.name)
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink() or len(found) >= DAYS_MOST_FILES:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                walk(entry.path)
+            elif entry.is_file(follow_symlinks=False) and entry.name != "README.md" \
+                    and os.path.splitext(entry.name)[1] in TEXT:
+                try:
+                    found.append((entry.path, entry.stat(follow_symlinks=False).st_mtime))
+                except OSError:
+                    pass
+
+    for name in ("Self", *CORE_FROM):
+        top = os.path.join(root, name)
+        if os.path.islink(top):
+            continue
+        if os.path.isfile(top):
+            try:
+                found.append((top, os.lstat(top).st_mtime))
+            except OSError:
+                pass
+        elif os.path.isdir(top):
+            walk(top)
+    found.sort(key=lambda f: -f[1])
+    return found[:CORE_MOST_FILES]
 
 
 def core_is_stale() -> bool:
@@ -1185,8 +1300,33 @@ def core_is_stale() -> bool:
 # The standing view's sections, the runtime's own (the model had written them without their "## "
 # marks, and the memory page offered each title as a line to correct or forget). The runtime writes the titles; the
 # model writes only what is under them.
+# The keys: the first five as they were (self, who they are, preferences, people and world, what is going
+# on now: their titles kept, what goes under them widened in the prompt), then the last days, open threads, moments and
+# patterns; the days ahead stay the last section. A view without one of them is written whole once.
 CORE_SECTIONS = ("Who you are (Viventium)", "Who I am (the user)", "How I like to be spoken to",
-                 "What matters to me now", "People and pets")
+                 "What matters to me now", "People and pets", "The last days", "Open threads", "Moments", "Patterns")
+CORE_FIRST = CORE_SECTIONS[:5]  # (a view without one of these is written whole at once; a view last written whole
+#                                  for other parts is written whole once at the next look: _core_whole_due)
+CORE_WORDS = 700  # the page's size, asked (kept short, never a large over-explained page)
+CORE_TOKENS = 2500  # its whole writing's room (nine sections; before, five in 1,500)
+SECTION_EMPTY = "NOTHING LEFT"  # one section's reply when nothing of it is left (its part is then left out)
+CORE_LINE_END = re.compile(r"\([^()]*\d[^()]*\)[\s.*_]*$")  # a whole line of a fact ends with its dated bracket
+# (any date or number in it: Patterns, the page's last part, gives several days in one bracket)
+
+
+def _core_cut(reply: str) -> bool:
+    """A whole writing cut off before its end: its last line of a fact does not end with its date in brackets, as its
+    other lines do (an empty section left out, or a last heading with nothing under it, is no sign: either is on
+    purpose). Read only where the route gave no finish reason (core/helpers.Said.told): where it gave one, that alone
+    decides (a page thrown away by a wrong reading of its last line would stay old for ever, unseen)."""
+    facts = [line for line in reply.splitlines() if line.strip() and not line.lstrip().startswith("#")]
+    return bool(facts) and not CORE_LINE_END.search(facts[-1]) and any(CORE_LINE_END.search(f) for f in facts[:-1])
+CORE_MOST = 900   # words a writing may have at most: over it, it is not kept (the last good page stays)
+# Where else in Life a fact of theirs lives, read whole for the page (B.1: before, only AGENTS.md, Self/ and summaries):
+# Life/AGENTS.md's places for now, people, places, plans and time. Finance, Health, Legal, Projects and Workspaces never.
+CORE_FROM = ("CURRENT.md", "People", "Places", "Plans", "Calendar", "Events")
+CORE_FILE_ROOM = 6000  # characters of one note it is written from (the cut is said)
+CORE_MOST_FILES = 400  # notes it reads, the most recently changed first
 # Its sixth, last section (so a new day or a changed calendar note leaves the five before it byte for byte, the
 # start of what her mind's provider caches): written by itself, never with the five (refresh_days, below).
 DAYS_TITLE = "My days ahead"
@@ -1261,7 +1401,8 @@ def _core_text(sections: dict[str, str], head: str = "") -> str:
     """The standing view as the runtime writes it: its note (the one it had, when only a section is written again: its
     time is that of the last whole writing), then each fixed title as a "## " heading and its body; My days ahead last,
     once it has been written."""
-    titles = VIEW_SECTIONS if DAYS_TITLE in sections else CORE_SECTIONS
+    titles = [t for t in (VIEW_SECTIONS if DAYS_TITLE in sections else CORE_SECTIONS) if t in CORE_FIRST or t in sections
+              or t == DAYS_TITLE]  # (B.1: a view of the five before keeps its form until its next whole writing)
     return ((head or CORE_HEAD.format(when=f"{dt.datetime.now():%Y-%m-%d %H:%M}")) + "\n"
             + "\n\n".join(f"## {title}\n{sections.get(title, '')}".rstrip("\n") for title in titles) + "\n")
 
@@ -1438,7 +1579,7 @@ def refresh_core() -> None:
         # What they changed comes first, in words, and holds over the rest whatever words it uses (a conversation
         # forgotten whole is named by its title: what this view learned from it before goes too).
         note = changes_note(changes)
-        whole = any(title not in had for title in CORE_SECTIONS) or _core_whole_due(path)
+        whole = any(title not in had for title in CORE_FIRST) or _core_whole_due(path)
         touched = None if whole else _core_touched(old, changes, rows, core_applied(path))
         if touched is None:
             whole, asks = True, {}
@@ -1446,10 +1587,17 @@ def refresh_core() -> None:
         else:
             asks = {title: _core_section_prompt(title, old, had, wants, changes, note) for title, wants in touched.items()}
     if whole:
-        made = {title: _core_body(body) for title, body in core_sections(_llm(prompt, max_tokens=1500) or "").items()}
-        if not made:  # (nothing, or none of its sections: the last good view stays, never marked written, tried again)
+        said = _llm(prompt, max_tokens=CORE_TOKENS) or ""
+        reply = said.strip()
+        cut = said.cut if getattr(said, "told", False) else _core_cut(reply)  # (its finish reason, where the route
+        if cut:                                                                 # gives one; else its last line)
+            _core_kept("cut_by_finish_reason" if getattr(said, "told", False) else "cut_by_last_line")
             return _core_tried(began)
-        sections = {title: made[title] if title in made else had.get(title, "") for title in CORE_SECTIONS}
+        made = {title: _core_body(body) for title, body in core_sections(reply).items()}
+        if not made or core_words(made) > CORE_MOST:  # (nothing, none of its sections, or over its size: the last good
+            _core_kept("over_size" if made else "nothing_written")  # view stays, never marked written, tried again)
+            return _core_tried(began)
+        sections = {title: made.get(title, "") for title in CORE_SECTIONS}  # (a section left out: nothing to say)
     else:
         sections = dict(had) if asks else None  # (no section touched: the view stays byte for byte)
         for title, ask in asks.items():
@@ -1457,6 +1605,9 @@ def refresh_core() -> None:
                 sections[title] = ""
                 continue
             body = _core_reply(_llm(ask, max_tokens=900), title)
+            if body.strip(" *`.") == SECTION_EMPTY:  # (nothing of it left: the section is left out)
+                sections[title] = ""
+                continue
             if not body:
                 return _core_tried(began)  # (it stays due: written again after CORE_RETRY, or a new change)
             sections[title] = body
@@ -1479,6 +1630,8 @@ def refresh_core() -> None:
             if whole:
                 with state.private_file(_core_stamp(), "w") as f:
                     f.write(str(began))
+                with state.private_file(_core_form_stamp(), "w") as f:
+                    f.write(core_form())
             with state.private_file(_core_changes_stamp(), "w") as f:
                 f.write(str(began))
             _core_tried_stamp().unlink(missing_ok=True)
@@ -1487,6 +1640,26 @@ def refresh_core() -> None:
 
 
 CORE_RETRY = 15 * 60  # s: a writing of the view that gave nothing usable is tried again after this (or at a new change)
+
+
+def core_events_file() -> Path:
+    from core import state
+    return state.STATE_ROOT / "memory" / "core-events.jsonl"
+
+
+def _core_kept(why: str) -> None:
+    """A whole writing thrown away and the page kept as it was: its kind and typed reason only, never text, so a page
+    that stops updating can be seen (the last 200 kept)."""
+    from core import state
+    path = core_events_file()
+    try:
+        lines = path.read_text().splitlines()[-199:] if path.exists() else []
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with state.private_file(path, "w") as f:
+            f.write("\n".join(lines + [json.dumps({"at": round(time.time()), "kind": "page_kept", "why": why})]) + "\n")
+    except OSError:
+        pass
+    logging.getLogger("viventium.life").info("her page kept as it was: %s", why)
 
 
 def _core_tried_stamp() -> Path:
@@ -1506,11 +1679,17 @@ def _core_tried(began: float) -> None:
 def _core_whole_prompt(root: Path, changes: list[dict], note: str) -> str:
     """What the standing view is written whole from: what they changed, in words, first; then their own Life files and
     the summaries of their recent conversations, each as it stands now."""
-    sources = [root / "AGENTS.md", *sorted((root / "Self").glob("*.md")),
-               *sorted((root / "Self" / "Identity").glob("*.md"))]
-    text = "\n\n".join(f"### {p.relative_to(root)}\n{_now_text(p, root, changes)}" for p in sources if p.is_file())
+    gone = skipped(changes)
+    sources = [(root / "AGENTS.md", None)] + [(Path(p), at) for p, at in _core_notes(root)]
+    text = "\n\n".join(f"### {p.relative_to(root)}" + (f" (last changed {_day(at)})" if at else "") + "\n"
+                       + _within(_now_text(p, root, changes), CORE_FILE_ROOM, "this note")
+                       for p, at in sources if p.is_file() and str(p.relative_to(root)) not in gone)
+    was = ""
+    if (path := root / "Views" / CORE_NAME).is_file():  # (the page as it was: its lines that still hold stay, dates too)
+        had = core_sections(current(_file_text(path), 0.0, changes, f"Views/{CORE_NAME}", first=1))
+        was = "\n\n".join(f"## {title}\n{had[title]}" for title in CORE_SECTIONS if had.get(title, "").strip())
     since = dt.datetime.now().timestamp() - RECENT_DAYS * 86400
-    gone, made = skipped(changes), {}
+    made = {}
     from core import acquaint
     by_end = acquaint.on()  # (off: by its file's time, as before)
     for p in _summaries():
@@ -1526,23 +1705,50 @@ def _core_whole_prompt(root: Path, changes: list[dict], note: str) -> str:
     # (each by its date and short id, never its file's name: name_of)
     talks = "\n\n".join(f"### {name_of(str(p.relative_to(root)), root)}\n"
                         f"{_within(_users_part(_now_text(p, root, changes)), 4000, 'it')}" for p in recent)
-    return ((note + "\n\n" if note else "") +
-        "Below are the user's own private Life files, then summaries of their recent conversations "
-        "(newest first). Write the compact standing briefing that Viventium, their warm personal AI "
-        "voice companion, keeps in mind in every conversation. Under 600 words, plain sentences, in these five "
-        "sections, each under its own title line written exactly so: "
-        + ", ".join(f"## {title}" for title in CORE_SECTIONS) + ". Only facts stated in the files or by the user in "
-        "those conversations; say 'unknown' rather than guess. Who you are comes from the files only: from the "
-        "conversations, use only what the user said, never what Viventium said, offered or claimed about herself or her "
-        "limits (one past reply is not a rule). Who they are and what they prefer come only from their own "
-        "words: something mentioned in passing, misheard, or said by Viventium and repeated is not settled; "
-        "keep it out, or say it as uncertain. What the user corrected is written only as corrected, and "
-        "what they asked not to bring back is left out, whatever words the files use. This briefing goes "
-        "into every conversation, so leave out "
-        "anything sensitive: money, accounts and transactions, health, legal matters, IDs, addresses, "
-        "passwords and any account or card numbers (she looks those up in Life only when they matter). "
-        "No file paths.\n\n" + _within(text, 90_000, "their files")
-        + ("\n\n## Recent conversations\n\n" + _within(talks, 40_000, "these summaries") if talks else ""))
+    return ((note + "\n\n" if note else "") + CORE_ASK.format(
+        titles=", ".join(f"## {title}" for title in CORE_SECTIONS), words=CORE_WORDS, today=_day(time.time()))
+        + "\n\n## Their notes\n\n" + _within(text, 90_000, "their files")
+        + ("\n\n## Recent conversations\n\n" + _within(talks, 40_000, "these summaries") if talks else "")
+        + ("\n\n## The page as it was\n\n" + _within(was, 12_000, "the page as it was") if was else ""))
+
+
+def core_words(sections: dict[str, str]) -> int:
+    """The page's size in words, its days ahead aside (written by itself, at most DAYS_LINES lines)."""
+    return sum(len(body.split()) for title, body in sections.items() if title != DAYS_TITLE)
+
+
+# What the page is written from: the keys, each fact with its date, short.
+CORE_ASK = (
+    "Below are the user's own private Life files under Their notes, each with the day it last changed, then summaries "
+    "of their recent conversations under Recent conversations (newest first), then the page as it was. Write the short page that Viventium, their warm personal "
+    "AI companion, keeps in mind in every conversation, so it knows them without looking anything up: what a close "
+    "friend would remember of them, in plain words she could say aloud. Today is {today}. "
+    "In these sections, each under its own title line written exactly so: {titles}. Who you are: who Viventium is to "
+    "them, only as the files say it; left out when they say nothing. Who I am: who they are. How I like to be spoken to: their preferences, how they like to be spoken to and "
+    "what they like and dislike. What matters to me now: what is going on now: where they are and where they stay, "
+    "what they are doing and what is on their mind. People and pets: the people, pets and places of their world, each "
+    "with who it is to them. The last days: what they did, felt and talked about in the last seven days, newest "
+    "first. Open threads: what they themselves left open, in their own words: a question, a promise, a plan not "
+    "settled. Never a next step nobody named, and nothing already told above. Moments: moments that mattered to "
+    "them, told as they told them, with nothing read into them. The last days and Moments come only from what they said in Recent conversations, never from "
+    "their notes: a note says what is so, not what they did. Patterns: what came back in their own words or "
+    "doings on several days, with those days.\n"
+    "Each fact once, in the section where it fits best; another section adds only what is new. Keep the particulars a "
+    "friend would need to act on it: names, places, times, and through whom or what. Every line of a fact "
+    "ends with its date in brackets, such as (said 3 Dec 2026) or (14 Dec 2026): when they said it, or when the note "
+    "that holds it last changed; the date alone, never a file name, and never today's date for something older. A "
+    "line of the page as it was that still holds stays as it was, its date too, even when nothing said it since; drop "
+    "it only when newer notes or words say otherwise, when it is over, or when they corrected or forgot it. Never give "
+    "an old fact a new date. At most {words} words in all, each section a few short lines; a section with nothing to "
+    "say is left out, its title too.\n"
+    "Only facts stated in the files or by the user in those conversations; leave out what is not known rather than "
+    "guess. Who you are comes from the files only: from the conversations, use only what the user said, never what "
+    "Viventium said, offered or claimed about herself or her limits (one past reply is not a rule). Who they are and "
+    "what they prefer come only from their own words: something mentioned in passing, misheard, or said by Viventium "
+    "and repeated is not settled; keep it out, or say it as uncertain. What the user corrected is written only as "
+    "corrected, and what they asked not to bring back is left out, whatever words the files use. This page goes into "
+    "every conversation, so leave out anything sensitive: money, accounts and transactions, health, legal matters, "
+    "IDs, addresses, passwords and any account or card numbers (she looks those up in Life only when they matter).")
 
 
 def _ended(path: Path, written: float) -> float:
@@ -1644,7 +1850,7 @@ def _core_section_prompt(title: str, old: str, had: dict[str, str], wants: list,
             "is left out, whatever words it is in, with no word that anything was left out; "
             + ("; ".join(back) + "; " if back else "")
             + "every other line stays exactly as it is, word for word. Write only the lines of this section, with no "
-            "title and no heading; if nothing of it is left, write: Unknown.\n\nThe section now:\n" + now)
+            f"title and no heading; if nothing of it is left, write only: {SECTION_EMPTY}\n\nThe section now:\n" + now)
 
 
 def _core_reply(text: str, title: str) -> str:
@@ -1777,10 +1983,11 @@ def _days_files(root: Path) -> list[str]:
     return found
 
 
-def _days_signature(root: Path, day: dt.date) -> str:
+def _days_signature(root: Path, day: dt.date, page: dict[str, str] | None = None) -> str:
     """What My days ahead was written from, as stats alone (cheap every 20 s): the day, the change list, and each
-    note's place, time and size (a note changed in place moves no folder's time)."""
-    seen, cut = [day.isoformat(), repr(revision())], len(os.path.join(root, ""))
+    note's place, time and size (a note changed in place moves no folder's time); and the text of the page's other
+    sections (`page`: the view's sections as read; _page_said), never the view's time, which its own writing moves."""
+    seen, cut = [day.isoformat(), repr(revision()), _page_said(page or {})], len(os.path.join(root, ""))
     for path in _days_files(root):
         try:
             st = os.lstat(path)
@@ -1810,13 +2017,13 @@ def days_ahead_is_stale() -> bool:
         had = core_sections((root / "Views" / CORE_NAME).read_text(errors="replace"))
     except OSError:
         return False
-    if any(title not in had for title in CORE_SECTIONS):
+    if any(title not in had for title in CORE_FIRST):
         return False
     try:
         changes = in_force()
     except Unreadable:
         return False  # (never written from a list that cannot be read: refresh_days would only stop at it, every look)
-    kept, signature = _days_kept(), _days_signature(root, _first_day(_view_days(root, changes)))
+    kept, signature = _days_kept(), _days_signature(root, _first_day(_view_days(root, changes)), had)
     if kept.get("written") == signature and DAYS_TITLE in had and not _talk_since(float(kept.get("written_at") or 0)):
         return False
     if kept.get("tried") == signature and time.time() - float(kept.get("tried_at") or 0) < CORE_RETRY:
@@ -1890,14 +2097,27 @@ def _now_key(line: str) -> str:
     return f"- {label}: {' '.join(n.group(4).split())}" if label else ""
 
 
-def _view_days(root: Path, changes: list[dict]) -> list[str]:
-    """My days ahead's lines as the view holds them now (a forget or a correction of theirs applied); [] with none."""
+def _view_now(root: Path, changes: list[dict]) -> dict[str, str]:
+    """The view's sections as it holds them now (a forget or a correction of theirs applied); {} with none."""
     try:
         text = current((root / "Views" / CORE_NAME).read_text(errors="replace"), 0.0, changes, f"Views/{CORE_NAME}",
                        first=1)
     except OSError:
-        return []
-    return core_sections(text).get(DAYS_TITLE, "").split("\n")
+        return {}
+    return core_sections(text)
+
+
+def _view_days(root: Path, changes: list[dict]) -> list[str]:
+    """My days ahead's lines as the view holds them now (a forget or a correction of theirs applied); [] with none."""
+    return _view_now(root, changes).get(DAYS_TITLE, "").split("\n")
+
+
+def _page_said(sections: dict[str, str]) -> str:
+    """What the page about them already says, as one more source of My days ahead (without it, a dated plan already
+    on the page can be missed, and My days ahead says nothing is planned): its other sections, each line with
+    the date the page gives it; never My days ahead itself, nor who Viventium is. "" with none."""
+    return "\n\n".join(f"### {title}\n{sections[title]}" for title in CORE_SECTIONS[1:]
+                       if sections.get(title, "").strip())
 
 
 def _days_before(body: list[str], changes: list[dict], withheld: str = "") -> tuple[str, set]:
@@ -2007,13 +2227,14 @@ def _ics_events(text: str, first: dt.date, last: dt.date) -> list[str]:
 
 
 def _days_prompt(root: Path, files: list[Path], changes: list[dict], note: str,
-                 days: list[dt.date], talk: str = "", before: str = "") -> tuple[str, bool]:
+                 days: list[dt.date], talk: str = "", before: str = "", page: str = "") -> tuple[str, bool]:
     """What My days ahead is written from: what he changed, in words, first; the prompt in force; the days and the time
     now; then his notes, each as it stands now (the change list applied), in an order decided by dates: CURRENT.md,
     then each note whose own name carries days that touch those (_name_span: in any folder, Places too), then the menu
     bar app's calendar note, then the events of those days in a calendar file (_ics_events: never the whole file; one
     with none is not given), then the rest newest first, Places last; each and all within room, read only until the
-    room is full; then his recent conversation (_days_talk), then what this briefing said of now before (_days_before).
+    room is full; then what the page about them already says (_page_said), then his recent conversation
+    (_days_talk), then what this briefing said of now before (_days_before).
     With whether any of the notes was cut."""
     from brain import prompts as ledger
     first, last = days[0], days[-1]
@@ -2055,6 +2276,7 @@ def _days_prompt(root: Path, files: list[Path], changes: list[dict], note: str,
     return ((note + "\n\n" if note else "") + ledger.text("prompts/light/days_ahead")
             + f"\n\nToday is {days[0]:%A} {days[0].isoformat()}, and it is {dt.datetime.now():%H:%M} on this Mac. "
             + f"The days:\n{_day_list(days)}\n\n## Their notes\n\n" + (notes or "None")
+            + "\n\n## What the page about them already says\n\n" + (_within(page, DAYS_FILE_ROOM, "it") or "None")
             + f"\n\n## Their conversation of the last {DAYS_TALK_DAYS} days, newest first\n\n" + (talk or "None")
             + "\n\n## What this briefing said before of where they are now and what you owe them\n\n"
             + (before or "None")), cut_
@@ -2142,9 +2364,14 @@ def refresh_days() -> None:
             changes = in_force()
         except Unreadable:
             return  # (never written from a list that cannot be read)
-        body = _view_days(root, changes)
+        now = _view_now(root, changes)
+        body, page = now.get(DAYS_TITLE, "").split("\n"), _page_said(now)
+        try:
+            read = core_sections((root / "Views" / CORE_NAME).read_text(errors="replace"))
+        except OSError:
+            read = {}
         days = [_first_day(body) + dt.timedelta(days=n) for n in range(DAYS)]
-        signature = _days_signature(root, days[0])
+        signature = _days_signature(root, days[0], read)  # (as days_ahead_is_stale reads it: the view as written)
         try:
             from core import memory
             withheld = memory.withheld_rows()  # (Unreadable when it cannot be worked out: nothing is written)
@@ -2153,8 +2380,8 @@ def refresh_days() -> None:
             return _days_keep(tried=signature, tried_at=began)  # (nor from a record that cannot be read: again later)
         (before, handed), gone, sources = _days_before(body, changes, _withheld_mark(withheld)), skipped(changes), days_sources(root)
         files = [p for p in sources if str(p.relative_to(root)) not in gone]
-        prompt, cut = (_days_prompt(root, files, changes, changes_note(changes), days, talk, before)
-                       if files or talk or before else ("", False))
+        prompt, cut = (_days_prompt(root, files, changes, changes_note(changes), days, talk, before, page)
+                       if files or talk or before or page else ("", False))
     reply = _this_mac(prompt, max_tokens=900) if prompt else "None"
     if reply is None:
         return  # (it gave way to them: due again at the next look, never held off as a reply with nothing usable)
@@ -2175,7 +2402,7 @@ def refresh_days() -> None:
             except OSError:
                 return
             had = core_sections(old)
-            if any(title not in had for title in CORE_SECTIONS):
+            if any(title not in had for title in CORE_FIRST):
                 return  # (the five come first: refresh_core)
             head = next((line for line in old.split("\n")[:1] if line.startswith("<!--")), "") or CORE_HEAD.format(
                 when=f"{dt.datetime.fromtimestamp(_core_built(path)):%Y-%m-%d %H:%M}")  # (its time is the five's)
@@ -2244,16 +2471,50 @@ def days_shown(text: str, changes: list[dict] = ()) -> str:
     looked up. A correction or a forget of his newer than its writing withholds it until it is written again
     (days_held_back: her own notes never name a forget in words, and one said aloud names the note it came from, not
     this view), at once, during a call too."""
+    seen = _days_seen(text, changes)
+    if seen is None:
+        return text
+    lines, at, end, state = seen[:4]
+    if state == "off":  # (off: a section written while it was on is not read, as before it existed)
+        return "\n".join(lines[:at] + lines[end:])
+    if state == "held":  # (with nothing of this Mac's to write it again on, nothing says it is being written)
+        return "\n".join(lines[:at + 1] + [DAYS_WAIT] + lines[end:] if os.environ.get("MEMORY_URL") else
+                         lines[:at] + lines[end:])
+    shown, read, now = seen[4:]
+    where = ("From their Life folder: its current map and its Calendar, Plans, Events and Places notes, and from "
+             "their conversation of the last two days (their own words, results of background work, and what you "
+             "promised them), and from what this page says")
+    if read:
+        upto = dt.date.fromisoformat(read.group(3))
+        when = dt.datetime.strptime(read.group(1), "%Y-%m-%d %H:%M")
+        where += f", as read on {when:%A} {when.day} {when:%B} at {when:%H:%M} for the days up to {_day_words(upto, now)}"
+        if read.group(4):
+            where += f", {DAYS_CUT_SAID}"
+        if upto < now:
+            shown = [s for s in shown if s[1] == "day"] or [("- Their notes are not read for these days yet.", "other")]
+    root = life()
+    where += (". " + learned_words()["calendar"].format(path=f"Calendar/{CALENDAR_NOTE}")
+              if root and (root / "Calendar" / CALENDAR_NOTE).is_file()
+              else ". Nothing else is read for these days: not their calendar apps")
+    said = [line for line, _ in shown]
+    if all(kind == "now" for _, kind in shown):
+        said.append(DAYS_CUT_NONE if read and read.group(4) else DAYS_NONE)
+    return "\n".join(lines[:at + 1] + [f"({where})"] + said + lines[end:])
+
+
+def _days_seen(text: str, changes: list[dict] = ()) -> tuple | None:
+    """My days ahead in the view's text as read for today (days_shown, and the check's own copy: days_before): None
+    when there is no such section; else (lines, at, end, state), state "off" or "held" (days_held_back), or "shown"
+    with (each line as she reads it and its kind: "day", "now" or "other"; its read line's match; their today)."""
     lines = text.split("\n")
     at = next((n for n, line in enumerate(lines) if core_title(line) == DAYS_TITLE), None)
     if at is None:
-        return text
+        return None
     end = next((n for n in range(at + 1, len(lines)) if core_title(lines[n])), len(lines))
-    if not days_on():  # (off: a section written while it was on is not read, as before it existed)
-        return "\n".join(lines[:at] + lines[end:])
-    if days_held_back(changes):  # (with nothing of this Mac's to write it again on, nothing says it is being written)
-        return "\n".join(lines[:at + 1] + [DAYS_WAIT] + lines[end:] if os.environ.get("MEMORY_URL") else
-                         lines[:at] + lines[end:])
+    if not days_on():
+        return lines, at, end, "off"
+    if days_held_back(changes):
+        return lines, at, end, "held"
     body, now = lines[at + 1:end], today()
     read = next((found for line in body if (found := DAYS_READ.match(line))), None)
     written = dt.datetime.strptime(read.group(1), "%Y-%m-%d %H:%M") if read else None
@@ -2283,25 +2544,37 @@ def days_shown(text: str, changes: list[dict] = ()) -> str:
             continue  # (passed)
         span = _day_words(start, now) + (f" to {_day_words(last, now)}" if last != start else "")
         shown.append((f"{m.group(1)}{m.group(2)}{span}: {m.group(5)}", "day"))
-    where = ("From their Life folder: its current map and its Calendar, Plans, Events and Places notes, and from "
-             "their conversation of the last two days (their own words, results of background work, and what you promised them)")
-    if read:
-        upto = dt.date.fromisoformat(read.group(3))
-        when = dt.datetime.strptime(read.group(1), "%Y-%m-%d %H:%M")
-        where += f", as read on {when:%A} {when.day} {when:%B} at {when:%H:%M} for the days up to {_day_words(upto, now)}"
-        if read.group(4):
-            where += f", {DAYS_CUT_SAID}"
-        if upto < now:
-            shown = [s for s in shown if s[1] == "day"] or [("- Their notes are not read for these days yet.", "other")]
+    return lines, at, end, "shown", shown, read, now
+
+
+# (recorded: on this Mac the hand-off check decides "What's happening tomorrow?" before she says a word, and it never
+# saw her days: on qwen3.6, 16 of 27 day questions right without them, 27 of 27 with them; brain/queen.py _hands)
+DAYS_BEFORE = "Already in front of Viventium (their days up to {upto}):"
+_WHERE_FROM = re.compile(r"\s*\([^()]*\)\s*$")  # (a day line's last words, where it comes from: days_ahead.md)
+
+
+def days_before(changes: list[dict] | None = None) -> str:
+    """Her days ahead as the hand-off check is shown them, ahead of what it is asked: the day lines she reads now
+    (days_shown's: today and tomorrow named, passed days gone), each without where it comes from, under DAYS_BEFORE
+    with the day its notes were read up to; "" with no day line, the section off or held back, no read line, its
+    notes read for days already passed, or a view or change list that cannot be read."""
     root = life()
-    where += (". " + learned_words()["calendar"].format(path=f"Calendar/{CALENDAR_NOTE}")
-              if root and (root / "Calendar" / CALENDAR_NOTE).is_file()
-              else ". Nothing else is read for these days: not their calendar apps")
-    where += "."
-    said = [line for line, _ in shown]
-    if all(kind == "now" for _, kind in shown):
-        said.append(DAYS_CUT_NONE if read and read.group(4) else DAYS_NONE)
-    return "\n".join(lines[:at + 1] + [f"({where})"] + said + lines[end:])
+    path = root / "Views" / CORE_NAME if root else None
+    try:
+        if not path or not path.is_file():
+            return ""
+        changes = in_force() if changes is None else changes
+        seen = _days_seen(current(path.read_text(errors="replace"), 0.0, changes, f"Views/{CORE_NAME}", first=1), changes)
+    except (OSError, Unreadable):
+        return ""
+    if not seen or seen[3] != "shown" or not seen[5]:
+        return ""
+    shown, read, now = seen[4:]
+    upto = dt.date.fromisoformat(read.group(3))
+    days = [_WHERE_FROM.sub("", line) for line, kind in shown if kind == "day"]
+    if upto < now or not days:
+        return ""
+    return DAYS_BEFORE.format(upto=f"{upto:%A} {upto.day} {upto:%B %Y}") + "\n" + "\n".join(days)
 
 
 _ZONE: dict = {}  # (zone_now's last answer, by what it was read from)
@@ -2409,7 +2682,8 @@ def learned(changes: list[dict], root: Path | None = None) -> str:
         named = {str(p.get("path", "")) for p in c.get("passages", [])} | ({str(c["file"])} if c.get("file") else set())
         if any(_learned_summary(rel, root) for rel in named):
             return f"## {said['title']}\n{said['wait']}"
-    apps = {s["id"]: s["app"].split(" (")[0] for s in acquaint.SOURCES}
+    apps = {s["id"]: s["app"].split(" (")[0] for s in acquaint.SOURCES  # (browser history's, only all on this Mac)
+            if s["id"] not in acquaint.HERE_ONLY or acquaint.all_here()}
     found, seen = [], set()
     for path in files:
         rel = str(path.relative_to(root))
@@ -3283,9 +3557,37 @@ def bookkeeping(rel: str, number: int, line: str) -> bool:
 
 def _keywords(text: str) -> list[str]:
     """Up to eight distinctive words to look for, a possessive dropped ("the bakery's" is looked for as "bakery": with
-    its 's it matched no line and no message that says "the bakery", and her look missed what he had said)."""
-    words = (re.sub(r"['\u2019]s$", "", w) for w in re.findall(r"[\w'\u2019-]{3,}", text.lower()))
-    return [w for w in dict.fromkeys(words) if len(w) >= 3 and w not in COMMON][:8]
+    its 's it matched no line and no message that says "the bakery", and her look missed what he had said). A word of
+    two letters is kept only when it is written in capitals in a text that is not all capitals (initials, a city, a
+    field: "SF", "JD"), and it is looked for whole, never as a beginning
+    (whole_word)."""
+    longer = [w for w in re.findall(r"[^\W\d_]{3,}", text)]  # (all capitals: every longer word in capitals; words
+    shouting = bool(longer) and all(w.isupper() for w in longer)  # given alone, "JQ", are not a shouted sentence)
+    words = []
+    for token in re.findall(r"[\w'\u2019-]+", text):
+        if len(token) >= 3:
+            words.append(re.sub(r"['\u2019]s$", "", token.lower()))
+        elif len(token) == 2 and not shouting and token.isalpha() and token.isupper():
+            words.append(token.lower())
+    return [w for w in dict.fromkeys(words) if len(w) >= 2 and w not in COMMON][:8]
+
+
+def whole_word(word: str) -> bool:
+    """A word looked for whole, never as the beginning of a longer one: the two-letter ones _keywords keeps ("sf" never
+    finds "sfumato")."""
+    return len(word) <= 2
+
+
+def word_regex(word: str) -> str:
+    """One word to look for in Python's regular expressions: as written (a caller sets where it begins), and whole
+    when whole_word."""
+    return re.escape(word) + (r"(?![\w'\u2019-])" if whole_word(word) else "")
+
+
+def rg_words(words) -> list[str]:
+    """The words as ripgrep's -e patterns, its own regex (no lookaround): each as written (as -F gave it), and a whole
+    one between word boundaries."""
+    return [part for w in words for part in ("-e", rf"\b{re.escape(w)}\b" if whole_word(w) else re.escape(w))]
 
 
 SEARCH_WAIT = float(os.environ.get("MEMORY_SEARCH_WAIT", "5"))  # s: one word search of his Life, at most
@@ -3304,12 +3606,15 @@ def search_notice(issues: set[str], found: bool) -> str:
     return f"The word search is {status} ({', '.join(sorted(issues))})."
 
 
-def rg(args: list[str], *, issues: set[str] | None = None) -> str:
-    """Run one bounded word search. Callers that can report partial results can collect issues and use stdout."""
+def rg(args: list[str], *, issues: set[str] | None = None, wait: float | None = None) -> str:
+    """Run one bounded word search (SEARCH_WAIT, or `wait` seconds). Callers that can report partial results can
+    collect issues and use stdout."""
+    wait = SEARCH_WAIT if wait is None else wait
     try:
-        result = subprocess.run(["rg", *args], capture_output=True, text=True, timeout=SEARCH_WAIT)
+        result = subprocess.run(["rg", *args], capture_output=True, text=True, timeout=wait)
     except subprocess.TimeoutExpired as e:
-        _search_problem(f"the search of their Life took longer than {SEARCH_WAIT:.0f} seconds", issues)
+        _search_problem("it did not finish in time" if wait < SEARCH_WAIT else
+                        f"the search of their Life took longer than {SEARCH_WAIT:.0f} seconds", issues)
         # A timed-out process can leave an unfinished line. Keep only its complete matches.
         return (e.stdout or b"").rpartition(b"\n")[0].decode(errors="replace")
     except (OSError, UnicodeError):
@@ -3322,7 +3627,7 @@ def rg(args: list[str], *, issues: set[str] | None = None) -> str:
 
 
 def _lines(path: str, words, most: int, *, issues: set[str] | None = None) -> list[tuple[int, str]]:
-    found = rg(["-i", "-n", "--max-count", str(most), "-e", "|".join(map(re.escape, words)), path],
+    found = rg(["-i", "-n", "--max-count", str(most), *rg_words(words), path],
                issues=issues).strip().splitlines()
     out = []
     for line in found:
@@ -3332,8 +3637,14 @@ def _lines(path: str, words, most: int, *, issues: set[str] | None = None) -> li
     return out
 
 
+LINE_ROOM = 240  # characters of one matched line in her per-turn note, its label counted within (its correction and its mark kept whole)
+RECALL_LINE_ROOM = 900  # one matched line in her recall's search, as CHUNK (recorded on real notes, label beside: 240 21/31 and 16/24, 480 23 and 17, 900 25 and 18, 1,800 the same; median 4,031 to 5,657 characters a search)
+LABEL_ROOM = 120  # characters of the section label beside a line her recall's search shows: its own room, cut at its end
+
+
 def _current_lines(root: Path, path: Path, lines: list[tuple[int, str]], changes: list[dict],
-                   marked: bool = False, room: int = 0) -> list[tuple[int, str]]:
+                   marked: bool = False, room: int = 0, around: re.Pattern | None = None,
+                   label_room: int = LABEL_ROOM) -> list[tuple[int, str]]:
     """Matched lines as they stand now (the change list, by the passages it names), each with the section it sits
     under: in Light's summaries the section says whose words they are (what the user stated, what Viventium suggested,
     words only heard nearby, an open question), and a line shown alone had lost it (before, "My
@@ -3362,7 +3673,7 @@ def _current_lines(root: Path, path: Path, lines: list[tuple[int, str]], changes
     out = []
     for n, text in kept:
         head = section_at(every, n, rel, changes)
-        if shown := labelled(text, head, room):
+        if shown := labelled(text, head, room, around, label_room):
             out.append((n, shown))
     return out
 
@@ -3454,15 +3765,20 @@ def section_at(every: list[str], n: int, path: str = "", changes: list[dict] | N
     return ""
 
 
-def labelled(text: str, head: str, room: int = 0) -> str:
-    """Keep a section label with its passage, counting the label within the passage's room."""
+def labelled(text: str, head: str, room: int = 0, around: re.Pattern | None = None, label_room: int = 0) -> str:
+    """Keep a section label with its passage, counting the label within the passage's room. around: as cut.
+    label_room (the lines her searches show): the label beside the line in a room of its own, cut at its end when
+    longer, and the line its whole room (recorded: counted within 240, the label took up to half of it, and 13 of 25
+    lines of the old saved memory shown for a fact were cut before the words that mattered)."""
     if not head or text.lstrip().startswith("#") or text == LEFT_OUT:
-        return cut(text, room) if room else text
+        return cut(text, room, around) if room else text
+    if label_room > 0:  # (a correction of the label whole, whatever its length, as cut keeps it; its line always stands)
+        return f"{cut(text, room, around) if room else text} (under: {cut(head, label_room)})"
     tail = f" (under: {head})"
     if not room or len(text) + len(tail) <= room:
         return text + tail
     body_room = max(room // 2, room - len(tail))
-    body = cut(text, body_room)
+    body = cut(text, body_room, around)
     label_room = room - len(body) - len(" (under: )")
     if label_room <= 0:
         return body
@@ -3502,15 +3818,110 @@ def folders_named(only) -> tuple[str, ...]:
 
 
 def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, ...] = (),
-                *, issues: set[str] | None = None) -> tuple[list[dict], int]:
+                *, issues: set[str] | None = None, until: float | None = None, room: int = RECALL_LINE_ROOM,
+                label_room: int = LABEL_ROOM) -> tuple[list[dict], int]:
     """The recall search over all of Life's text (not media, archives, internals or generated views), or only the
     folders `only` names when his words limit where to look: the files that match the most keywords, each with its
-    matching lines as they stand now, and how many files matched in all. One ripgrep pass, about half a second on a
-    large Life. A conversation forgotten whole is not searched."""
+    matching lines as they stand now, and how many files matched in all. A conversation forgotten whole is not searched.
+    Her index's words first (core/memory.word_rows: one FTS5 lookup, milliseconds), the words of a correction too (a
+    correction can say what the file never did); a folder his words name has its other files (code, work files)
+    searched by ripgrep as well, within `until` (time.monotonic). With no words in her index yet: ripgrep over Life.
+    room and label_room: a line's room and its label's beside it (label_room 0: the label counted within room)."""
     root = life()
     words = _keywords(keywords)
     if not root or not words:
         return [], 0
+    from core import memory
+    left = (lambda: SEARCH_WAIT) if until is None else (lambda: max(0.05, until - time.monotonic()))
+    try:
+        within = folders_named(only) if only else ()
+    except OSError:
+        _search_problem("Life could not be listed", issues)
+        return [], 0
+    if only and not within:
+        return [], 0
+    rows = memory.word_rows(words, within, wait=min(left(), 1.0))
+    if rows is None:
+        return _search_files(root, words, files, most, only, issues, room, label_room)
+    pattern = memory.word_pattern(words)
+    found: dict[str, dict] = {}  # (rel: the words, its time, the lines a correction names)
+
+    def hold(rel: str, held: set[str], when: float, line: int = 0) -> None:
+        entry = found.setdefault(rel, {"words": set(), "t": when, "lines": set(), "rank": len(found)})
+        entry["words"] |= held
+        entry["t"] = max(entry["t"], when)
+        if line:
+            entry["lines"].add(line)
+    for rel, _, text, mtime in rows:
+        held = {m for m in pattern.findall(memory._fold(text))}
+        hold(rel, {w for w in words if any(h.startswith(memory._fold(w)) for h in held)} or {"?"}, mtime / 1e9)
+    with one_pass():  # (the change list, the record and each summary read once for all of it)
+        changes = in_force()
+        for change in changes:  # (what he said is true now holds his words, though the file never did)
+            if change["kind"] != "correct" or not pattern.search(memory._fold(str(change.get("said", "")))):
+                continue
+            held = {w for w in words if memory.word_pattern([w]).search(memory._fold(str(change.get("said", ""))))}
+            for passage in change.get("passages", []):
+                rel = str(passage.get("path") or "")
+                if not rel or kind_of(rel) == "conversation" or (within and rel.split("/", 1)[0] not in within):
+                    continue
+                how, at = placed(passage)
+                if how == "exact":
+                    hold(rel, held, 0.0, at)
+        if within:  # (the other files of the folders he named: by ripgrep, in the time left)
+            dirs = [str(root / name) for name in within]
+            extra = rg(["-i", "-o", "--with-filename", "--no-line-number", "--max-filesize", "2M",
+                        "-g", "!*.md", "-g", "!*.txt", "-g", "!*.MD", "-g", "!*.TXT",
+                        *rg_words(words), *dirs], issues=issues, wait=left())
+            for line in extra.splitlines():
+                path, _, match = line.rpartition(":")
+                if path:
+                    try:
+                        hold(str(Path(path).relative_to(root)), {match.lower()}, Path(path).stat().st_mtime)
+                    except (OSError, ValueError):
+                        continue
+        gone = skipped(changes)
+        forgot = {p.get("path") for c in changes if c["kind"] == "forget" for p in c.get("passages", [])}
+        # (the files holding the most of the words first; among them the most to the point first, by BM25 (the order
+        # the index gave its passages), as OpenClaw ranks its keyword hits; newest first only past that)
+        ranked = sorted(((-len(e["words"]), e["rank"], -e["t"], rel) for rel, e in found.items() if rel not in gone))
+        ranked = [(w, t, rel) for w, _, t, rel in ranked]
+        out, examined, kept = [], set(), 0
+        for _, _, rel in ranked:
+            if len(out) == files:
+                break
+            examined.add(rel)
+            every = _file_lines(rel)
+            if every is None:
+                _search_problem("a matching file could not be read", issues)
+                continue
+            # (the lines holding the most different asked words, the earlier first when equal, in the file's own order:
+            # the first four holding any word dropped the right one behind lines with only a common word)
+            held = [(len(set(pattern.findall(memory._fold(line)))), n, line) for n, line in enumerate(every, 1)]
+            matched = sorted((n, line) for _, n, line in sorted((h for h in held if h[0]), key=lambda h: (-h[0], h[1]))[:most])
+            expanded = dict(matched)
+            for n in found[rel]["lines"]:
+                if 0 < n <= len(every):
+                    expanded.setdefault(n, every[n - 1])
+            for n, _ in matched:
+                for number, text in heading_context(every, n):
+                    expanded.setdefault(number, text)
+            lines = _current_lines(root, root / rel, sorted(expanded.items()), changes, marked=True, room=room,
+                                   around=pattern, label_room=label_room)
+            if lines:
+                hidden = bool(source(rel, root).get("unreadable"))
+                out.append({"path": rel, "name": "" if hidden else name_of(rel, root),
+                            "source": cite(rel, root, her=True), "lines": lines})
+                kept += 1
+        # (how many files hold the words: the ones shown, and the others not looked at, never one a forget names, so a
+        # count never hints at what he asked to forget)
+        matched_count = kept + sum(1 for _, _, rel in ranked if rel not in examined and rel not in forgot)
+    return out, matched_count
+
+
+def _search_files(root: Path, words: list[str], files: int, most: int, only: tuple[str, ...],
+                  issues: set[str] | None, room: int = RECALL_LINE_ROOM, label_room: int = LABEL_ROOM) -> tuple[list[dict], int]:
+    """search_hits by ripgrep over the files themselves (before her index has their words): as before B.3."""
     try:
         if only:
             dirs = [str(root / name) for name in folders_named(only)]
@@ -3522,8 +3933,8 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
         return [], 0
     if not dirs:
         return [], 0
-    found = rg(["-i", "-o", "-F", "--with-filename", "--no-line-number", "--max-filesize", "2M",
-                *[part for word in words for part in ("-e", word)], *dirs], issues=issues)
+    found = rg(["-i", "-o", "--with-filename", "--no-line-number", "--max-filesize", "2M",
+                *rg_words(words), *dirs], issues=issues)
     hits: dict[str, set[str]] = {}
     for line in found.splitlines():
         path, _, match = line.rpartition(":")
@@ -3549,7 +3960,8 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
             for n, _ in matched:
                 for number, text in heading_context(every, n):
                     expanded.setdefault(number, text)
-            lines = _current_lines(root, Path(path), sorted(expanded.items()), changes, marked=True, room=LINE_ROOM)
+            lines = _current_lines(root, Path(path), sorted(expanded.items()), changes, marked=True, room=room,
+                                   around=_asked(words), label_room=label_room)
             if lines:
                 rel = str(Path(path).relative_to(root))
                 # (a summary is named by its date and short id, never its file's name: that name came from its title,
@@ -3564,9 +3976,6 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
     return out, len(ranked) - replaced
 
 
-LINE_ROOM = 240  # characters of one matched line in her search (its correction, its mark and its section kept whole)
-
-
 def search(keywords: str, limit_chars: int = 1800, only: tuple[str, ...] = ()) -> str:
     """The recall search as text: each file with where it comes from, then its lines (line number: text)."""
     if limit_chars <= 0:
@@ -3575,7 +3984,8 @@ def search(keywords: str, limit_chars: int = 1800, only: tuple[str, ...] = ()) -
         return cut("No Life folder or keywords.", limit_chars)
     try:
         issues: set[str] = set()
-        hits, matched = search_hits(keywords, only=only, issues=issues)
+        # (within its 1,800 the lines as before, the label counted in a line's 240: longer lines dropped later files')
+        hits, matched = search_hits(keywords, only=only, issues=issues, room=LINE_ROOM, label_room=0)
     except Unreadable as e:
         return UNREADABLE_NOTE.format(why=e)[:max(0, limit_chars)]
     notice = search_notice(issues, bool(hits))
@@ -3621,7 +4031,10 @@ def render(hits: list[dict], matched: int, limit_chars: int = 1800) -> str:
 COMMON = {"what", "where", "when", "which", "that", "this", "have", "your", "with", "about", "does",
           "there", "they", "them", "would", "could", "should", "remind", "tell", "know", "just", "like",
           "please", "really", "think", "want", "need", "from", "into", "also", "were", "will", "been",
-          "the", "and", "for", "you", "are", "was", "but", "not", "can", "did", "how", "who", "why", "our"}
+          "the", "and", "for", "you", "are", "was", "but", "not", "can", "did", "how", "who", "why", "our",
+          # (two letters, kept only in capitals: never these)
+          "is", "it", "ok", "an", "as", "at", "be", "by", "do", "go", "he", "if", "in", "me", "my", "no", "of", "on",
+          "or", "so", "to", "up", "we", "am", "pm", "hi", "oh", "ah", "ha", "uh", "yo", "ya"}
 
 
 def related_hits(text: str) -> list[tuple[str, str]]:
@@ -3652,7 +4065,10 @@ def related_hits(text: str) -> list[tuple[str, str]]:
                 matched = _lines(path, hits[path], 4)
             except Unreadable:
                 break  # (a search that took too long: no more of the note this turn, never a wait)
-            lines = _current_lines(root, Path(path), matched, changes, room=LINE_ROOM)
+            lines = _current_lines(root, Path(path), matched, changes, room=LINE_ROOM,
+                                   around=_asked(sorted(hits[path])), label_room=0)  # (its label within the line's
+            # 240, as before: beside it, a line outgrew its place in the 700 of the note and was cut at its end, "Heard
+            # nearby" half gone, and a later line could no longer fit)
             if lines:
                 out.append((str(Path(path).relative_to(root)), "\n".join(f"{n}:{line}" for n, line in lines)))
             if len(out) == 2:

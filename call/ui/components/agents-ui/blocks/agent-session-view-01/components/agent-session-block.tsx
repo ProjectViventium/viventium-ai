@@ -1,81 +1,27 @@
 'use client';
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, type MotionProps, motion } from 'motion/react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { type ReceivedMessage, useAgent, useSessionContext } from '@livekit/components-react';
 import { AgentChatTranscript } from '@/components/agents-ui/agent-chat-transcript';
 import {
   AgentControlBar,
   type AgentControlBarControls,
 } from '@/components/agents-ui/agent-control-bar';
+import { ConversationStarter } from '@/components/app/conversation-draft';
+import { ConversationOrbit } from '@/components/app/conversation-orbit';
+import {
+  type ConversationMind,
+  preferThread,
+  readFaceSize,
+  saveFaceSize,
+} from '@/components/app/conversation-state';
+import { usePresence } from '@/components/app/presence';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { offeredOnce } from '@/lib/offered-once';
 import { cn } from '@/lib/shadcn/utils';
+import { speechStatus } from '@/lib/speech-status';
 import { microphoneSentence } from '@/lib/start-call';
 import { TileLayout } from './tile-view';
-
-const BOTTOM_VIEW_MOTION_PROPS: MotionProps = {
-  variants: {
-    visible: {
-      opacity: 1,
-      translateY: '0%',
-    },
-    hidden: {
-      opacity: 0,
-      translateY: '100%',
-    },
-  },
-  initial: 'hidden',
-  animate: 'visible',
-  exit: 'hidden',
-  transition: {
-    duration: 0.3,
-    delay: 0.5,
-    ease: 'easeOut',
-  },
-};
-
-const CHAT_MOTION_PROPS: MotionProps = {
-  variants: {
-    hidden: {
-      opacity: 0,
-      transition: {
-        ease: 'easeOut',
-        duration: 0.3,
-      },
-    },
-    visible: {
-      opacity: 1,
-      transition: {
-        delay: 0.2,
-        ease: 'easeOut',
-        duration: 0.3,
-      },
-    },
-  },
-  initial: 'hidden',
-  animate: 'visible',
-  exit: 'hidden',
-};
-
-interface FadeProps {
-  top?: boolean;
-  bottom?: boolean;
-  className?: string;
-}
-
-export function Fade({ top = false, bottom = false, className }: FadeProps) {
-  return (
-    <div
-      className={cn(
-        'from-background pointer-events-none h-4 bg-linear-to-b to-transparent',
-        top && 'bg-linear-to-b',
-        bottom && 'bg-linear-to-t',
-        className
-      )}
-    />
-  );
-}
 
 export interface AgentSessionView_01Props {
   /**
@@ -84,12 +30,8 @@ export interface AgentSessionView_01Props {
    * @default 'Agent is listening, ask it a question'
    */
   preConnectMessage?: string;
-  /**
-   * Enables or disables the chat toggle and transcript input controls.
-   *
-   * @default true
-   */
-  supportsChatInput?: boolean;
+  problem?: string;
+  onRetry?: () => void;
   supportsAudioInput?: boolean;
   /**
    * Enables or disables camera controls in the bottom control bar.
@@ -104,13 +46,6 @@ export interface AgentSessionView_01Props {
    */
   supportsScreenShare?: boolean;
   /**
-   * Shows a pre-connect buffer state with a shimmer message before messages appear.
-   *
-   * @default true
-   */
-  isPreConnectBufferEnabled?: boolean;
-
-  /**
    * His microphone is on: the conversation is a call (her voice, Talk / Wing / Listen only). Off, he types. Either
    * way it is one conversation in one room: the transcript and the text box are always there, and so is she.
    *
@@ -119,6 +54,9 @@ export interface AgentSessionView_01Props {
   talking?: boolean;
   /** How she is with him while he talks (Talk, Wing, Listen only). */
   mode?: string;
+  modeName?: string;
+  mind?: ConversationMind;
+  hasSettings?: boolean;
   /** Messages from before this session (the one conversation, from any channel), shown above its own. */
   earlier?: ReceivedMessage[];
   messages: ReceivedMessage[];
@@ -147,13 +85,16 @@ export interface AgentSessionView_01Props {
 
 export function AgentSessionView_01({
   preConnectMessage = 'Agent is listening, ask it a question',
-  supportsChatInput = true,
+  problem,
+  onRetry,
   supportsAudioInput = true,
   supportsVideoInput = true,
   supportsScreenShare = true,
-  isPreConnectBufferEnabled = true,
   talking = false,
   mode = 'talk',
+  modeName,
+  mind,
+  hasSettings = false,
   earlier,
   messages,
   audioVisualizerType,
@@ -172,10 +113,11 @@ export function AgentSessionView_01({
   const session = useSessionContext();
   // (one conversation: its transcript is always open, never a toggle to find)
   const isChatOpen = true;
-  const scrollAreaRef = useRef<HTMLDivElement>(null);
   const agent = useAgent();
+  const presence = usePresence();
   const agentState = agent.state;
-  const identity = agent.isConnected ? agent.identity : undefined;
+  const ready = session.isConnected && agent.isConnected;
+  const identity = ready ? agent.identity : undefined;
   const { room } = session;
   useEffect(() => {
     if (!identity) return;
@@ -188,17 +130,15 @@ export function AgentSessionView_01({
     () => offeredOnce(earlier?.length ? [...earlier, ...messages] : messages),
     [earlier, messages]
   );
-  // The conversation ends where the bar below begins, whatever its height (a longer text, files to send): nothing is
-  // ever drawn over a message (the chat's status line sat on her last one).
-  const barRef = useRef<HTMLDivElement>(null);
-  const [bar, setBar] = useState(0);
-  useEffect(() => {
-    const el = barRef.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const look = new ResizeObserver(() => setBar(el.offsetHeight));
-    look.observe(el);
-    return () => look.disconnect();
-  }, []);
+  // The face and thread share vertical space. Resizing never tears down the transcript or
+  // changes the stream. Only Auto lets a new turn bring the words back into focus.
+  const turns = useMemo(() => messages.filter((line) => speechStatus(line) !== 'live'), [messages]);
+  const [size, setSize] = useState(readFaceSize);
+  const compact = preferThread(turns, talking, agentState === 'thinking', size);
+  const localSendId = turns.findLast(
+    (m) => m.type === 'chatMessage' && m.from?.isLocal && !m.attributes?.['viv.approval.choice']
+  )?.id;
+  const idle = ready && !talking && agentState !== 'thinking' && agentState !== 'speaking';
 
   // Why his microphone could not be turned on (blocked for this page, none found, held by another app), in one plain
   // sentence above the bar until it works; typing goes on meanwhile.
@@ -221,81 +161,75 @@ export function AgentSessionView_01({
     screenShare: supportsScreenShare,
   };
 
-  useEffect(() => {
-    const lastMessage = messages.at(-1);
-    const lastMessageIsLocal = lastMessage?.from?.isLocal === true;
-
-    if (scrollAreaRef.current && lastMessageIsLocal) {
-      scrollAreaRef.current.scrollTop = scrollAreaRef.current.scrollHeight;
-    }
-  }, [messages]);
-
   return (
     <section
       ref={ref}
-      className={cn('bg-background relative z-10 h-full w-full overflow-hidden', className)}
+      className={cn('vx-conversation', className)}
+      data-compact={compact}
+      data-size={size}
+      data-thread={shown.length > 0 || size === 'large'}
       {...props}
     >
-      {/* (the page itself, solid, behind the modes and her dots at their tallest, then fading: the conversation
-          scrolls away under it, never through her dots. Solid to 112 px on a phone, where her tile's middle is at
-          77 px, and to 128 px from md, where it is at 93 px (tile-view.tsx top-8 / md:top-12); her first message, at
-          160 px, stays clear) */}
-      <Fade top className="absolute inset-x-4 top-0 z-10 h-40 from-70% md:from-80%" />
-      {/* transcript */}
-      <AnimatePresence>
-        {isChatOpen && (
-          <motion.div
-            {...CHAT_MOTION_PROPS}
-            className="absolute inset-x-0 top-0 bottom-[135px] overflow-hidden md:bottom-[170px]"
-            style={bar ? { bottom: bar } : undefined}
-          >
-            <AgentChatTranscript
-              agentState={agentState}
-              messages={shown}
-              onApprovalReply={(text, code) =>
-                room.localParticipant.sendText(text, {
-                  topic: 'lk.chat',
-                  attributes: { 'viv.approval.choice': code },
-                })
-              }
-              className="mx-auto max-w-2xl **:data-[slot=message-scroller-content]:p-4 **:data-[slot=message-scroller-content]:pt-40! md:**:data-[slot=message-scroller-content]:p-6"
-            />
-            {/* What is happening, in plain words where the messages will be, only while there is none: it never
-                covers one (Viventium joining, then how to begin) */}
-            {shown.length === 0 && (
-              <p
-                role="status"
-                className="text-muted-foreground pointer-events-none absolute inset-x-0 top-1/2 -translate-y-1/2 px-6 text-center text-sm font-medium motion-safe:animate-pulse"
-              >
-                {preConnectMessage}
-              </p>
-            )}
-          </motion.div>
-        )}
-      </AnimatePresence>
-
-      {/* Her presence: always there, small above the conversation (the dots, or Soulface where it is added) */}
-      <TileLayout
-        isChatOpen={isChatOpen}
-        talking={talking}
-        mode={mode}
-        audioVisualizerType={audioVisualizerType}
-        audioVisualizerColor={audioVisualizerColor}
-        audioVisualizerColorShift={audioVisualizerColorShift}
-        audioVisualizerBarCount={audioVisualizerBarCount}
-        audioVisualizerRadialBarCount={audioVisualizerRadialBarCount}
-        audioVisualizerRadialRadius={audioVisualizerRadialRadius}
-        audioVisualizerGridRowCount={audioVisualizerGridRowCount}
-        audioVisualizerGridColumnCount={audioVisualizerGridColumnCount}
-        audioVisualizerWaveLineWidth={audioVisualizerWaveLineWidth}
-      />
-      {/* Bottom */}
-      <motion.div
-        ref={barRef}
-        {...BOTTOM_VIEW_MOTION_PROPS}
-        className="absolute inset-x-3 bottom-0 z-50 md:inset-x-12"
+      <ConversationOrbit
+        compact={compact}
+        size={size}
+        hasSettings={hasSettings}
+        onSize={(next) => {
+          setSize(next);
+          saveFaceSize(next);
+        }}
       >
-        <div className="bg-background relative mx-auto max-w-2xl pb-3 md:pb-12">
+        <TileLayout
+          presence={presence}
+          joined={session.isConnected}
+          isChatOpen={isChatOpen}
+          talking={talking}
+          mode={mode}
+          audioVisualizerType={audioVisualizerType}
+          audioVisualizerColor={audioVisualizerColor}
+          audioVisualizerColorShift={audioVisualizerColorShift}
+          audioVisualizerBarCount={audioVisualizerBarCount}
+          audioVisualizerRadialBarCount={audioVisualizerRadialBarCount}
+          audioVisualizerRadialRadius={audioVisualizerRadialRadius}
+          audioVisualizerGridRowCount={audioVisualizerGridRowCount}
+          audioVisualizerGridColumnCount={audioVisualizerGridColumnCount}
+          audioVisualizerWaveLineWidth={audioVisualizerWaveLineWidth}
+        />
+      </ConversationOrbit>
+      <div className="vx-thread">
+        <AgentChatTranscript
+          agentState={agentState}
+          messages={shown}
+          localSendId={localSendId}
+          onApprovalReply={(text, code) =>
+            room.localParticipant.sendText(text, {
+              topic: 'lk.chat',
+              attributes: { 'viv.approval.choice': code },
+            })
+          }
+          className="mx-auto"
+        />
+        {ready && shown.length === 0 && !idle && agentState !== 'thinking' && (
+          <p role="status" className="vx-prompt">
+            {preConnectMessage}
+          </p>
+        )}
+      </div>
+      <div className="vx-compose-wrap">
+        {!ready && (
+          <div className="vx-connect">
+            <p role="status">{problem || preConnectMessage}</p>
+            {problem && onRetry && (
+              <button type="button" onClick={onRetry}>
+                Try now
+              </button>
+            )}
+          </div>
+        )}
+        {!compact && idle && !preferThread(turns, false, false) && (
+          <ConversationStarter recentPending={presence.recentPending} />
+        )}
+        <div>
           {micProblem && (
             <p
               role="alert"
@@ -309,15 +243,19 @@ export function AgentSessionView_01({
             controls={controls}
             isChatOpen={isChatOpen}
             isConnected={session.isConnected}
-            waiting={!agent.isConnected}
+            waiting={!ready}
             busy={agentState === 'thinking' || agentState === 'speaking'}
+            callMode={mode}
+            modeName={modeName}
+            mind={mind}
+            hasSettings={hasSettings}
             onDeviceError={({ source, error }) => {
               if (source === 'microphone') setMicProblem(microphoneSentence(error));
             }}
             onDisconnect={session.end}
           />
         </div>
-      </motion.div>
+      </div>
     </section>
   );
 }

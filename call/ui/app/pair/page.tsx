@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import Link from 'next/link';
+import { nativeCall } from '@/lib/native-call';
 
 // His phone, on the same Wi-Fi as his Mac. Once: trust Viventium's own certificate (so the page and the call are
 // private on his network), then type the code his Mac shows (Settings, Channels, Phone). Paired, the call page works
@@ -10,6 +11,16 @@ import Link from 'next/link';
 type Seen = 'looking' | 'mac' | 'unpaired' | 'paired' | 'wrong' | 'away';
 
 const LETTERS = /[^23456789ABCDEFGHJKMNPQRSTVWXYZ]/g; // (the code's own letters: app/api/token/pairing.ts)
+
+// (their Mac out of reach while this page asks: it says so, instead of staying blank)
+const WAIT_MS = 8000;
+
+// In their phone's app: straight to the conversation; if that page cannot load (their Mac just went), this page says the
+// phone is paired after a moment, with its Start a call, instead of staying blank.
+function open(setSeen: (seen: Seen) => void) {
+  window.location.replace('/');
+  setTimeout(() => setSeen('paired'), 3000);
+}
 
 // Viventium's root made new since this phone trusted one (app/api/token: a new name for the Mac, a new rule, its years
 // run out): its new fingerprint, and the call's door, which this phone reaches only once it trusts the new root.
@@ -43,12 +54,13 @@ export default function PairPage() {
     if (window.location.hash)
       window.history.replaceState(null, '', window.location.pathname + window.location.search);
     if (scanned.length === 8) setCode(scanned);
-    fetch('/api/token', { cache: 'no-store' })
+    fetch('/api/token', { cache: 'no-store', signal: AbortSignal.timeout(WAIT_MS) })
       .then(async (r) => {
         const said = r.ok ? await r.json() : {};
         if (said.here === 'mac') return setSeen('mac');
+        if (r.ok && nativeCall()) return open(setSeen);
+        if (r.status === 403 && scanned.length === 8) return pair(scanned, true);
         setSeen(r.ok ? 'paired' : r.status === 403 ? 'unpaired' : 'away');
-        if (r.status === 403 && scanned.length === 8) await pair(scanned, true);
         if (said.renewed) {
           const now = { fingerprint: String(said.fingerprint ?? ''), door: said.door ?? null };
           setRenewal(now);
@@ -63,10 +75,14 @@ export default function PairPage() {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ code: typed }),
+        signal: AbortSignal.timeout(WAIT_MS),
       });
       if (reply.status !== 204) return setSeen('wrong');
+      // (in their phone's app the page came over a connection the app trusted: straight to the conversation)
+      if (nativeCall()) return open(setSeen);
       setSeen('paired');
-      // (scanned: this phone may not trust Viventium's certificate yet, which the call needs; the page says how first)
+      // (scanned in a browser: this phone may not trust Viventium's certificate yet, which the call needs; the page says
+      // how first)
       if (scanned) setLinked(true);
       else setTimeout(() => window.location.assign('/'), 900);
     } catch {
@@ -74,6 +90,9 @@ export default function PairPage() {
     }
   };
   const shown = code.length > 4 ? `${code.slice(0, 4)} ${code.slice(4)}` : code;
+  // (nothing shown until the page knows this phone, and while a scanned code pairs: no steps flashed at a phone that
+  // needs none)
+  if (seen === 'looking') return <main className="min-h-svh" aria-busy="true" />;
   if (seen === 'mac')
     return (
       <main className="mx-auto flex min-h-svh max-w-md flex-col justify-center gap-8 px-6 py-16">

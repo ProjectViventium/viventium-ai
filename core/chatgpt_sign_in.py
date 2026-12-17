@@ -387,11 +387,11 @@ class Connection:
         except httpx.HTTPError:
             raise Unavailable("ChatGPT model catalog could not be reached") from None
 
-    def _selected(self, data, using=None):
+    def _selected(self, data, using=None, *, off_too=False):
         from core.provider_switch import turned_off
         from core.state import logs
 
-        if turned_off(NEEDS, marker=logs() / f"{NEEDS}.off"):
+        if not off_too and turned_off(NEEDS, marker=logs() / f"{NEEDS}.off"):
             raise NotSignedIn("off")
         account = data.get("active")
         kept = self._get(account)
@@ -442,6 +442,22 @@ class Connection:
         kept["refresh_after"] = time.time() + 30
         self.keys.put(account, kept)
         return kept, Unavailable("ChatGPT plan sign-in could not be refreshed")
+
+    def check(self, *, off_too=False):
+        """Whether the selected grant still signs in, asked as a plan turn asks once its token runs out (a refresh, never a
+        model turn): before her mind moves onto the plan (settings/runtime.chatgpt_check; once she was moved onto a
+        sign-in already revoked), also while its use is turned off and about to be turned on (off_too). Raises as
+        authorization() does: NotSignedIn with its state (revoked, scope_missing, session_expired, off), Unavailable when
+        OpenAI was not reached."""
+        with self._locked() as data:
+            account, kept = self._selected(data, off_too=off_too)
+            if not kept.get("refresh"):
+                if kept["expires"] <= time.time():
+                    raise NotSignedIn("session_expired")
+                return
+            _, error = self._refresh(account, kept)
+        if error is not None:
+            raise error
 
     def ensure_current(self, grant: Authorization):
         _, kept = self._selected(self._read(), using=grant)

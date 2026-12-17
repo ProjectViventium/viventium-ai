@@ -19,8 +19,11 @@ from core import memory
 log = logging.getLogger("viventium.memory")
 # Nothing on her reply path waits unbounded (a reply hung past the lane's 240 s): a memory call
 # gives way after these seconds, and she answers without it (it may still finish in its own thread).
-RECALL_WAIT = float(os.environ.get("MEMORY_RECALL_WAIT", "6"))
-RECALL_ROOM = 0.5  # s of RECALL_WAIT left for her search to put its halves' results together and return
+RECALL_WAIT = float(os.environ.get("MEMORY_RECALL_WAIT", "4.5"))  # (her words and record may take all but FAR_ROOM)
+FAR_ROOM = 0.5  # s of RECALL_WAIT kept past the words' far limit, for writing the result
+# The deadline of her search by meaning, from the tool's start through its written result (B.3): what it found by then
+# is given, and if it did not finish that is said. Her words and her record always finish (core/memory.WORDS_FAR).
+RECALL_DEADLINE = float(os.environ.get("MEMORY_RECALL_DEADLINE", "0.85"))
 CHANGE_WAIT = float(os.environ.get("MEMORY_CHANGE_WAIT", "12"))
 RECALL_LATE = ("Their memory did not answer in time just now, so nothing from it is here: answer from this "
                "conversation, and if it matters tell them you could not look in their memory just now; never guess "
@@ -154,8 +157,8 @@ async def recall(ctx: RunContext, question: str, only: str = "", words: str = ""
             Usually empty.
     """
     # (each half inside the wait, so what one found is given when the other is slow: core/memory._search)
-    found = await _within(RECALL_WAIT, memory.search, question, _list(only), max(0.5, RECALL_WAIT - RECALL_ROOM),
-                          words.strip(), _now(ctx))
+    found = await _within(RECALL_WAIT, memory.search, question, _list(only), RECALL_DEADLINE, words.strip(), _now(ctx),
+                          max(0.1, RECALL_WAIT - FAR_ROOM))
     return RECALL_LATE if found is None else found
 
 

@@ -1,7 +1,8 @@
 """The Subconscious at work: one round after every turn you take part in.
 
 A round starts once the answer is out, so nothing in it can delay a word of it, and the cortices see what was really
-answered. What runs, and how, is what the Subconscious page keeps (settings/subconscious.show), read again for every
+answered. Deep memory alone starts earlier, when their words arrive (Subconscious.early, B.4): it looks for what they
+said or kept long ago beside her answer, and its find reaches her as soon as it is there. What runs, and how, is what the Subconscious page keeps (settings/subconscious.show), read again for every
 round: a change on the page counts from the next turn, with nothing restarted.
 
   1. Cards with an empty "When" start at once: Emotional reaction (it moves Feelings) and Deep memory, as they come.
@@ -20,13 +21,13 @@ round: a change on the page counts from the next turn, with nothing restarted.
      mind (brain/queen.py, Queen._surface, with the turn the thought was for; what her one word is asked: gate_words);
      how it ended comes back here (decided), so later parts see which of her thoughts were said and which kept.
 
-What a part reads (no word of theirs cut without saying so): the turn that just ended, his words first and whole,
+What a part reads (no word of theirs cut without saying so): the turn that just ended, their words first and whole,
 her answer whole when there is room and else its excerpt (its beginning, its end, and where all of it is); the thoughts
 Viventium already had in this conversation, each marked said or kept; and the conversation before it for background,
 every line at least as its excerpt, the newest whole, with where the rest is kept. A part with no tools is told plainly
 that words not shown are out of its view. The Worker results she was given are in the conversation where she has them,
 each as its own line ("Worker result: ..."), the same words her context holds (without them Confirmation bias
-doubted a plan a Worker's result had already reported ready, and her one word let it reach him).
+doubted a plan a Worker's result had already reported ready, and her one word let it reach them).
 
 Where a part runs (`place`): a Worker type the card chose (claude, codex, grok-build: a run on that harness and its
 sign-in, at that effort; on its route's limit, the next route once, as a job would, and the record names the one that
@@ -44,6 +45,7 @@ the Subconscious could run at all (its coordinator waited 120 s for room and had
 while work of yours runs there (running or queued), and stops when it starts (yours_here).
 """
 import asyncio
+import contextlib
 import datetime as dt
 import fcntl
 import inspect
@@ -55,8 +57,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from contextvars import Context, copy_context
-from dataclasses import dataclass, field
+from contextvars import Context, ContextVar, copy_context
+from dataclasses import dataclass, field, replace
 
 from core import chatgpt_authorization as plan_auth
 from settings import catalog
@@ -71,6 +73,9 @@ MAC_EFFORTS = ("none", "low", "medium", "high")
 QUICK = ("", "none", "minimal")  # the efforts at which a helper answers without thinking first
 THINK_ROOM = 6000  # tokens of thinking this Mac's model may use before its answer, when it thinks at all
 HELPER_ROOM = 8000  # (the room core/helpers gives this Mac's helper when it thinks)
+# Deep Memory's judge on this Mac thinks in this room (recorded: right 6 of 6 in 374 to 1,383 tokens; once it thought to
+# its limit, 8,900 tokens, 70 s, and came back empty, booked as "nothing"): a run away costs about 20 s, not 70.
+JUDGE_ROOM = 2500
 # What a cortex has in its run, told as it is (the host passes capabilities, it never invents them), and told last:
 # Reality check on this Mac (no tools) once wrote "Verified:" and cited reviews it had never opened,
 # with this said in the conversation part; said last in its own instructions, 0 of 2 runs claimed a check (2 of 2 before).
@@ -91,7 +96,8 @@ SEARCHED = ("The memory search was run for you: its finds are below, each with w
             "those. ")  # (said first, for a cortex whose card searches memory: it is the one tool its run had)
 # Said with it to a cortex whose card hands back only finds (needs_finds): what it hands back is kept only when it names
 # a find it was shown, by its number; the number becomes where that find comes from (from_finds).
-BY_NUMBER = "Name each find you use by its number, as [1]: only what names one is handed on. "
+BY_NUMBER = ("Name each find you use by its number, as [1], beside what it says: only what names one is handed on, and "
+             "whoever reads your words does not see the finds. ")
 NUMBERED = re.compile(r"\[(\d{1,2})\]")  # (the numbers it was given, [1] to [12]: never its words)
 
 
@@ -102,14 +108,30 @@ def can(where: "Place", searched: bool = False, unseen: bool = False, by_number:
         (" " + UNSEEN if unseen and where.kind != "worker" else "")
 
 
+def only_numbers(words: str) -> bool:
+    """Whether a thought is nothing but the numbers of finds: no letter or digit outside its [n] ("[1]", "[2], [1].")."""
+    return bool(NUMBERED.search(words or "")) and not re.search(r"[^\W_]", NUMBERED.sub("", words))
+
+
+def named_finds(words: str, found: list[dict]) -> set[int]:
+    """The numbers of the finds a thought names ([1]), those that are among them."""
+    return {int(n) for n in NUMBERED.findall(words or "")} & set(range(1, len(found) + 1))
+
+
 def from_finds(words: str, found: list[dict]) -> str:
     """A thought of a cortex that hands back only finds, as she is given it: each find it rests on named by the number it
     was given, said as where that find comes from; "" when it names none of them (it came from no find: nothing is
     handed back, so a missing find is never turned into a claim about what is not there). By the ids alone: never a
-    check of its wording."""
-    named = {int(n) for n in NUMBERED.findall(words)} & set(range(1, len(found) + 1))
+    check of its wording. A thought that is nothing but numbers (only_numbers: recorded, the bare number of the right find
+    reached her as the place's name alone, about 1 in 17) gives her the named finds' own text as it was shown, which
+    starts with where it comes from: in the order named, each once, within THOUGHT_CHARS (its excerpt when longer)."""
+    named = named_finds(words, found)
     if not named:
         return ""
+    if only_numbers(words):
+        from core import relationship
+        order = [n for n in dict.fromkeys(int(m) for m in NUMBERED.findall(words)) if n in named]
+        return relationship.excerpt("\n\n".join(str(found[n - 1].get("text", "")).strip() for n in order), THOUGHT_CHARS)
     return NUMBERED.sub(lambda m: f"({found[int(m[1]) - 1].get('source') or found[int(m[1]) - 1].get('path', '')})"
                         if 1 <= int(m[1]) <= len(found) else m[0], words)
 
@@ -131,7 +153,17 @@ RESTARTS = 3  # a run on this Mac starts again at most this often when she begin
 ROOM_WAIT = 120.0  # how long a cortex waits for a free place on a harness your work is using
 WORKER_GRACE = 30.0  # seconds past its own wait a run on a harness may take in all, its Worker's making included
 WORK_LOOK = 1.0  # seconds between two looks at whether work of yours runs on this Mac's model
-_mac_turns = asyncio.Lock()  # this Mac's model takes one part at a time
+_mac_locks: dict = {}  # this Mac's model takes one part at a time (one lock per event loop: an asyncio lock is bound to
+#                        the loop that first waited on it, and a second asyncio.run in the same process then failed)
+
+
+def _mac_turns() -> asyncio.Lock:
+    loop = asyncio.get_running_loop()
+    lock = _mac_locks.get(id(loop))
+    if lock is None or _mac_locks.get(("loop", id(loop))) is not loop:
+        lock = _mac_locks[id(loop)] = asyncio.Lock()
+        _mac_locks[("loop", id(loop))] = loop
+    return lock
 
 
 @dataclass
@@ -145,6 +177,8 @@ class Place:
     name: str = ""  # in plain words, for the record: "GPT-6.1 Sol", "this Mac", "quick helpers"
     note: str = ""  # why what runs is not exactly what was chosen (said where the choice is), "" when it is
     asks: str = ""  # the effort it is asked with when `effort` cannot say it (her quick helpers' own levels), else ""
+    on_mac: str = ""  # the card's own effort on this Mac's model (its mac_effort), else ""
+    judge: bool = False  # Deep Memory's judge (by the numbers of its finds): on this Mac, _judged
 
     def word(self) -> dict:
         return {"kind": self.kind, "chose": self.chose, "effort": self.effort, "harness": self.harness, "name": self.name}
@@ -162,7 +196,7 @@ class Thought:
     id: str = ""  # given when it is handed to her
     how: str = ""  # how it ended with her: "said", "kept", "rode" or "no answer"; "" until she decides
     refs: list = field(default_factory=list)  # the record's rows its round read ({"row", "digest"}): a thought made from
-    # what he later asks to forget is not shown again (Subconscious.current)
+    # what they later asks to forget is not shown again (Subconscious.current)
     turn_id: str = ""  # the native message id; unlike the counter, it stays unique across a channel restart
 
 
@@ -177,7 +211,7 @@ class Turn:
     count: int = 0  # how many of talk's last lines of theirs and hers are the turns that just ended (0: this turn's own);
     # the Worker results among them come with them
     refs: list = field(default_factory=list)  # each talk line's row in the record ({"row", "digest"}, None: not one of
-    # the record): what he asks to forget meanwhile is taken out when each part is asked (Subconscious.standing)
+    # the record): what they ask to forget meanwhile is taken out when each part is asked (Subconscious.standing)
 
 
 def local(env=None) -> bool:
@@ -248,6 +282,17 @@ def cortex_place(cortex: dict, env=None) -> Place:
     return place(runs_on, cortex["effort"], env)
 
 
+def looks_place(where: Place, cortex: dict) -> Place:
+    """Where a memory card's question of what to look for runs: as the card, except on this Mac's own model at the card's
+    mac_effort when it names one (its judging of the finds keeps the card's own effort there: without thinking it
+    answered nothing 12 times of 12, the right note in front of it). Online as the card says."""
+    mac = cortex.get("mac_effort")
+    if not mac:
+        return where
+    from dataclasses import replace
+    return replace(where, on_mac=mac, **({"effort": mac} if where.kind == "mac" else {}))
+
+
 def turn_room(where: Place) -> int:
     """How much of the turn that just ended a part on this place is given whole: this Mac's window bounds it unless the
     part runs only online (her quick helpers with no fallback on this Mac)."""
@@ -292,7 +337,7 @@ def _shown(talk: list[tuple[str, str]], room: int, theirs_first: bool = False, s
            at: int = 0) -> tuple[str, bool]:
     """The lines a part is given, oldest first, and whether that is all of them, whole (core/relationship.fit): every
     line keeps at least its excerpt (its beginning, its end, and where all of it is); the room left goes to their words
-    first when `theirs_first` (the turn that just ended: his words come first and whole, her long answer is the one
+    first when `theirs_first` (the turn that just ended: their words come first and whole, her long answer is the one
     shortened), then from the newest back. When even that does not fit, the oldest lines go, never one from the
     middle. seen: filled with the index in talk (plus `at`) of every line shown, whole or as its excerpt."""
     from core import relationship
@@ -353,9 +398,9 @@ def _had_lines(had: list | tuple, room: int = HAD_CHARS, prefix: str = "- ", see
 
 
 def conversation(talk: list[tuple[str, str]], subject: str, had: list | tuple = (), room: int = TURN_CHARS,
-                 count: int = 0, seen: list | None = None, seen_had: list | None = None) -> str:
+                 count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False) -> str:
     """The conversation as a part is given it: what came before, for background, the thoughts Viventium already had in
-    it, then the turn that just ended, on its own, his words first and whole. In one block, with "the last two lines are
+    it, then the turn that just ended, on its own, their words first and whole. In one block, with "the last two lines are
     the turn that just ended", Qwen 3.6 drifted to older turns: the coordinator missed a wrong
     number (3 of 4 caught) and Reality check, asked about a plan, corrected an older answer; given the turn on its own,
     4 of 4 and 3 of 3 (tests/subconscious_eval.py). seen, seen_had: filled with the index in talk of every line it shows
@@ -371,7 +416,8 @@ def conversation(talk: list[tuple[str, str]], subject: str, had: list | tuple = 
     if had:
         parts.append("Viventium's own earlier thoughts in this conversation, each marked said or kept in mind:\n"
                      + _had_lines(had, seen=seen_had))
-    return "\n\n".join(parts + [f"The turn that just ended, {subject}:\n"
+    head = JUST_SAID if just_said else "The turn that just ended"  # (an early look: they spoke, she has not answered)
+    return "\n\n".join(parts + [f"{head}, {subject}:\n"
                                  f"{transcript(turn, room, theirs_first=True, seen=seen, at=len(before))}"])
 
 
@@ -406,7 +452,7 @@ def thought_of(text: str) -> str:
 
 
 def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None, had: list | tuple = (),
-             count: int = 0, seen: list | None = None, seen_had: list | None = None) -> str:
+             count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False) -> str:
     from core import clock, life
     parts = []
     if found is not None and not getattr(found, "answered", True):  # (it could not search: never "found nothing")
@@ -415,20 +461,20 @@ def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None
                      ": nothing is known from it, either way.")
     elif found is not None:  # (a summary by its date and short id, never its file's name: core/life.name_of)
         parts.append(("What the memory search found in the person's Life, closest in meaning first, each with where it "
-                      "comes from:\n\n" + "\n\n".join(f"[{n}] {life.name_of(f['path'])} (line {f['line']}):\n{f['text']}"
+                      "comes from:\n\n" + "\n\n".join(f"[{n}] " + (f["name"] if f.get("name") else f"{life.name_of(f['path'])} (line {f['line']})") + f":\n{f['text']}"
                                                      for n, f in enumerate(found, 1)))
                      if found else "The memory search found nothing new.")
     parts.append(f"It is now {clock._now_text()}.")  # (their time first when it differs: core/clock)
     try:
-        # (what he corrected, in words: it holds over what is found. His forgets only for a part run on a Worker: it can
-        # read his files on this Mac as they are, and the list is its only guard (it is told never to hint at it). A
+        # (what they corrected, in words: it holds over what is found. Their forgets only for a part run on a Worker: it can
+        # read their files on this Mac as they are, and the list is its only guard (it is told never to hint at it). A
         # part on this Mac or her helpers reads only what is shown here, which leaves them out: never told, since
         # nothing of a forget reaches her, not even that there was one.)
         if note := life.changes_note(forgets=where.kind == "worker"):
             parts.append(note)
     except life.Unreadable as e:
         parts.append(f"(What the user changed in their memory cannot be read: {e}.)")
-    parts.append(conversation(talk, "your subject", had, turn_room(where), count, seen, seen_had))
+    parts.append(conversation(talk, "your subject", had, turn_room(where), count, seen, seen_had, just_said))
     return "\n\n".join(parts)
 
 
@@ -449,7 +495,7 @@ def gate_words(told: str, talk: list[tuple[str, str]], thoughts: list, earlier: 
 # -- Asking a part, where it runs --
 
 def _said_now(user) -> str:
-    """A part's words to read: made now when given as a callable (a round's parts: as the conversation stands by his
+    """A part's words to read: made now when given as a callable (a round's parts: as the conversation stands by their
     change list at the moment it is asked, after any wait for a place or for her), else as given."""
     return user() if callable(user) else user
 
@@ -469,6 +515,10 @@ async def ask(where: Place, system: str, user, *, name: str, max_tokens: int, wa
         return "", "no_such_worker"
     if where.kind == "mac":
         ran.update(route="mac", model=os.environ.get("MEMORY_MODEL") or "qwen3.6:latest")
+        if where.judge:
+            return await _judged(lambda left: _mac(where, system, user, max_tokens, left, json_out, busy, quiet,
+                                                   room=JUDGE_ROOM, cut=True, sampling=_judge_sampling(where.effort)),
+                                 wait, ran)
         return await _mac(where, system, user, max_tokens, wait, json_out, busy, quiet)
     if where.kind == "helpers":
         if _helpers_here():  # her helpers are this Mac's model alone (Local): asked as a part on this Mac, so it waits
@@ -479,7 +529,7 @@ async def ask(where: Place, system: str, user, *, name: str, max_tokens: int, wa
 
 
 def gives_way(where: "Place") -> bool:
-    """Whether a part asked here waits for her and stops when a turn of his begins: only one on this Mac's own model
+    """Whether a part asked here waits for her and stops when a turn of their begins: only one on this Mac's own model
     server, which her reply shares (this Mac's model, or her helpers when they are this Mac's alone, Local). Her online
     helpers never do; a run on a Worker keeps its own rule (_worker)."""
     return where.kind == "mac" or (where.kind == "helpers" and _helpers_here())
@@ -494,12 +544,35 @@ async def _mac_helper(where: Place, system: str, user, max_tokens: int, wait: fl
                       ran: dict) -> tuple[str, str]:
     """This Mac's helper asked as a part on this Mac, as core/helpers asks it (its room, temperature 0): at the card's
     exact effort once the helpers take one, else thinking on at high, or off."""
-    card = where.asks or where.effort
+    card = where.on_mac or where.asks or where.effort
     effort = card if exact_helpers() else ("none" if card in QUICK else "high")
     ran.update(name="this Mac", effort=effort or "none", route="mac",
                model=os.environ.get("MEMORY_MODEL") or "qwen3.6:latest")
-    return await _mac(Place("mac", HELPERS, effort or "none", name="this Mac"), system, user, max_tokens, wait, json_out,
-                      busy, quiet, room=HELPER_ROOM, temperature=0.0)
+    def asking(left: float):
+        return _mac(Place("mac", HELPERS, effort or "none", name="this Mac"), system, user, max_tokens, left, json_out,
+                    busy, quiet, room=JUDGE_ROOM if where.judge else HELPER_ROOM, temperature=0.0, cut=where.judge,
+                    sampling=_judge_sampling(effort) if where.judge else None)
+    return await (_judged(asking, wait, ran) if where.judge else asking(wait))
+
+
+def _judge_sampling(effort: str) -> dict | None:
+    """How Deep Memory's judge is asked on this Mac: thinking, at its model's own sampling (core/helpers.MAC_THINKING:
+    at 0 it reworded its answer to the end of its room); without thinking, as before (None)."""
+    from core import helpers
+    return dict(helpers.MAC_THINKING) if (effort or "none") != "none" else None
+
+
+async def _judged(asking, wait: float, ran: dict) -> tuple[str, str]:
+    """Deep Memory's judge on this Mac: an answer its token limit ended before any word is "cut" (_mac's cut), never
+    "ok"; then the same question once more, inside the same wait, and no more. The record keeps that it was cut before
+    (its "tried": ["mac", "cut"])."""
+    deadline = time.monotonic() + wait
+    text, how = await asking(wait)
+    if how != "cut":
+        return text, how
+    ran.setdefault("tried", []).append(["mac", "cut"])
+    left = deadline - time.monotonic()
+    return await asking(left) if left > 1 else ("", "cut")
 
 
 async def _until(held) -> None:
@@ -522,7 +595,7 @@ def yours_here() -> bool:
 
 def _working(job: dict) -> bool:
     """Running or queued: core/jobs.working where it is there, else the same test here. A
-    question waiting for his answer, a job whose xPerfect is unreachable and a result are not work running."""
+    question waiting for their answer, a job whose xPerfect is unreachable and a result are not work running."""
     from core import jobs
     if hasattr(jobs, "working"):
         return jobs.working(job)
@@ -549,20 +622,23 @@ async def _held_off(held, deadline: float) -> bool:
 
 
 async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, json_out: bool, busy,
-               quiet, room: int = THINK_ROOM, temperature: float = 0.3, whole: bool = False) -> tuple[str, str]:
+               quiet, room: int = THINK_ROOM, temperature: float = 0.3, whole: bool = False,
+               cut: bool = False, sampling: dict | None = None) -> tuple[str, str]:
     """This Mac's model (the Workers' own server), one part at a time, never while she speaks or your work runs there.
     However it ends (an answer, she begins to speak, your work starts, the wait runs out, or this part is stopped), its
     request and its watcher are stopped and awaited, and its client closed. whole: for a caller that keeps the answer
     as it stands, only one the model ended itself, and is said to have (finish reason "stop"), is an answer: one its
     token limit or anything else ended first, or one with no reason given, is none ("", "cut"); every other caller
-    gets what there is, as before."""
+    gets what there is, as before. cut: one its token limit ended (finish reason "length") before any word is none
+    ("", "cut"); one it ended after some words is kept as it is (Deep Memory's judge: _judged). sampling: its
+    temperature and top_p instead of `temperature` (_judge_sampling)."""
     url = os.environ.get("MEMORY_URL")
     if not url:
         return "", "no_place"
     import openai
     body = {"model": os.environ.get("MEMORY_MODEL") or "qwen3.6:latest",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": ""}],
-            "max_tokens": max_tokens + (room if where.effort != "none" else 0), "temperature": temperature,
+            "max_tokens": max_tokens + (room if where.effort != "none" else 0), **(sampling or {"temperature": temperature}),
             "extra_body": {"reasoning_effort": where.effort or "none", "keep_alive": -1},
             **({"response_format": {"type": "json_object"}} if json_out else {})}
     deadline = time.monotonic() + wait
@@ -570,7 +646,7 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
     def held() -> bool:  # she is thinking or speaking, a turn of theirs came in, or your work runs on this Mac
         return (busy is not None and busy()) or yours_here()
 
-    async with _mac_turns:
+    async with _mac_turns():
         for _ in range(RESTARTS + 1):
             if quiet is not None:
                 await quiet()  # after her answer, never during it
@@ -580,7 +656,7 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
             if left <= 1:
                 return "", "timeout"
             client = openai.AsyncOpenAI(base_url=url, api_key="local", max_retries=0, timeout=left)
-            body["messages"][1]["content"] = _said_now(user)  # (as it stands now: after her answer and his work)
+            body["messages"][1]["content"] = _said_now(user)  # (as it stands now: after her answer and their work)
             call = asyncio.ensure_future(client.chat.completions.create(**body))
             watch = asyncio.ensure_future(_until(held))
             try:
@@ -592,6 +668,9 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
                         return "", type(e).__name__
                     if whole and reply.choices and reply.choices[0].finish_reason != "stop":
                         return "", "cut"  # (ended before the model finished it: a caller that keeps it whole keeps none)
+                    if cut and reply.choices and reply.choices[0].finish_reason == "length" \
+                            and not (reply.choices[0].message.content or "").strip():
+                        return "", "cut"  # (it thought to its limit and said nothing: not "nothing to say")
                     return (reply.choices[0].message.content or "") if reply.choices else "", "ok"
                 if watch not in done:
                     return "", "timeout"
@@ -620,7 +699,7 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
     never give way to her (before, the next words cancelled them, Feelings' appraisal and Deep memory among them,
     and they were never asked again: on a flowing call about one reaction in six to ten completed). Giving way
     is this Mac's own model's (_mac), whose server her reply shares."""
-    from core import helpers
+    from core import accounts, helpers
     deadline = time.monotonic() + wait  # (one limit for the whole part: its wait for her, then the helpers' answer)
     chain = helpers.routes()
     online = [route for route in chain if route[0] != "mac"]
@@ -633,7 +712,7 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
                                                       {"role": "user", "content": _said_now(user)}],
                                     max_tokens=max_tokens, wait=max(1.0, deadline - time.monotonic()),
                                     json_out=json_out, think=think, only=online, **kwargs))
-        try:  # (his turn, or work of his on this Mac, never stops it: it finishes within its own wait)
+        try:  # (their turn, or work of their on this Mac, never stops it: it finishes within its own wait)
             done, _ = await asyncio.wait({call}, timeout=max(0, deadline - time.monotonic()))
             if not done:
                 return "", "timeout"
@@ -642,18 +721,25 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
             call.cancel()
             await asyncio.gather(call, return_exceptions=True)
         # (the helper that answered and those passed over before it, as they were: a receipt tells what ran)
-        ran.update(route=answer.route, model=answer.model, tried=[list(step) for step in answer.tried])
+        # (a Claude account they added that answered is named as its tried steps are: "claude@<id>", and by its label)
+        ran.update(route=answer.route + (f"@{answer.account}" if answer.account else ""), model=answer.model,
+                   tried=[list(step) for step in answer.tried])
         if answer.route:
             effort = (card or "none") if exact else _own_level(answer.route, think)
             if answer.route == "claude" and answer.model == helpers.CLAUDE_OPUS:
                 effort = helpers.claude_effort(think, kwargs.get("effort", ""))
             elif answer.route == "openai":
                 effort = helpers.openai_effort(answer.model, think, kwargs.get("effort", ""))
-            ran.update(name="quick helpers: " + {"claude": "Claude", "openai": "OpenAI", "xai_plan": "Grok"}.get(answer.route, answer.route)
-                       + (f" ({answer.model})" if answer.model else ""), effort=effort)
+            if answer.account:
+                label = await accounts.during_question_async(helpers.account_label, answer.account, default="an added account")
+                name = f"quick helpers on {label}"
+            else:
+                provider = {"claude": "Claude", "openai": "OpenAI", "xai_plan": "Grok"}.get(answer.route, answer.route)
+                name = "quick helpers: " + provider + (f" ({answer.model})" if answer.model else "")
+            ran.update(name=name, effort=effort)
             return answer.text, "ok"
     if any(kind == "mac" for kind, _ in chain) and os.environ.get("MEMORY_URL"):
-        if online:  # (his online helpers gave nothing: this Mac's answers as their backup, and the receipt says so)
+        if online:  # (their online helpers gave nothing: this Mac's answers as their backup, and the receipt says so)
             ran.update(route="mac", model=os.environ.get("MEMORY_MODEL") or "qwen3.6:latest")
         return await _mac_helper(where, system, user, max_tokens, max(1.0, deadline - time.monotonic()), json_out, busy,
                                  quiet, ran)
@@ -687,7 +773,7 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
                   ran: dict, beside: bool = False, still=None) -> tuple[str, str]:
     """A run of its own on a harness (and its sign-in), at the card's effort; on its route's limit, the next route once.
     The whole run, from making its Worker to its answer, keeps to `wait`; a run that outlives it is interrupted before
-    this returns (it never runs on, on his sign-in, holding a place his next job needs). No room within its time
+    this returns (it never runs on, on their sign-in, holding a place their next job needs). No room within its time
     (xPerfect's typed answer, PlaceBusy): no thought, recorded with what was full. beside (a round's cortices): each a
     run a goal of its own owns (XPerfect.think(owned=True)), so the cards the coordinator named run side
     by side, as designed, instead of in turn at xPerfect's one-at-a-time fence (a second waited up to 120 s, then
@@ -748,6 +834,8 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
             if still is not None and not still():  # (what its words showed was forgotten while it was being set up)
                 forgotten.append(True)
                 return False
+            if (part := _PART.get()) is not None:  # (a part of a round: their new words go into its run from now)
+                part["sub"]._dispatched(part, w, run)
             return True
 
         async def give_way(harness=harness) -> None:  # (xPerfect holds work of yours there for room: the newest goes,
@@ -776,6 +864,8 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
                 return failed(f"place_busy:{getattr(e, 'capacity_class', '') or 'full'}")
             return failed(type(e).__name__)
         finally:
+            if (part := _PART.get()) is not None:
+                part["run"] = None  # (its run is over: no more words go into it)
             watch.cancel()
             await asyncio.gather(watch, return_exceptions=True)
             # (over by its run's own state in xPerfect, never by the outcome alone: a route cooling down returns
@@ -843,7 +933,7 @@ class Lane:
         return STATE_ROOT / "core" / "subconscious-lane.json"
 
     def _edit(self, change=None) -> list[dict]:
-        """The runs going on now, under the file's lock; `change` may edit the list (it is saved, his alone)."""
+        """The runs going on now, under the file's lock; `change` may edit the list (it is saved, their alone)."""
         from core.state import private_file
         path = self.file()
         with private_file(path.with_suffix(".lock"), "a") as lock:
@@ -945,7 +1035,7 @@ class Lane:
     @staticmethod
     def _yours(harness: str) -> list[dict]:
         """Work of yours on this harness online that holds a place or is in line for one (core/jobs.working: a question
-        waiting for his answer, an unreachable job and a result hold none). A job on this Mac's own place of a mix has
+        waiting for their answer, an unreachable job and a result hold none). A job on this Mac's own place of a mix has
         its own places (yours_here)."""
         from brain import xperfect
         from core import jobs
@@ -989,7 +1079,7 @@ class Lane:
         from brain import xperfect
         token = f"{CLAIM}{uuid.uuid4().hex[:12]}"
 
-        def take(runs: list[dict]) -> None:  # (his work counted under the lock too: a hand-off's make_room is either
+        def take(runs: list[dict]) -> None:  # (their work counted under the lock too: a hand-off's make_room is either
             # before it, and its job is in the jobs file already, or after it, and sees this claim to take back)
             if not self.wanted(harness) and xperfect.slots() - self._jobs(harness) - sum(
                     1 for r in runs if r["harness"] == harness and not r.get("ended")) > 0:
@@ -1081,7 +1171,7 @@ class Lane:
         if self.owed():
             try:
                 await self.sweep()
-            except Exception as e:  # noqa: BLE001 (never in the way of his job)
+            except Exception as e:  # noqa: BLE001 (never in the way of their job)
                 log.debug("lane: sweep before a hand-off failed: %s", type(e).__name__)
         stopped: list[str] = []
 
@@ -1201,7 +1291,7 @@ THOUGHTS_KEPT = 1024 * 1024  # the file is cut back to its latest this many byte
 
 
 def _keep_thought(entry: dict) -> None:
-    """One line of what became of a thought: handed to her (its words), then how it ended. His alone, beside the log;
+    """One line of what became of a thought: handed to her (its words), then how it ended. Their alone, beside the log;
     bounded: at twice THOUGHTS_KEPT, cut back to its latest THOUGHTS_KEPT (whole lines), under one lock with every write
     (a call and Telegram both keep theirs)."""
     from core.state import optional_write_failed, private_file
@@ -1265,11 +1355,11 @@ class Subconscious:
         feel(place)                 Emotional reaction: her Feelings react to their words, on that place
         quiet()                     (async) until neither of you has spoken for a moment
         busy()                      whether she is thinking or speaking, or they are speaking
-        shown                       Life files already in her notes (the memory search skips them)
+        shown                       what of Life she was shown, by line (memory.passage_keys; the search skips it)
         earlier                     her thoughts of this conversation from before (a new call after Telegram); default:
                                     every one kept, the whole conversation (earlier_thoughts)
-        current(refs)               how each row of the record a round read stands now by his change list: None as
-                                    read, "" left out (he asked to forget it since), else its words now (brain/queen.py
+        current(refs)               how each row of the record a round read stands now by their change list: None as
+                                    read, "" left out (they asked to forget it since), else its words now (brain/queen.py
                                     rows_now); default: as read
     """
 
@@ -1287,6 +1377,14 @@ class Subconscious:
         self._own_from = len(self.had)  # (where this call's or chat's own begin: before them, earlier ones of the day)
         self._task: asyncio.Task | None = None
         self._waiting: deque[tuple[Turn, Context]] = deque()
+        self._early: dict[int, asyncio.Task] = {}  # (Deep memory begun with their words, by turn: early)
+        self._judging: set[int] = set()  # (early looks whose searches are written: they finish, new words or not)
+        self._joined: dict[int, int] = {}  # (an early look started again over newer words: the look that took it)
+        self._next = None  # (new words while two looks judge: started when one of them is done)
+        self._parts: list[dict] = []  # (each part of a round being asked now, and its run once dispatched: steering)
+        self._said: deque[tuple[int, str, dict | None]] = deque(maxlen=STEER_KEPT)  # (their newest messages: number,
+        # words, row; a part dispatched late gets those after its turn)
+        self._steering: set[asyncio.Task] = set()  # (its steering tasks, held until each ends)
         LANE.keep_swept()  # (in this process, on a timer: runs a crash left behind are stopped and freed)
 
     def record(self, kind: str, **fields) -> None:
@@ -1303,15 +1401,15 @@ class Subconscious:
 
     def earlier(self, now: list | tuple = ()) -> list[Thought]:
         """Her thoughts handed over before these (`now`), each with how it ended: what her one word sees she already has
-        (never one made from what he asked to forget since: kept)."""
+        (never one made from what they asked to forget since: kept)."""
         first = next((i for i, t in enumerate(self.had) if any(t is n for n in now)), len(self.had))
         return self.kept(self.had[:first])
 
     def standing(self, turn: Turn) -> tuple[Turn, bool]:
-        """The turn as it stands now by his change list, for a part asked now (filtered at use, never only when the
-        round began: a forget made while it waited for a place counts): each line he asked to forget since is taken
+        """The turn as it stands now by their change list, for a part asked now (filtered at use, never only when the
+        round began: a forget made while it waited for a place counts): each line they asked to forget since is taken
         out, a corrected one is in its words now. And whether anything it read was taken out (its thoughts then are
-        made from what he asked to forget: never handed to her)."""
+        made from what they asked to forget: never handed to her)."""
         if not any(turn.refs) or len(turn.refs) != len(turn.talk):
             return turn, False
         now = self.current(turn.refs)
@@ -1330,11 +1428,11 @@ class Subconscious:
                     count=count if turn.count else 0, refs=refs), gone
 
     def stands(self, refs: list) -> bool:
-        """Whether every row these were made from still stands (none he asked to forget since)."""
+        """Whether every row these were made from still stands (none they asked to forget since)."""
         return not refs or "" not in self.current(list(refs))
 
     def kept(self, thoughts: list | tuple) -> list[Thought]:
-        """Her thoughts, without any made from what he asked to forget since it was thought."""
+        """Her thoughts, without any made from what they asked to forget since it was thought."""
         return [t for t in thoughts if self.stands(getattr(t, "refs", None) or [])]
 
     def decided(self, thoughts: list[Thought], how: str) -> None:
@@ -1349,7 +1447,7 @@ class Subconscious:
         """Thoughts to her, each once in the conversation: one with the very words of a thought she already has (said,
         or kept here) is not handed again, the same in other words is the model's to judge (each part, and her one word,
         see what she has). A thought counts as hers only once she has really been told (surface returned); if that
-        failed it is not hers, and the same words may come again. One made from what he asked to forget since (a row
+        failed it is not hers, and the same words may come again. One made from what they asked to forget since (a row
         its round read no longer stands) never reaches her."""
         forgotten = [t for t in thoughts if not self.stands(t.refs)]
         if forgotten:
@@ -1378,10 +1476,135 @@ class Subconscious:
             _keep_thought({"t": time.time(), "id": t.id, "turn": t.turn, "cortex": t.cortex, "name": t.name,
                            "text": t.text, "where": t.where, **({"refs": t.refs} if t.refs else {})})
 
+    @contextlib.contextmanager
+    def _steerable(self, name: str, turn: "Turn", rows: list):
+        """A part of a round asked now (a cortex, the coordinator choosing): known while it runs, so their new words
+        reach its run (_dispatched, _give). rows: the rows of the messages given to it (its thought is made from them).
+        A part on this Mac's model or a plain online call has no native input: nothing goes to it."""
+        part = {"sub": self, "name": name, "turn": turn.number, "run": None, "given": set(), "rows": rows,
+                "lock": asyncio.Lock()}
+        self._parts.append(part)
+        token = _PART.set(part)
+        try:
+            yield part
+        finally:
+            _PART.reset(token)
+            self._parts.remove(part)
+
+    def _dispatched(self, part: dict, worker: str, run: str) -> None:
+        """A part's run was dispatched: their messages since its turn go in now, in order, then each new one. A new
+        run of the same part (its next route) gets every one of them too: its words stand at the same turn."""
+        part["run"], part["given"] = {"worker_id": worker, "run_id": run}, set()
+        for number, words, row in list(self._said):
+            if number > part["turn"]:
+                self._give(part, number, words, row)
+
+    def _give(self, part: dict, number: int, words: str, row) -> None:
+        if number in part["given"] or not part["run"]:
+            return
+        part["given"].add(number)  # (each message once; its lock keeps them in order)
+        self._keep(self._steer(part, dict(part["run"]), number, words, row))
+
+    def _keep(self, work) -> None:
+        task = asyncio.ensure_future(work)
+        self._steering.add(task)
+        task.add_done_callback(self._steering.discard)
+
+    async def _steer(self, part: dict, run: dict, number: int, words: str, row) -> None:
+        """Their new words into a part's running run (brain/coordinator.steer: the same native input as her one
+        coordinator's), under the head an early look has (JUST_SAID), their words byte for byte below it. Not taken
+        (another run, no native input, xPerfect's refusal): nothing is tried again, the next round covers that turn."""
+        async with part["lock"]:
+            if row:  # (its thought is made from them too: a forget of it takes the thought back; kept before it is
+                part["rows"].append(row)  # known whether the words went in, the safe side for a forget)
+            try:
+                from brain import coordinator
+                got = await coordinator.steer(_xp(), run, f"{JUST_SAID}:\n{words}", f"{run['run_id']}-{number}")
+                how = {"way": got["status"]} if got else {"why": "its run now is another, or takes no native input"}
+            except Exception as e:  # noqa: BLE001 (never in her way: a line in the record)
+                how = {"why": f"refused: {str(e)[:200] or type(e).__name__}"}
+            try:
+                self.record("subconscious", event="steered", part=part["name"], turn=part["turn"], said=number, **how)
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _steer_said(self, number: int, make) -> None:
+        """Their new words, to every part running now (and kept, for one not dispatched yet)."""
+        await asyncio.sleep(0)  # (her reply is asked first)
+        try:
+            turn = make()
+        except Exception:  # noqa: BLE001 (not read: the next round covers it)
+            return
+        row = turn.refs[-1] if turn.refs and isinstance(turn.refs[-1], dict) else None
+        self._said.append((number, turn.words, row))
+        for part in list(self._parts):
+            if number > part["turn"]:
+                self._give(part, number, turn.words, row)
+
+    def early(self, number: int, make) -> None:
+        """Their words just arrived: Deep memory starts now, beside her answer, never in its way (B.4). Its search runs
+        in its own thread; its helper, on this Mac, waits while she thinks or speaks (ask: busy). What it finds goes to
+        her at once (hand, unlinked), not when the round's other parts are done; the round after her answer reuses it,
+        never runs it again. New words of theirs while a look is still writing its searches start it again at once over
+        both (the conversation it reads holds every message since; a burst is one look). A look already judging what it
+        found finishes and hands back, and the new words start their own beside it: never more than two at once (a
+        third waits for one of them), so someone who talks quickly still gets a memory back."""
+        self._keep(self._steer_said(number, make))  # (and into every part running now: steering)
+        for had in list(self._early):
+            if had < number - 8 and self._early[had].done():
+                self._early.pop(had, None)
+                self._judging.discard(had)
+        running = [n for n, task in self._early.items() if not task.done()]
+        for had in running:
+            if had not in self._judging:
+                self._joined[had] = number
+                self._early[had].cancel()  # (still writing its searches: the newer look reads these words too)
+        if len([n for n in running if n in self._judging]) >= 2:
+            self._next = (number, make)  # (two already judging: this one starts when one of them is done)
+            return
+        self._early[number] = asyncio.ensure_future(self._early_run(number, make))
+
+    @plan_auth.unattended
+    async def _early_run(self, number: int, make) -> None:
+        turn = Turn(words="", reply="", talk=[], number=number)
+        try:
+            await asyncio.sleep(0)  # (her reply is asked first: the conversation is read after, never before it)
+            turn = make()
+            state = await asyncio.to_thread(page.show)
+            if not state["coordinator"]["on"]:
+                return
+            for cortex in state["cortices"]:
+                if cortex["on"] and page.in_round(cortex) and cortex.get("searches") == "memory" \
+                        and not cortex["when"].strip() and cortex["then"].strip():
+                    self.record("subconscious", event="early", id=cortex["id"], turn=turn.number)
+                    if thought := await self.think(cortex, state, turn, list(self.had),
+                                                   judging=lambda: self._judging.add(number)):
+                        thought.linked = False  # (its find goes to her as soon as it is there)
+                        await self.hand([thought], False)
+        except asyncio.CancelledError:
+            if number in self._joined:
+                self.record("subconscious", event="dropped", turn=turn.number, why="they spoke again: one look over both",
+                            by=self._joined.pop(number))
+            else:
+                self.record("subconscious", event="dropped", turn=turn.number, why="they spoke again")
+            raise
+        except Exception as e:  # noqa: BLE001 (never in her way: without it she only remembers less this turn)
+            log.warning("early deep memory failed: %s", e)
+            self.record("subconscious", event="failed", error=type(e).__name__, turn=turn.number)
+        finally:
+            if self._next is not None and len([n for n, t in self._early.items() if not t.done() and n != number]) < 2:
+                waiting, self._next = self._next, None
+                self.early(*waiting)
+
+    def _began_early(self, turn: Turn) -> bool:
+        """Whether Deep memory already began for this turn (or a turn this round covers) when their words arrived."""
+        waiting = self._next[0] if self._next is not None else None  # (one waiting for a look to end is begun too)
+        return any(n in self._early or n == waiting for n in (turn.number, *turn.covers))
+
     def after(self, turn: Turn) -> None:
         """A turn ended with her answer out: its round starts now, or once the running one ends. When another turn ends
-        while one is still waiting, the newer one's round covers both (its turns that just ended are both, his words in
-        each whole), and the record says so: no turn of his goes without a round."""
+        while one is still waiting, the newer one's round covers both (its turns that just ended are both, their words in
+        each whole), and the record says so: no turn of their goes without a round."""
         if self._task is not None and not self._task.done():
             if self._waiting:
                 old, _ = self._waiting.pop()
@@ -1411,8 +1634,11 @@ class Subconscious:
         coordinator = state["coordinator"]
         if not coordinator["on"]:
             return  # the one switch for the whole Subconscious: nothing runs, and her Feelings do not move
-        cortices = [c for c in state["cortices"] if c["on"] and (c["then"].strip() or c["hands_back"] == "feelings")]
+        cortices = [c for c in state["cortices"] if c["on"] and page.in_round(c)
+                    and (c["then"].strip() or c["hands_back"] == "feelings")]  # (Working Memory writes itself: never in a round)
         always = [c for c in cortices if not c["when"].strip()]
+        if self._began_early(turn):  # (it began with their words: one search per message, never a second)
+            always = [c for c in always if c.get("searches") != "memory"]
         asked = [c for c in cortices if c["when"].strip()]
         began = time.monotonic()
         self.record("subconscious", event="round", turn=turn.number, always=[c["id"] for c in always],
@@ -1434,24 +1660,25 @@ class Subconscious:
         else:
             read: dict = {}
 
-            def user() -> str:  # (made when it is asked, as the conversation stands by his change list then)
+            def user() -> str:  # (made when it is asked, as the conversation stands by their change list then)
                 now, seen = self.standing(turn)[0], []
                 text = conversation(now.talk, "the one to judge", self.kept(had), turn_room(where), now.count, seen)
                 read["refs"] = [now.refs[i] for i in seen if i < len(now.refs) and now.refs[i]]
                 return text
-            text, how = await ask(where, page.merged(coordinator, every), user, name="Subconscious coordinator",
-                                  max_tokens=200, wait=CHOOSE_WAIT.get(where.kind, CHOOSE_WAIT["mac"]),
-                                  busy=self.busy, quiet=self.quiet, ran=ran,
-                                  still=lambda: self.stands(read.get("refs", [])))
+            with self._steerable("Subconscious coordinator", turn, []):
+                text, how = await ask(where, page.merged(coordinator, every), user, name="Subconscious coordinator",
+                                      max_tokens=200, wait=CHOOSE_WAIT.get(where.kind, CHOOSE_WAIT["mac"]),
+                                      busy=self.busy, quiet=self.quiet, ran=ran,
+                                      still=lambda: self.stands(read.get("refs", [])))
         ids = picked(text, asked) if how == "ok" else []
         self.record("subconscious", event="coordinator", ms=round((time.monotonic() - began) * 1000),
                     where=ran.get("name", where.name), effort=ran.get("effort", where.effort), chose=where.chose,
                     route=ran.get("route", ""), how=how, picked=ids, said=(text or "")[:200],
-                    **({"usage": ran["usage"]} if ran.get("usage") else {}),
+                    **({"usage": ran["usage"]} if ran.get("usage") else {}), **failed_before(ran),
                     **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}))  # (its wait for a place: part of ms)
         return [c for c in asked if c["id"] in ids]
 
-    async def think(self, cortex: dict, state: dict, turn: Turn, had: list | tuple = ()) -> Thought | None:
+    async def think(self, cortex: dict, state: dict, turn: Turn, had: list | tuple = (), judging=None) -> Thought | None:
         """One cortex: its Then (after what every cortex is told), on its own place, with the conversation and the
         thoughts she already had in it."""
         where, began = cortex_place(cortex), time.monotonic()
@@ -1461,13 +1688,40 @@ class Subconscious:
             self.feel(where.word())
             self.record("subconscious", event="cortex", state="feelings", **fields)
             return None
-        found = None
+        found, looks, calls, ran0 = None, None, 0, {}  # (ran0: its question of what to look for, when it asks one)
+        from core import life
+        if cortex.get("searches") == "memory" and not life.life() and cortex.get("needs_finds"):
+            self.record("subconscious", event="cortex", state="nothing", why="no Life folder to search",
+                        ms=round((time.monotonic() - began) * 1000), **fields)
+            return None  # (nothing to search: never asked what to look for)
+        rows: list = []  # (the rows of their new words given to its runs: steering)
+        if cortex.get("searches") == "memory" and cortex.get("looks_for"):  # (B.4: asked first what to look for, before
+                                                                             # it sees any find)
+            with self._steerable(f"Cortex: {cortex['name']} (what to look for)", turn, rows):
+                text, how = await ask(looks_place(where, cortex), cortex["looks_for"].strip(),
+                                      lambda: _context(where, self.standing(turn)[0].talk, None, (),
+                                                       self.standing(turn)[0].count, just_said=judging is not None),
+                                      name=f"Cortex: {cortex['name']} (what to look for)", max_tokens=LOOKS_ROOM,
+                                      wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran0,
+                                      beside=True)
+            calls += 1
+            looks = searches_of(text) if how == "ok" else []
+            fields.update(searches=looks, route=ran0.get("route", ""))
+            if looks and judging is not None:
+                judging()  # (its searches are written: from here it finishes, whatever they say next)
+            if how != "ok" or not looks:  # (nothing to look for ends the look: no finds, no second call)
+                self.record("subconscious", event="cortex", state="nothing" if how == "ok" else "failed", how=how,
+                            why="nothing to look for" if how == "ok" else "its question of what to look for failed",
+                            ms=round((time.monotonic() - began) * 1000), calls=calls, **fields,
+                            **({"usage": ran0["usage"]} if ran0.get("usage") else {}), **failed_before(ran0))
+                return None
         if cortex.get("searches") == "memory":  # the memory search first, and its finds with the conversation
             from core import memory
             try:
                 # (searched by their words and hers, as before: a Worker result is what she was given, not what
-                # the turn is about)
-                found = await asyncio.to_thread(memory.deep, said(self.standing(turn)[0].talk), tuple(self.shown))
+                # the turn is about; then by each of its own searches)
+                talk = said(self.standing(turn)[0].talk)
+                found = await asyncio.to_thread(_finds, talk, looks or [], tuple(self.shown))
             except Exception as e:  # noqa: BLE001 (its search could not run: said as that, never as nothing found)
                 found = memory.Near(answered=False, why=f"it failed ({type(e).__name__})")
             if not memory.answered(found) and cortex.get("needs_finds"):
@@ -1481,9 +1735,9 @@ class Subconscious:
                 return None
         read: dict = {}
 
-        def user() -> str:  # (made when it is asked, as the conversation stands by his change list then)
+        def user() -> str:  # (made when it is asked, as the conversation stands by their change list then)
             now, seen, seen_had = self.standing(turn)[0], [], []
-            text = _context(where, now.talk, found, self.kept(had), now.count, seen, seen_had)
+            text = _context(where, now.talk, found, self.kept(had), now.count, seen, seen_had, just_said=judging is not None)
             # (what its thought is made from: the rows its words showed, whole or as their excerpt, and those of the
             # earlier thoughts they showed; never the lines the room left out)
             refs = [now.refs[i] for i in seen if i < len(now.refs) and now.refs[i]]
@@ -1497,21 +1751,32 @@ class Subconscious:
         system = "\n\n".join(part for part in (state["every_cortex"].strip(), cortex["then"].strip(), recall_rule,
                                                  can(where, searched, _unseen(user()), by_number)) if part)
         ran: dict = {}
-        text, how = await ask(where, system, user, name=f"Cortex: {cortex['name']}", max_tokens=900,
-                              wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran, beside=True,
-                              still=lambda: self.stands(read.get("refs", [])))
+        with self._steerable(f"Cortex: {cortex['name']}", turn, rows):
+            text, how = await ask(replace(where, judge=True) if by_number else where, system, user,
+                                  name=f"Cortex: {cortex['name']}", max_tokens=900,
+                                  wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran,
+                                  beside=True, still=lambda: self.stands(read.get("refs", [])))
         words, ms = thought_of(text) if how == "ok" else "", round((time.monotonic() - began) * 1000)
-        unfound = ""
+        calls += 1
+        unfound = bare = ""
+        given = found or []  # (what she is given of its finds: with numbers, only those its thought names)
         if words and by_number:  # (it hands back only finds: one it names, or nothing)
-            unfound, words = words, from_finds(words, found)
+            given = [found[n - 1] for n in sorted(named_finds(words, found))]
+            if local_recall and only_numbers(words):  # (passages are not handed on as they stand here: nothing)
+                bare, words = words, ""
+            else:
+                unfound, words = words, from_finds(words, found)
         if words:
             unfound = ""
         fields.update(where=ran.get("name", where.name), effort=ran.get("effort", where.effort), route=ran.get("route", ""),
                       **({"owned": True} if ran.get("owned") else {}), **({"unframed": ran["unframed"]} if ran.get("unframed") else {}),
-                      **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}))
+                      **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}),
+                      **failed_before(ran0, ran))
         self.record("subconscious", event="cortex", state="thought" if words else "nothing" if how == "ok" else "failed",
-                    how=how, ms=ms, words=words[:300], **fields, **({"usage": ran["usage"]} if ran.get("usage") else {}),
-                    **({"why": "its thought named none of its finds", "unfound": unfound[:300]} if unfound else {}))
+                    how=how, ms=ms, words=words[:300], calls=calls, **({"finds": len(found)} if found else {}), **fields, **({"usage": ran["usage"]} if ran.get("usage") else {}),
+                    **({"why": "its thought named none of its finds", "unfound": unfound[:300]} if unfound else {}),
+                    **({"why": "its thought was only the numbers of its finds, and here finds are not handed on as they "
+                               "stand", "unfound": bare[:300]} if bare else {}))
         if words and local_recall and found:
             # A model can echo its input. Keep that result in the local record instead of forwarding it.
             answer = " ".join(words.casefold().split())
@@ -1519,11 +1784,19 @@ class Subconscious:
                 body = passage["text"].removeprefix(f"({passage.get('source')}) ").strip()
                 if body and " ".join(body.casefold().split()) in answer:
                     return None
-        if words and found:
-            self.shown.update(f["path"] for f in found)
+        # (another look beside it handed these back meanwhile: by passage, as the search skips them). Only what she is
+        # given counts as shown: the finds its judge read and did not name may matter later in the conversation.
+        if words and given and not any(memory.is_new(f, self.shown) for f in given):
+            self.record("subconscious", event="cortex", state="nothing", why="its finds were already shown",
+                        turn=turn.number, id=cortex["id"])
+            return None
+        if words and given:  # (by passage: what it was shown of a file, never the whole file)
+            self.shown.update(key for f in given for key in f.get("keys") or [f["path"]])
         from core import brain_trace
+        # (a message it found is one of the rows it is made from: a forget of it since takes the thought back)
+        refs = read.get("refs", []) + [f["ref"] for f in (found or []) if isinstance(f.get("ref"), dict)] + rows
         return Thought(cortex["id"], cortex["name"], words, bool(cortex["linked"]), ms, fields["where"], turn.number,
-                       refs=read.get("refs", []), turn_id=brain_trace.current.get()) if words else None
+                       refs=refs, turn_id=brain_trace.current.get()) if words else None
 
     async def deliver(self, runs: dict[str, asyncio.Future], cortices: dict[str, dict], deadline: float,
                       choosing: asyncio.Future | None = None, start=None) -> None:
@@ -1575,6 +1848,80 @@ class Subconscious:
                 group = []
         if group:
             await self.hand(group, True)
+
+
+LOOKS_ROOM = 200  # tokens for a memory card's sentence and its LOOK: lines
+FINDS = 10  # passages a memory card is shown in all (the coordinator's probe: about ten)
+
+
+def failed_before(*rans: dict) -> dict:
+    """What failed before the helper that answered, for its line in the record: each step's kind and its typed reason
+    alone, never text (two weeks of falling through to their paid key showed nowhere). {} when nothing failed."""
+    steps = [[str(kind), str(why)] for ran in rans for kind, why in ran.get("tried", [])
+             if why and not any(c.isspace() for c in f"{kind}{why}") and len(f"{kind}{why}") <= 120]
+    return {"tried": steps} if steps else {}
+
+
+def searches_of(text: str) -> list[str]:
+    """A memory card's searches, in its own words: its LOOK: lines alone, up to three (its sentence before them is never
+    read or shown); LOOK: NOTHING, or no LOOK: line at all, is none."""
+    lines = [line[line.upper().index("LOOK:") + 5:].strip() for line in (text or "").splitlines() if "LOOK:" in line.upper()]
+    lines = [line.strip().strip("-*\t").strip() for line in lines]
+    lines = [re.sub(r"^\d+[.)]\s*", "", line).strip() for line in lines]
+    return [line for line in lines if line and line.strip(".").upper() != "NOTHING"][:3]
+
+
+def _finds(talk: list[tuple[str, str]], looks: list[str], seen: tuple[str, ...]):
+    """What a memory card is shown, one pass: the nearest on the conversation's own words, as before, and for each of
+    its searches the nearest by meaning and by words (as her recall searches: B.3). By passage, never by file
+    (memory.is_new: one with a line not shown yet is new, so a long note's other facts still come); the best of each
+    search by meaning and by words, each in turn (meaning 1, words 1, meaning 2, words 2, ..., then the conversation's
+    own words: before, the words stood behind the five by meaning and were hardly reached), so that no one search
+    crowds out another; a find whose lines a find already taken holds is not shown twice; FINDS in all. Not answered
+    (memory.Near) only when nothing could be searched."""
+    from core import life, memory
+    with life.one_pass():
+        bare = memory.deep(talk, seen)
+        if not looks:
+            return bare
+        lists = []
+        for words in looks:
+            near = memory.deep([("user", words)], seen)
+            lists += [list(near) if memory.answered(near) else [], memory.deep_words(words, seen)]
+        lists.append(list(bare) if memory.answered(bare) else [])
+        if not any(lists) and not memory.answered(bare):
+            return bare
+        found, taken = [], set(seen)
+        queues = [iter(each) for each in lists]
+        while queues and len(found) < FINDS:
+            for queue in list(queues):  # (each takes its best one not yet shown, in turn)
+                find = next((f for f in queue if memory.is_new(f, taken)), None)
+                if find is None:
+                    queues.remove(queue)
+                elif len(found) < FINDS:
+                    found.append(find)
+                    taken.update(find.get("keys") or [find["path"]])
+        return found
+
+
+JUST_SAID = "Their newest words, just said; Viventium has not answered yet"  # (the head of an early look's turn)
+_PART: ContextVar[dict | None] = ContextVar("subconscious_part", default=None)  # (the part of a round asked now)
+STEER_KEPT = 20  # their newest messages kept for a part not dispatched yet (Subconscious._said)
+
+
+def words_turn(lines: list, words: str, number: int) -> Turn:
+    """The turn as their words arrive (Subconscious.early): the conversation so far, each line with its row in the
+    record (as the mind's own _lines give them: role, words, ref, ...), then their words, which end it."""
+    talk, refs = [(line[0], line[1]) for line in lines], [line[2] for line in lines]
+    if not talk or talk[-1] != ("user", words):
+        talk, refs = talk + [("user", words)], refs + [None]
+    newest = 0  # (their messages in a row since hers; a Worker result among them comes with them, never counted)
+    for role, _ in reversed(talk):
+        if role == "user":
+            newest += 1
+        elif role != RESULT:
+            break
+    return Turn(words=words, reply="", talk=talk, number=number, count=max(1, newest), refs=refs)
 
 
 def _merged(old: Turn, new: Turn) -> Turn:

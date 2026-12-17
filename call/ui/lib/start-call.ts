@@ -11,17 +11,31 @@ export const SAY = {
     'Viventium cannot hear you: the microphone is blocked for this page. Allow it (the icon at the left of the address bar), then try again.',
   missing: 'No microphone was found. Connect one, then try again.',
   busy: 'Another app is using the microphone. Close it, then try again.',
-  starting: 'Viventium is still starting. It joins by itself when ready.',
+  waiting: 'Viventium is joining. You can type while you wait.',
+  starting: 'Chat is still unavailable. Retrying automatically.',
+  refused: 'This device could not join. Retrying automatically.',
   full: 'Viventium has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
   failed: 'Viventium could not be reached yet. Trying again.',
 };
 
+// WebKit exposes the same appearance bridge in both Mac windows. They have no browser toolbar.
+function macWindow() {
+  const host = globalThis as typeof globalThis & {
+    webkit?: { messageHandlers?: { appearance?: { postMessage?: unknown } } };
+  };
+  return typeof host.webkit?.messageHandlers?.appearance?.postMessage === 'function';
+}
+
+const macMicrophone =
+  'Allow Viventium AI to use the microphone in System Settings → Privacy & Security → Microphone, then try again. You can still type.';
+
 // What a refused microphone means, in his words (the browser's own error names); anything else: the call failed.
 export function microphoneSentence(error: unknown): string {
+  if (error instanceof StartProblem) return error.message; // (a step's own plain sentence: lib/native-call.ts)
   const name =
     error && typeof error === 'object' && 'name' in error ? String((error as Error).name) : '';
   if (name === 'NotAllowedError' || name === 'SecurityError' || name === 'PermissionDeniedError')
-    return SAY.blocked;
+    return macWindow() ? macMicrophone : SAY.blocked;
   if (
     name === 'NotFoundError' ||
     name === 'OverconstrainedError' ||
@@ -40,7 +54,12 @@ type Media = { getUserMedia?: (constraints: MediaStreamConstraints) => Promise<M
 // The microphone taken for a moment and let go: it works now (a permission granted earlier says nothing about a
 // microphone unplugged or held by another app since).
 export async function microphone(media: Media | undefined): Promise<void> {
-  if (!media?.getUserMedia) throw new StartProblem(SAY.noBrowser);
+  if (!media?.getUserMedia)
+    throw new StartProblem(
+      macWindow()
+        ? 'Voice is unavailable in this window. Reopen Viventium AI or keep typing.'
+        : SAY.noBrowser
+    );
   let stream: MediaStream;
   try {
     stream = await media.getUserMedia({ audio: true });
@@ -51,10 +70,19 @@ export async function microphone(media: Media | undefined): Promise<void> {
   if (!stream.getAudioTracks().length) throw new StartProblem(SAY.missing);
 }
 
+// Only the route's explicit claim permits a room. A service still starting (503)
+// is distinct from a refused request or a missing response.
+export function claimResult(status: number) {
+  if (status === 204) return true;
+  if (status === 503) return false;
+  if (status === 403) return 'refused';
+  return 'failed';
+}
+
 export type Before = {
   microphone: () => Promise<void>; // microphone() above, for a call
   // the call claimed (app/api/token PUT): Viventium can answer; 'full': every conversation she takes at once is open
-  claim: () => Promise<boolean | 'full'>;
+  claim: () => Promise<ReturnType<typeof claimResult> | 'full'>;
 };
 
 // Before the room opens: '' when it may open, else the sentence to show.
@@ -64,8 +92,11 @@ export async function ready(typed: boolean, steps: Before): Promise<string> {
   } catch (error) {
     return error instanceof StartProblem ? error.message : SAY.failed;
   }
-  const claimed = await steps.claim().catch(() => false);
-  return claimed === 'full' ? SAY.full : claimed ? '' : SAY.starting;
+  const claimed = await steps.claim().catch(() => 'failed' as const);
+  if (claimed === 'full') return SAY.full;
+  if (claimed === 'refused') return SAY.refused;
+  if (claimed === 'failed') return SAY.failed;
+  return claimed ? '' : SAY.starting;
 }
 
 export type Open = {

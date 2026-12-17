@@ -1,0 +1,599 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index f24a712..be8de19 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -28,6 +28,7 @@ import stat
+ import subprocess
+ import sys
+ import time
++import unicodedata
+ import uuid
+ try:
+     import tomllib
+@@ -114,7 +115,7 @@ from .openclaw_runtime import (
+ )
+ from .openclaw_release import reviewed_openclaw_env
+ from .native_model_selection import gateway_codex_model_required
+-from .provider_accounts import ProviderAccountHomeManager
++from .provider_accounts import ProviderAccountHomeManager, _local_macos_claude_accounts
+ from .runtime_requirements import (
+     CLAUDE_CODE_EFFORT_LEVELS,
+     capture_runtime_probe,
+@@ -999,6 +1000,9 @@ def _host_claude_read_only_supported() -> bool:
+ _CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+ 
+ _CLAUDE_ACCESS_TOKEN_EXPIRY_BUFFER_MS = 60_000
++# A named account's access token is handed to a Worker only with this much life left: the Worker cannot renew it, and a
++# run that outlives it fails as a lost sign-in, which marks the account for reconnection.
++_CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS = 30 * 60_000
+ 
+ def _usable_claude_oauth_token(value: object) -> str:
+     token = str(value or "").strip()
+@@ -1009,27 +1013,70 @@ def _usable_claude_oauth_token(value: object) -> str:
+ def _usable_explicit_claude_oauth_token() -> str:
+     return _usable_claude_oauth_token(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
+ 
+-def _read_claude_keychain_oauth(*, subprocess_runner=None) -> dict[str, object]:
++def _claude_keychain_credential(
++    *, subprocess_runner=None, service: str = _CLAUDE_KEYCHAIN_SERVICE, account: str = ""
++) -> dict[str, object] | None:
++    """A Claude Code login Keychain item, read only: None when there is none (or no login Keychain is reachable)."""
+     if sys.platform != "darwin" or not shutil.which("security"):
+-        return {}
++        return None
+     runner = subprocess_runner or subprocess.run
+     try:
+         completed = runner(
+-            ["security", "find-generic-password", "-s", _CLAUDE_KEYCHAIN_SERVICE, "-w"],
++            ["security", "find-generic-password", *(["-a", account] if account else []), "-s", service, "-w"],
+             check=False,
+             stdout=subprocess.PIPE,
+             stderr=subprocess.DEVNULL,
+             text=True,
+             timeout=5,
+         )
+-        credential = json.loads(completed.stdout) if completed.returncode == 0 else {}
++        credential = json.loads(completed.stdout) if completed.returncode == 0 else None
+     except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+-        return {}
+-    oauth = credential.get("claudeAiOauth") if isinstance(credential, dict) else {}
++        return None
++    return credential if isinstance(credential, dict) else None
++
++def _read_claude_keychain_oauth(*, subprocess_runner=None) -> dict[str, object]:
++    credential = _claude_keychain_credential(subprocess_runner=subprocess_runner) or {}
++    oauth = credential.get("claudeAiOauth")
+     return oauth if isinstance(oauth, dict) else {}
+ 
++def _claude_account_credential(storage_dir: str, *, subprocess_runner=None) -> dict[str, object]:
++    """A named account's sign-in where Claude Code keeps it on macOS for its storage folder: the login Keychain item
++    named for that folder (the first 8 hex digits of the SHA-256 of its NFC path), under the user's name as Claude
++    Code takes it, first; that folder's own .credentials.json only when there is no such item. Read only, never
++    copied; {} when neither holds one. An item whose sections Claude Code sealed elsewhere has no claudeAiOauth."""
++    import pwd
++
++    folder = unicodedata.normalize("NFC", storage_dir)
++    user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
++    if not re.fullmatch(r"[a-zA-Z0-9._-]+", user):
++        user = "claude-code-user"
++    item = _claude_keychain_credential(
++        subprocess_runner=subprocess_runner,
++        service=f"{_CLAUDE_KEYCHAIN_SERVICE}-{hashlib.sha256(folder.encode()).hexdigest()[:8]}",
++        account=user,
++    )
++    if item is not None:
++        return item
++    path = Path(folder) / ".credentials.json"
++    try:
++        metadata = path.lstat()
++        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_size > 1_048_576:
++            return {}
++        credential = json.loads(path.read_text(encoding="utf-8"))
++    except (OSError, UnicodeError, json.JSONDecodeError):
++        return {}
++    return credential if isinstance(credential, dict) else {}
++
++def _claude_oauth_scopes(oauth: dict[str, object]) -> str:
++    scopes = oauth.get("scopes")
++    if isinstance(scopes, list) and scopes and all(
++        isinstance(scope, str) and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", scope) for scope in scopes
++    ):
++        return " ".join(scopes)
++    return ""
++
+ def _claude_keychain_access_token_is_fresh(
+-    oauth: dict[str, object], *, now_ms: int | None = None
++    oauth: dict[str, object], *, now_ms: int | None = None, buffer_ms: int = _CLAUDE_ACCESS_TOKEN_EXPIRY_BUFFER_MS
+ ) -> bool:
+     access_token = str(oauth.get("accessToken") or "").strip()
+     if not access_token:
+@@ -1041,7 +1088,7 @@ def _claude_keychain_access_token_is_fresh(
+     if not expires_at or not math.isfinite(expires_at):
+         return False
+     current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+-    return expires_at > current_ms + _CLAUDE_ACCESS_TOKEN_EXPIRY_BUFFER_MS
++    return expires_at > current_ms + buffer_ms
+ 
+ def _claude_cli_managed_auth_available(
+     binary: str,
+@@ -16950,13 +16997,8 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         keychain_oauth = _read_claude_keychain_oauth()
+         if _claude_keychain_access_token_is_fresh(keychain_oauth):
+             env["CLAUDE_CODE_OAUTH_TOKEN"] = str(keychain_oauth.get("accessToken") or "").strip()
+-            scopes = keychain_oauth.get("scopes")
+-            if isinstance(scopes, list) and scopes and all(
+-                isinstance(scope, str)
+-                and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", scope)
+-                for scope in scopes
+-            ):
+-                env["CLAUDE_CODE_OAUTH_SCOPES"] = " ".join(scopes)
++            if scopes := _claude_oauth_scopes(keychain_oauth):
++                env["CLAUDE_CODE_OAUTH_SCOPES"] = scopes
+             return "keychain_access_token"
+ 
+         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+@@ -16989,6 +17031,34 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             ),
+         )
+ 
++    def _inject_bound_account_auth(self, env: dict[str, str]) -> str:
++        """A named Claude account on the owner's own Mac, bound to this Worker by its storage folder. Its sign-in is
++        where Claude Code keeps it (_claude_account_credential), which a Worker's private HOME does not reach: a fresh
++        access token alone is handed to the Worker, which keeps its private HOME and renews nothing. With none fresh,
++        the Worker's Claude Code reaches that same sign-in with the owner's HOME, USER and LOGNAME, as the owner's own
++        login is reached (owner_managed), and renews it there as every Claude Code process on it does. A folder with no
++        sign-in is left as it was. No refresh token is handed over and nothing is copied. "Fresh" here leaves the token
++        at least _CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS, so a run does not outlive it as a lost sign-in."""
++        from .provider_accounts import _owner_identity
++
++        folder = str(env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") or "")
++        for name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES"):
++            env.pop(name, None)
++        if not folder or not Path(folder).is_absolute():
++            return "unselected"
++        credential = _claude_account_credential(folder)
++        oauth = credential.get("claudeAiOauth")
++        oauth = oauth if isinstance(oauth, dict) else {}
++        if _claude_keychain_access_token_is_fresh(oauth, buffer_ms=_CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS):
++            env["CLAUDE_CODE_OAUTH_TOKEN"] = str(oauth.get("accessToken") or "").strip()
++            if scopes := _claude_oauth_scopes(oauth):
++                env["CLAUDE_CODE_OAUTH_SCOPES"] = scopes
++            return "account_access_token"
++        if not credential:
++            return "signed_out"
++        env.update(_owner_identity())
++        return "owner_managed"
++
+ 
+     def _command_stdin_text(self, worker: dict, instruction: str, info: RuntimeInfo) -> str | None:
+         text = super()._command_stdin_text(worker, instruction, info)
+@@ -17310,6 +17380,17 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+                         "retry the same request."
+                     ),
+                 )
++        elif (  # (a named Claude account on the owner's own Mac: its own sign-in, as Claude Code keeps it)
++            selection is not None
++            and MARKER not in worker
++            and not custom_route
++            and not self._bedrock_enabled()
++            and sys.platform == "darwin"
++            and _local_macos_claude_accounts()
++            and not (use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip())
++        ):
++            if self._inject_bound_account_auth(env) == "owner_managed":
++                command.extend(["--setting-sources", ""])
+         if selectors is not None:
+             command = apply_claude_context(command, selectors)
+         if host_claude_skill_policy_reason(bundle) is None:
+diff --git a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+index b85a0fa..1c48cd0 100644
+--- a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
++++ b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+@@ -829,9 +829,10 @@ class ProviderSetupManager:
+             and self.homes.native_launcher is None
+         ):
+             # A named Claude account on the owner's own Mac is selected by CLAUDE_CONFIG_DIR and
+-            # CLAUDE_SECURESTORAGE_CONFIG_DIR alone, as a host Worker on it is; its sign-in is the login
+-            # Keychain item Claude Code names for that folder. Sign-in, status and sign-out keep the owner's
+-            # own HOME, USER and LOGNAME so macOS finds that keychain.
++            # CLAUDE_SECURESTORAGE_CONFIG_DIR alone; its sign-in is the login Keychain item Claude Code names
++            # for that folder. Sign-in, status and sign-out keep the owner's own HOME, USER and LOGNAME so
++            # macOS finds that keychain. A host Worker on it keeps its private HOME, which does not reach
++            # it: the service hands it that sign-in's access token (HostClaudeCodeRuntime._inject_bound_account_auth).
+             environment.update(_owner_identity())
+         else:
+             # Provider CLIs sometimes consult HOME even when their documented config-home override is
+diff --git a/runtime_phase1/tests/test_local_macos_claude_account_environment.py b/runtime_phase1/tests/test_local_macos_claude_account_environment.py
+index 9635657..0c97378 100644
+--- a/runtime_phase1/tests/test_local_macos_claude_account_environment.py
++++ b/runtime_phase1/tests/test_local_macos_claude_account_environment.py
+@@ -1,7 +1,7 @@
+ """A named Claude account on the owner's own Mac (the local host of _local_macos_claude_accounts): its sign-in, status
+ and sign-out keep the owner's HOME, USER and LOGNAME and select the account only by CLAUDE_CONFIG_DIR and
+-CLAUDE_SECURESTORAGE_CONFIG_DIR, as a host Worker on it does, so macOS finds the login Keychain and never asks for a
+-missing one. Every other provider and deployment keeps the account's own HOME, as before."""
++CLAUDE_SECURESTORAGE_CONFIG_DIR, so macOS finds the login Keychain and never asks for a missing one. (A host Worker on
++it keeps its private HOME: test_local_macos_claude_account_worker.py.) Every other provider and deployment keeps the account's own HOME, as before."""
+ from __future__ import annotations
+ 
+ import subprocess
+diff --git a/runtime_phase1/tests/test_local_macos_claude_account_worker.py b/runtime_phase1/tests/test_local_macos_claude_account_worker.py
+new file mode 100644
+index 0000000..92b0811
+--- /dev/null
++++ b/runtime_phase1/tests/test_local_macos_claude_account_worker.py
+@@ -0,0 +1,374 @@
++"""A named Claude account on the owner's own Mac, for its host Workers, after every renewal. Claude Code on macOS keeps a
++sign-in in the login Keychain first, under the item named for its storage folder ("Claude Code-credentials-" and the
++first 8 hex digits of the folder's SHA-256, under the user's name), and in that folder's .credentials.json only when the
++Keychain cannot take it; once a Keychain write works, the file is deleted. A host Worker keeps its private HOME, where no
++login Keychain is found. So the service reads the account's own sign-in as Claude Code keeps it and hands the Worker a
++fresh access token alone; with none fresh, the Worker reaches that same sign-in as the owner's own login is reached and
++Claude Code renews it there. No refresh token is handed over and nothing is copied.
++
++Stand-ins only: a `security` that keeps a made-up login Keychain found only under the owner's HOME, and a `claude` that
++reads, renews and writes its sign-in in that order, against a made-up token server that rotates a refresh token when it
++is used. No real Keychain, sign-in or network."""
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import pwd
++import shutil
++import subprocess
++import sys
++import time
++import unicodedata
++from pathlib import Path
++
++import pytest
++
++from workers_projects_runtime import profile_runtime as runtime_module
++from workers_projects_runtime import provider_accounts as pa
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime
++
++OWNER_USER = "owner-synthetic"
++HOUR_MS = 3_600_000
++
++SECURITY = r'''
++import json, os, sys
++from pathlib import Path
++D = Path(os.environ["STANDIN_DIR"])
++args = sys.argv[1:]
++verb, opts, flags, i = args[0], {}, set(), 1
++while i < len(args):
++    if args[i] in ("-a", "-s", "-w") and i + 1 < len(args) and not (args[i] == "-w" and verb == "find-generic-password"):
++        opts[args[i]] = args[i + 1]; i += 2
++    else:
++        flags.add(args[i]); i += 1
++with (D / "security.jsonl").open("a") as out:
++    out.write(json.dumps({"verb": verb, "account": opts.get("-a"), "service": opts.get("-s"),
++                          "home": os.environ.get("HOME")}) + "\n")
++if os.environ.get("HOME") != (D / "owner_home").read_text():
++    print("security: SecKeychainSearchCopyNext: A default keychain could not be found.", file=sys.stderr)
++    sys.exit(50)
++path = D / "keychain.json"
++items = json.loads(path.read_text()) if path.exists() else {}
++def found():
++    return [k for k in items if k.split("|", 1)[1] == opts.get("-s") and (opts.get("-a") is None or k.split("|", 1)[0] == opts["-a"])]
++if verb == "find-generic-password":
++    keys = found()
++    if not keys:
++        print("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.", file=sys.stderr)
++        sys.exit(44)
++    print(items[keys[0]] if "-w" in flags else "keychain: \"/synthetic/login.keychain-db\"")
++elif verb == "add-generic-password":
++    items[opts["-a"] + "|" + opts["-s"]] = opts["-w"]
++    path.write_text(json.dumps(items))
++elif verb == "delete-generic-password":
++    keys = found()
++    for k in keys:
++        items.pop(k)
++    path.write_text(json.dumps(items))
++    sys.exit(0 if keys else 44)
++'''
++
++CLAUDE = r'''
++import hashlib, json, os, pwd, re, subprocess, sys, time, unicodedata
++from pathlib import Path
++D = Path(os.environ["STANDIN_DIR"])
++NOW = time.time() * 1000
++def where():
++    secure = os.environ.get("CLAUDE_SECURESTORAGE_CONFIG_DIR")
++    config = os.environ.get("CLAUDE_CONFIG_DIR")
++    folder = (secure if secure is not None else config) or ""
++    unsuffixed = (not secure) if secure is not None else not config
++    folder = unicodedata.normalize("NFC", folder)
++    name = "Claude Code-credentials" + ("" if unsuffixed else "-" + hashlib.sha256(folder.encode()).hexdigest()[:8])
++    files = Path(secure or config or os.path.join(os.environ["HOME"], ".claude"))
++    return name, files / ".credentials.json"
++def user():
++    found = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
++    return found if re.fullmatch(r"[a-zA-Z0-9._-]+", found) else "claude-code-user"
++def read():
++    name, file = where()
++    got = subprocess.run(["security", "find-generic-password", "-a", user(), "-w", "-s", name], capture_output=True, text=True)
++    if got.returncode == 0:
++        return json.loads(got.stdout)
++    return json.loads(file.read_text()) if file.exists() else None
++def write(creds):
++    name, file = where()
++    got = subprocess.run(["security", "add-generic-password", "-U", "-a", user(), "-s", name, "-w", json.dumps(creds)],
++                         capture_output=True, text=True)
++    if got.returncode == 0:
++        file.unlink(missing_ok=True)
++    else:
++        file.write_text(json.dumps(creds))
++        os.chmod(file, 0o600)
++def server():
++    return json.loads((D / "server.json").read_text())
++def token():
++    if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
++        return os.environ["CLAUDE_CODE_OAUTH_TOKEN"], "environment"
++    creds = read()
++    oauth = (creds or {}).get("claudeAiOauth") or {}
++    if not oauth.get("accessToken"):
++        return "", "none"
++    if oauth["expiresAt"] > NOW + 60_000:
++        return oauth["accessToken"], "stored"
++    known = server()
++    account = known["refresh"].pop(oauth.get("refreshToken") or "", None)
++    if account is None:  # (a refresh token used by another process before: rotated away)
++        write({**creds, "claudeAiOauth": {**oauth, "refreshToken": "", "accessToken": "", "expiresAt": 0}})
++        return "", "dead"
++    known["n"] += 1
++    access, refresh = f"acc-{account}-{known['n']}", f"ref-{account}-{known['n']}"
++    known["access"][access] = {"account": account, "exp": NOW + 8 * 3_600_000}
++    known["refresh"][refresh] = account
++    (D / "server.json").write_text(json.dumps(known))
++    write({**creds, "claudeAiOauth": {**oauth, "accessToken": access, "refreshToken": refresh, "expiresAt": NOW + 8 * 3_600_000}})
++    return access, "renewed"
++args = sys.argv[1:]
++if args[:2] == ["auth", "status"]:
++    creds = read()
++    signed = bool(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN") or ((creds or {}).get("claudeAiOauth") or {}).get("refreshToken"))
++    print(json.dumps({"loggedIn": signed, "authMethod": "claude.ai" if signed else "none"}))
++    sys.exit(0 if signed else 1)
++used, how = token()
++answer = server()["access"].get(used)
++with (D / "claude.jsonl").open("a") as out:
++    out.write(json.dumps({"home": os.environ.get("HOME"), "how": how, "account": (answer or {}).get("account"),
++                          "refresh_in_env": "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" in os.environ}) + "\n")
++if not answer or answer["exp"] <= NOW:
++    print(json.dumps({"type": "result", "is_error": True, "result": "Not logged in · Please run /login"}))
++    sys.exit(1)
++print(json.dumps({"type": "result", "is_error": False, "result": "answered on " + answer["account"]}))
++'''
++
++
++class Mac:
++    """A made-up Mac: the owner's HOME (the only one with a login Keychain), the stand-ins first on PATH, a token server."""
++
++    def __init__(self, root: Path):
++        self.root = root
++        self.dir = root / "standin"
++        self.bin = root / "bin"
++        self.owner = root / "Users" / OWNER_USER
++        for folder in (self.dir, self.bin, self.owner):
++            folder.mkdir(parents=True)
++        (self.dir / "owner_home").write_text(str(self.owner))
++        (self.dir / "server.json").write_text(json.dumps({"access": {}, "refresh": {}, "n": 0}))
++        for name, code in (("security", SECURITY), ("claude", CLAUDE)):
++            path = self.bin / name
++            path.write_text(f"#!{sys.executable}\n{code}")
++            path.chmod(0o755)
++        self.path = f"{self.bin}:/usr/bin:/bin"
++
++    def env(self, **more) -> dict[str, str]:
++        return {"PATH": self.path, "STANDIN_DIR": str(self.dir), "HOME": str(self.owner), "USER": OWNER_USER,
++                "LOGNAME": OWNER_USER, **more}
++
++    def folder(self, name: str) -> Path:
++        folder = self.root / "provider-homes" / name / "claude"
++        folder.mkdir(parents=True)
++        return folder
++
++    def sign_in(self, folder: Path, account: str, *, kept: str = "keychain", fresh: bool = True,
++                life_ms: float = 8 * HOUR_MS, user: str = OWNER_USER) -> str:
++        """As Claude Code leaves a finished sign-in for that folder: its access and refresh tokens, kept in the login
++        Keychain item named for the folder (a sign-in run with the owner's HOME, since 0024) or in its file (one run with
++        another HOME, before 0024)."""
++        known = json.loads((self.dir / "server.json").read_text())
++        known["n"] += 1
++        access, refresh = f"acc-{account}-{known['n']}", f"ref-{account}-{known['n']}"
++        expires = time.time() * 1000 + (life_ms if fresh else -HOUR_MS)
++        known["access"][access] = {"account": account, "exp": expires}
++        known["refresh"][refresh] = account
++        (self.dir / "server.json").write_text(json.dumps(known))
++        creds = {"claudeAiOauth": {"accessToken": access, "refreshToken": refresh, "expiresAt": expires,
++                                   "scopes": ["user:inference", "user:profile"]}}
++        if kept == "keychain":
++            items = self.items()
++            items[f"{user}|{item_name(folder)}"] = json.dumps(creds)
++            (self.dir / "keychain.json").write_text(json.dumps(items))
++        else:
++            (folder / ".credentials.json").write_text(json.dumps(creds))
++        return access
++
++    def items(self) -> dict:
++        path = self.dir / "keychain.json"
++        return json.loads(path.read_text()) if path.exists() else {}
++
++    def claude(self, env: dict[str, str]) -> subprocess.CompletedProcess:
++        return subprocess.run([str(self.bin / "claude"), "--print"], env=env, capture_output=True, text=True, timeout=30)
++
++    def helper(self, folder: Path) -> subprocess.CompletedProcess:
++        """Her quick helper on that account: the owner's HOME, USER and LOGNAME, the account by its folders."""
++        return self.claude(self.env(CLAUDE_CONFIG_DIR=str(folder), CLAUDE_SECURESTORAGE_CONFIG_DIR=str(folder)))
++
++    def runs(self) -> list[dict]:
++        path = self.dir / "claude.jsonl"
++        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
++
++
++def item_name(folder: Path) -> str:
++    return "Claude Code-credentials-" + hashlib.sha256(unicodedata.normalize("NFC", str(folder)).encode()).hexdigest()[:8]
++
++
++@pytest.fixture
++def mac(tmp_path, monkeypatch):
++    made = Mac(tmp_path)
++    for name in ("GLASSHIVE_PROVIDER_ACCOUNT_ISOLATION", "GLASSHIVE_ENABLE_HOSTED_MODE", "GLASSHIVE_ENTERPRISE_MODE",
++                 "WPR_ENTERPRISE_MODE", "CLAUDE_CODE_USE_BEDROCK", "WPR_CLAUDE_CODE_USE_API_KEY",
++                 "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"):
++        monkeypatch.delenv(name, raising=False)
++    for key, value in {"GLASSHIVE_SECURITY_MODE": "local", "GLASSHIVE_AUTH_MODE": "local",
++                       "WPR_DEFAULT_EXECUTION_MODE": "host", "GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS": "1",
++                       "WPR_CLAUDE_CODE_EFFORT": "default", **made.env()}.items():
++        monkeypatch.setenv(key, value)
++    monkeypatch.setattr(runtime_module.sys, "platform", "darwin")
++    monkeypatch.setattr(pa.sys, "platform", "darwin")
++    monkeypatch.setattr(runtime_module, "native_installed_owner_id", lambda: None)
++    assert shutil.which("security") == str(made.bin / "security"), "the real security is never reached"
++    return made
++
++
++def worker_env(mac: Mac, tmp_path: Path, folder: Path | None, monkeypatch, name: str = "wrk_named") -> tuple[list[str], dict, dict, HostClaudeCodeRuntime]:
++    """A host Worker's launch: its private HOME, and, bound to a named account, that account's folders."""
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    worker = {"worker_id": name, "profile": "claude-code", "runtime": "claude-code", "execution_mode": "host",
++              "model": "opus", "bootstrap_bundle_json": "{}"}
++    if folder is not None:
++        worker.update(bootstrap_bundle_json=json.dumps({"provider_account": {"policy": "personal_required",
++                                                                             "account_id": "acct_" + folder.parent.name}}),
++                      _glasshive_provider_account_bound=True,
++                      _glasshive_provider_account_env={"CLAUDE_CONFIG_DIR": str(folder),
++                                                       "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(folder)})
++    private = tmp_path / "runtime" / "homes" / name
++    private.mkdir(parents=True, exist_ok=True)
++    monkeypatch.setattr(runtime, "_host_env", lambda _worker: {"PATH": mac.path, "STANDIN_DIR": str(mac.dir),
++                                                               "HOME": str(private), "USER": OWNER_USER,
++                                                               "LOGNAME": OWNER_USER,
++                                                               "CLAUDE_CONFIG_DIR": str(private / ".claude")})
++    monkeypatch.setattr(runtime, "_read_provider_session_key", lambda _worker: "synthetic-session")
++    workspace = tmp_path / ("workspace-" + name)
++    workspace.mkdir(exist_ok=True)
++    info = runtime._host_runtime_info(worker)
++    info.workspace_dir = str(workspace)
++    command, env = runtime._build_command(worker, "Prepare a note.", info)
++    return command, env, worker, runtime
++
++
++def test_a_helper_renewal_leaves_the_worker_signed_in(mac, tmp_path, monkeypatch):
++    """17 Dec, live: an account signed in before 0024 (its file), renewed at 03:46 by a quick helper with the owner's
++    HOME, so kept in the Keychain from then and its file deleted; the next Worker on it said "Not logged in"."""
++    folder = mac.folder("acct_two")
++    mac.sign_in(folder, "two", kept="file", fresh=False)
++    assert mac.helper(folder).returncode == 0
++    assert not (folder / ".credentials.json").exists() and f"{OWNER_USER}|{item_name(folder)}" in mac.items()
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    ran = mac.claude(env)
++    assert ran.returncode == 0 and "answered on two" in ran.stdout, ran.stdout
++    assert env["HOME"] != str(mac.owner), "the Worker keeps its private HOME"
++    assert mac.runs()[-1]["how"] == "environment", "a fresh access token alone: the Worker renews nothing"
++
++
++def test_a_sign_in_kept_in_the_keychain_works_for_the_worker_at_once(mac, tmp_path, monkeypatch):
++    """Since 0024 every added account signs in with the owner's HOME: its sign-in goes straight to the Keychain."""
++    folder = mac.folder("acct_three")
++    mac.sign_in(folder, "three")
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    ran = mac.claude(env)
++    assert ran.returncode == 0 and "answered on three" in ran.stdout, ran.stdout
++
++
++def test_a_sign_in_still_in_its_file_works_for_the_worker(mac, tmp_path, monkeypatch):
++    folder = mac.folder("acct_file")
++    mac.sign_in(folder, "file", kept="file")
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert "answered on file" in mac.claude(env).stdout
++
++
++def test_with_no_fresh_token_claude_code_renews_it_where_it_is_kept(mac, tmp_path, monkeypatch):
++    """Its access token ended (no helper ran for hours): the Worker's Claude Code reaches the account's own sign-in as
++    the owner's own login is reached (owner_managed) and renews it in the Keychain, once; the next Worker gets the new
++    access token alone. A helper renewing after it uses the newer sign-in, never the rotated one."""
++    folder = mac.folder("acct_stale")
++    mac.sign_in(folder, "stale", fresh=False)
++    command, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["HOME"] == str(mac.owner) and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == str(folder)
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and command[command.index("--setting-sources") + 1] == ""
++    assert "answered on stale" in mac.claude(env).stdout and mac.runs()[-1]["how"] == "renewed"
++    _, again, _, _ = worker_env(mac, tmp_path, folder, monkeypatch, name="wrk_next")
++    assert again["HOME"] != str(mac.owner) and "answered on stale" in mac.claude(again).stdout
++    assert mac.runs()[-1]["how"] == "environment"
++    assert "answered on stale" in mac.helper(folder).stdout and mac.runs()[-1]["how"] == "stored"
++
++
++def test_a_token_too_near_its_end_is_renewed_where_it_is_kept(mac, tmp_path, monkeypatch):
++    """A Worker cannot renew a token it is handed, and a run that outlives it fails as a lost sign-in: one with ten
++    minutes left is not handed over; the Worker's Claude Code reaches the account's own sign-in instead."""
++    folder = mac.folder("acct_near")
++    mac.sign_in(folder, "near", life_ms=10 * 60_000)
++    command, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["HOME"] == str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
++    assert command[command.index("--setting-sources") + 1] == ""
++
++
++def test_with_no_user_name_set_the_item_is_found_under_the_system_one(mac, tmp_path, monkeypatch):
++    """Claude Code takes USER, else the system's name for the user: the service looks under the same name."""
++    name = pwd.getpwuid(os.getuid()).pw_name
++    folder = mac.folder("acct_nouser")
++    mac.sign_in(folder, "nouser", user=name)
++    monkeypatch.delenv("USER", raising=False)
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["HOME"] != str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" in env
++
++
++def test_a_sealed_keychain_item_is_never_read_as_signed_out(mac, tmp_path, monkeypatch):
++    """Claude Code may move a large sign-in's sections into a second sealed item: the first then holds no claudeAiOauth.
++    That is not fresh to the service, never "signed out": the Worker's Claude Code reads it where it is kept."""
++    folder = mac.folder("acct_sealed")
++    items = mac.items()
++    items[f"{OWNER_USER}|{item_name(folder)}"] = json.dumps({"keychainOverflow": {"slot": 1}})
++    (mac.dir / "keychain.json").write_text(json.dumps(items))
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["HOME"] == str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
++
++
++def test_an_account_never_signed_in_is_left_as_before(mac, tmp_path, monkeypatch):
++    folder = mac.folder("acct_none")
++    _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["HOME"] != str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
++    assert "Not logged in" in mac.claude(env).stdout
++
++
++def test_two_added_accounts_are_never_mixed(mac, tmp_path, monkeypatch):
++    first, second = mac.folder("acct_a"), mac.folder("acct_b")
++    mac.sign_in(first, "a")
++    mac.sign_in(second, "b", kept="file")
++    _, env_a, _, _ = worker_env(mac, tmp_path, first, monkeypatch, name="wrk_a")
++    _, env_b, _, _ = worker_env(mac, tmp_path, second, monkeypatch, name="wrk_b")
++    assert "answered on a" in mac.claude(env_a).stdout and "answered on b" in mac.claude(env_b).stdout
++    assert env_a["CLAUDE_CODE_OAUTH_TOKEN"] != env_b["CLAUDE_CODE_OAUTH_TOKEN"]
++    asked = [json.loads(line) for line in (mac.dir / "security.jsonl").read_text().splitlines()]
++    assert {row["service"] for row in asked if row["home"] == str(mac.owner)} >= {item_name(first), item_name(second)}
++    assert not any(row["service"] == "Claude Code-credentials" for row in asked), "never the owner's own item"
++
++
++def test_the_owners_own_account_is_unchanged(mac, tmp_path, monkeypatch):
++    chosen = []
++    monkeypatch.setattr(HostClaudeCodeRuntime, "_inject_private_subscription_auth",
++                        lambda self, env: chosen.append(True) or "keychain_access_token")
++    _, env, _, _ = worker_env(mac, tmp_path, None, monkeypatch)
++    assert chosen == [True]
++    assert not (mac.dir / "security.jsonl").exists(), "no account's item asked for the owner's own"
++
++
++def test_the_access_token_is_in_no_log_run_record_or_file(mac, tmp_path, monkeypatch, caplog):
++    folder = mac.folder("acct_quiet")
++    token = mac.sign_in(folder, "quiet")
++    caplog.set_level("DEBUG")
++    _, env, worker, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == token and "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
++    assert token not in caplog.text and token not in json.dumps(worker, default=str)
++    for path in (tmp_path / "runtime").rglob("*"):
++        if path.is_file():
++            assert token.encode() not in path.read_bytes(), path
++    assert not (folder / ".credentials.json").exists(), "no copy on disk"

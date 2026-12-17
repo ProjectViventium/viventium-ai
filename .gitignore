@@ -16,6 +16,8 @@ __pycache__/
 state/
 tools/node_modules/
 tools/grok-build/
+# Her own system tools on a Mac without Homebrew, when her data lives in this checkout (vx: user_tools)
+system-tools/
 # The local Workers' Codex home: only its template is tracked (runtime state stays local)
 brain/codex-home-local/*
 !brain/codex-home-local/config.template.toml

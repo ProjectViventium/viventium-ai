@@ -73,7 +73,7 @@ import sys
 import time
 from pathlib import Path
 
-from core import clock, relationship, routines, schedules
+from core import accounts, clock, relationship, routines, schedules
 from core.state import STATE_ROOT, call_live, closed_dir, log_file, private_dir, private_file, setting
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -98,7 +98,7 @@ log = logging.getLogger("night")
 # -- its own files --
 
 def folder(routine: str) -> Path:
-    """A routine's own folder, his alone (core/state.private_dir: 0700, never through a link)."""
+    """A routine's own folder, their alone (core/state.private_dir: 0700, never through a link)."""
     return private_dir(HOME / routine)
 
 
@@ -207,7 +207,7 @@ def start(item: dict) -> bool:
                                                  "night": schedules.night_of(occurrence, item.get("zone", "")), "t": time.time(),
                                                  "process": {}})
     try:
-        out = log_file("night.log")  # (this run's own logs, his alone: core/state.py)
+        out = log_file("night.log")  # (this run's own logs, their alone: core/state.py)
         subprocess.Popen([sys.executable, "-m", "brain.night", "run", routine, occurrence], cwd=ROOT,
                          stdin=subprocess.DEVNULL, stdout=out, stderr=out)
     except OSError:
@@ -287,7 +287,7 @@ async def make_room(local: bool, harness: str = "") -> bool:
     from brain import xperfect
     from brain.xperfect import THINKING_TITLE, XPerfect
     from core import jobs
-    for routine in (*NIGHT, ACQUAINT):  # (Getting to know you gives its place to his work too: brain/acquaint.py)
+    for routine in (*NIGHT, ACQUAINT):  # (Getting to know you gives its place to their work too: brain/acquaint.py)
         held = _read(HOME / routine / "attempt.json")
         if not held.get("worker") or held.get("ended") or bool(held.get("local")) != bool(local):
             continue
@@ -413,7 +413,7 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
             continue
         if lost and n > lost[0]:
             break  # (what follows the first unread line is gone through next night, with it)
-        # (its line in the record is its one identity: what he asked to forget is left out, a correction said first,
+        # (its line in the record is its one identity: what they asked to forget is left out, a correction said first,
         # from the record's own words; never matched by its words or its time)
         text = life.row_now(n, str(row.get("text") or ""), changes) if changes else str(row.get("text") or "")
         if not text.strip():
@@ -446,7 +446,7 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
         body.append(f"=== {mark} | {dt.datetime.fromtimestamp(at).strftime('%Y-%m-%d %H:%M')} | {channel} | {role} | {n}\n{text}")
         for f in files:
             body.append("file: " + " ".join(str(f.get(k)) for k in ("path", "name", "kind") if isinstance(f, dict) and f.get(k)))
-    with private_file(target, "w") as f:  # (his words on disk: his alone)
+    with private_file(target, "w") as f:  # (their words on disk: their alone)
         f.write(head + "\n" + "\n".join(body) + ("\n" if body else "(nothing was said in this span)\n"))
     return len(entries), len(words.split()), problem
 
@@ -507,7 +507,7 @@ def instruction(routine: dict, part: dict | None = None, lines: int = 0, words: 
              f"{life.record_where(routine['id'])} (JSON lines: t in seconds since the epoch, role, text, channel; line for "
              "line with the record, as it stands now)."]
     try:
-        note = life.changes_note()  # (what he corrected and asked to forget, in words)
+        note = life.changes_note()  # (what they corrected and asked to forget, in words)
     except life.Unreadable as e:
         note = (f"What the user corrected and asked to forget could not be read ({e}): write nothing from their "
                 "conversations into the Life folder tonight.")
@@ -546,9 +546,8 @@ def worth_saying(text: str) -> tuple[str, str]:
     """Dreaming's answer as (what it hands back, the one thing worth saying in the morning or "")."""
     lines = (text or "").strip().splitlines()
     for i in range(len(lines) - 1, -1, -1):
-        bare = _bare(lines[i])
-        if bare.lower().startswith(WORTH.lower()):
-            said = bare[len(WORTH):].strip().strip("*_\"' ")
+        if _bare(lines[i]).lower().startswith(WORTH.lower()):
+            said = _unwrap(_after(lines[i], WORTH))
             rest = "\n".join(lines[:i] + lines[i + 1:]).strip()
             return rest, "" if said.lower().rstrip(".") in ("", "nothing") else said
     return (text or "").strip(), ""
@@ -558,6 +557,23 @@ def _bare(line: str) -> str:
     """A line as its heading is read: quoted, in bold, italics or code, still the same line ("*Worth saying:*"
     read as content)."""
     return re.sub(r"[*_`]+", "", line.strip().lstrip(">").strip()).strip()
+
+
+def _after(line: str, mark: str) -> str:
+    """What a line says after its declared mark (one _bare recognised), its own characters kept: only the formatting of
+    the mark itself is dropped (recorded: `turn_metadata_1.sqlite` read through _bare became turnmetadata1.sqlite; an
+    underscore in a name or a path is no formatting)."""
+    raw, at, seen = line.strip().lstrip(">").strip(), 0, 0
+    while at < len(raw) and seen < len(mark):
+        seen += raw[at] not in "*_`"
+        at += 1
+    return re.sub(r"^[*_`]+(?=\s|$)", "", raw[at:]).strip()
+
+
+def _unwrap(said: str) -> str:
+    """A sentence without the quotes or formatting around it (an underscore inside it kept)."""
+    said = said.strip("*`\"' ")
+    return said[1:-1].strip() if len(said) > 1 and said[0] == said[-1] == "_" else said
 
 
 def _heading(line: str) -> bool:
@@ -571,10 +587,9 @@ def _said_after(text: str, mark: str) -> str | None:
     read them (quoted or in bold too): the rest of that line, and for CHANGED its list below it. None with no such line."""
     lines = (text or "").splitlines()
     for i in range(len(lines) - 1, -1, -1):
-        bare = _bare(lines[i])
-        if not bare.lower().startswith(mark.lower()):
+        if not _bare(lines[i]).lower().startswith(mark.lower()):
             continue
-        said = [bare[len(mark):].strip().strip("`*_\"' ")]
+        said = [_after(lines[i], mark).strip("`*\"' ")]
         if mark == CHANGED:
             for below in lines[i + 1:]:
                 if not below.strip() or _heading(below):
@@ -588,7 +603,7 @@ def missing(routine: str, text: str, note: str = "") -> str:
     """What of a routine's own outputs its answer lacks ("" when nothing): its CHANGED list (files, or "nothing") and,
     for Dreaming, its one thing (its WORTH line with a sentence or "nothing", or the note it left). A heading with
     nothing after it is missing, not work. A Dreaming whose Worker answered with broken text
-    and a chat reply to him, none of it Dreaming's work, was recorded "work"."""
+    and a chat reply to them, none of it Dreaming's work, was recorded "work"."""
     lacks = []
     if not _said_after(text, CHANGED):
         lacks.append(f'no "{CHANGED}" list (nor "{CHANGED} nothing")')
@@ -604,8 +619,7 @@ def named_changes(text: str) -> tuple[str, list[str]]:
     for i in range(len(lines) - 1, -1, -1):
         if _bare(lines[i]).lower().startswith(CHANGED.lower()):
             paths, j = [], i + 1
-            raw = lines[i]  # (a path on its own line after the heading, its own characters kept: `_` is no formatting there)
-            first = raw[raw.lower().find(CHANGED.lower()) + len(CHANGED):].strip().strip("*_` ")
+            first = _after(lines[i], CHANGED).strip("*` ")  # (a path after the heading, its own characters kept)
             if first and first.lower().rstrip(".") != "nothing":
                 paths.append(first)
             while j < len(lines) and lines[j].strip() and not _heading(lines[j]):
@@ -742,7 +756,7 @@ def _copy(root: Path, target: Path) -> tuple[dict, str]:
         except OSError as e:
             return {}, f"{rel} could not be read ({type(e).__name__})"
         try:
-            with private_file(target / rel, "wb") as out:  # (his alone: core/state)
+            with private_file(target / rel, "wb") as out:  # (their alone: core/state)
                 out.write(data)
         except OSError as e:
             return {}, f"{rel} could not be copied ({type(e).__name__})"
@@ -891,7 +905,7 @@ def commit(routine: str, night: str, paths: list[str] | None = None, mark: str =
                *(["-m", f"{MARK} {mark}"] if mark else []), "--", *paths)
     if got.returncode != 0:
         if new:
-            _git(root, "reset", "-q", "--", *new)  # (his index as it was: the new files untracked again)
+            _git(root, "reset", "-q", "--", *new)  # (their index as it was: the new files untracked again)
         return ""
     return _git(root, "rev-parse", "HEAD").stdout.strip()
 
@@ -947,7 +961,7 @@ def morning_note() -> dict:
         handed(note, "stale")
         return {}
     from core import life
-    try:  # (written before a forget made since, it may hold what he asked to forget: never said)
+    try:  # (written before a forget made since, it may hold what they asked to forget: never said)
         if any(c["kind"] == "forget" and float(c.get("at") or 0) > float(note.get("at") or 0) for c in life.in_force()):
             handed(note, "stale", "a forget was made after it was written")
             return {}
@@ -1371,11 +1385,11 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
     lines, words, problem = day(routine_id, part)
     if problem and routine_id == "sleep":  # (Sleep has nothing to harden without the day: failed, its day carried)
         return _failed_before(routine_id, item, occurrence, night, problem)
-    if problem:  # (Dreaming wanders his Life without the day: limited, and it says so; its day stays for the next night)
+    if problem:  # (Dreaming wanders their Life without the day: limited, and it says so; its day stays for the next night)
         part["limited"] = "; ".join(p for p in (part.get("limited", ""), problem) if p)
         part["read_to"] = part["from"]
     kept = before(routine_id, night)
-    if kept.get("failed"):  # (no Worker writes his Life without its verified copy when a night commits)
+    if kept.get("failed"):  # (no Worker writes their Life without its verified copy when a night commits)
         return _failed_before(routine_id, item, occurrence, night,
                               f"the copy of your Life folder before the night could not be made whole ({kept['failed']}); nothing was run")
     if _catching(routine_id, occurrence) and not routines._quiet_moment():  # (a catch-up's last look before its Worker:
@@ -1412,9 +1426,9 @@ UI = {8866: 8880, 8876: 8890}  # (each xPerfect's own Workers page, as vx sets t
 
 
 def _workers_page(held: dict) -> str:
-    """Where he stops a night's run himself: xPerfect's own Workers page for the xPerfect it ran on (its stop also stops
+    """Where they stop a night's run themselves: xPerfect's own Workers page for the xPerfect it ran on (its stop also stops
     the Worker). By design: never a release of Light's own, which could free a night while a Worker
-    still writes his Life."""
+    still writes their Life."""
     from urllib.parse import urlsplit
     page = os.environ.get("XPERFECT_LOCAL_UI" if held.get("local") else "XPERFECT_UI", "")
     if not page:
@@ -1430,7 +1444,7 @@ async def _recover(routine: dict, held: dict, attempt_file: Path) -> bool | None
     """A run from before, followed where it ran: the xPerfect its attempt keeps, checked to be that one (address,
     state, token, principal), never today's route. On this Mac's model it gives way to a call and to your
     day, and holds this Mac awake. True once xPerfect shows its end (its outcome kept with the attempt);
-    None while it cannot (the claim is kept, and its status says why and where he stops it himself: nothing else starts
+    None while it cannot (the claim is kept, and its status says why and where they stop it themselves: nothing else starts
     on a guess)."""
     from brain.xperfect import THINKING_TITLE, XPerfect
     routine_id = routine["id"]
@@ -1469,13 +1483,13 @@ async def _recover(routine: dict, held: dict, attempt_file: Path) -> bool | None
     return True
 
 
-ASK_WAIT = 5.0  # s each of his xPerfects has to answer Clear's question
+ASK_WAIT = 5.0  # s each of their xPerfects has to answer Clear's question
 PLACES = (("the online Workers' xPerfect", "XPERFECT_API", "XPERFECT_STATE", "http://127.0.0.1:8866", "state-cloud"),
           ("this Mac's xPerfect", "XPERFECT_LOCAL_API", "XPERFECT_LOCAL_STATE", "http://127.0.0.1:8876", "state-local"))
 
 
 async def _still_running(held: dict) -> tuple[list[str], list[str]]:
-    """Where a run of the attempt's Worker may not be over, as each of his xPerfects says it: both are asked (the online
+    """Where a run of the attempt's Worker may not be over, as each of their xPerfects says it: both are asked (the online
     Workers' and this Mac's, each only if it is running), failing closed: one that answers but
     cannot be asked with its credentials, whose /v1/me fails, or (the one the attempt names) that answers 404 for the
     Worker, which may hide another principal's, cannot say. (where one is going, where it could not be said)."""
@@ -1490,7 +1504,7 @@ async def _still_running(held: dict) -> tuple[list[str], list[str]]:
                 continue
             seen.add(where)
             try:
-                xperfect._refuse_live_for_tests(where, Path(home or "."))  # (a test never asks his live ones)
+                xperfect._refuse_live_for_tests(where, Path(home or "."))  # (a test never asks their live ones)
             except RuntimeError:
                 continue
             async with httpx.AsyncClient(base_url=where, timeout=ASK_WAIT) as probe:
@@ -1548,9 +1562,9 @@ def _held_now(routine: str, held: dict) -> str:
 
 
 async def clearing(routine: str) -> dict:
-    """He clears a night held by a run Light cannot confirm (the Scheduling page's Clear).
+    """They clear a night held by a run Light cannot confirm (the Scheduling page's Clear).
     A run Light can still follow is never cleared: normal recovery finishes it (a follower is started). For one it
-    cannot, both his xPerfects are asked (each only if running) for any run of that Worker not over, failing closed:
+    cannot, both their xPerfects are asked (each only if running) for any run of that Worker not over, failing closed:
     while one is, or one cannot say, nothing is cleared. Else, read again under the schedules' lock, only the attempt
     record goes: what the night wrote stays, nothing of it is recorded as done, and the night may run again. {"ok", "why"}."""
     from brain.xperfect import THINKING_TITLE, XPerfect
@@ -1596,6 +1610,34 @@ def _settle(routine_id: str, occurrence: str, outcome: dict, attempt: dict) -> d
         log.info("%s: stopped (%s); it comes again", routine_id, why)
         return None
     return outcome
+
+
+def online(token: str, local: bool) -> bool:
+    """Whether a route runs on an account online (a Worker's own sign-in, or one you added), not this Mac's model."""
+    from brain import xperfect
+    return bool(token) and token != xperfect.LOCAL and not on_this_mac(local)
+
+
+def refused_at_start(token: str, error: BaseException, local: bool = False) -> str:
+    """A Worker xPerfect refused at its creation with a route's typed class (its sign-in missing, its limit): that
+    account kept as found (core/accounts: it rests, its row says so, it is told once), and the class, for the caller to
+    try the next route at once; "" for any other refusal. Also for Getting to know you (brain/acquaint.py, the Memory
+    side's file), with accounts_of: its pass on one provider tries that provider's next account the same way."""
+    from brain import xperfect
+    refused = xperfect.failure_class_of(error)
+    if refused not in xperfect.ROUTE_DOWN:
+        return ""
+    if online(token, local):
+        accounts.down(token, refused)
+    return refused
+
+
+async def accounts_of(local: bool, harness: str) -> list[str]:
+    """One harness's routes only, in order (its own sign-in on this Mac, then the accounts you added for it; resting
+    ones last): for a run that must stay on its provider (Getting to know you reads each app's conversations on that
+    app's own Worker), as refused_at_start says."""
+    from brain import xperfect
+    return [t for t in await _routes(local, harness) if xperfect.parts(t)[0] == harness]
 
 
 async def _try_routes(routine, item, occurrence, night, part, lines, words, think, held) -> dict | None:
@@ -1666,6 +1708,14 @@ async def _try_routes(routine, item, occurrence, night, part, lines, words, thin
             log.warning("%s: %s; it comes again", routine_id, said)
             return None
         attempt["ended"] = True
+        refused = attempt.pop("refused", "")
+        if outcome is None and refused in xperfect.ROUTE_DOWN and token != order[-1]:
+            # (its Worker refused at its creation with a route's typed class, its sign-in missing: that route is down,
+            # the next one is tried at once. Before, it came again on the same route every 10 minutes for days.)
+            failed_routes.append(xperfect.route_state(token, refused))
+            _write(attempt_file, attempt)
+            log.warning("%s: %s; the next route now", routine_id, why)
+            continue
         if outcome is None:  # (no room now, xPerfect away, its Worker could not start: it comes again)
             _write(attempt_file, {**attempt, "why": why})
             _status(routine_id, state="waiting", why=why, occurrence=occurrence)
@@ -1676,16 +1726,22 @@ async def _try_routes(routine, item, occurrence, night, part, lines, words, thin
         if settled is None:
             _write(attempt_file, attempt)
             return None
-        if settled.get("state") == "failed" and settled.get("failure_class") in xperfect.ROUTE_DOWN and token != order[-1]:
-            failed_routes.append(f"{token}: {settled.get('failure_class')}")
-            _write(attempt_file, attempt)
-            continue
+        if online(token, where_local):  # (the account it ran on, as found: its routes, the page, a notice)
+            if settled.get("state") == "completed":
+                accounts.up(token)
+            elif settled.get("state") == "failed" and settled.get("failure_class") in xperfect.ROUTE_DOWN:
+                accounts.down(token, settled["failure_class"], until=settled.get("cooldown_until"))
+        if settled.get("state") == "failed" and settled.get("failure_class") in xperfect.ROUTE_DOWN:
+            failed_routes.append(xperfect.route_state(token, settled.get("failure_class"), settled.get("cooldown_until")))
+            if token != order[-1]:  # (the last route's own state goes in the list too)
+                _write(attempt_file, attempt)
+                continue
         if failed_routes:
             settled = {**settled, "routes_down": failed_routes}
         _write(attempt_file, {**attempt, "outcome": settled})  # (the journal's first step: never run again)
         return settled
-    final = {"state": "failed", "failure_class": "no_route", "error_text": "every route was down: " + "; ".join(failed_routes),
-             "routes_down": failed_routes}
+    final = {"state": "failed", "failure_class": "no_route", "routes_down": failed_routes,
+             "error_text": "every route was down: " + "; ".join(f"{s['route']}: {s['failure_class']}" for s in failed_routes)}
     _write(attempt_file, {**attempt, "ended": True, "outcome": final})
     return final
 
@@ -1703,6 +1759,8 @@ async def _attempt(runner, routine, part, lines, words, where_local, run_harness
                                run_harness, run_effort, **kwargs)
     except Exception as e:  # noqa: BLE001 (no room now, xPerfect away, a refusal: it says why and comes again)
         kind = type(e).__name__
+        if not attempt["worker"]:  # (refused at its creation, typed: its route down, the next one: _try_routes)
+            attempt["refused"] = refused_at_start(attempt["route"], e, attempt.get("local", False))
         why = ("no Worker free now" + (f": {e.reason}" if getattr(e, "reason", "") else "")
                + (f" ({getattr(e, 'capacity_class', '')})" if getattr(e, "capacity_class", "") else "")
                if kind == "PlaceBusy" else "xPerfect cannot be reached" if kind in ("Unreachable", "ConnectError",

@@ -11,9 +11,9 @@ Give each command a new output directory. The export reads tracked product files
 so the exported folder can build the same product. The build leaves a DMG and its drag-to-Applications layout.
 The app contains the source it needs for setup. It installs that source in `~/.viventium-light` on first open
 and keeps the app bundle read-only. Models and other dependencies come from their upstream distributors during
-setup. On a Mac without Homebrew, Viventium AI opens its signed package in macOS Installer for administrator approval.
-Apple’s developer tools are not needed to run the downloaded app. Viventium AI continues setup in the same window
-after approval. A small Mac can
+setup. A Mac with Homebrew keeps using it for the system tools. On an Apple silicon Mac without Homebrew, Viventium AI
+installs its own pinned set into `~/.viventium-light-home/system-tools`, with no administrator approval or password.
+Apple’s developer tools are not needed to run the downloaded app. A small Mac can
 require one Grok sign-in, as explained in the setup window.
 
 See [the download inventory](downloads.md) for pins, verification, remaining limits and repair steps.
@@ -45,6 +45,8 @@ the first proof of that load.
 
 Follow [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 Release approval still needs the maintainer's update key and public feed, Developer ID and a clean-Mac proof of the runtime handoff. Test the stapled image and the update path on clean Macs before distribution.
+Every release's real-run proof runs on both sets of system tools: a Mac with Homebrew, and an Apple silicon Mac
+without it, where setup installs Viventium AI's own set.
 
 ## Automatic updates
 

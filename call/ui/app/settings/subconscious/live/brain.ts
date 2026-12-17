@@ -10,6 +10,7 @@ export type Step = {
   what: string;
   detail?: string; // metadata expanded within its existing turn row
   state: 'ok' | 'act' | 'quiet' | 'warn' | 'error';
+  workerDone?: true;
   band?: string; // a Feelings step: the band that moved
   full?: string; // what it said, whole as recorded, when `what` shows only its start (a cortex's thought)
   where?: string; // what it ran on, as recorded
@@ -24,9 +25,20 @@ export type Trace = {
   by: 'you' | 'her'; // who began it: their words, or a heartbeat, a reminder, a Worker's result
   kind: 'words' | 'beat' | 'reminder' | 'greeting' | 'worker' | 'unknown';
   reply: string;
+  voiceOutcome?: 'interrupted' | 'lost';
+  replyMarkdown?: string;
+  replyTrace?: string;
   steps: Step[];
 };
-export type Cortex = { id: string; name: string; region: string; on: boolean; group: string };
+// (hands_back 'working_memory': Working Memory writes itself, never in a round, so Live leaves it out)
+export type Cortex = {
+  id: string;
+  name: string;
+  region: string;
+  on: boolean;
+  group: string;
+  hands_back?: string;
+};
 
 export type Region = {
   id: string;
@@ -223,6 +235,7 @@ export function wires(regions: Region[]): [string, string][] {
     ['gate', 'mind'],
     ['gate', 'hands'],
     ['mind', 'voice'],
+    ['hands', 'voice'], // a job's own recorded delivery, when the receipt links it
     ['mind', 'hands'],
     ['clock', 'mind'],
     ['mind', 'subconscious'],
@@ -230,6 +243,39 @@ export function wires(regions: Region[]): [string, string][] {
   for (const r of regions)
     if (!CORE.some((c) => c.id === r.id)) out.push(['subconscious', r.id], [r.id, 'mind']);
   return out.filter(([a, b]) => ids.has(a) && ids.has(b));
+}
+
+// Shared timing keeps the glow, label and both renderers in phase.
+export const PULSE = 0.5;
+export const GLOW = 1.8;
+
+export type Signal = { from: string[]; to: string; color: string };
+
+// Both renderers and the accessible path label must use the very same edges.
+// An unlinked result may light its own region, but has no inferred path.
+export function inferredSources(
+  trace: Trace,
+  index: number,
+  byId: ReadonlyMap<string, Region>,
+  wired: ReadonlySet<string>
+): string[] {
+  const step = trace.steps[index];
+  if (!step || trace.kind === 'unknown' || !byId.get(step.region)?.runs) return [];
+  if (step.region === 'voice' && step.state === 'error') return [];
+  const earlier = trace.steps.slice(0, index);
+  const from = sources(step.region, earlier);
+  const last = earlier.at(-1);
+  if (
+    step.region === 'voice' &&
+    trace.kind === 'worker' &&
+    trace.replyTrace &&
+    !from.length &&
+    last?.region === 'hands' &&
+    last.workerDone &&
+    last.state === 'ok'
+  )
+    from.push('hands');
+  return from.filter((id) => byId.get(id)?.runs && wired.has(id + '>' + step.region));
 }
 
 // Where the signals to a step come from: the wires it lights, given what this turn did before it. Hearing and the
@@ -259,7 +305,10 @@ export function sources(region: string, earlier: Step[]): string[] {
           : [];
     case 'mind': {
       const spoke = earlier.map((s) => s.region).lastIndexOf('mind');
-      const since = earlier.slice(spoke + 1).map((s) => s.region);
+      const since = earlier
+        .slice(spoke + 1)
+        .filter((s) => s.state === 'ok' || s.state === 'act')
+        .map((s) => s.region);
       const thoughts = [
         ...new Set(since.filter((r) => (!core.has(r) || r === 'hands') && r !== 'subconscious')),
       ];
@@ -269,6 +318,53 @@ export function sources(region: string, earlier: Step[]): string[] {
     default: // a cortex: picked by the coordinator, or started with the round
       return did('subconscious') ? ['subconscious'] : did('mind') ? ['mind'] : [];
   }
+}
+
+// A paused replay must not reveal a later result or attribute the newest turn's answer to an older one.
+export function resultAt(trace: Trace, region: string, upto: number) {
+  for (let i = Math.min(upto, trace.steps.length - 1); i >= 0; i--) {
+    const step = trace.steps[i];
+    if (step.region === region) return { ...step, index: i, trace: trace.id, words: trace.words };
+  }
+}
+
+// First look is a snapshot, even after returning from replay. Only a new step may light the live scene.
+// Count equal steps separately (two identical results at the same timestamp can both be real).
+export type Seen = { counts: Map<string, Map<string, number>>; oldest: number };
+export function arrivals(traces: Trace[], previous: Seen | null) {
+  // The API returns only 40 active turns. Keep a bounded history of step identities for
+  // a late answer on an older turn. Evicted turns must not re-light when they reappear.
+  const counts = new Map(previous?.counts);
+  // The first response may already be full. When a late result brings a previously unseen
+  // turn back, steps older than the preceding 40th turn belong to the earlier snapshot.
+  const oldest =
+    traces.length < 40
+      ? -Infinity
+      : Math.min(...traces.map((t) => t.end ?? t.steps[t.steps.length - 1]?.at ?? -Infinity));
+  const fresh: { trace: Trace; i: number }[] = [];
+  for (const trace of traces) {
+    const had = previous?.counts.get(trace.id);
+    // A receipt can attach an already visible reply to its job between polls.
+    const detached = trace.replyTrace ? previous?.counts.get(trace.replyTrace) : undefined;
+    const steps = new Map<string, number>();
+    trace.steps.forEach((step, i) => {
+      const key = JSON.stringify([step.at, step.region, step.what, step.band]);
+      const n = (steps.get(key) ?? 0) + 1;
+      const seen = had?.get(key) ?? detached?.get(key) ?? 0;
+      if (previous && (had || step.at >= previous.oldest) && n > seen) {
+        fresh.push({ trace, i });
+      }
+      steps.set(key, n);
+    });
+    counts.delete(trace.id);
+    counts.set(trace.id, steps);
+  }
+  for (const id of counts.keys()) {
+    if (counts.size <= 160) break;
+    counts.delete(id);
+  }
+  fresh.sort((a, b) => a.trace.steps[a.i].at - b.trace.steps[b.i].at);
+  return { seen: { counts, oldest }, fresh };
 }
 
 // A turn's steps, replayed in their own order with their real gaps, made to fit a few seconds.
@@ -283,6 +379,36 @@ export function schedule(trace: Trace | undefined, total = 4.2): { step: Step; a
     last = at;
     return { step, at };
   });
+}
+
+// Use the device's local clock, including seconds to distinguish adjacent events.
+const clockFormat: Intl.DateTimeFormatOptions = {
+  month: 'short',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hourCycle: 'h23',
+};
+const dateTime = new Intl.DateTimeFormat(undefined, clockFormat);
+const eventTime = new Intl.DateTimeFormat(undefined, { ...clockFormat, fractionalSecondDigits: 3 });
+
+export function activityLabel(trace: Trace) {
+  const source =
+    trace.kind === 'unknown'
+      ? 'No linked request'
+      : trace.kind === 'worker'
+        ? 'Background work'
+        : trace.kind === 'words'
+          ? 'You'
+          : 'What woke it';
+  const at = Math.round(trace.start * 1000);
+  const when = dateTime.format(at);
+  // Distinct notices sometimes land milliseconds apart. Keep the row compact.
+  const exact = trace.kind === 'unknown' && at % 1000 ? eventTime.format(at) : when;
+  const count = trace.steps.length;
+  const action = count ? `${count} recorded ${count === 1 ? 'step' : 'steps'}` : 'Reply only';
+  return { source, when, title: `${source} · ${trace.words} · ${exact} · ${action}` };
 }
 
 export function ago(seconds: number): string {

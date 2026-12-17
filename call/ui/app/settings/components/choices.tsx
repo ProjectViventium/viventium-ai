@@ -84,19 +84,94 @@ export function Bench({ option, settings }: { option: Option; settings: Settings
   );
 }
 
-// A choice that cannot run yet says so in two words and points at the one place accounts are kept (System).
-export function goToAccount(id?: string) {
+// Where a part of the page rests: its place in the layout, which no scale or other transform moves. (scrollIntoView
+// reads the part as it is drawn. When Settings is opened at a part, the column may still be coming in, scaled
+// (settings.css vs-together), and a jump read then came to rest some pixels above the window.)
+export function restsAt(el: HTMLElement) {
+  let top = 0;
+  for (let at: HTMLElement | null = el; at; at = at.offsetParent as HTMLElement | null)
+    top += at.offsetTop;
+  const bar = document.querySelector('.vx-toolbar')?.getBoundingClientRect().height ?? 0;
+  if (el.id !== 'soulface') return Math.max(0, top - bar - 12);
+  // Centre the whole picker. Leave room to scroll into Accounts, even when
+  // a tall window can already show the last two sections together.
+  const middle = (window.innerHeight - el.offsetHeight) / 2;
+  const end = document.documentElement.scrollHeight - window.innerHeight;
+  return Math.max(0, Math.min(top - Math.max(bar + 12, middle), end - bar - 12));
+}
+
+// A company's row in Accounts is called open by this (components/system.tsx): from Brain, or a link to #account-….
+export const OPEN_ACCOUNT = 'vs-open-account';
+
+// A person who has started to move the page (a wheel, a touch, a key that scrolls) is never moved by Settings arriving
+// at an account after that.
+let moved = false;
+if (typeof window !== 'undefined') {
+  const scrolls = new Set(['ArrowDown', 'ArrowUp', 'PageDown', 'PageUp', 'Home', 'End', ' ']);
+  const mark = (e: Event) => {
+    if (!(e instanceof KeyboardEvent) || scrolls.has(e.key)) moved = true;
+  };
+  for (const name of ['wheel', 'touchmove', 'keydown'])
+    window.addEventListener(name, mark, { capture: true, passive: true });
+}
+
+// A choice that cannot run yet says so in two words and points at the one place accounts are kept (Accounts): its
+// company's row opens there, and once it is drawn the line it needs takes the focus. arriving: Settings was opened at
+// it (a link from another page, a reload), not called from this page.
+export function goToAccount(id?: string, route?: string, arriving = false) {
+  if (!id) return land(undefined, undefined, arriving);
+  window.dispatchEvent(new CustomEvent(OPEN_ACCOUNT, { detail: id }));
+  requestAnimationFrame(() => requestAnimationFrame(() => land(id, route, arriving)));
+}
+
+function land(id?: string, route?: string, arriving = false) {
   const el = document.getElementById(id ? `account-${id}` : 'accounts');
   if (!el) {
     window.location.assign(`/settings#${id ? `account-${id}` : 'accounts'}`);
     return;
   }
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  const row =
+    route &&
+    Array.from(el.querySelectorAll<HTMLElement>('[data-route]')).find(
+      (r) => r.dataset.route === route || r.dataset.also === route
+    );
+  const target = row || el;
   el.setAttribute('data-called', 'true');
-  window.setTimeout(() => el.removeAttribute('data-called'), 2400);
+  target.setAttribute('data-called', 'true');
+  if (id) {
+    const focus = target.matches('button, input')
+      ? target
+      : target.querySelector<HTMLElement>('.vs-keyform input, button:not(:disabled), a[href]');
+    focus?.focus({ preventScroll: true });
+  }
+  // Arriving, at once: a smooth scroll is cut short there. The row opening as the page comes in is measured by motion
+  // (its height to auto), which puts the page back where it read it (window.scrollTo), and the page stayed at its top
+  // (recorded). An instant jump is read back where it landed.
+  const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!(arriving && moved)) {
+    // (a person already moving the page stays where they take it)
+    if (id)
+      target.scrollIntoView({
+        block: 'center',
+        behavior: reduce || arriving ? 'instant' : 'smooth',
+      });
+    else window.scrollTo({ top: restsAt(el), behavior: 'instant' });
+  }
+  window.setTimeout(() => {
+    el.removeAttribute('data-called');
+    target.removeAttribute('data-called');
+  }, 2400);
 }
-export function Missing({ option }: { option: Option }) {
-  if (!option.needs) return null;
+
+export function refusedKey(option: Option, settings: Settings) {
+  return (
+    option.where === 'key' &&
+    settings.accounts.some((a) => a.id === option.account && a.key.state === 'refused')
+  );
+}
+
+export function Missing({ option, refused }: { option: Option; refused?: boolean }) {
+  if (!option.needs && !refused) return null;
   if (option.needs === 'model') return <Install item={option.install} />; // one click gets it
   return (
     <button
@@ -105,10 +180,17 @@ export function Missing({ option }: { option: Option }) {
       data-link="true"
       onClick={(e) => {
         e.stopPropagation();
-        goToAccount(option.account);
+        goToAccount(
+          option.account,
+          option.where === 'key' ? 'key' : option.needs.slice('signin:'.length)
+        );
       }}
     >
-      {option.needs.startsWith('key') ? 'Needs your key' : 'Needs your login'}
+      {refused
+        ? 'Review key'
+        : option.needs.startsWith('key')
+          ? 'Needs your key'
+          : 'Needs your login'}
     </button>
   );
 }
@@ -142,6 +224,7 @@ export function OptionTile({
   settings: Settings;
   onChoose: () => void;
 }) {
+  const refused = refusedKey(option, settings);
   const ready = !option.needs;
   return (
     <div
@@ -166,7 +249,7 @@ export function OptionTile({
               ...(on && option.backup_name
                 ? [
                     option.needs
-                      ? `Answering now: ${option.backup_name}`
+                      ? `Backup selected: ${option.backup_name}`
                       : `Backup: ${option.backup_name}`,
                   ]
                 : []),
@@ -176,6 +259,7 @@ export function OptionTile({
       </span>
       <span className="vs-opt-side">
         {option.sample && <Play sample={option.sample} name={option.title ?? option.model} />}
+        {refused && <Missing option={option} refused />}
         {ready ? (
           <Check
             role="radio"
@@ -184,7 +268,7 @@ export function OptionTile({
             onChange={() => !on && onChoose()}
           />
         ) : (
-          <Missing option={option} />
+          !refused && <Missing option={option} />
         )}
       </span>
     </div>

@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 
 // The living field behind the glass: a slow, quiet current in the page's own colours, drawn on the GPU
@@ -18,23 +18,35 @@ function colours(): string[] {
 
 export function Field() {
   const [palette, setPalette] = useState<string[] | null>(null);
-  const [still, setStill] = useState(false);
+  const field = useRef<HTMLDivElement>(null);
+  const [still, setStill] = useState(true);
   useEffect(() => {
     const read = () => setPalette(colours());
     read();
     const theme = new MutationObserver(read); // light and dark each have their own four colours
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
     const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
-    const move = () => setStill(motion.matches);
-    move();
+    // Hold the current gradient under the glass below the header. The face can then
+    // animate without redrawing a screen-sized texture behind it every frame.
+    const header = field.current?.parentElement?.querySelector('.vs-top');
+    let inView = !header;
+    const move = () => setStill(motion.matches || !inView);
+    const view = new IntersectionObserver((entries) => {
+      // A fast scroll or resize can deliver the header leaving and returning together.
+      inView = entries[entries.length - 1].isIntersecting;
+      move();
+    });
+    if (header) view.observe(header);
+    else move();
     motion.addEventListener('change', move);
     return () => {
+      view.disconnect();
       theme.disconnect();
       motion.removeEventListener('change', move);
     };
   }, []);
   return (
-    <div className="vs-field" aria-hidden="true">
+    <div ref={field} className="vs-field" aria-hidden="true">
       {palette && (
         <MeshGradient
           colors={palette}

@@ -53,7 +53,7 @@ def _run(run: dict) -> dict:
     if isinstance(run.get("tokens"), dict):  # (what a beat read and wrote, as its model counted it)
         out["tokens"] = {k: int(v) for k, v in run["tokens"].items() if k in ("in", "out", "cached") and isinstance(v, (int, float))}
     life = run.get("life") if isinstance(run.get("life"), dict) else {}
-    wrote = [str(p) for p in [*(life.get("committable") or []), *(life.get("was_changed") or [])]]
+    wrote = [str(p) for key in ("committable", "was_changed", "wrote") for p in life.get(key) or []]
     outside = [str(p) for p in life.get("named_outside") or []]
     if wrote or life.get("not_named") or outside or life.get("why_no_commit"):
         out["life"] = {"wrote": wrote[:12], "count": len(wrote), "others": len(life.get("not_named") or []),
@@ -132,7 +132,7 @@ def apply(want: dict) -> dict:
             when = dt.datetime.fromisoformat(str(want["add"].get("when", "")))
         except ValueError:
             return no("Choose a day and a time.")
-        if not repeat and schedules.local(when) <= dt.datetime.now():
+        if schedules.gone(when, repeat) is not None:  # (the same check as her schedule tool's)
             return no("That time has passed.")
         schedules.add(when, what, repeat)
     if "remove" in want and not schedules.cancel(str(want["remove"])):

@@ -19,7 +19,7 @@ import { motion } from 'motion/react';
 import type { Band, Nature, Settings } from '../lib/api';
 import type { Save } from './choices';
 import { Expand, Pane, Segmented, Switch, Words, useChoiceKeys } from './glass';
-import { Install } from './install';
+import { SoulChoice } from './soul-choice';
 
 // Character: a personality (where the nine feelings rest), and the feelings themselves. Each feeling is a tube of
 // light: how full it is, is the feeling now (it moves by itself as you talk); the dashed line is where it rests,
@@ -187,6 +187,7 @@ function patch(
 // Each feeling's tube holds two things to drag: the bar is how it feels now (it comes back by itself), the dashed line
 // is where it rests. Moving where it rests leaves how it feels now: it drifts there (brain/feelings.py control "rest").
 type Handle = 'now' | 'rest';
+const REST_REACH = 13; // px either side of the dashed line that take it: its own reach (.vs-rest::before, 12 px, and the line)
 
 function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolean }) {
   const tube = useRef<HTMLDivElement>(null);
@@ -248,9 +249,14 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
         onPointerDown={(e) => {
           if (!on) return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          // (the dashed line, or its handle, is where it rests; anywhere else on the bar is how it feels now)
-          const what = (e.target as HTMLElement).closest('.vs-rest') ? 'rest' : 'now';
-          setHeld({ what, value: read(e) });
+          // (the dashed line, or its handle, is where it rests, within its own reach of where the finger or the mouse
+          // is; the light, or anywhere else on the bar, is how it feels now. Measured, never the element a browser
+          // gives a finger: on a phone's narrow bar Chrome gave the line a touch 21 px from it)
+          const box = e.currentTarget.getBoundingClientRect();
+          const value = read(e);
+          const away = (Math.abs(value - band.rest) / 100) * Math.max(box.width, box.height);
+          const light = (e.target as HTMLElement).closest('.vs-now');
+          setHeld({ what: !light && away <= REST_REACH ? 'rest' : 'now', value });
         }}
         onPointerMove={(e) => held !== null && setHeld({ ...held, value: read(e) })}
         onPointerUp={() => {
@@ -579,7 +585,8 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
   };
   return (
     <Pane
-      title="Character"
+      title="Personality"
+      id="personality"
       aside={
         <span className="vs-aside">
           <span className="vs-name">Feelings</span>
@@ -601,15 +608,13 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
               <span className="vs-hint">In Viventium’s own words · {ago(c.inner.at)}</span>
             </>
           ) : (
-            <span className="vs-hint">
-              The next thing you say will put this state into Viventium’s own words.
-            </span>
+            <span className="vs-hint">Send a message to see Viventium’s own words.</span>
           )}
         </p>
       )}
 
       <div className="vs-col-head vs-part" style={{ marginBottom: 16 }}>
-        <span className="vs-h3">Personality</span>
+        <span className="vs-h3">Choose a personality</span>
         <span className="vs-hint">
           {c.nature === 'custom'
             ? 'Custom: you moved where a feeling rests.'
@@ -644,6 +649,10 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
 
       {c.bands.length > 0 && (
         <>
+          <div className="vs-feelings-title" id="feelings">
+            <span className="vs-h3">Feelings</span>
+            <span className="vs-hint">Drag the light for now, the dashed line for rest.</span>
+          </div>
           <div className="vs-bands" role="group" aria-label="Feelings">
             {c.bands.map((band) => (
               <BandTube key={band.id} band={band} save={save} alive={c.on} />
@@ -709,25 +718,16 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
         </>
       )}
 
-      {/* How Viventium shows above the conversation. Soulface is an add-on, on this Mac only once switched on here (the
-          requirement: someone who does not want it never downloads it): switching it on adds it, then shows it. One
-          word on the page (few words); what it is, in its title. */}
-      {/* (offered only where it can be added: it is here, or there is an address to get it from; settings/service.py) */}
       {settings.presence.soulface.can !== false && (
-        <div className="vs-foot">
-          <span
-            className="vs-kv"
-            title="A living face that shows what Viventium feels and does. Adds about 1 MB."
-          >
+        <div className="vs-foot vs-soulface" id="soulface">
+          <span className="vs-kv">
             <span className="vs-h3">Soulface</span>
+            <span className="vs-hint">
+              {settings.presence.chosen === 'soulface'
+                ? 'Choose a face for your conversation.'
+                : 'Show feelings and activity in motion.'}
+            </span>
           </span>
-          {settings.presence.chosen === 'soulface' && settings.presence.soulface.install && (
-            <Install item={settings.presence.soulface.install} />
-          )}
-          {settings.presence.chosen !== 'soulface' &&
-            settings.presence.soulface.install?.state === 'failed' && (
-              <span className="vs-hint">{settings.presence.soulface.install.error}</span>
-            )}
           <Switch
             label="Soulface"
             on={settings.presence.chosen === 'soulface'}
@@ -736,6 +736,7 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
               save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
             }}
           />
+          {settings.presence.chosen === 'soulface' && <SoulChoice settings={settings} />}
         </div>
       )}
     </Pane>

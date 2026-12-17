@@ -1,167 +1,333 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
-import { Track } from 'livekit-client';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
+import { RoomEvent, type Track, createAudioAnalyser } from 'livekit-client';
 import {
-  type TrackReference,
+  useIsSpeaking,
   useLocalParticipant,
-  useTrackVolume,
-  useVoiceAssistant,
+  useRemoteParticipants,
+  useSessionContext,
+  type useVoiceAssistant,
 } from '@livekit/components-react';
+import { useSoulWork } from '@/hooks/use-soul-work';
+import { useSpeakerOff } from '@/hooks/use-speaker';
 import { LOOK_AGAIN } from '@/lib/live';
+import { legIn } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
+import { useSoulBody } from '@/lib/soul-choice';
+import {
+  FEELINGS_CHANGED,
+  SOUL_SAVED,
+  type SoulCue,
+  liveBands,
+  performanceState,
+  type soulView,
+} from '@/lib/soul-signals';
+import { useConversationDraft } from './conversation-draft';
+import { useOrbitReport } from './conversation-orbit';
 
-// How she shows above the conversation: the dots (built in), or Soulface where the person chose it in Settings. Soulface
-// is an add-on, never part of Light (the requirement: it is heavy and extra, so someone who does not want it never
-// has to download it or have it at all): it is on this Mac only once asked for
-// (settings/install.py ADDONS), served from her state by app/api/addons, and loaded only when it is the one shown. The
-// page talks to it through one small contract (mount, update, destroy) and sends it only typed state: what she is
-// doing, how he is with her, the levels of the voices really heard and played, and her Feelings as they are.
-
-type Choice = { shown: 'dots' | 'soulface'; entry?: string; bands: Record<string, number> };
-type Band = { id: string; now: number };
-type Handle = {
-  ok: boolean;
-  update: (state: object) => void;
-  setTheme: (t: string) => void;
-  destroy: () => void;
-};
-
+type Choice = ReturnType<typeof soulView>;
+type Handle = Awaited<ReturnType<typeof import('@/lib/soul/presence').mount>>;
 const NONE: Choice = { shown: 'dots', bands: {} };
-const LOOK_AGAIN_MS = 60_000; // (her Feelings move over minutes; a look each minute, and when the page is back in view)
 
 export function usePresence(): Choice {
   const [choice, setChoice] = useState<Choice>(NONE);
+  const here = usePathname() === '/';
   useEffect(() => {
-    let on = true;
-    const look = () =>
-      fetch('/api/settings', { cache: 'no-store' })
-        .then((reply) => (reply.ok ? reply.json() : null))
-        .then((s) => {
-          if (!on || !s) return;
-          const bands: Record<string, number> = {};
-          for (const band of (s.character?.bands ?? []) as Band[]) bands[band.id] = band.now;
-          setChoice({
-            shown: s.presence?.shown === 'soulface' ? 'soulface' : 'dots',
-            entry: s.presence?.soulface?.entry,
-            bands,
-          });
-        })
-        .catch(() => undefined);
-    look();
-    const timer = setInterval(
-      () => document.visibilityState === 'visible' && look(),
-      LOOK_AGAIN_MS
-    );
-    const back = () => document.visibilityState === 'visible' && look();
-    document.addEventListener('visibilitychange', back);
-    window.addEventListener(LOOK_AGAIN, look); // (chosen from the menu bar or Settings meanwhile: shown at once)
+    let pending: AbortController | undefined;
+    let timer: number | undefined;
+    let latest: Choice['bands'] | undefined;
+    function later() {
+      window.clearTimeout(timer);
+      if (here && !document.hidden) timer = window.setTimeout(look, 60000);
+    }
+    async function look() {
+      window.clearTimeout(timer);
+      pending?.abort();
+      if (document.hidden) return;
+      const request = (pending = new AbortController());
+      const before = latest;
+      try {
+        const reply = await fetch('/api/settings?presence=1', {
+          cache: 'no-store',
+          signal: request.signal,
+        });
+        if (!reply.ok) throw Error();
+        const value: Choice = await reply.json();
+        if (request.signal.aborted) return;
+        // Keep a newer room observation, but always honor a switch to dots.
+        if (value.shown === 'soulface' && latest && latest !== before) value.bands = latest;
+        else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
+        setChoice(value);
+      } catch {
+        if (!request.signal.aborted && latest === before)
+          setChoice((old) => ({ shown: old.shown, bands: {} }));
+      } finally {
+        if (!request.signal.aborted) later();
+      }
+    }
+    function levels(event: Event) {
+      const bands = (event as CustomEvent<Choice['bands']>).detail;
+      latest = bands;
+      setChoice((old) => (old.shown === 'soulface' ? { ...old, bands } : old));
+      later();
+    }
+    function saved(event: Event) {
+      pending?.abort();
+      const next = (event as CustomEvent<Choice>).detail;
+      // Switching off disposes Chat immediately. Switching on under Settings must
+      // not build an invisible second scene. Returning to Chat reads the saved choice.
+      if (here || next.shown === 'dots') setChoice(next);
+      later();
+    }
+    window.addEventListener(SOUL_SAVED, saved);
+    if (here) look();
+    if (here) document.addEventListener('visibilitychange', look);
+    if (here) window.addEventListener(LOOK_AGAIN, look);
+    if (here) window.addEventListener(FEELINGS_CHANGED, levels);
     return () => {
-      on = false;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange', back);
+      pending?.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener(SOUL_SAVED, saved);
       window.removeEventListener(LOOK_AGAIN, look);
+      window.removeEventListener(FEELINGS_CHANGED, levels);
     };
-  }, []);
+  }, [here]);
   return choice;
 }
 
-// Her state as Soulface's activities (its State slot): what LiveKit says she is doing, and whether he is talking.
-function activityOf(agentState: string, talking: boolean): string {
-  switch (agentState) {
-    case 'speaking':
-      return 'speaking';
-    case 'thinking':
-      return 'thinking';
-    case 'listening':
-      return talking ? 'listening' : 'present';
-    case 'connecting':
-    case 'initializing':
-      return 'waiting';
-    case 'failed':
-    case 'disconnected':
-      return 'resting';
-    default:
-      return 'present';
-  }
+// Sample only existing call tracks, on the draw clock. No capture request, clones or per-frame React updates.
+function useLevel(track: Track | undefined, enabled: boolean) {
+  const read = useRef<() => number>(() => 0);
+  useEffect(() => {
+    if (!enabled || !track || track.kind !== 'audio') return;
+    try {
+      const meter = createAudioAnalyser(track as Parameters<typeof createAudioAnalyser>[0], {
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        minDecibels: -70,
+        maxDecibels: -16,
+        cloneTrack: false,
+      });
+      let tail = 0;
+      read.current = () => {
+        if (
+          track.isMuted ||
+          !track.mediaStreamTrack.enabled ||
+          track.mediaStreamTrack.readyState !== 'live'
+        )
+          return 0;
+        const value = Math.min(1, meter.calculateVolume() * 2.7);
+        const now = performance.now();
+        if (value > 0.075) tail = now + 130;
+        return value > 0.054 ? value : now < tail ? 0.055 : 0;
+      };
+      return () => {
+        read.current = () => 0;
+        void meter.cleanup().catch(() => undefined);
+      };
+    } catch {
+      // A denied audio graph must never interrupt the call or make the body pretend to speak.
+    }
+  }, [track, enabled]);
+  return read;
 }
 
-interface SoulfaceProps {
-  entry: string;
+type Props = {
+  voice: Pick<ReturnType<typeof useVoiceAssistant>, 'state' | 'audioTrack'>;
+  joined: boolean;
   talking: boolean;
   mode: string;
-  bands: Record<string, number>;
+  bands: Choice['bands'];
   themeMode?: 'dark' | 'light';
-  /** It could not be shown (no WebGL, a file refused): the page shows the dots instead. */
   onFailed: () => void;
   className?: string;
-}
+};
 
 export function Soulface({
-  entry,
+  voice: { state: agent, audioTrack },
+  joined,
   talking,
   mode,
   bands,
-  themeMode,
+  themeMode = 'dark',
   onFailed,
   className,
-}: SoulfaceProps) {
+}: Props) {
   const box = useRef<HTMLDivElement>(null);
   const handle = useRef<Handle | null>(null);
-  const { state: agentState, audioTrack } = useVoiceAssistant();
   const { localParticipant, microphoneTrack } = useLocalParticipant();
-  const mic: TrackReference | undefined = microphoneTrack
-    ? {
-        participant: localParticipant,
-        publication: microphoneTrack,
-        source: Track.Source.Microphone,
-      }
-    : undefined;
-  const heard = useTrackVolume(mic);
-  const played = useTrackVolume(audioTrack);
-  // the latest state and theme, so a soul that finishes loading starts from them, not from its own defaults
-  const latest = useRef<object>({});
-  const theme = useRef(themeMode ?? 'dark');
-  latest.current = {
-    activity: activityOf(agentState, talking),
-    participation: talking ? mode : 'talk',
-    audio: { in: talking ? heard : 0, out: played },
-    bands,
-  };
-  theme.current = themeMode ?? 'dark';
-
+  const { room } = useSessionContext();
+  const others = useRemoteParticipants({ room });
+  const muted = useSpeakerOff();
+  const onPhone = legIn(localParticipant.identity, others);
+  const [playable, setPlayable] = useState(room.canPlaybackAudio);
+  useEffect(() => {
+    const read = () => setPlayable(room.canPlaybackAudio);
+    read();
+    room.on(RoomEvent.AudioPlaybackStatusChanged, read);
+    return () => {
+      room.off(RoomEvent.AudioPlaybackStatusChanged, read);
+    };
+  }, [room]);
+  const here = usePathname() === '/';
+  const [visible, setVisible] = useState(false);
+  const connectedOnce = useRef(joined);
+  useEffect(() => {
+    if (joined) connectedOnce.current = true;
+  }, [joined]);
+  const active = here && visible && joined && agent !== 'failed' && agent !== 'disconnected';
+  const speaker = !muted && !onPhone && playable;
+  const input = useLevel(microphoneTrack?.track, active && talking && !onPhone);
+  const output = useLevel(
+    audioTrack?.publication?.track,
+    active && speaker && (!talking || mode !== 'listen')
+  );
+  const speaking = useIsSpeaking(localParticipant);
+  const [cue, setCue] = useState<SoulCue>();
+  const receive = useCallback((name: string) => {
+    if (name === 'surprise') return handle.current?.react('surprise');
+    if (
+      name === 'finished' ||
+      name === 'success' ||
+      name === 'failure' ||
+      name === 'partial' ||
+      name === 'cancelled' ||
+      name === 'work_changed'
+    ) {
+      if (name === 'finished') handle.current?.react('acknowledge');
+      else if (name !== 'cancelled' && name !== 'work_changed') handle.current?.react(name);
+    } else if (
+      name === 'observing' ||
+      name === 'remembering' ||
+      name === 'reflecting' ||
+      name === 'searching'
+    )
+      setCue(name);
+    else {
+      const bands = liveBands(name);
+      if (bands) window.dispatchEvent(new CustomEvent(FEELINGS_CHANGED, { detail: bands }));
+    }
+  }, []);
+  const workload = useSoulWork(active, receive);
+  useEffect(() => {
+    if (!active) return setCue(undefined);
+    if (!cue) return;
+    const timer = window.setTimeout(() => setCue(undefined), 1100);
+    return () => window.clearTimeout(timer);
+  }, [active, cue]);
+  const { isSending, files, accepted, notice } = useConversationDraft();
+  const [body, , art] = useSoulBody();
+  const report = useOrbitReport();
+  const [activity, setActivity] = useState('present');
+  const latest = useRef({ body, art, bands, themeMode, onFailed, sample: sampleNow });
+  const previous = useRef({ accepted, notice });
+  const shown = useRef('present');
+  function sampleNow() {
+    const state = performanceState(
+      {
+        joined,
+        lost: !joined && connectedOnce.current,
+        cue: active ? cue : undefined,
+        agent,
+        talking,
+        mode,
+        speaker,
+        sending: isSending,
+        attaching: files.length > 0,
+        workload,
+      },
+      input.current(),
+      output.current()
+    );
+    if (shown.current !== state.activity) {
+      shown.current = state.activity;
+      setActivity(state.activity);
+    }
+    return state;
+  }
+  latest.current = { body, art, bands, themeMode, onFailed, sample: sampleNow };
+  useEffect(() => {
+    report(visible ? { activity, workload } : null);
+  }, [report, activity, visible, workload]);
+  useEffect(() => () => report(null), [report]);
   useEffect(() => {
     let gone = false;
-    const url = `/api/addons/soulface/${entry}`;
-    import(/* webpackIgnore: true */ /* turbopackIgnore: true */ url)
-      .then((module) => module.mount(box.current, { theme: theme.current }))
-      .then((made: Handle) => {
+    const lifetime = new AbortController();
+    const failed = () => {
+      if (!gone) latest.current.onFailed();
+    };
+    import('@/lib/soul/presence')
+      .then(async ({ mount }) => {
+        if (gone || !box.current) return;
+        const made = await mount(box.current, {
+          signal: lifetime.signal,
+          theme: latest.current.themeMode,
+          body: latest.current.body,
+          art: latest.current.art,
+          motion: 'alien',
+          sample: () => (gone ? undefined : latest.current.sample()),
+          onFailed: failed,
+          onVisible: (v: boolean) => {
+            if (!gone) setVisible(v);
+          },
+        });
         if (gone || !made.ok) {
-          made.destroy(); // (whatever it made, a drawing context included, is let go)
-          if (!gone) onFailed();
+          made.destroy();
           return;
         }
         handle.current = made;
-        made.setTheme(theme.current);
-        made.update(latest.current);
+        made.setTheme(latest.current.themeMode);
+        void made.setBody(latest.current.body, latest.current.art);
+        made.update({ bands: latest.current.bands });
       })
-      .catch(() => !gone && onFailed());
+      .catch(failed);
     return () => {
       gone = true;
-      handle.current?.destroy();
+      lifetime.abort();
       handle.current = null;
     };
-    // (mounted once per entry; the theme and state follow through update below)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [entry]);
-
+  }, []);
   useEffect(() => {
-    handle.current?.setTheme(themeMode ?? 'dark');
+    // Chat stays mounted under Settings. Build only the final choice when it returns.
+    if (here && visible) void handle.current?.setBody(body, art);
+    else handle.current?.retireArtUnless(art);
+  }, [body, art, here, visible]);
+  useEffect(() => {
+    handle.current?.setTheme(themeMode);
   }, [themeMode]);
-
   useEffect(() => {
-    handle.current?.update(latest.current);
-  }, [agentState, talking, mode, heard, played, bands]);
-
-  return <div ref={box} aria-hidden="true" className={cn('pointer-events-none', className)} />;
+    handle.current?.update({ bands });
+  }, [bands]);
+  useEffect(() => {
+    handle.current?.invalidate();
+  }, [
+    active,
+    cue,
+    agent,
+    speaking,
+    mode,
+    talking,
+    speaker,
+    isSending,
+    workload,
+    microphoneTrack?.track,
+    audioTrack?.publication?.track,
+  ]);
+  useEffect(() => {
+    const old = previous.current;
+    if (notice && notice !== old.notice) handle.current?.react('failure');
+    else if (accepted > old.accepted) handle.current?.react('acknowledge');
+    previous.current = { accepted, notice };
+  }, [accepted, notice]);
+  return (
+    <div
+      ref={box}
+      role="img"
+      aria-label={'Viventium AI · ' + body + ' · ' + (activity === 'present' ? 'here' : activity)}
+      className={cn('pointer-events-none', className)}
+    />
+  );
 }

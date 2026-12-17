@@ -8,7 +8,16 @@ once (call/ui/app/pair: the certificate, then a code shown on this Mac):
                                                    straight to LiveKit on this Mac's address on your network, never here
 
 The doors open on this Mac's address on your network alone, answer only devices on it (private or link-local
-addresses), and only on the network calling from the phone was turned on in (its router): anywhere else they stay shut.
+addresses), and only on the network calling from the phone was turned on in (its router): anywhere else they stay shut,
+with one exception, his own:
+
+On another Wi-Fi, /call from his own chat (chat/telegram.py call_words), with a phone already paired, opens the doors
+on the network this Mac is on then for 10 minutes from his message, and never longer: a record of
+that network and its end, his alone (VISIT), read at each look of the doors and within a second of his /call. After
+minute 10 nothing new gets in (each connection and each request is let in only before the end), and a call already
+going is not cut (its connections stay until they end). Nothing pairs through them: every request they carry is marked
+(X-Viventium-Visit) and the pairing route refuses one (call/ui/app/api/token/pair). A record that is missing, cannot be
+read, names another network, has ended or would last longer than 10 minutes: shut, across a restart too.
 
 The page door reads each request. One for any other address than the phone's (a Host naming this computer, say) is
 refused, and every one it carries has this start's door pass (X-Viventium-Door; kept in her state, his alone), by which
@@ -43,7 +52,9 @@ import http.server
 import ipaddress
 import json
 import logging
+import math
 import os
+import posixpath
 import re
 import secrets
 import shutil
@@ -56,7 +67,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from call import tailnet
 from core.state import STATE_ROOT, private_dir, private_file
@@ -69,13 +80,24 @@ DOORS = {"page": (3443, 3400), "call": (7443, 7880)}  # door: (its port, the por
 DAYS = 800  # the doors' certificate (Apple accepts a server certificate of at most 825 days)
 ROOT_DAYS = 3650
 MARK = "X-Viventium-Door"
+VISIT_MARK = "X-Viventium-Visit"  # (on every request the doors opened for /call on another Wi-Fi carry: never pairing)
+VISIT = HOME / "visit"  # (/call's 10 minutes on another Wi-Fi: that network and the end; chat/telegram.py writes it)
+VISIT_SECONDS = 600  # (10 minutes, never longer)
+STEP = 0.5  # seconds between the doors' glances at that record while they rest
+# The network calling from the phone is on for, as Settings kept it after the doors started: his press on Use this Wi-Fi
+# moves it there with no restart (her call, Telegram and doorbell go on), the doors opening on it within a second. One
+# kept before the doors started is the past: they start on VX_LAN_NETWORK, this Mac's line, which Settings wrote with it.
+KEPT = HOME / "network"
 # Never carried from the phone to the page: how one connection is held (the door holds its own), and anything that would
 # say where a request came from (only the door says that, with its pass).
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
        "transfer-encoding", "upgrade", "expect"}
-UNSAID = HOP | {MARK.lower(), "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
+UNSAID = HOP | {MARK.lower(), VISIT_MARK.lower(), "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
                 "x-real-ip"}
 LONGEST = 1 << 20  # (a phone sends the page a code or a call's settings: never more than this)
+# Never carried through the doors /call opened on another Wi-Fi: pairing (on the home Wi-Fi only), and this Mac's own
+# pages and what the page offers to hear or set up (a call going needs none of them).
+NOT_ON_VISIT = ("/pair", "/api/token/pair", "/api/samples", "/samples", "/api/settings", "/settings")
 LOOK = 20  # seconds between looks at the network
 NEAR = 5  # (while calling from away is on: seconds between looks at Tailscale)
 
@@ -331,6 +353,16 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
             return self._refuse(400, "Not a request this door carries.")
         if door.own(self.client_address[0]):  # (before anything is read or carried: whatever address he typed)
             return self._to_this_computer()
+        if door.visit and not door.near(self.client_address[0]):  # (/call's 10 minutes ended: no new request, even on
+            return self._refuse(403, "Not open now.")  # a connection made before; a call going needs none of these)
+        route = self.path.split("?", 1)[0].split("#", 1)[0]
+        if door.visit:  # (as the page could read it: decoded, normalised, any case: /p%61ir, //pair/ and /PAIR are /pair)
+            try:
+                route = posixpath.normpath("/" + unquote(route, errors="strict").lstrip("/"))
+            except UnicodeDecodeError:
+                return self._refuse(400, "Not a request this door carries.")
+        if door.visit and any(route.lower() == shut or route.lower().startswith(shut + "/") for shut in NOT_ON_VISIT):
+            return self._refuse(403, "Only a call opens on this Wi-Fi.")
         if not door.host or hosts[0].strip().lower() != door.host:
             return self._refuse(421, "Not this address.")
         lengths = self.headers.get_all("Content-Length") or []
@@ -348,14 +380,20 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
         if len(body) != length:
             self.close_connection = True
             return
+        if door.visit and not door.near(self.client_address[0]):  # (its body came after the 10 minutes ended)
+            return self._refuse(403, "Not open now.")
         named = {n.strip().lower() for n in ",".join(self.headers.get_all("Connection") or []).split(",")}
         page = http.client.HTTPConnection("127.0.0.1", door.to, timeout=120)
         try:
             page.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
             for name, value in self.headers.items():
-                if name.lower() not in UNSAID and name.lower() not in named:
+                if name.lower() not in UNSAID and name.lower() not in named and name.lower() != "content-length":
                     page.putheader(name, value)
+            if lengths or body:  # (the length the door read, always said by the door: one request in, one carried)
+                page.putheader("Content-Length", str(len(body)))
             page.putheader(MARK, door.door_pass)
+            if door.visit:
+                page.putheader(VISIT_MARK, "1")
             page.endheaders(body or None)
             answer = page.getresponse()
         except (OSError, ValueError, http.client.HTTPException):
@@ -394,8 +432,9 @@ class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
 
     def __init__(self, where: tuple, made: ssl.SSLContext, to: int, host: str, door_pass: str, near=None, vouch=None,
-                 own=None):
-        self.made, self.to, self.host, self.door_pass = made, to, host.lower(), door_pass
+                 own=None, visit: bool = False, idle: set | None = None):
+        self.made, self.to, self.host, self.door_pass, self.visit = made, to, host.lower(), door_pass, visit
+        self.idle = idle  # (/call's doors: every page connection, closed when their 10 minutes end; a call needs none)
         self.near, self.vouch = near or nearby, vouch
         # (this computer itself: sent to its own page, never carried; a test reaching the door as a phone says never)
         self.own = own or (lambda ip, at=where[0]: this_computer(ip, at))
@@ -435,11 +474,15 @@ class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
             tls = self.made.wrap_socket(request, server_side=True)
         except (OSError, ssl.SSLError):
             return
+        if self.idle is not None:
+            self.idle.add(tls)
         try:
             self.RequestHandlerClass(tls, client_address, self)
-        except (OSError, ssl.SSLError):
+        except (OSError, ssl.SSLError, ValueError):
             pass
         finally:
+            if self.idle is not None:
+                self.idle.discard(tls)
             try:
                 tls.close()
             except OSError:
@@ -459,9 +502,11 @@ class _Threaded:
 
 
 async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to: int, near=None, vouch=None,
-                 held: set | None = None) -> None:
+                 held: set | None = None, idle: set | None = None) -> None:
     """One connection, through: its bytes to this computer's port and back, as they are, until either side ends (or
-    its doors shut, for the doors on the tailnet: held, so a call through them ends when they do)."""
+    its doors shut, for the doors on the tailnet: held, so a call through them ends when they do). idle (/call's doors
+    on another Wi-Fi): kept there until LiveKit takes its join (its WebSocket accepted, 101), so one that carries no
+    call is closed when their 10 minutes end, and a call that began inside them runs to its own end."""
     peer = str((writer.get_extra_info("peername") or ("",))[0])
     if not (near or nearby)(peer) or (vouch is not None and not await asyncio.to_thread(vouch, peer)):
         writer.close()
@@ -473,10 +518,22 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
         return
     if held is not None:
         held.add(writer)
+    if idle is not None:
+        idle.add(writer)
+        if not (near or nearby)(peer):  # (its 10 minutes ended while it was being let in)
+            writer.close()
+            far_writer.close()
+            idle.discard(writer)
+            return
 
-    async def one_way(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> None:
+    async def one_way(source: asyncio.StreamReader, sink: asyncio.StreamWriter, answers: bool = False) -> None:
         try:
             while chunk := await source.read(1 << 16):
+                if answers and idle is not None and writer in idle and chunk.startswith(b"HTTP/1.1 101 "):
+                    if not (near or nearby)(peer):  # (taken only after the 10 minutes ended: no new call)
+                        break
+                    idle.discard(writer)  # (LiveKit took the join inside the 10 minutes: a call, kept to its end)
+                answers = False  # (only LiveKit's first answer says it)
                 sink.write(chunk)
                 await sink.drain()
         except (ConnectionError, OSError, ssl.SSLError, asyncio.IncompleteReadError):
@@ -488,10 +545,12 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
                 pass
 
     try:
-        await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer))
+        await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer, answers=True))
     finally:
         if held is not None:
             held.discard(writer)
+        if idle is not None:
+            idle.discard(writer)
 
 
 def context(folder: Path) -> ssl.SSLContext:
@@ -511,13 +570,15 @@ def _page_host() -> str:
 
 
 async def serve(folder: Path, doors: dict | None = None, host: str = "", page_host: str | None = None, near=None,
-                vouch=None, door_pass: str = "", held: set | None = None, own=None) -> list:
+                vouch=None, door_pass: str = "", held: set | None = None, own=None, visit: bool = False,
+                idle: set | None = None) -> list:
     """Open the doors on one address of this Mac (host: its address on your network; a test's own 127.0.0.1), the page
     door carrying only requests for page_host (VX_LAN_ORIGIN's when not given: none, so nothing, when that is unset),
     with the door pass given (a new one when none is: the doors on the tailnet share the one on your network's); who may
     come in: near (devices nearby when not given), then vouch, when given, for each connection; this computer itself
     (own: from loopback or this address, when not given) is sent to its own page at the page door, never carried.
-    Returns the servers, each with serve_forever() and close()."""
+    visit: opened for /call on another Wi-Fi (near then ends with its 10 minutes): the page door asks near again at each
+    request and marks each one it carries (VISIT_MARK). Returns the servers, each with serve_forever() and close()."""
     if not host or ipaddress.ip_address(host).is_unspecified:
         raise ValueError("the doors open on one address of this Mac, never on every one")
     if vouch is not None and not tailnet.inside(host):
@@ -529,9 +590,9 @@ async def serve(folder: Path, doors: dict | None = None, host: str = "", page_ho
     for door, (port, to) in (doors or DOORS).items():
         if door == "page":
             servers.append(_Threaded(_Doorway((host, port), made, to, _page_host() if page_host is None else page_host,
-                                              door_pass, near, vouch, own)))
+                                              door_pass, near, vouch, own, visit, idle)))
         else:
-            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to, near, vouch, held), host=host,
+            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to, near, vouch, held, idle), host=host,
                                                       port=port, ssl=made, ssl_handshake_timeout=15))
         log.info("%s door open on %s, to this computer's %s", door, port, to)
     return servers
@@ -563,15 +624,108 @@ SHUT = {"no_address": "this Mac has no address a phone could reach",
         "untold": "which network this Mac is on cannot be told",
         "none_kept": "no network was remembered when calling from the phone was turned on",
         "elsewhere": "not the network calling from the phone was turned on in"}
+VISIT_ENDED = "the 10 minutes /call opened them for on this Wi-Fi ended"
 
 
-def shut_for(ip: str, seen: str, home: str) -> str:
-    """Why the doors stay shut where this Mac is now, one of SHUT's names; "" when they may open (at_home, the one rule:
-    the doors' own loop and what /call says of them both ask this). A doors process that started on another network
-    must say so: otherwise its log would stay empty and ./vx status would say the phone was on."""
+def home_rule(ip: str, seen: str, home: str) -> str:
+    """Why the doors stay shut where this Mac is now by the rule of home alone (at_home), one of SHUT's names; "" at
+    home."""
     if at_home(ip, seen, home):
         return ""
     return "no_address" if not ip else "untold" if not seen else "none_kept" if not home else "elsewhere"
+
+
+def open_visit(seen: str, sent, now: float | None = None) -> float:
+    """His /call on another Wi-Fi than home, with a phone already paired (chat/telegram.py call_words): the doors may
+    open on the network this Mac is on now (seen) for 10 minutes from his message (sent: Telegram's time of it), never
+    longer, his record of it written whole. Its end (this Mac's clock), or 0.0 with nothing written: no network that can
+    be told, no time of his message, or a message already older than that (one answered after a restart)."""
+    now = time.time() if now is None else now
+    if not seen or isinstance(sent, bool) or not isinstance(sent, (int, float)) or not math.isfinite(sent):
+        return 0.0
+    until = min(float(sent) + VISIT_SECONDS, now + VISIT_SECONDS)
+    if until <= now:
+        return 0.0
+    made = VISIT.with_name(f".{VISIT.name}.{secrets.token_hex(4)}")
+    with private_file(made) as out:
+        out.write(json.dumps({"network": seen, "until": until}))
+    os.replace(made, VISIT)
+    return until
+
+
+def keep_network(seen: str) -> None:
+    """Settings moved calling from the phone to this network (seen): kept whole for the doors running now (KEPT)."""
+    private_dir(HOME)
+    made = KEPT.with_name(f".{KEPT.name}.{secrets.token_hex(4)}")
+    with private_file(made) as out:
+        out.write(seen)
+    os.replace(made, KEPT)
+
+
+def kept_network(started: str, since: float) -> str:
+    """The network the doors open on at home: the one Settings kept since they started (since: their start, this Mac's
+    clock), else the one they started with (started: VX_LAN_NETWORK). One that cannot be read, or is not a network's
+    short hash: the one they started with."""
+    try:
+        if KEPT.stat().st_mtime < since:
+            return started
+        with private_file(KEPT, "r") as kept:
+            said = kept.read(64).strip()
+    except (OSError, ValueError):
+        return started
+    return said if 0 < len(said) <= 32 and all(c in "0123456789abcdef" for c in said) else started
+
+
+def visit_until(seen: str, now: float | None = None) -> float:
+    """The end of /call's 10 minutes on this network (seen), while they last; 0.0 for none: no record, one that cannot
+    be read or is not whole, another network's, one that has ended, or one that would last more than 10 minutes from
+    now (never written so: refused)."""
+    now = time.time() if now is None else now
+    try:
+        with private_file(VISIT, "r") as kept:
+            text = kept.read(4097)
+        if len(text) > 4096:
+            return 0.0
+        said = json.loads(text)
+    except (OSError, ValueError, RecursionError):
+        return 0.0
+    network, until = (said.get("network"), said.get("until")) if isinstance(said, dict) else (None, None)
+    if not isinstance(network, str) or not network or network != seen:
+        return 0.0
+    if isinstance(until, bool) or not isinstance(until, (int, float)):
+        return 0.0
+    try:
+        until = float(until)
+    except OverflowError:  # (a number too large to be a time)
+        return 0.0
+    return until if math.isfinite(until) and now < until <= now + VISIT_SECONDS else 0.0
+
+
+def visiting(ip: str, seen: str, home: str, now: float | None = None) -> float:
+    """The end of /call's 10 minutes where this Mac is now: only on another network than home (by the rule of home,
+    "elsewhere": never at home, never with no network or none remembered); 0.0 otherwise."""
+    return visit_until(seen, now) if home_rule(ip, seen, home) == "elsewhere" else 0.0
+
+
+def _visit_mark():
+    """How /call's record and the network Settings kept stand on disk (a new one is a new file), to see at once that
+    either changed; None for one that is not there."""
+    def mark(path: Path):
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return st.st_ino, st.st_mtime_ns, st.st_size
+    return mark(VISIT), mark(KEPT)
+
+
+def shut_for(ip: str, seen: str, home: str, now: float | None = None) -> str:
+    """Why the doors stay shut where this Mac is now, one of SHUT's names; "" when they may open (at_home, or /call's
+    10 minutes on another Wi-Fi: visiting; the doors' own loop and what /call says of them both ask this). A doors
+    process that started on another network must say so: otherwise its log would stay empty and ./vx status would say
+    the phone was on."""
+    why = home_rule(ip, seen, home)
+    return "" if why == "elsewhere" and visiting(ip, seen, home, now) else why
 
 
 def _page_port_host(name: str, port: int) -> str:
@@ -582,6 +736,7 @@ class _Set:
     """One set of doors (the two, on one or more addresses): open, shut, and what they were opened for."""
     def __init__(self) -> None:
         self.servers, self.tasks, self.at, self.held = [], [], None, set()
+        self.idle = set()  # (/call's doors: connections that carry no call, closed when they shut)
 
     def shut(self) -> None:
         for server in self.servers:
@@ -589,6 +744,15 @@ class _Set:
         for writer in list(self.held):  # (the tailnet's: a call through them ends with them)
             writer.close()
         self.held.clear()
+        for gone in list(self.idle):  # (/call's: what carries no call ends with their 10 minutes; a call runs on)
+            try:
+                if isinstance(gone, socket.socket):  # (the socket's own shutdown: its TLS stays, so nothing goes in clear)
+                    socket.socket.shutdown(gone, socket.SHUT_RDWR)
+                else:
+                    gone.close()
+            except OSError:
+                pass
+        self.idle.clear()
         for task in self.tasks:
             task.cancel()
         self.servers, self.tasks, self.at = [], [], None
@@ -608,31 +772,57 @@ class Doors:
     pass for both, made at this start."""
     def __init__(self, env: dict, ask: tailnet.Ask = tailnet.REAL) -> None:
         self.doors, self.home, self.ask = doors_from(env), env.get("VX_LAN_NETWORK", ""), ask
+        self.started, self.since = self.home, time.time()  # (the network they started on, and when: KEPT after it moves it)
+        self.mark = None  # (how /call's record and KEPT stood when the last look read them: rest wakes when they change)
         self.folder = certificate(address(ask))
         self.door_pass = _new_pass()
         self.lan, self.away = _Set(), _Set()
         self.unanswered = 0  # (Tailscale's status reads in a row it did not answer)
         self.said = None  # (why the doors on your network are shut, as the log last said it: each reason once)
+        self.visit = 0.0  # (open for /call on another Wi-Fi: the end of its 10 minutes; read at each connection)
+        self.told = 0.0  # (that end, as the log last said it)
+
+    def _in_time(self, peer: str) -> bool:
+        """Who comes in through the doors opened for /call on another Wi-Fi: a device nearby, before their end."""
+        return nearby(peer) and time.time() < self.visit
 
     def _reopen_all(self) -> None:
         self.lan.shut()
         self.away.shut()
 
     async def look(self) -> None:
+        self.mark = _visit_mark()  # (first: a change while this look reads them wakes the next rest at once)
         ip = lan_ip()
-        why = shut_for(ip, network() if ip else "", self.home)
-        here = not why
-        if self.lan.servers and (not here or ip != self.lan.at):
+        seen = network() if ip else ""
+        self.home = kept_network(self.started, self.since)  # (moved by his press in Settings: no restart)
+        home = at_home(ip, seen, self.home)
+        self.visit = 0.0 if home else visiting(ip, seen, self.home)
+        mode = "home" if home else "visit" if self.visit else ""  # (open at home, or for /call's 10 minutes, or shut)
+        why = shut_for(ip, seen, self.home) if not mode else ""
+        again = False  # (shut just now to open again on the same address: home and /call's time changed places)
+        if self.lan.servers and (not mode or (ip, mode) != self.lan.at):
+            at, was = self.lan.at
+            again = bool(mode) and ip == at
             self.lan.shut()
-            log.info("doors shut: %s", "a new address" if here else SHUT[why])
+            log.info("doors shut: %s", ("a new address" if ip != at else "the network changed") if mode
+                     else VISIT_ENDED if was == "visit" and why == "elsewhere" else SHUT[why])
         elif why and why != self.said:  # (shut since this start, or for another reason now: said once, never at each look)
             log.info("doors stay shut: %s", SHUT[why])
         self.said = why
-        if here and not self.lan.servers:
-            try:
-                self.lan.opened(await serve(self.folder, self.doors, ip, door_pass=self.door_pass), ip)
-            except OSError as e:
-                log.info("the doors did not open: %s", e)
+        if mode and not self.lan.servers:
+            visit = {"near": self._in_time, "visit": True, "idle": self.lan.idle} if mode == "visit" else {}  # (at home: as before)
+            for tries in range(8 if again else 1):  # (the ports just shut free themselves within a moment)
+                try:
+                    self.lan.opened(await serve(self.folder, self.doors, ip, door_pass=self.door_pass, **visit), (ip, mode))
+                    break
+                except OSError as e:
+                    if tries == (7 if again else 0):
+                        log.info("the doors did not open: %s", e)
+                    else:
+                        await asyncio.sleep(0.25)
+        if mode == "visit" and self.lan.servers and self.visit != self.told:
+            log.info("doors open for /call on this Wi-Fi until %s", time.strftime("%H:%M:%S", time.localtime(self.visit)))
+        self.told = self.visit if mode == "visit" and self.lan.servers else 0.0
         await self.look_away()
 
     async def look_away(self) -> None:
@@ -673,7 +863,17 @@ class Doors:
     async def run(self) -> None:
         while True:
             await self.look()
-            await asyncio.sleep(NEAR if tailnet.on() else LOOK)
+            await self.rest(NEAR if tailnet.on() else LOOK)
+
+    async def rest(self, seconds: float) -> None:
+        """Until the next look: these seconds, or less: the moment /call's record or the network Settings kept changes
+        (the doors open on this Wi-Fi within a second of his /call or his press), or the moment their 10 minutes end
+        (they shut on time)."""
+        mark, end = self.mark, time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            await asyncio.sleep(min(left, STEP))
+            if _visit_mark() != mark or (self.lan.servers and self.lan.at[1] == "visit" and time.time() >= self.visit):
+                return
 
 
 async def _doors() -> None:

@@ -27,6 +27,8 @@
   --thumb: linear-gradient(180deg, #ffffff, #f6f7f9);
   --edge: rgb(255 255 255 / 0.9);
   --shine: rgb(255 255 255 / 0.95);
+  --chip-glint: color-mix(in srgb, var(--shine) 55%, transparent);
+  --chip-glint-selected: rgb(255 255 255 / 0.08);
   --glow: rgb(20 24 34 / 0.05);
   --rim: linear-gradient(
     150deg,
@@ -41,6 +43,7 @@
   --disc: #ffffff;
   --disc-ink: #17191e;
   --good: #2c7a57;
+  --chip-good-selected: #9fd4b4;
   --mid: #8a6a2f;
   --low: #b3493f;
   /* the living field: cool neutrals only, so nothing behind the glass argues with what is on it */
@@ -108,6 +111,7 @@
   --shadow: rgb(0 0 0 / 0.6);
   --disc: #f7f3ec;
   --good: #9fd4b4;
+  --chip-good-selected: #2c7a57; /* (chosen is near white here, so its light is the deep green) */
   --mid: #e2c69c;
   --low: #ed9187;
   --field-1: #0d0e11;
@@ -251,28 +255,6 @@
   align-items: center;
   gap: 14px;
   padding-bottom: 10px;
-}
-.vs-back {
-  position: absolute;
-  top: 22px;
-  left: max(16px, env(safe-area-inset-left, 0px));
-  width: var(--target);
-  height: var(--target);
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  color: var(--soft);
-  background: var(--inner);
-  box-shadow: inset 0 1px 0 var(--edge);
-  transition:
-    color var(--respond) ease,
-    background var(--respond) ease,
-    transform var(--respond) var(--ease);
-}
-.vs-back:hover {
-  color: var(--text);
-  background: var(--inner-2);
-  transform: translateX(-2px);
 }
 .vs-top > [data-mark] {
   position: relative;
@@ -838,56 +820,77 @@
 
 /* -- Channels -- */
 .vs-channels {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 .vs-tile {
-  display: flex;
-  flex-direction: column;
+  --mx: -999px;
+  --my: -999px;
+  display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 24px 14px 20px;
-  border-radius: 22px;
-  background: var(--inner);
+  height: 52px;
+  padding: 0 18px 0 14px;
+  border-radius: 16px;
+  color: var(--text);
+  background-color: var(--inner);
   box-shadow: inset 0 1px 0 var(--edge);
   transition:
-    background var(--respond) ease,
-    transform var(--respond) var(--ease),
-    box-shadow var(--respond) ease;
+    background-color var(--respond) ease,
+    color var(--respond) ease,
+    transform var(--respond) var(--ease);
 }
-button.vs-tile:hover {
-  background: var(--inner-2);
+.vs-tile:focus-visible {
+  border-radius: 16px;
+}
+.vs-tile[data-add='true'] {
+  color: var(--soft);
+}
+.vs-tile:hover {
+  background-color: var(--inner-2);
+  background-image: radial-gradient(
+    110px circle at var(--mx) var(--my),
+    var(--chip-glint),
+    transparent 70%
+  );
   transform: translateY(-2px);
 }
 .vs-tile[aria-expanded='true'] {
-  /* chosen: lit from its tick's corner, with the thinnest line */
-  background: var(--lit), var(--inner-2);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 13%, transparent);
-}
-.vs-tile[data-soon='true'] {
-  opacity: 0.45;
+  --chip-glint: var(--chip-glint-selected);
+  background-color: var(--select);
+  color: var(--select-ink);
+  box-shadow: none;
 }
 .vs-tile .vs-name {
-  font-size: 16px;
+  color: inherit;
+}
+.vs-channel-mark {
+  display: block;
+  flex: none;
+  width: 21px;
+  height: 21px;
+}
+.vs-tile .vs-channel-mark[data-mark='telegram'] {
+  width: 18.5px;
+  height: 18.5px;
 }
 .vs-state {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  min-height: 18px; /* (the + tile has no state: its name stands where the others' do) */
   font-size: 13px;
-  color: var(--soft);
+  color: var(--quiet);
+}
+.vs-tile[aria-expanded='true'] .vs-state {
+  color: color-mix(in srgb, var(--select-ink) 62%, transparent);
 }
 .vs-dot {
+  flex: none;
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: var(--quiet);
-}
-.vs-dot[data-on='true'] {
   background: var(--good);
-  box-shadow: 0 0 8px var(--good);
+}
+.vs-tile[aria-expanded='true'] .vs-dot {
+  background: var(--chip-good-selected);
 }
 .vs-more-in {
   display: flex;
@@ -1901,7 +1904,8 @@ button.vs-tile:hover {
   }
   .vs-band {
     display: grid;
-    grid-template-columns: 96px 1fr 64px;
+    /* (the number column fits its longest word, "self-contained", and "100 · rests 100" on one line; the bar is shorter) */
+    grid-template-columns: 96px minmax(0, 1fr) 108px;
     grid-template-areas: 'top tube num' 'trail trail trail';
     align-items: center;
     gap: 4px 12px;
@@ -1974,6 +1978,9 @@ button.vs-tile:hover {
     grid-area: num;
     text-align: right;
   }
+  .vs-band-num span {
+    white-space: nowrap; /* (its numbers on one line; a word of several may take two) */
+  }
 }
 @keyframes vs-flow-left {
   to {
@@ -1986,9 +1993,6 @@ button.vs-tile:hover {
   }
 }
 @media (max-width: 520px) {
-  .vs-channels {
-    grid-template-columns: 1fr 1fr;
-  }
   .vs-account-line {
     column-gap: 10px;
     padding-left: 10px;
@@ -2907,19 +2911,6 @@ button.vs-tile:hover {
   width: 30px;
   height: 30px;
 }
-.vs-tile[data-add='true'] .vs-disc {
-  background: var(--inner-2);
-  color: var(--soft);
-  box-shadow: inset 0 1px 0 var(--edge);
-  transition:
-    color var(--respond) ease,
-    rotate var(--reveal) var(--ease);
-}
-.vs-tile[data-add='true']:hover .vs-disc,
-.vs-tile[data-add='true'][aria-expanded='true'] .vs-disc {
-  color: var(--text);
-  rotate: 90deg;
-}
 .vs-panel {
   display: flex;
   flex-direction: column;
@@ -2949,6 +2940,11 @@ button.vs-tile:hover {
   display: inline-flex;
   align-items: center;
   gap: 12px;
+}
+.vs-row-mark .vs-channel-mark {
+  width: 30px;
+  height: 30px;
+  padding: 5px;
 }
 .vs-panel .vs-keyform {
   padding: 4px 0 2px;
@@ -3042,7 +3038,10 @@ a.vs-act {
   box-shadow: inset 0 1px 0 var(--edge);
   text-align: center;
 }
-.vs-phone-start .vs-disc {
+.vs-phone-start .vs-channel-mark {
+  width: 56px;
+  height: 56px;
+  padding: 12px;
   margin-bottom: 6px;
 }
 .vs-phone-start .vs-act {
@@ -3114,6 +3113,17 @@ a.vs-act {
   letter-spacing: 0.16em;
 }
 
+.vs-qr-other {
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.vs-qr-other:hover {
+  color: var(--text);
+}
+
 /* The app, coming: a small card with its own icon, never a line of text */
 .vs-soon {
   display: flex;
@@ -3131,15 +3141,9 @@ a.vs-act {
   place-items: center;
   width: 46px;
   height: 46px;
-  border-radius: 13px;
-  background: radial-gradient(120% 120% at 30% 15%, var(--orb-1), var(--orb-2) 70%);
-  box-shadow:
-    inset 0 1px 0 var(--shine),
-    0 10px 20px -12px var(--shadow);
 }
 .vs-soon-icon img {
-  width: 58%;
-  height: 58%;
+  width: 28px;
 }
 .dark .vs-soon-icon img {
   filter: brightness(0) invert(1);

@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react';
 import Link from 'next/link';
 import { Pane } from '../components/glass';
 import { Open, Sheet } from '../components/mind';
+import { recall, remember } from '../lib/last';
 import './prompts.css';
 
 // Prompts: every text Viventium is given that the prompt ledger keeps as a file (brain/prompts/ledger.json), by
@@ -36,7 +37,7 @@ const kept = (p: Prompt) =>
   p.set_aside ? 'The shipped text, for now' : p.yours ? 'Yours' : 'As shipped';
 
 export default function PromptsPage() {
-  const [state, setState] = useState<Prompts | null>(null);
+  const [state, setState] = useState<Prompts | null>(() => recall<Prompts>('prompts')); // (at once)
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
@@ -47,7 +48,7 @@ export default function PromptsPage() {
         if (!reply.ok) throw new Error();
         const fresh = (await reply.json()) as Prompts;
         if (here) {
-          setState(fresh);
+          setState(remember('prompts', fresh));
           setNotice('');
         }
       } catch {

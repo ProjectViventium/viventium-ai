@@ -10,10 +10,17 @@ type Where = { params: Promise<{ page: string }> };
 
 export async function GET(req: Request, { params }: Where) {
   const { page } = await params;
-  if (!PAGES.has(page)) return new NextResponse('No such page.', { status: 404 });
+  if (!PAGES.has(page) && page !== 'orbit')
+    return new NextResponse('No such page.', { status: 404 });
   if (!allowed(req, false)) return new NextResponse('Not from here.', { status: 403 });
+  const arg = page === 'orbit' ? new URL(req.url).searchParams.get('topic') : 'show';
+  if (!arg || (page === 'orbit' && !['Work', 'Life', 'Active'].includes(arg)))
+    return new NextResponse(null, { status: 400 });
   try {
-    return NextResponse.json(await settings([page, 'show']), { headers });
+    const data = await settings([page, arg]);
+    // An older service treats unknown commands as a request for full Settings.
+    if (page === 'orbit' && !Array.isArray(data)) return new NextResponse(null, { status: 502 });
+    return NextResponse.json(data, { headers });
   } catch {
     return new NextResponse('It could not be read.', { status: 500 });
   }

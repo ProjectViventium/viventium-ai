@@ -465,6 +465,14 @@ def _his_id(msg: dict) -> str:
     return f"tg-{(msg.get('chat') or {}).get('id')}-{msg.get('message_id')}"
 
 
+def _own_words(msg: dict) -> bool:
+    """Whether a message is its sender's own, written or recorded by them in the chat: never one forwarded from anyone
+    (forward_origin, or the older forward_* fields), nor one Telegram sent for them later (a scheduled message:
+    is_from_offline)."""
+    return not msg.get("is_from_offline") and not any(
+        key in msg for key in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date"))
+
+
 def _command(msg: dict) -> str:
     """The bot command his message is, by Telegram's own typed entity (from its menu, or typed): "call" for /call, "" for
     none. Only a message that is the command alone: a command with words after it is his words to her, as before."""
@@ -502,50 +510,88 @@ def _mac_page() -> str:
 
 
 def _phone_set_up() -> bool:
-    """Whether a phone was ever paired on this Mac (settings/runtime.phone_paired): one that never was trusts none of
+    """Whether a phone is paired on this Mac now (settings/runtime.phone_paired): one that never was trusts none of
     Viventium's certificates yet, so the phone's address opens nothing on it."""
     from settings import runtime
     return runtime.phone_paired()
 
 
-def _phone_shut(lines: dict) -> str:
-    """Why the phone's doors on this network are shut where this Mac is now, as the doors themselves decide it
-    (call/phone.shut_for: this Mac's address and network now, and the network calling from the phone was turned on
-    in); "" when they may be open."""
-    from call import phone
+def _phone_here() -> tuple[str, str]:
+    """This Mac's address on your network now and which network that is ("" for each it does not have)."""
     from settings import runtime
     where = runtime.phone_address()
     ip = where.get("ip") or ""
-    return phone.shut_for(ip, (where.get("network") or "") if ip else "", (lines.get("VX_LAN_NETWORK") or "").strip())
+    return ip, (where.get("network") or "") if ip else ""
 
 
-def call_words() -> str:
-    """What /call gives him: the call page's address for his phone, the page that calls her (main Viventium's /call gave
-    a link to the call too), and his Mac's own call page for use on this Mac (the phone's address on this Mac is taken
-    as a phone: call/phone.py sends this computer to its own page). Without it, /call would reach her mind as words, and
-    she could hand it to a Worker as a job. While calling from the phone is off, where to turn it on. While its doors
-    are shut where this Mac is now (another Wi-Fi than the one it was turned on in, or no network: call/phone.py) and
-    calling from away is not ready, that, and how it is moved here, never an address or a setup that cannot open there.
-    With no phone ever paired, that it needs a one-time setup and where it starts, never a link that cannot open yet.
-    With calling from away ready, its tailnet address, which works at home too (the Settings page gives the phone the
-    same one); otherwise the one on this Wi-Fi. A blocking read (this Mac's own tables, Tailscale's own command): the
-    channel runs it off its loop."""
+def _phone_shut(lines: dict, here: tuple[str, str] | None = None) -> str:
+    """Why the phone's doors on this network are shut where this Mac is now, as the doors themselves decide it
+    (call/phone.shut_for: this Mac's address and network now, the network calling from the phone was turned on in, and
+    /call's 10 minutes on another Wi-Fi); "" when they may be open."""
+    from call import phone
+    ip, seen = here or _phone_here()
+    return phone.shut_for(ip, seen, (lines.get("VX_LAN_NETWORK") or "").strip())
+
+
+def _phone_visit(lines: dict, here: tuple[str, str], sent) -> bool:
+    """His /call on another Wi-Fi than the one calling from the phone was turned on in (by the rule of home alone,
+    call/phone.home_rule): the doors open there for 10 minutes from his message (call/phone.open_visit).
+    True once they may; False anywhere else, with no time of his message, or a message already older than 10
+    minutes (one answered after a restart): nothing is opened then."""
+    from call import phone
+    ip, seen = here
+    if phone.home_rule(ip, seen, (lines.get("VX_LAN_NETWORK") or "").strip()) != "elsewhere":
+        return False
+    try:
+        return phone.open_visit(seen, sent) > 0
+    except OSError as error:  # (her state could not be written: nothing opens, and /call says so as before)
+        log.warning("/call: the doors could not be opened on this Wi-Fi (%s)", type(error).__name__)
+        return False
+
+
+CALL = "Tap to call me."
+CALL_HERE = "Tap to call me. Your phone can reach me on this Wi-Fi for 10 minutes."  # (/call opened the doors here)
+CALL_MAC = "Tap to call me on your Mac."  # (nothing known of the phone: its settings could not be read)
+# Why the phone cannot call her now, in one plain line each (call_words): never a how-to, never a setting to read.
+CANNOT = {"off": "Calls from your phone are off.", "elsewhere": "Your phone can't reach me on this Wi-Fi yet.",
+          "nowhere": "Your phone can't reach me right now.", "unpaired": "Your phone isn't connected yet."}
+
+
+def call_words(sent=None) -> tuple[str, list[list[dict]]]:
+    """What /call gives him (main Viventium's /call gave a link to the call too): one short line, and the call as
+    buttons, each a label and never an address to read (Telegram's URL buttons). While the phone can reach her, "Tap to
+    call me." and two buttons, one for his phone and one for his Mac (the phone's address on the Mac is taken as a phone:
+    call/phone.py sends this computer to its own page). While it cannot, the line says why, true as read on the phone;
+    where one tap on his Mac fixes it, that tap is the first button (Settings opened at the phone, where the code to scan
+    and the switch are); then his Mac's own call, saying what it is. Each link to the Mac's own page says "your Mac" in
+    its label, since on a phone it opens nothing. The phone cannot call her while calling from the phone is off, while
+    its doors are shut where the Mac is now (another Wi-Fi than the one it was turned on in, or no network:
+    call/phone.py) and calling from away is not ready, or with no phone ever paired. With calling from away ready, its
+    tailnet address, which works at home too (the Settings page gives the phone the same one); otherwise the one on this
+    Wi-Fi. Without this, /call would reach her mind as words, and she could hand it to a Worker as a job. On another
+    Wi-Fi with a phone already paired, his /call (sent: Telegram's time of his message; only his own /call gives one)
+    opens the phone's doors there for 10 minutes from it (_phone_visit), and the line says so. A blocking read (this
+    Mac's own tables, Tailscale's own command): the channel runs it off its loop."""
     mac = _mac_page()
-    here = f"On this Mac, call me here:\n{mac}"
+
+    def cannot(why: str, fix: str = "") -> tuple[str, list[list[dict]]]:
+        rows = [[{"text": f"{fix}, on your Mac", "url": f"{mac}/settings#phone"}]] if fix else []
+        return CANNOT[why], [*rows, [{"text": "Call me on your Mac", "url": mac}]]
+
     try:
         lines = _phone_lines()
-    except Exception as error:  # (the settings could not be read: said, never a guess at an address)
+    except Exception as error:  # (the settings could not be read: the Mac's call alone, never a guess at an address)
         log.warning("/call: this Mac's phone settings could not be read (%s)", type(error).__name__)
-        return f"I couldn't read this Mac's phone settings just now, so no phone link this time.\n\n{here}"
+        return CALL_MAC, [[{"text": "On your Mac", "url": mac}]]
     origin = (lines.get("VX_LAN_ORIGIN") or "").strip()
     if not origin or lines.get("VX_PHONE") == "off":
-        return ('Calling from your phone is off on this Mac. Turn on "Call from your phone" in Settings (Channels, then '
-                f'Phone), then send /call again.\n\n{here}')
+        return cannot("off", "Connect your phone")
     try:
-        shut = _phone_shut(lines)
+        here = _phone_here()
+        shut = _phone_shut(lines, here)
     except Exception as error:  # (where this Mac is could not be read: what /call said before, never a guess at why)
         log.warning("/call: this Mac's network could not be read (%s)", type(error).__name__)
-        shut = ""
+        here, shut = None, ""
     set_up, away = _phone_set_up(), ""
     if set_up or shut:  # (with no phone paired and its doors open here, Tailscale is not asked, as before)
         try:
@@ -553,18 +599,21 @@ def call_words() -> str:
         except Exception as error:  # (Tailscale or its state could not be read: the address on this Wi-Fi, as before)
             log.warning("/call: calling from away could not be read (%s)", type(error).__name__)
     if shut in ("no_address", "untold") and not away:
-        return f"This Mac is not on a network your phone could reach it on right now, so no phone link this time.\n\n{here}"
-    if shut and not away:
-        return ("Calling from your phone is off on this Wi-Fi. It works only on the Wi-Fi it was turned on in. To move "
-                'it here, open Settings on this Mac (Channels, then Phone), turn "Calls from your phone" off, then press '
-                f'"Connect your phone":\n{mac}/settings\nTo call from anywhere, set up "Away from home too, through '
-                f'Tailscale" in the same place.\n\n{here}')
+        return cannot("nowhere")  # (no network here: nothing on the Mac moves the doors to one)
+    if here and set_up and not away and _phone_visit(lines, here, sent):  # (also while open: 10 minutes from this one)
+        return CALL_HERE, [[{"text": "On your phone", "url": origin}, {"text": "On your Mac", "url": mac}]]
+    if shut and not away:  # (Settings remembers this Wi-Fi when it is chosen there: the doors open on it)
+        return cannot("elsewhere", "Use this Wi-Fi")
     if not set_up:
-        return (f"Your phone needs a one-time setup first. It starts on this Mac, in Settings (Channels, then Phone):\n"
-                f"{mac}/settings\n\n{here}")
-    if away:
-        return f"Call me here, from your phone, wherever you are (through Tailscale):\n{away}\n\n{here}"
-    return f"Call me here, from your phone on the same Wi-Fi as this Mac:\n{origin}\n\n{here}"
+        return cannot("unpaired", "Connect your phone")
+    return CALL, [[{"text": "On your phone", "url": away or origin}, {"text": "On your Mac", "url": mac}]]
+
+
+def written_out(text: str, buttons: list[list[dict]]) -> str:
+    """The same answer as plain text, for when Telegram refuses its buttons: its line, then each address under its
+    button's label, in the buttons' order."""
+    return "\n\n".join([text, "\n".join(f"{b['text']}: {b['url']}" for row in buttons for b in row)])
+
 
 def _not_arrived(ref: dict) -> str:
     """What he is told, in a message of its own, of a file of his that did not arrive (Telegram._receive's reference):
@@ -930,11 +979,24 @@ class Telegram:
         own id: never a turn of her mind, so never a Worker's job."""
         if _command(msg) != "call":
             return False
-        words = await asyncio.to_thread(call_words)
+        words, buttons = await asyncio.to_thread(call_words, msg.get("date"))
         self._enqueue(f"call-{(msg.get('chat') or {}).get('id')}-{msg.get('message_id')}", None, words, plain=True,
-                      notice=True)
+                      notice=True, buttons=buttons)
         note("call command", item=_his_id(msg))
         return True
+
+    def _owners_own(self, msgs: list[dict]) -> bool:
+        """Whether her reply to these may be asked of your ChatGPT plan when it is her chosen mind, as a typed turn's is
+        (as a typed turn's is): each is the enrolled owner's own message in their private chat with her bot. Enrolled
+        is the pairing made from Settings on this Mac (core/telegram_approvals.enrolled: a one-time link that only this
+        Mac's own Settings page makes); an owner kept from a first contact before that (d417dd0f: it shows no tie to
+        this Mac), a stranger, a group, a forwarded or scheduled message and her own check-ins never are."""
+        owner = telegram_approvals.read(OWNER)
+        bot = getattr(self.bot, "id", "")
+        return bool(msgs) and all(
+            _own_words(msg) and (msg.get("chat") or {}).get("type") == "private"
+            and telegram_approvals.enrolled(owner, bot, (msg.get("chat") or {}).get("id"), (msg.get("from") or {}).get("id"))
+            for msg in msgs)
 
     async def _answer(self, msgs: list[dict]) -> bool:
         """Her one reply to these messages; True once it is settled: written and kept for sending (the outbox sends it,
@@ -1061,7 +1123,8 @@ class Telegram:
             spoken_back = voice and voice_on()  # (the voice switch off: her answer is text)
             # (the runtime acts on his own words only, never on what a file says)
             text = attachments.said(words)
-            await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id)
+            await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id,
+                                     attended=self._owners_own(msgs))
             begun = time.time()
             reply, waited = await self._reply_kept(msgs, "answering", voice=spoken_back, user_input=words, chat_ctx=turn_ctx)
             replies = [reply]
@@ -1206,14 +1269,16 @@ class Telegram:
     # -- The outbox: each message she sends, kept until Telegram has it, sent once --
 
     def _enqueue(self, item: str, speech: str | None, text: str, voice: bool = False, kept: str = "",
-                 plain: bool = False, literal: bool = False, notice: bool = False, voiced: str = "", direction: str = "") -> None:
+                 plain: bool = False, literal: bool = False, notice: bool = False, voiced: str = "", direction: str = "",
+                 buttons: list | None = None) -> None:
         """One reply of hers, as the messages Telegram will show, each with its own immutable words, destination and
         send state, kept (state/core/telegram-outbox.json) until Telegram has it or refused it. `kept` is what her
         history keeps once all of it is sent (her words, or a note of a voice note). `plain`: the channel's own words,
         sent exactly as written (a file's name in them is never read as Markdown or as a voice control). `notice`:
         Light's own notice, which her history keeps as Light's elsewhere (Telegram.notice): no row here. `voiced`: a
         voice note's words as her voice was given them, its own controls kept, where `text` is the copy shown and kept
-        (Queen.voiced): its voice is made of them; its caption, any text in its place and her history of `text`."""
+        (Queen.voiced): its voice is made of them; its caption, any text in its place and her history of `text`.
+        `buttons`: with `plain`, Telegram's URL buttons (rows of a label and its address) under the last message."""
         if literal:
             # Slice without trimming or inserting formatting. Even astral characters fit Telegram's limit.
             parts = [("plain", text[i:i + 2000]) for i in range(0, len(text), 2000)]
@@ -1235,6 +1300,7 @@ class Telegram:
                             **({"attempt": attempt} if attempt else {}), **({"notice": True} if notice else {}),
                             "kind": kind, "text": words, **({"voiced": voiced} if voiced and kind == "voice" else {}),
                             **({"direction": direction} if direction and kind == "voice" else {}),
+                            **({"buttons": buttons} if buttons and kind == "plain" and n == len(parts) - 1 else {}),
                             "kept": (kept or unbroken(text)) if n == 0 else "",
                             "chat": self.chat_id, "state": "pending", "first": now, "next": now})
         self.wake.set()
@@ -1315,9 +1381,21 @@ class Telegram:
                 sent = await self.bot.call("sendVoice", files={"voice": ("reply.ogg", ogg, "audio/ogg")}, chat_id=entry["chat"],
                                            **({"caption": caption} if fits else {}))
                 note("sent", voice=True, seconds=round(time.time() - started, 2), text=entry.get("voiced") or entry["text"])
-            elif entry["kind"] == "plain":  # (the channel's own words, exactly as written)
-                sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=entry["text"])
-                note("sent", voice=False, part=entry["part"], parts=entry["parts"], text=entry["text"])
+            elif entry["kind"] == "plain":  # (the channel's own words, exactly as written, with its buttons if any)
+                how = {"buttons": "sent"} if entry.get("buttons") else {}
+                try:
+                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=entry["text"],
+                                               **({"reply_markup": {"inline_keyboard": entry["buttons"]}}
+                                                  if entry.get("buttons") else {}))
+                except RuntimeError as e:  # (Telegram refused the message with its buttons: the same answer, as text)
+                    if not entry.get("buttons") or getattr(e, "code", 0) != 400:
+                        raise
+                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"],
+                                               text=written_out(entry["text"], entry["buttons"]))
+                    # (said in her log: which way it went, and Telegram's reason with any address it quoted left out)
+                    reason = re.sub(r"'[^']*'", "'…'", str(e).partition(": ")[2])[:200]
+                    how = {"buttons": "as text", "refused": f"400 {reason}"}
+                note("sent", voice=False, part=entry["part"], parts=entry["parts"], text=entry["text"], **how)
             else:
                 try:  # Markdown as real formatting (main's Telegram HTML), else exactly as she wrote it; a link of hers to a
                     # file she never offered is its label, in this message only (attachments.shown_as_link)
@@ -1674,7 +1752,10 @@ class Telegram:
             Args:
                 path: The file's full path, as a Worker result or the user gave it.
             """
-            file = Path(path).expanduser()
+            try:
+                file = Path(path).expanduser()
+            except RuntimeError:  # ("~45", "~$report.docx": no such home on this Mac, so no file of it here)
+                raise ToolError(f"No file at {path}.") from None
             queen = getattr(self, "queen", None)
             speech = getattr(ctx, "speech_handle", None)
             if isinstance(queen, Queen) and await queen.worker_offer("", speech, str(file.absolute())):
@@ -1750,7 +1831,16 @@ class Telegram:
                 replacement = self._voice_tool(description)
                 await self.queen.update_tools([replacement if t is registered else t for t in self.queen.tools])
 
-    async def text(self, text: str) -> None:  # put_in_chat: here it is simply a message, in her reply's receipt
+    async def text(self, text: str, told: str = "") -> Receipt | None:  # put_in_chat: here it is simply a message, in
+        # her reply's receipt. told: words shown as they are, told only once Telegram has them (a result's plain notice,
+        # Queen._present): kept under that key alone (_recover finds them by it) and their own outcome given back.
+        if told:
+            self._enqueue(told, told, text)
+            if told not in self.outcomes:
+                future = self.settled.setdefault(told, asyncio.get_event_loop().create_future())
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(asyncio.shield(future), RETRY_FOR + 120)
+            return self.outcomes.get(told) or Receipt("unknown", why="no outcome from Telegram in time")
         key, speech = f"chat-{time.time_ns()}", bq._speech_now(self.queen)
         self._enqueue(key, getattr(speech, "id", None), text)
         if speech is not None:

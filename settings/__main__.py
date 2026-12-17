@@ -38,6 +38,9 @@ elif action in ("subconscious", "scheduling", "prompts"):  # a page of its own: 
     import importlib
     page = importlib.import_module(f"settings.{action}")
     print(json.dumps(page.apply(json.load(sys.stdin)) if sys.argv[2:3] == ["apply"] else page.show()))
+elif action == "orbit":  # the open conversation shortcut, read only
+    from settings import orbit
+    print(json.dumps(orbit.show(sys.argv[2])))
 elif action == "menu":  # the menu bar's panel (tools/menubar/main.swift): what it shows, or one change from it
     print(json.dumps(service.menu_apply(json.load(sys.stdin)) if sys.argv[2:3] == ["apply"] else service.menu()))
 elif action == "phone-off":  # ./vx restore: calling from the phone off until it is paired on this Mac again (no restart)

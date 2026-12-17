@@ -26,6 +26,7 @@ export type Option = {
   tried: boolean;
   needs: string; // "" | "key:NAME" | "signin:NAME" | "model"
   needs_name?: string;
+  connection?: 'key' | 'mind' | 'plan' | ''; // the exact credential route, even when available
   account?: string; // the account (System) that would make it ready
   install?: Install | null; // with needs "model": one click gets it
 };
@@ -85,7 +86,8 @@ export type Account = {
   background?: boolean;
   // on: kept (the Keychain, or logged in); use: Light uses it (you can turn it off; nothing is logged out or deleted);
   // state: how it was last found when it is not answering ("limited", "sign_in", "down"), else ""
-  key: { name: string; on: boolean; use: boolean; state: string };
+  // by: what found its fault, "voice" (her voice's own provider) or "" (a turn of her mind's)
+  key: { name: string; on: boolean; use: boolean; state: string; by?: string };
   plan?: {
     id: string;
     name: string;
@@ -95,7 +97,13 @@ export type Account = {
     state: string;
     install?: Install | null;
     signing_in?: boolean; // its own sign-in, started here, is under way (the page looks every two seconds meanwhile)
+    plan_name?: string; // verified by the sign-in check
+    job_plan_name?: string; // reported by the last native job, which may have used another sign-in
+    line?: string; // how much is left, as its own Worker jobs last reported it, with its time; absent until then
     accounts: Added[]; // the other accounts you added for it (xPerfect's Connections), each its own sign-in
+    email?: string; // the address this Mac's own sign-in is signed in with, where it can be told
+    removed?: boolean; // this Mac's own sign-in removed from the page: not used, not shown; Add account offers it back
+    order?: string[]; // their order of its sign-ins ("" this Mac's own, else an added account's id): the top one first
   };
   // The conscious mind on your subscription: a sign-in Viventium makes itself (in your browser, kept in its Keychain
   // item), apart from the Workers' own. setup: where to approve it and your one-time code, while one waits for you;
@@ -114,6 +122,7 @@ export type Account = {
     usage?: string;
     privacy?: string;
     registrations?: { account: string; email?: string; workspace?: string }[];
+    reconnect?: string; // the registration Reconnect starts from: "" (a new one) once it was revoked or refused
   };
 };
 export type Added = {
@@ -123,7 +132,11 @@ export type Added = {
   use: boolean;
   state: string;
   setup?: { url: string; code: string; input: boolean; again?: boolean }; // again: its sign-in ended unfinished
+  checking?: boolean; // a run marked it to sign in again: its own status check has not answered yet
   same?: string; // signed in as the same account as this one ("yours", or another you added): no backup
+  plan_name?: string; // its plan, where its own Worker jobs reported one (Codex does; Claude does not)
+  line?: string; // how much is left, as its jobs last reported it, with its time; absent until then
+  email?: string; // the address it is signed in with, where it can be told
 };
 export type MediaKind = 'photos' | 'videos';
 
@@ -148,6 +161,7 @@ export type Settings = {
   last_mind?: { provider?: string; model?: string };
   paused?: boolean; // the mind runs on your subscription, turned off or not signed in, with no backup: replies pause
   accounts: Account[];
+  usage_status?: 'available' | 'partial' | 'unsupported' | 'unavailable';
   media: {
     parts: Record<MediaKind, { name: string; hint: string; options: Option[] }>;
     choices: Record<MediaKind, string>;
@@ -159,8 +173,7 @@ export type Settings = {
   workers_note: string;
   call_mode: string;
   call_modes: { id: string; name: string; hint: string }[];
-  // How Viventium shows above the conversation: its mark and dots (built in), or Soulface, an add-on that is on this Mac
-  // only once asked for (settings/install.py ADDONS). chosen: what was asked for; shown: what the page shows now.
+  // Both views are built in. Only the enabled face loads its renderer.
   presence: {
     chosen: 'dots' | 'soulface';
     shown: 'dots' | 'soulface';
@@ -248,7 +261,9 @@ export type Change = Partial<{
     account?: string;
   };
   add_account: { id: string };
-  remove_account: { id: string; account: string };
+  remove_account: { id: string; account: string }; // account "": this Mac's own sign-in (Viventium stops using it)
+  add_back: { id: string }; // this Mac's own sign-in, removed before, used again
+  accounts_order: { id: string; order: string[] };
   account_input: { account: string; value: string };
   account_signin: { id: string; account: string };
   profile: string;
@@ -301,12 +316,19 @@ export type Saved = {
 
 // The settings, and how long ago they were looked at (ms). The server answers at once from its last look while nothing
 // it read has changed; fresh: a new look, waited for (app/api/settings/route.ts).
-export async function look(fresh = false): Promise<{ settings: Settings; age: number }> {
-  const reply = await fetch(fresh ? '/api/settings?fresh=1' : '/api/settings', {
+export async function look(
+  fresh = false
+): Promise<{ settings: Settings; age: number; changed: boolean }> {
+  // (?now=1: its last look at once even after a change, told so; this page then asks afresh at once)
+  const reply = await fetch(fresh ? '/api/settings?fresh=1' : '/api/settings?now=1', {
     cache: 'no-store',
   });
   if (!reply.ok) throw new Error('The settings could not be read.');
-  return { settings: await reply.json(), age: Number(reply.headers.get('x-settings-age') ?? 0) };
+  return {
+    settings: await reply.json(),
+    age: Number(reply.headers.get('x-settings-age') ?? 0),
+    changed: reply.headers.get('x-settings-changed') === '1', // (shown at once; a newer look is under way)
+  };
 }
 
 export async function show(fresh = false): Promise<Settings> {

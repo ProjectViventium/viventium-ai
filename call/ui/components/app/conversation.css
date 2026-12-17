@@ -1,0 +1,556 @@
+/* The toolbar is in flow. Everything below it is one live room, including notices,
+   mode changes and the composer. The thread always owns its own scroll viewport. */
+.vx-chat {
+  --chat-ink: #202228;
+  --chat-soft: #525762;
+  --chat-line: rgb(34 40 56 / 13%);
+  --chat-glass: rgb(255 255 255 / 69%);
+  --chat-shadow: rgb(3 11 30 / 16%);
+  --chat-shine: rgb(255 255 255 / 98%);
+  --chat-hover: rgb(32 36 48 / 6%);
+  --chat-haze: rgb(95 105 129 / 10.5%);
+  --chat-ground: #eef0f3;
+  --chat-edge: rgb(20 24 34 / 11%);
+  --chat-edge-focus: rgb(20 24 34 / 30%);
+  --chat-good: #2c7a57;
+  --chat-width: 780px;
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  height: calc(100dvh - var(--vx-bar, 0px));
+  background:
+    radial-gradient(ellipse 92% 70% at 25% 19%, var(--chat-haze), transparent 85%),
+    var(--chat-ground);
+  color: var(--chat-ink);
+}
+.dark .vx-chat {
+  --chat-ink: #f0f1f4;
+  --chat-soft: #c2c6cf;
+  --chat-line: rgb(232 240 255 / 16%);
+  --chat-glass: rgb(26 27 30 / 77%);
+  --chat-shadow: rgb(0 0 0 / 58%);
+  --chat-shine: rgb(255 255 255 / 19%);
+  --chat-hover: rgb(229 236 255 / 8%);
+  --chat-haze: rgb(78 85 106 / 29%);
+  --chat-ground: #0e0f12;
+  --chat-edge: rgb(255 255 255 / 10%);
+  --chat-edge-focus: rgb(255 255 255 / 26%);
+  --chat-good: #9fd4b4;
+}
+.vx-chat :is(button, a):focus-visible {
+  outline: 2px solid var(--chat-ink);
+  outline-offset: 1px;
+}
+.vx-audio-unlock button,
+.vx-chat .vx-topics a {
+  color: var(--chat-ink);
+  background: var(--chat-glass);
+  border: 1px solid var(--chat-line);
+  backdrop-filter: blur(18px);
+}
+.vx-conversation {
+  min-height: 0;
+  flex: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) min(76px, 17%) auto;
+}
+.vx-conversation[data-thread='true'] {
+  grid-template-rows: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+}
+/* Pinning a large face reserves room for the first reply before it arrives. */
+@media (min-width: 641px) and (min-height: 680px) {
+  .vx-conversation[data-size='large'] {
+    grid-template-rows: minmax(0, 1.8fr) minmax(172px, 1fr) auto;
+  }
+}
+.vx-conversation[data-compact='true'] {
+  grid-template-rows: clamp(100px, 19%, 144px) minmax(0, 1fr) auto;
+}
+.vx-stage {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  place-items: center;
+  container-type: size;
+}
+.vx-chat .flux {
+  position: absolute;
+  transform: none;
+  pointer-events: none;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  opacity: 0.48;
+  mask-image: linear-gradient(90deg, #000, transparent 45%, transparent 55%, #000);
+}
+.vx-locus {
+  --face-side: min(clamp(260px, min(51vh, 54vw), 520px), 100cqh, 100cqw);
+  position: relative;
+  width: min(800px, 98%);
+  height: min(100%, clamp(260px, min(51vh, 54vw), 520px));
+}
+.vx-tile {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.vx-soul {
+  width: var(--face-side);
+  aspect-ratio: 1;
+}
+.vx-identity {
+  line-height: 0;
+}
+.vx-identity > span,
+.vx-identity canvas {
+  width: min(44cqh, 32cqw, 156px) !important;
+  height: min(44cqh, 32cqw, 156px) !important;
+}
+.vx-soul-label {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 1.5%;
+  text-align: center;
+  color: var(--chat-soft);
+  font-weight: 510;
+  font-size: 12px;
+  letter-spacing: 0.3em;
+  text-transform: uppercase;
+  pointer-events: none;
+}
+.vx-locus:has(.vx-topics) .vx-soul-label {
+  display: none;
+}
+.vx-orbit button,
+.vx-topics a {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  border-radius: 999px;
+  color: var(--chat-soft);
+  font-size: 15px;
+  min-height: 44px;
+  padding: 3px 10px;
+  cursor: pointer;
+  transition:
+    color 0.18s ease,
+    background 0.18s ease;
+}
+.vx-orbit button {
+  position: absolute;
+}
+.vx-orbit button[data-topic='Viventium'] {
+  left: 6%;
+  top: 27%;
+  flex-direction: row-reverse;
+}
+.vx-orbit button[data-topic='Work'] {
+  right: 9%;
+  top: 27%;
+}
+.vx-orbit button[data-topic='Life'] {
+  left: 10%;
+  bottom: 31%;
+  flex-direction: row-reverse;
+}
+.vx-orbit button[data-topic='Active'] {
+  right: 6%;
+  bottom: 31%;
+}
+.vx-orbit button i,
+.vx-mind[data-state]::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  background: var(--chat-ink);
+  box-shadow: 0 0 9px color-mix(in srgb, var(--chat-ink) 62%, transparent);
+  border-radius: 50%;
+}
+.vx-orbit :is(button:hover, button[aria-expanded='true'], a:hover),
+.vx-chat :is(.vx-thread-size:hover, .vx-compose-foot a:hover, .vx-audio-unlock button:hover) {
+  background: var(--chat-hover);
+  color: var(--chat-ink);
+}
+.vx-topics {
+  position: absolute;
+  inset-inline: 6px;
+  bottom: 4%;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+.vx-topics a {
+  min-height: 36px;
+  font-size: 14px;
+  padding-inline: 14px 9px;
+  gap: 5px;
+}
+.vx-thread-size {
+  position: absolute;
+  right: max(calc(50% - 390px), 10px);
+  bottom: 3%;
+  display: flex;
+  align-items: center;
+  color: var(--chat-soft);
+  border-radius: 999px;
+  font-size: 13px;
+  background: color-mix(in srgb, var(--chat-ground) 74%, transparent);
+}
+.vx-thread-size svg {
+  position: absolute;
+  pointer-events: none;
+}
+.vx-thread-size svg:first-child {
+  left: 11px;
+}
+.vx-thread-size svg:last-child {
+  right: 9px;
+}
+.vx-thread-size select {
+  appearance: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  min-height: 44px;
+  padding: 0 26px 0 33px;
+  background: transparent;
+  border-radius: inherit;
+}
+.vx-thread-size select:focus-visible {
+  outline: 2px solid var(--chat-ink);
+}
+.vx-stage:has(.vx-topics) .vx-thread-size {
+  visibility: hidden;
+}
+.vx-conversation[data-compact='true'] .vx-thread-size {
+  top: 50%;
+  bottom: auto;
+  transform: translateY(-50%);
+}
+.vx-thread {
+  position: relative;
+  min-height: 0;
+  overflow: hidden;
+  width: min(var(--chat-width), 100%);
+  margin-inline: auto;
+}
+.vx-prompt {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  padding-inline: 12px;
+  text-align: center;
+  color: var(--chat-soft);
+  font-size: 15px;
+  pointer-events: none;
+}
+.vx-thread [data-slot='message-scroller-content'] {
+  padding: 12px 2px 26px;
+  gap: 18px;
+}
+.vx-thread [data-slot='message'] {
+  color: var(--chat-ink);
+}
+.vx-thread [data-slot='bubble-content'] {
+  font-size: 17px;
+  line-height: 1.52;
+  color: var(--chat-ink);
+}
+.vx-thread [data-slot='bubble'][data-align='end'] {
+  max-width: 84%;
+}
+.vx-thread [data-slot='bubble'][data-align='end'] [data-slot='bubble-content'] {
+  background: var(--chat-hover);
+  border-radius: 20px 20px 5px 20px;
+  padding: 11px 17px;
+}
+.vx-thread [data-slot='message-scroller-viewport'] {
+  /* The transcript already owns follow mode and preserves a reader on prepend. */
+  overflow-anchor: none;
+  mask-image: linear-gradient(transparent, black 12px, black calc(100% - 9px), transparent);
+}
+.vx-compose-wrap {
+  align-self: end;
+  width: min(var(--chat-width), calc(100% - 32px));
+  margin-inline: auto;
+  padding-bottom: max(24px, env(safe-area-inset-bottom));
+}
+.vx-chat .vx-composer {
+  position: relative;
+  color: var(--chat-ink);
+  background: var(--chat-glass);
+  border: 0;
+  border-radius: 29px;
+  box-shadow:
+    inset 0 1px 1px var(--chat-shine),
+    0 20px 60px -29px var(--chat-shadow),
+    inset 0 0 0 1px var(--chat-edge);
+  padding: 12px 16px;
+  backdrop-filter: blur(23px);
+  filter: none;
+}
+.vx-chat .vx-composer:focus-within {
+  box-shadow:
+    inset 0 1px 1px var(--chat-shine),
+    0 16px 65px -35px var(--chat-shadow),
+    inset 0 0 0 1px var(--chat-edge-focus);
+}
+.vx-composer textarea {
+  min-width: 0;
+  font: inherit;
+  font-size: 17px;
+  line-height: 22px;
+  max-height: min(7lh, 22dvh);
+}
+.vx-composer textarea::placeholder {
+  color: var(--chat-soft);
+}
+.vx-draft > [aria-label^='Files'] {
+  max-height: min(19dvh, 162px);
+  overflow-y: auto;
+}
+.vx-compose-foot {
+  color: var(--chat-soft);
+  font-size: 13px;
+  justify-content: end;
+}
+.vx-compose-foot a {
+  padding: 8px;
+  border-radius: 14px;
+}
+.vx-mind {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  margin-right: auto;
+  gap: 8px;
+}
+.vx-mind span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.vx-mind[data-state='selected']::before {
+  width: 7px;
+  height: 7px;
+  background: var(--chat-good);
+  box-shadow: 0 0 11px color-mix(in srgb, var(--chat-good) 30%, transparent);
+}
+.vx-mind[data-state='paused']::before,
+.vx-mind[data-state='setup']::before {
+  background: var(--destructive);
+}
+.vx-mode {
+  flex-shrink: 0;
+}
+.vx-compose-foot button[data-state] {
+  color: var(--chat-soft);
+  background: transparent;
+  border-color: transparent;
+}
+.vx-compose-foot button[data-state]:hover {
+  color: var(--chat-ink);
+  background: var(--chat-hover);
+}
+.vx-compose-foot button[data-state='on'][aria-label='Toggle microphone'] {
+  background: var(--chat-hover);
+  color: var(--chat-ink);
+}
+.vx-draft button[aria-label='Send'] {
+  color: var(--chat-ground);
+  background: var(--chat-ink);
+}
+.vx-draft button[aria-label='Send']:disabled {
+  opacity: 0.53;
+}
+@container (max-width: 590px) {
+  .vx-orbit button {
+    gap: 6px;
+    font-size: 13px;
+    padding: 2px 6px;
+  }
+  .vx-orbit button[data-topic='Viventium'],
+  .vx-orbit button[data-topic='Life'] {
+    left: 1%;
+  }
+  .vx-orbit button[data-topic='Work'],
+  .vx-orbit button[data-topic='Active'] {
+    right: 1%;
+  }
+  .vx-locus {
+    --face-side: min(95cqh, 56cqw);
+  }
+  .vx-soul-label {
+    font-size: 10px;
+    bottom: 2%;
+  }
+
+  .vx-topics a {
+    padding: 4px 8px;
+    font-size: 13px;
+  }
+}
+@container (max-height: 300px) {
+  .vx-soul-label {
+    display: none;
+  }
+}
+@container (max-height: 225px) {
+  .vx-orbit button[data-topic='Viventium'],
+  .vx-orbit button[data-topic='Work'] {
+    top: 3%;
+  }
+  .vx-orbit button[data-topic='Life'],
+  .vx-orbit button[data-topic='Active'] {
+    bottom: max(23%, 44px);
+  }
+  .vx-thread-size {
+    bottom: 0;
+  }
+  .vx-topics {
+    bottom: 0;
+    flex-wrap: nowrap;
+    justify-content: safe center;
+    overflow-x: auto;
+    padding: 2px;
+  }
+  .vx-topics a {
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+}
+@container (max-height: 158px) {
+  .vx-orbit button[data-topic] {
+    min-height: 34px;
+  }
+}
+/* Two 34px shortcut rows, a 44px size menu and their clearance. */
+@container (max-height: 116px) {
+  .vx-stage:has(.vx-topics) .vx-thread-size {
+    visibility: visible;
+  }
+  .vx-orbit {
+    display: none;
+  }
+}
+@media (max-width: 640px), (max-height: 540px) {
+  .vx-compose-wrap {
+    width: calc(100% - 18px);
+    padding-bottom: max(9px, env(safe-area-inset-bottom));
+  }
+  .vx-chat .vx-composer {
+    padding: 9px 10px;
+    border-radius: 24px;
+  }
+  .vx-compose-foot {
+    gap: 1px;
+  }
+  .vx-compose-foot a {
+    padding-inline: 5px;
+  }
+  .vx-composer textarea {
+    font-size: 16px;
+  }
+  .vx-thread [data-slot='message-scroller-content'] {
+    padding-inline: 16px;
+    gap: 16px;
+  }
+  .vx-chat .vx-composer button {
+    min-height: 40px;
+  }
+}
+@media (max-height: 540px) {
+  .vx-chat {
+    overflow-y: auto;
+  }
+  .vx-conversation {
+    min-height: 240px;
+  }
+  .vx-conversation[data-thread='true'] {
+    grid-template-rows: minmax(84px, 1.2fr) minmax(86px, 1fr) auto;
+  }
+  .vx-conversation[data-compact='true'] {
+    grid-template-rows: min(72px, 19%) minmax(86px, 1fr) auto;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .vx-chat :is(.vx-composer, .vx-topics a, .vx-audio-unlock button) {
+    backdrop-filter: none;
+    background: var(--card);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vx-chat :is(button, a) {
+    transition: none;
+  }
+}
+
+.vx-starter {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 0 auto 7px;
+  padding-inline: 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  color: var(--chat-soft);
+  font-size: 15px;
+  font-weight: 475;
+}
+.vx-starter:hover {
+  color: var(--chat-ink);
+  background: var(--chat-hover);
+}
+.vx-mind[data-state='pending']::before {
+  background: var(--chat-soft);
+  box-shadow: none;
+}
+.vx-mind[data-state='connection']::before {
+  background: var(--destructive);
+}
+@media (max-height: 540px) {
+  .vx-starter {
+    display: none;
+  }
+}
+
+.vx-connect {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  color: var(--chat-soft);
+  font-size: 15px;
+  min-height: 44px;
+  margin-bottom: 7px;
+}
+.vx-connect button {
+  flex-shrink: 0;
+  color: var(--chat-ink);
+  background: var(--chat-hover);
+  padding: 10px 14px;
+  border-radius: 22px;
+  cursor: pointer;
+}
+
+@container (max-width: 590px) {
+  .vx-thread-size {
+    right: 4px;
+    font-size: 12px;
+  }
+  .vx-thread-size svg:first-child {
+    display: none;
+  }
+  .vx-thread-size select {
+    padding-left: 9px;
+  }
+}

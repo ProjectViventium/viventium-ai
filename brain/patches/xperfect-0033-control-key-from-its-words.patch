@@ -1,0 +1,96 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 60fe9a4..f400a72 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -15,7 +15,7 @@ from pathlib import Path
+ from typing import Any, Literal
+ 
+ from fastapi import HTTPException
+-from pydantic import BaseModel, ConfigDict, Field
++from pydantic import BaseModel, ConfigDict, Field, model_validator
+ 
+ from .failure_classification import is_user_resumable_failure
+ from .workspace_continuation import build_workspace_continuation_context, continuation_instruction
+@@ -121,10 +121,23 @@ class Dispatch(StrictModel):
+ class Control(StrictModel):
+     action: Literal["queue", "message", "pause", "resume", "stop", "steer", "retry", "dismiss"]
+     run_id: str = ""
+-    idempotency_key: str = Field(min_length=1, max_length=160)
++    idempotency_key: str = Field(default="", max_length=160)  # (none given with words: made from them, below)
+     message: str = Field(default="", max_length=524288)
+     from_goal_id: str = Field(default="", max_length=160)  # (the accepted goal whose words this passes on)
+ 
++    @model_validator(mode="after")
++    def _key_from_words(self) -> "Control":
++        # A coordinator's model passing words on is given the tool, not this field. With no key, the same action on
++        # the same run with the same words (and the same goal they come from) makes the same key, so a repeat is still
++        # one action; an action without words still names its own key.
++        if not self.idempotency_key:
++            if not self.message:
++                raise ValueError("idempotency_key is required for an action without a message")
++            made = hashlib.sha256(json.dumps(["control-words-v1", self.action, self.run_id, self.from_goal_id,
++                                              self.message], ensure_ascii=False).encode()).hexdigest()
++            self.idempotency_key = f"words-{made[:40]}"
++        return self
++
+     def payload(self) -> str:
+         # Earlier receipts stay byte-exact: from_goal_id is part of the payload only when named.
+         return canonical({k: v for k, v in self.model_dump().items() if k != "from_goal_id" or v})
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 69268bf..16e7f54 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -572,6 +572,25 @@ def test_scope_refusal_names_its_condition(coordinator):
+     assert coordinator._scoped_worker('local', 'owner', scope, ours := made(project_id))['worker_id'] == ours
+ 
+ 
++def test_control_key_made_from_words():
++    # Her coordinator's model passes words on without a key (17 Dec run: one failed step and 3 s): the key is made from
++    # the action, the run, the goal the words come from and the words, so a repeat is the same key (one action, by the
++    # existing receipts); other words, run or action make another; an action without words still needs its own key.
++    def words(**fields):
++        return Control(**{'action': 'message', 'run_id': 'run_a', 'from_goal_id': 'g2',
++                          'message': 'Also add the line kiwi at the very end of count.txt.', **fields})
++    first = words()
++    assert first.idempotency_key.startswith('words-') and words().idempotency_key == first.idempotency_key
++    assert first.payload() == words().payload()
++    assert len({words(message='Also add plum.').idempotency_key, words(run_id='run_b').idempotency_key,
++                words(action='queue').idempotency_key, words(from_goal_id='g3').idempotency_key,
++                first.idempotency_key}) == 5
++    assert words(idempotency_key='given').idempotency_key == 'given'
++    with pytest.raises(ValueError, match='idempotency_key is required'):
++        Control(action='pause', run_id='run_a')
++    assert 'idempotency_key' not in (Control.model_json_schema().get('required') or [])
++
++
+ def test_each_failed_admission_remains_visible_and_siblings_are_attempted(coordinator):
+     cid = create(coordinator)
+     coordinator.accept_turn('local', 'owner', cid, 'turn', 'raw', [Goal(id=str(i), text=str(i)) for i in range(10)])
+@@ -2261,6 +2280,27 @@ def test_native_queen_paused_control_targets_source_and_preserves_queued_followu
+     assert resumes == [work['run_id']]
+ 
+ 
++@pytest.mark.parametrize('source_state', ['paused'])
++def test_control_words_without_key_act_once(delegated_coordinator, source_state):
++    # Patch 0033 on xPerfect's own control path: words queued without a key act once however often they are sent, and
++    # other words are a second action. Receipts are kept per goal (coordinator_actions: conversation, goal, key), so
++    # the same words passed to another goal are that goal's own action.
++    core, cid, work = delegated_coordinator
++    core.store.update_worker_state(work['worker_id'], 'paused')
++
++    def queue(words):
++        return core.control('local', 'owner', cid, 'child',
++                            Control(action='queue', run_id=work['run_id'], message=words))
++    first = queue('Also add the line kiwi at the very end of count.txt.')
++    assert queue('Also add the line kiwi at the very end of count.txt.')['run_id'] == first['run_id']
++    other = queue('Also add the line plum at the very end of count.txt.')
++    assert other['run_id'] != first['run_id']
++    with core.store._connect() as conn:
++        keys = [r[0] for r in conn.execute(
++            "SELECT idempotency_key FROM coordinator_actions WHERE conversation_id=? AND goal_id='child'", (cid,))]
++    assert len(keys) == 2 and all(k.startswith('words-') for k in keys)
++
++
+ @pytest.mark.parametrize('source_state', ['paused'])
+ def test_native_queen_interleaved_followups_save_their_own_effect_receipts(delegated_coordinator, monkeypatch, source_state):
+     core, cid, work = delegated_coordinator

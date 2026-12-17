@@ -12,9 +12,10 @@ A stop moves from stopping to stopped or stop_unconfirmed while its exact work i
 terminal proof becomes backup_on_hold. Both provisional notices leave the job open after delivery.
 A moment that woke her for it keeps its `schedule` and `occurrence` (core/clock).
 
-Who tells it: the process that owns it (`owner`, a live pid): the channel he asked on, while it lives. A job nobody
-owns goes to the channel he is on (`here`): a talking call first, then a typed chat around his turns, then Telegram; one
-asked to be told somewhere goes only there. A job leaves only when told (or cancelled); one told but unconfirmed, a
+Who tells it: the process that owns it (`owner`, a live pid): the channel he asked on, while it lives, unless he is on a
+channel before it when it is told (`ahead`: it lets the job go there). A job nobody owns goes to the channel he is on
+(`here`): a call he is connected to first, then a typed chat around his turns, then Telegram; one asked to be told
+somewhere goes only there. A job leaves only when told (or cancelled); one told but unconfirmed, a
 question waiting for his answer, a quiet result and an unknown delivery stay, visible to her, never told again by
 themselves.
 """
@@ -39,7 +40,9 @@ STOP_CONFIRM_WAIT = 15.0  # seconds to wait for terminal proof before showing th
 STOP_UNCONFIRMED = "stop_unconfirmed"
 STOPPING = ("stopping", STOP_UNCONFIRMED)
 BACKUP_ON_HOLD = "backup_on_hold"
-PROVISIONAL_RESULTS = (STOP_UNCONFIRMED, BACKUP_ON_HOLD)
+ACCOUNTS_OUT = "accounts_out"  # (every account her coordinator can run on is out: said once, moved when one is back)
+ROOM_OUT = "room_out"  # (her coordinator's turn for it given up for room and put again: said once, starts when there is)
+PROVISIONAL_RESULTS = (STOP_UNCONFIRMED, BACKUP_ON_HOLD, ACCOUNTS_OUT, ROOM_OUT)
 TRIES = 3  # failed tellings on one channel before the job is released to another
 WAIT = 300.0  # s the channel that failed waits before it tries again, doubling each time
 PLAN_RETIRED = "ChatGPT plan background work ended. Its workspace and receipts were kept."
@@ -84,6 +87,22 @@ def update(job_id: str, **fields) -> None:
     with _locked() as jobs:
         job = jobs.setdefault(job_id, {"job_id": job_id, "t": round(time.time(), 3), "owner": os.getpid()})
         job.update(fields)
+
+
+def accept(job_id: str, revision: str, **fields) -> tuple[str, bool]:
+    """One job for one turn of theirs, saved before she says she is on it (v051 core/jobs.accept): the flag raised again
+    for the same turn (its input revision), or the same call again, gives back the job already saved, (job, False);
+    else this one is saved with its fields, (job_id, True). revision "": never matched (her own work at a moment)."""
+    with _locked() as jobs:
+        for key, row in jobs.items():
+            if key == job_id or job_id in row.get("repeat_calls", ()):
+                return key, False
+            if revision and row.get("input_revision") == revision:
+                row.setdefault("repeat_calls", []).append(job_id)
+                return key, False
+        jobs[job_id] = {"job_id": job_id, "t": round(time.time(), 3), "owner": os.getpid(),
+                        **({"input_revision": revision} if revision else {}), **fields}
+        return job_id, True
 
 
 def amend(job_id: str, *, clear: tuple[str, ...] = (), **fields) -> bool:
@@ -245,6 +264,13 @@ def tellable(job: dict) -> bool:
     return not (telling.get("version") == job.get("version") and telling.get("state") in ("delivered", "unknown"))
 
 
+def spoken(job: dict) -> bool:
+    """This outcome was told on a call he may have left (call/agent.py away), so it is not told yet: Telegram tells it
+    and its confirmed delivery marks it told. Neither the call nor a channel deferring to it takes it back meanwhile."""
+    mark = job.get("spoken") or {}
+    return "version" in mark and mark["version"] == job.get("version")
+
+
 # -- The channel he is on --
 
 # -- His asks that never started (a late check behind words of hers that did not start them): until his next turn --
@@ -269,15 +295,17 @@ def owed(take: bool = False) -> list[str]:
     return words
 
 
-def here(channel: str) -> None:
+def here(channel: str, *, results_only: bool = False) -> None:
     """This process can tell results on `channel` now: a call in Talk with him there, a typed chat around his turns,
-    Telegram with its owner's chat. Said every 20 s; it lapses after FRESH or when this process ends."""
+    Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his microphone
+    muted, Wing or Listen only: the call's mode says how, call/agent.py result_voice); his moments keep to present().
+    Said every 20 s; it lapses after FRESH or when this process ends."""
     with _locked(_here_file()) as seen:
-        seen[str(os.getpid())] = {"channel": channel, "at": time.time()}
+        seen[str(os.getpid())] = {"channel": channel, "at": time.time(), **({"results": True} if results_only else {})}
 
 
 def gone() -> None:
-    """This process can no longer tell (a hang-up, Listen only)."""
+    """This process can no longer tell (a hang-up, a page left quiet)."""
     with _locked(_here_file()) as seen:
         seen.pop(str(os.getpid()), None)
 
@@ -288,18 +316,37 @@ def present() -> str:
     return taker()
 
 
-def taker() -> str:
-    """The channel he is on now, as the channels themselves say it: the first live one of TAKERS ("" when none)."""
-    with _locked(_here_file()) as seen:
-        live = {v["channel"] for pid, v in seen.items() if _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH}
+def taker(results: bool = False, *, others: bool = False) -> str:
+    """The channel he is on now, as the channels themselves say it: the first live one of TAKERS ("" when none).
+    results: for a result, a call he is connected to counts too (here's results_only). others: other processes' word
+    only (this one's own can be up to 20 s old: a call just muted still says "call" there)."""
+    live = _live(results, others)
     return next((channel for channel in TAKERS if channel in live), "")
 
 
-def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: bool = False) -> list[dict]:
+def _live(results: bool = False, others: bool = False) -> set[str]:
+    with _locked(_here_file()) as seen:
+        return {v["channel"] for pid, v in seen.items() if _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH
+                and (results or not v.get("results")) and not (others and pid == str(os.getpid()))}
+
+
+def ahead(channel: str) -> str:
+    """Where he is now for a result, when it is a channel before `channel` in TAKERS ("" when none is): a result he
+    named no place for is told there, where he is when it is told, not where he asked."""
+    first = taker(results=True, others=True) if channel in TAKERS else ""  # (never this process itself)
+    return first if first and first != channel and TAKERS.index(first) < TAKERS.index(channel) else ""
+
+
+def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: bool = False,
+          files: bool = True) -> list[dict]:
     """Jobs nobody alive owns, now owned by this process. With `channel`: never one asked to be told elsewhere, never
     one waiting for this channel after its failed tellings, and none while a channel before it in TAKERS is live and
-    could take it (he is on a call: Telegram leaves it to the call)."""
-    first = taker() if channel else ""
+    could take it (he is on a call: Telegram leaves it to the call; ahead). One spoken on a call he may have left (spoken)
+    is Telegram's: a call or typed page never takes it while Telegram can tell it. A job owed only a file (told, its
+    file not yet shown) goes to a channel that can show it: never one with no screen (`files` False: her voice in the
+    menu bar), and to a typed page even while a call is live (that call may have no screen)."""
+    first = ahead(channel) if channel else ""
+    telegram = channel in ("call", "typed") and "telegram" in _live(others=True)
     with _locked() as jobs:
         mine = []
         for job in jobs.values():
@@ -321,16 +368,21 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
                          and job["worker_files_pending"].get("version") == job.get("version")
                          and (job.get("telling") or {}).get("state") == "delivered"
                          and (job.get("telling") or {}).get("version") == job.get("version"))
+            if file_debt and not files:
+                continue
             if approvals_only and not (page_approval or file_debt):
                 continue
             if page_approval and (not page_approvals or channel not in ("call", "typed")):
                 continue
             if channel and not page_approval:
-                if job.get("dest") and job["dest"] != channel:
+                # (a place he named is for its telling: a file still owed once it was told there goes to a page)
+                if job.get("dest") and job["dest"] != channel and not file_debt:
                     continue
                 if time.time() < float((job.get("wait") or {}).get(channel, 0)):
                     continue
-                if not job.get("dest") and first and first != channel and TAKERS.index(first) < TAKERS.index(channel):
+                if not job.get("dest") and first and not spoken(job) and not (file_debt and channel == "typed"):
+                    continue
+                if telegram and spoken(job) and time.time() >= float((job.get("wait") or {}).get("telegram", 0)):
                     continue
             job["owner"] = os.getpid()
             mine.append(job)

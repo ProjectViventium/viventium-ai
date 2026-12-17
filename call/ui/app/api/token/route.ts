@@ -3,6 +3,8 @@ import {
   AccessToken,
   type AccessTokenOptions,
   RoomConfiguration,
+  RoomServiceClient,
+  TrackSource,
   type VideoGrant,
 } from 'livekit-server-sdk';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
@@ -115,6 +117,11 @@ export async function POST(req: Request) {
 
     // Parse room config from request body.
     const body = await req.json();
+    if (body?.leg !== undefined) return await leg(who, body.leg, serverUrl);
+    // Her voice in this Mac's menu bar (call/mac_voice.py): a room of its own, a microphone only (no page open to join).
+    // Only from this Mac: a phone's voice is its own page and its app's leg.
+    const voice = body?.voice === true;
+    if (voice && who !== 'mac') return refused();
     const roomConfig = body?.room_config
       ? RoomConfiguration.fromJson(body.room_config, { ignoreUnknownFields: true })
       : new RoomConfiguration();
@@ -124,7 +131,7 @@ export async function POST(req: Request) {
     // One kind of room for every conversation (the requirement: no chat/call path separation): typing and talking
     // happen in the same room, and her agent follows his microphone (call/agent.py set_voice). Unique per page visit:
     // memory summaries and telemetry group a conversation by its room name.
-    const participantIdentity = `voice_assistant_user_${who}_${crypto.randomUUID()}`;
+    const participantIdentity = `voice_assistant_user_${voice ? 'voice' : who}_${crypto.randomUUID()}`;
     const roomName = `conversation_${crypto.randomUUID()}`;
 
     const participantToken = await createParticipantToken(
@@ -133,7 +140,8 @@ export async function POST(req: Request) {
         name: participantName,
       },
       roomName,
-      roomConfig
+      roomConfig,
+      voice
     );
 
     // Return connection details
@@ -155,10 +163,99 @@ export async function POST(req: Request) {
   }
 }
 
+// A call leg (the same conversation): a second connection of theirs into the room their page is already in, so her ears can
+// follow it (call/agent.py His) while the page keeps the typed chat, files, Stop and sound. Two kinds, each typed here:
+// - their phone's native call: asked as {leg: {room, identity}} by their page, for itself, and only by a phone they paired:
+//   LiveKit's own server API must show that identity in that room, as a person (not her agent, not another leg).
+// - her voice in this Mac's menu bar (call/mac_voice.py, no screen): asked as {leg: {room}} from this Mac only; it names
+//   no identity: the route finds the one page of this Mac in that room itself (voice_assistant_user_mac_*, a person, not
+//   a leg), and refuses while a voice of the menu bar is in that room already (one voice at a time).
+// The leg is a new identity whose token, signed here, names the page (viv.leg_of): the agent trusts that attribute because
+// only this route signs it, never a name. No metadata grant (it cannot rename itself or change its attributes), and no
+// room config (the room is open already, with her in it). Anything else asked as a leg is refused: never a new room.
+const LEG_OF = 'viv.leg_of'; // (call/agent.py LEG_OF)
+const PERSON = 0; // (ParticipantInfo.Kind STANDARD in LiveKit's protocol: a person, not an agent, SIP or ingress)
+const MAC_PAGE = 'voice_assistant_user_mac_'; // (call/agent.py mac_participant)
+const MAC_VOICE = 'voice_assistant_user_voice_'; // (call/agent.py on_this_mac)
+
+async function leg(who: 'mac' | 'phone', asked: unknown, serverUrl: string) {
+  const { room, identity } = (asked ?? {}) as { room?: unknown; identity?: unknown };
+  if (typeof room !== 'string' || !room || room.length > 128)
+    return new NextResponse('That is not a conversation of yours.', { status: 400 });
+  if (who === 'mac') return await macLeg(room, identity, serverUrl);
+  if (typeof identity !== 'string' || !identity || identity.length > 128)
+    return new NextResponse('That is not a conversation of yours.', { status: 400 });
+  let page;
+  try {
+    page = await new RoomServiceClient(LIVEKIT_URL!, API_KEY, API_SECRET, {
+      failover: false,
+      requestTimeout: 5,
+    }).getParticipant(room, identity);
+  } catch {
+    return new NextResponse('That conversation is not open here.', { status: 404 });
+  }
+  if (page.identity !== identity || page.kind !== PERSON || page.attributes?.[LEG_OF] !== undefined)
+    return refused();
+  return await legToken(room, identity, `voice_assistant_leg_${crypto.randomUUID()}`, serverUrl);
+}
+
+// Her voice in the menu bar, joining the conversation their page on this Mac has open (see leg above).
+async function macLeg(room: string, identity: unknown, serverUrl: string) {
+  if (identity !== undefined) return refused(); // (it never names whose leg it is: the route finds the page)
+  let people;
+  try {
+    people = await new RoomServiceClient(LIVEKIT_URL!, API_KEY, API_SECRET, {
+      failover: false,
+      requestTimeout: 5,
+    }).listParticipants(room);
+  } catch {
+    return new NextResponse('That conversation is not open here.', { status: 404 });
+  }
+  if (people.some((one) => one.identity.startsWith(MAC_VOICE)))
+    return new NextResponse('Her voice in the menu bar is in that conversation already.', {
+      status: 409,
+    });
+  const page = people.find(
+    (one) =>
+      one.identity.startsWith(MAC_PAGE) &&
+      one.kind === PERSON &&
+      one.attributes?.[LEG_OF] === undefined
+  );
+  if (!page)
+    return new NextResponse('No page of this Mac is in that conversation.', { status: 404 });
+  return await legToken(room, page.identity, `${MAC_VOICE}${crypto.randomUUID()}`, serverUrl);
+}
+
+async function legToken(room: string, page: string, identity: string, serverUrl: string) {
+  const at = new AccessToken(API_KEY, API_SECRET, {
+    identity,
+    name: 'user',
+    attributes: { [LEG_OF]: page },
+    ttl: '15m',
+  });
+  at.addGrant({
+    room,
+    roomJoin: true,
+    canPublish: process.env.STT !== 'off',
+    canPublishSources: [TrackSource.MICROPHONE], // (a call leg is a voice: never a camera or a screen)
+    canPublishData: true, // (Talk, Wing or Listen only: the page's own viv.mode message)
+    canSubscribe: true,
+    canUpdateOwnMetadata: false,
+  });
+  const data: ConnectionDetails = {
+    serverUrl,
+    roomName: room,
+    participantName: 'user',
+    participantToken: await at.toJwt(),
+  };
+  return NextResponse.json(data, { headers: { 'Cache-Control': 'no-store' } });
+}
+
 function createParticipantToken(
   userInfo: AccessTokenOptions,
   roomName: string,
-  roomConfig: RoomConfiguration | undefined
+  roomConfig: RoomConfiguration | undefined,
+  voice = false
 ): Promise<string> {
   const at = new AccessToken(API_KEY, API_SECRET, {
     ...userInfo,
@@ -170,6 +267,8 @@ function createParticipantToken(
     canPublish: process.env.STT !== 'off',
     canPublishData: true,
     canSubscribe: true,
+    // (her voice in the menu bar is a voice: never a camera or a screen, and it cannot rename itself)
+    ...(voice ? { canPublishSources: [TrackSource.MICROPHONE], canUpdateOwnMetadata: false } : {}),
   };
   at.addGrant(grant);
 

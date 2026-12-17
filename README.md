@@ -11,7 +11,7 @@
 Subconscious that keeps thinking between answers, a memory that is yours, and Workers that finish long jobs while the
 conversation goes on.
 
-By **xPerfect.ai** · Light 0.5, experimental · [Fair Source](#licence-and-security) · [Changelog](CHANGELOG.md)
+By **xPerfect.ai** · [Open Source](#licence-and-security) · [Changelog](CHANGELOG.md)
 
 ![The brain view: each light is a recorded step](docs/images/brain.jpg)
 
@@ -31,7 +31,7 @@ By **xPerfect.ai** · Light 0.5, experimental · [Fair Source](#licence-and-secu
 
 ![The V in the menu bar: its panel explains each control](docs/images/menu-bar.jpg)
 
-In the V panel, **Ears** turns the microphone on so you can talk to it, and off again. **Wing** has it reply only when
+In the V panel, **Talk** turns the microphone on so you can talk to it, and off again. **Wing** has it reply only when
 you address it, so it can listen in while you talk with others.
 
 ## Install
@@ -54,7 +54,7 @@ curl -L https://github.com/ProjectViventium/viventium-ai/archive/refs/heads/main
 cd viventium-ai-main && ./vx up
 ```
 
-`./vx up` gets the Mac ready (Homebrew and its tools, with one Mac password), downloads its parts, asks you to connect
+`./vx up` gets the Mac ready (a few free system tools, with no password), downloads its parts, asks you to connect
 one AI account and opens the conversation. Apple's developer tools are not needed. On a stock 8 GB Mac it reached the
 sign-in in under three minutes; a Mac that also downloads local models and a local voice takes longer.
 
@@ -114,5 +114,6 @@ release changed, and what is still open, is in the [changelog](CHANGELOG.md).
 
 ## Licence and security
 
-[FSL-1.1-ALv2](LICENSE): Fair Source. You can read, run and change it; it becomes Apache 2.0 two years after each
-release. It is not open source in the OSI sense.
+Open Source under [FSL-1.1-ALv2](LICENSE): read it, run it and change it. Each release also becomes Apache 2.0 two
+years after it ships. A security problem: report it privately, see [SECURITY.md](SECURITY.md). To help, see
+[CONTRIBUTING.md](CONTRIBUTING.md).

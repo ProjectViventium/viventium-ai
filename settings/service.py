@@ -12,15 +12,17 @@ A profile (Local, Hybrid, Cloud) says where each part runs: on this Mac or onlin
 one you last chose for that place, never a default we fixed; your choices are remembered per place.
 """
 
+import json
 import os
 import re
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from urllib.parse import urlparse
 
 from core import resources, telegram_approvals
-from settings import catalog, files, install, probe, runtime, store
+from settings import catalog, files, install, limits, probe, runtime, store
 from settings.catalog import PARTS
 
 # _TAILNET_HERE: call/tailnet.py is imported inside the three functions that use it (away, phone_off, apply), never at
@@ -45,20 +47,66 @@ PLAN_WORKER = {"claude": "claude", "codex": "codex", "grok": "grok-build"}
 # ...its harness (a route: this Mac's own sign-in), and its provider in xPerfect's Connections (your other accounts)
 PLAN_HARNESS = {"claude": "claude-code", "codex": "codex-cli", "grok": "grok-build"}
 PLAN_PROVIDER = {"claude": "claude", "codex": "codex", "grok": "grok"}
+PLAN_OF_HARNESS = {h: p for p, h in PLAN_HARNESS.items()}
+
+
+def _connected_items() -> list[dict]:
+    items = runtime.xperfect("GET", "/v1/provider-accounts").get("items") or []
+    return sorted(items, key=lambda a: str(a.get("created_at") or ""))
+
+
+def _ready_accounts(items) -> dict:
+    ready: dict[str, list[dict]] = {}
+    for item in items:
+        account_id = str(item.get("account_id") or "")
+        if item.get("status") == "ready" and (home := runtime.account_home(account_id)):
+            ready.setdefault(str(item.get("provider") or ""), []).append(
+                {"id": account_id, "label": str(item.get("label") or ""), "home": str(home)})
+    return ready
 
 
 def connected() -> list[dict]:
-    """The accounts you added (xPerfect's Connections), oldest first; none when it cannot be asked."""
+    """Show the provider's accounts and keep the ready ones for questions."""
+    from core import accounts as found
     try:
-        return sorted(runtime.xperfect("GET", "/v1/provider-accounts").get("items") or [], key=lambda a: str(a.get("created_at") or ""))
+        items = _connected_items()
     except RuntimeError:
         return []
+    for item in items:  # (xPerfect's own check found these signed in: an older "sign in" mark no longer holds)
+        if item.get("status") == "ready":
+            try:
+                found.verified(str(item.get("account_id") or ""), item.get("last_verified_at"))
+            except (OSError, ValueError):
+                pass
+    if _ready_accounts(items) == (found.states().get("added") or {}):
+        return items
+    try:
+        with runtime.locked("connected-accounts"):
+            # Recheck under the same lock as removal. An older look cannot restore a removed account.
+            items = _connected_items()
+            found.during_question(found.keep_added, _ready_accounts(items))
+    except (OSError, RuntimeError):
+        pass
+    return items
 
 
 def turned_off() -> list[str]:
     """The ways her Workers run that you turned off (a route: "codex-cli", or "codex-cli@<account>")."""
     off = store.remembered().get("accounts_off") or []
     return [str(t) for t in off] if isinstance(off, list) else []
+
+
+def removed() -> list[str]:
+    """This Mac's own sign-ins you removed from the Accounts page (a route: "claude-code"): turned off too (accounts_off,
+    which every route obeys) and not shown; Add account offers each back. Claude and Codex on this Mac stay signed in."""
+    gone = store.remembered().get("accounts_removed") or []
+    return [str(t) for t in gone] if isinstance(gone, list) else []
+
+
+def in_order(harness: str, ids: list[str]) -> list[str]:
+    """A subscription's sign-ins ("" this Mac's own, else an added account's id) in his order (core/accounts.ordered)."""
+    from core.accounts import ordered
+    return [t.partition("@")[2] for t in ordered([harness if not i else f"{harness}@{i}" for i in ids])]
 
 
 # -- Reading: which option a running setup is --
@@ -240,6 +288,10 @@ def describe(part: str, option: dict, env: dict) -> dict:
     if need := option.get("needs", ""):
         out["needs_name"] = sign_in_name(need)
         out["account"] = next((a["id"] for a in catalog.ACCOUNTS if need in (a.get("plan"), a.get("mind"), a.get("key"))), "")
+        # Keep the exact route even when connected. A Worker plan and a Chat subscription
+        # can belong to the same provider without granting the same use.
+        out["connection"] = next((line for a in catalog.ACCOUNTS for line in ("key", "mind", "plan")
+                                  if a.get(line) == need), "")
     if option.get("backup"):
         out["backup_name"] = next(o for o in PARTS[part]["options"] if o["id"] == option["backup"])["provider"]
         if part == "talk" and option["id"] in ("eve", "eve-plan") and env.get("SMALL_MAC_TIER") in ("8", "16"):
@@ -339,61 +391,93 @@ def accounts(env: dict) -> list[dict]:
     Viventium and other tools share them. An account you added is xPerfect's own, and removing it removes only
     that."""
     from core import accounts as found
-    states, off, added = found.states(), set(turned_off()), connected()
+    added = connected()  # (first: what it says xPerfect's own checks found decides the states read next)
+    states, off, reported = found.states(), set(turned_off()), runtime.reported_limits()
+    now = time.time()
     setup = {row["id"]: row for row in catalog.setup_accounts()}
     # (each subscription's sign-in, and who each sign-in is where an added one is ready to compare (same()), asked at once)
     plans = [a["plan"] for a in catalog.ACCOUNTS if a.get("plan")]
     ready = {p: [str(a.get("account_id")) for a in added if a.get("provider") == PLAN_PROVIDER.get(p) and a.get("status") == "ready"]
              for p in plans}
     runtime.side_by_side(*[lambda p=p: runtime.signed_in(p) for p in plans],
-                         *[lambda p=p: runtime.signed_in_as(p) for p in plans if ready[p]],
-                         *[lambda p=p, i=i: runtime.signed_in_as(p, i) for p in plans for i in ready[p]])
+                         *[lambda p=p: runtime.identity(p) for p in plans],
+                         *[lambda p=p, i=i: runtime.identity(p, i) for p in plans for i in ready[p]])
+    states = found.states()  # (again: a sign-in of this Mac's own its program just found ends an older mark: found_in)
+    gone = set(removed())
     out = []
     for account in catalog.ACCOUNTS:
         name = account["key"]
         row = {"id": account["id"], "name": account["name"], "product": account["product"], "mark": account["mark"],
                "key": {"name": name, "on": runtime.key_kept(name, env), "use": name not in env.get("KEYS_OFF", "").split()
                        and not (name == "OPENAI_API_KEY" and runtime.own_is_off(name)),
-                       "state": states.get(f"key:{name}", {}).get("state", "")}}
+                       "state": standing(states.get(f"key:{name}"), None, now),
+                       # (what found its fault, where not a turn of her mind's: "voice", her voice's own provider; the
+                       # page counts it only while that use is chosen)
+                       **({"by": by} if (by := str((states.get(f"key:{name}") or {}).get("by") or "")) else {})}}
         if spec := setup.get(account["id"]):
             row.update(connect=spec["connect"], background=spec["background"])
         if plan := account.get("plan"):
             harness = PLAN_HARNESS.get(plan, "")
+            mine = [other(a, harness, off, states, reported["accounts"]) for a in added
+                    if a.get("provider") == PLAN_PROVIDER.get(plan)]
             row["plan"] = {"id": plan, "name": catalog.SIGN_INS[plan]["name"], "on": runtime.signed_in(plan),
                            "installed": runtime.installed(plan), "use": harness not in off,
-                           "state": states.get(f"plan:{plan}", {}).get("state", ""),
-                           "accounts": same(plan, [other(a, harness, off, states) for a in added
-                                                   if a.get("provider") == PLAN_PROVIDER.get(plan)])}
+                           "state": standing(states.get(f"plan:{plan}"), reported["this_mac"].get(harness), now),
+                           "removed": harness in gone,
+                           # (his order of its sign-ins: "" this Mac's own, else an added account's id; the top one first)
+                           "order": in_order(harness, ["", *(a["id"] for a in mine)]),
+                           "accounts": same(plan, mine, harness in gone)}
+            if row["plan"]["on"] and (email := runtime.email_of(plan)):  # (the page names each sign-in by its address)
+                row["plan"]["email"] = email
+            if row["plan"]["on"] and (named := plan_name(runtime.plan_of(plan))):  # (as its sign-in check said it)
+                row["plan"]["plan_name"] = named
+            if row["plan"]["on"]:  # (this Mac's own sign-in is never read, since a read could renew it under his own
+                # apps: what its own jobs last reported, with its time)
+                report = reported["this_mac"].get(harness) or {}
+                if (line := limits.reported_line(report, time.time())) != limits.NOT_KNOWN:
+                    row["plan"]["line"] = line  # (nothing until a job has reported it)
+                    if named := plan_name(report.get("plan")):  # (the last job's own plan: its sign-in may have changed since)
+                        row["plan"]["job_plan_name"] = named
             if not row["plan"]["installed"]:  # its own tool is not on this Mac yet: one click gets it
                 row["plan"]["install"] = install.status(plan)
             if not row["plan"]["on"] and runtime.signing_in(plan):  # (its own sign-in, started here, under way)
                 row["plan"]["signing_in"] = True
         if mind := account.get("mind"):  # (her mind on your subscription: Light's own sign-in, apart from the Workers')
             row["mind"] = {"id": mind, "use": mind not in env.get("KEYS_OFF", "").split() and not runtime.own_is_off(mind),
-                           "state": states.get(found.route(mind), {}).get("state", ""), **runtime.own_sign_in(mind)}
+                           "state": standing(states.get(found.route(mind)), None, now), **runtime.own_sign_in(mind)}
         out.append(row)
     return out
 
 
 def setup_accounts(env: dict) -> list[dict]:
-    """Status for the native rows, without installing, starting or refreshing a provider."""
-    result = []
-    for row in catalog.setup_accounts():
+    """Status for the native rows, without installing, starting or refreshing a provider. Every row is found side by side,
+    each tool asked with the setup window's short wait (runtime.signed_in setup); a subscription found on this Mac says
+    its plan ("Max") and carries its switch as Settings has it ("use": the account line; "disabled": turned off there)."""
+    off = set(turned_off())
+    carries = {o.get("needs") for o in PARTS["mind"]["options"] if o["where"] == "plan"}  # (a sign-in her mind can run on)
+
+    def resolve(row: dict) -> dict:
         connect = row["connect"]
         own = connect in catalog.OWN_SIGN_INS
         status = runtime.own_sign_in(connect) if own else {}
         chatgpt_roles = {"limited": "Plan limit reached", "unavailable": "Not responding", "sign_in": "Log in again",
                          "refresh_unavailable": "Sign-in could not refresh", "unauthorized": "Sign-in rejected",
                          "scope_missing": "Plan access missing", "revoked": "Disconnected"}.get(status.get("state"))
-        result.append({
-            **row, "installed": own or runtime.installed(connect),
-            "signedIn": runtime.own_signed_in(connect) if own else runtime.signed_in(connect),
+        signed = runtime.own_signed_in(connect) if own else runtime.signed_in(connect, setup=True)
+        entry = None if own else next((a for a in catalog.ACCOUNTS if a.get("plan") == connect), None)
+        plan = plan_name(runtime.plan_of(connect)) if signed and entry else ""
+        return {
+            **row, "installed": own or runtime.installed(connect), "signedIn": signed, "carriesMind": connect in carries,
             "keySaved": bool(row["key"]) and runtime.has_key(row["key"], env),
             "signingIn": bool(status.get("setup") or status.get("pending")), "outcome": status.get("last") or "",
             **({"roles": chatgpt_roles or "Conversation mind",
                 "privacy": status["privacy"]} if connect == "chatgpt_mind" else {}),
-        })
-    return result
+            **({"use": {"id": entry["id"], "line": "plan"}, "disabled": PLAN_HARNESS.get(connect) in off,
+                "checking": not signed and runtime.sign_in_unavailable(connect)} if entry else {}),
+            **({"planName": plan} if plan else {}),
+        }
+
+    return runtime.side_by_side(*[lambda row=row: resolve(row) for row in catalog.setup_accounts()])
 
 
 def setup_mind(env: dict) -> bool:
@@ -422,15 +506,25 @@ def setup_mind(env: dict) -> bool:
     return False
 
 
-def same(plan: str, mine: list[dict]) -> list[dict]:
-    """Each account you added that is signed in as the same account as this Mac's own sign-in, or as one you added
-    before it, says so ("same": whose): it is no backup, since one limit stops both. Sign in with another account
-    for one. Asked only when one is signed in."""
+PLAN_WORDS = {"max": "Max", "pro": "Pro", "plus": "Plus", "team": "Team", "enterprise": "Enterprise",
+              "business": "Business", "edu": "Edu", "free": "Free", "go": "Go"}
+
+
+def plan_name(plan: str) -> str:
+    """A subscription's plan in plain words ("max" -> "Max"); "" when there is none."""
+    plan = plan.strip().lower() if isinstance(plan, str) else ""
+    return PLAN_WORDS.get(plan) or re.sub(r"[_-]+", " ", plan).strip().capitalize()
+
+
+def same(plan: str, mine: list[dict], own_removed: bool = False) -> list[dict]:
+    """Each account you added that is signed in as the same account as this Mac's own sign-in (unless you removed that
+    from the page), or as one you added before it, says so ("same": whose): it is no backup, since one limit stops both.
+    Sign in with another account for one. Asked only when one is signed in."""
     if not any(row["status"] == "ready" for row in mine):
         return mine
     runtime.side_by_side(lambda: runtime.signed_in_as(plan),  # (each asked at the same time; kept for the look)
                          *[lambda row=row: runtime.signed_in_as(plan, row["id"]) for row in mine if row["status"] == "ready"])
-    seen = {who: "yours"} if (who := runtime.signed_in_as(plan)) else {}
+    seen = {who: "yours"} if not own_removed and (who := runtime.signed_in_as(plan)) else {}
     for row in mine:
         if row["status"] == "ready" and (who := runtime.signed_in_as(plan, row["id"])):
             if who in seen:
@@ -440,13 +534,70 @@ def same(plan: str, mine: list[dict]) -> list[dict]:
     return mine
 
 
-def other(added: dict, harness: str, off: set, states: dict) -> dict:
+def standing(last: dict | None, report: dict | None, now: float) -> str:
+    """How an account was last found (core/accounts), as the page may still say it now. Needing a log-in, or refused,
+    stands until an answer or a sign-in clears it there. At its limit: while it rests (core/accounts RESTS, or until the
+    reset its provider gave, as her Workers pass it over) or while a window its own jobs last reported is used up and not reset yet (settings/limits).
+    Not answering: as long as a limit rests (nothing rests it; the next job that finds it so says it again). Older than
+    that, it is not said: before, a limit found days before still read "Limited" later, since only an answer on that
+    same route clears a finding. Only the page reads this; her routing reads core/accounts as before."""
+    from core import accounts as found
+    state = str((last or {}).get("state") or "")
+    if state not in ("limited", "down"):
+        return state
+    seen = last.get("seen")
+    if type(seen) in (int, float) and now - seen < found.RESTS["limited"]:
+        return state
+    if state == "limited" and now < found.rest_end(last):  # (until the reset its provider gave: core/accounts)
+        return state
+    if state == "limited" and any(w["used_percent"] >= 100 for w in limits.current(report or {}, now).get("windows", [])):
+        return state
+    return ""
+
+
+_CHECKING: set[str] = set()  # (accounts whose status check this page started and that has not answered yet)
+_CHECKING_LOCK = threading.Lock()
+
+
+def _checking(account_id: str) -> bool:
+    """An account you added that a run marked to sign in again: whether its own status check (xPerfect's, as after a
+    sign-in) is still to answer. The page starts it when it is due (core/accounts RECHECK, one clock with her Workers'
+    routes) and never waits for it: still signed in, the account is ready at the page's next look and its "sign in
+    again" is cleared; signed out, it offers the sign-in as before."""
+    with _CHECKING_LOCK:
+        if account_id in _CHECKING:
+            return True
+        from core import accounts as found
+        try:
+            if not found.recheck_due(account_id):
+                return False
+        except (OSError, ValueError):
+            return False
+        _CHECKING.add(account_id)
+
+    def check() -> None:
+        try:
+            began = time.time()
+            if str(runtime.xperfect("GET", f"/v1/provider-accounts/{account_id}/setup").get("status")) == "ready":
+                found.verified(account_id, began)  # (its own check, begun then, found it signed in)
+        except (RuntimeError, OSError, ValueError) as e:
+            runtime.logged("checking an added account's sign-in", f"{type(e).__name__}: {e}")
+        finally:
+            with _CHECKING_LOCK:
+                _CHECKING.discard(account_id)
+
+    threading.Thread(target=check, name="account-check", daemon=True).start()
+    return True
+
+
+def other(added: dict, harness: str, off: set, states: dict, reported: dict | None = None) -> dict:
     """An account you added, as the page shows it: while its sign-in runs, where to finish it; when that sign-in
     ended without finishing (closed, or xPerfect restarted under it), or its provider later signed it out, a way to
     sign in again. Never shown as signed in unless xPerfect says ready."""
     account_id = str(added.get("account_id") or "")
     row = {"id": account_id, "label": str(added.get("label") or "Another account"), "status": str(added.get("status") or ""),
-           "use": f"{harness}@{account_id}" not in off, "state": states.get(f"account:{account_id}", {}).get("state", "")}
+           "use": f"{harness}@{account_id}" not in off,
+           "state": standing(states.get(f"account:{account_id}"), (reported or {}).get(account_id), time.time())}
     if row["status"] == "connecting":  # (asked only then: with no sign-in running, its answer is a check of that home)
         try:
             setup = runtime.xperfect("GET", f"/v1/provider-accounts/{account_id}/setup")
@@ -457,8 +608,19 @@ def other(added: dict, harness: str, off: set, states: dict) -> dict:
                             "input": bool(setup.get("input_required"))}
         elif setup.get("status"):  # (it ended, signed in or not: "complete" says only that it ended)
             row["status"] = str(setup["status"])
-    if row["status"] not in ("ready", "connecting"):
+    if (added.get("status") == "action_required" and added.get("auth_method", "subscription") == "subscription"
+            and _checking(account_id)):
+        row["checking"] = True  # (its check has not answered: no sign-in offered until it has)
+    elif row["status"] not in ("ready", "connecting"):
         row["setup"] = {"url": "", "code": "", "input": False, "again": True}
+    if row["status"] == "ready" and (email := runtime.email_of(PLAN_OF_HARNESS.get(harness, ""), account_id)):
+        row["email"] = email  # (the page names it by its address; its label stays "Claude 2" in every record)
+    if row["status"] == "ready" and added.get("auth_method", "subscription") == "subscription":
+        # (how much is left: what its own Worker jobs last reported, with its time; never asked)
+        found = (reported or {}).get(str(added.get("account_id") or "")) or {}
+        line = limits.reported_line(found, time.time())
+        row.update({**({"plan_name": named} if (named := plan_name(found.get("plan") or "")) else {}),
+                    **({"line": line} if line != limits.NOT_KNOWN else {})})  # (nothing until a job has reported it)
     return row
 
 
@@ -612,21 +774,54 @@ def remove_account(want: dict) -> str:
     account_id = str(want.get("account") or "")
     if not any(str(a.get("account_id")) == account_id for a in connected()):
         return "That account does not exist."
-    try:  # (xPerfect forgets an account only once it is disconnected: its sign-in in that home is ended first)
-        try:
-            runtime.xperfect("POST", f"/v1/provider-accounts/{account_id}/setup/cancel")
-        except RuntimeError:
-            pass  # (no sign-in running)
-        try:
-            runtime.xperfect("POST", f"/v1/provider-accounts/{account_id}/disconnect")
-        except RuntimeError:
-            pass  # (already disconnected)
-        runtime.xperfect("DELETE", f"/v1/provider-accounts/{account_id}")
+    from core import accounts
+    try:
+        with runtime.locked("connected-accounts"):
+            # A refresh cannot put the old list back between this write and disconnect.
+            accounts.forget_added(account_id)
+            try:
+                runtime.xperfect("POST", f"/v1/provider-accounts/{account_id}/setup/cancel")
+            except RuntimeError:
+                pass  # (no sign-in running)
+            try:
+                runtime.xperfect("POST", f"/v1/provider-accounts/{account_id}/disconnect")
+            except RuntimeError:
+                pass  # (already disconnected)
+            runtime.xperfect("DELETE", f"/v1/provider-accounts/{account_id}")
+    except OSError:
+        return "The saved account list could not be changed. Try again in a moment."
     except RuntimeError as e:
         runtime.logged("removing an added account", f"{type(e).__name__}: {e}")
         return "That account could not be removed, so it is still there. Try again in a moment."
-    store.remember(lambda s: s.__setitem__("accounts_off", [t for t in turned_off() if not t.endswith(f"@{account_id}")]))
+    def forget(s: dict) -> None:  # (its switch and its place in his order go with it)
+        s["accounts_off"] = [t for t in turned_off() if not t.endswith(f"@{account_id}")]
+        s["accounts_order"] = [t for t in kept_order() if not t.endswith(f"@{account_id}")]
+    store.remember(forget)
     recheck(want)
+    return ""
+
+
+def kept_order() -> list[str]:
+    """His order of the sign-ins, as routes ("claude-code@<id>", "claude-code", ...), as he last left it on the page."""
+    kept = store.remembered().get("accounts_order") or []
+    return [str(t) for t in kept] if isinstance(kept, list) else []
+
+
+def order_accounts(want: dict) -> str:
+    """A subscription's sign-ins in the order he put them in (dragged, or moved with the keys): "" this Mac's own, else an
+    added account's id; the top one is used first, by her Workers, her helpers and her chat mind. Kept at once in her
+    settings. Returns why not, or ""."""
+    entry = next((a for a in catalog.ACCOUNTS if a["id"] == want.get("id")), None)
+    if entry is None or entry.get("plan") not in PLAN_HARNESS:
+        return "That provider has no subscription."
+    harness = PLAN_HARNESS[entry["plan"]]
+    ids = [str(i) for i in want.get("order") or []]
+    known = {""} | {str(a.get("account_id")) for a in connected() if a.get("provider") == PLAN_PROVIDER[entry["plan"]]}
+    if len(set(ids)) != len(ids) or not set(ids) <= known:
+        return "Those accounts have changed. Try again."
+    mine = [harness if not i else f"{harness}@{i}" for i in ids]
+    store.remember(lambda s: s.__setitem__(
+        "accounts_order", [t for t in kept_order() if t.partition("@")[0] != harness] + mine))
     return ""
 
 
@@ -716,6 +911,22 @@ def phone_off(always: bool = False) -> bool:
     return was
 
 
+def move_phone(env: dict) -> dict | None:
+    """Calling from the phone, on, moved to the network this Mac is on now (his press on the Phone tile: Use this
+    Wi-Fi): this Mac's line written and the network kept for the doors running now, which open on it within a second
+    by themselves (call/phone.py Doors), with no restart: a call, Telegram and the doorbell go on. None when more than
+    the network would change (this Mac renamed since: the doors' address is new, so they start again with her)."""
+    from call import phone as doors  # (only here; call/phone.py imports nothing of the settings)
+    where = runtime.phone_address()
+    if not where["ip"] or not where.get("network"):
+        return no("This Mac is not on a network your phone could reach it on right now.")
+    if env.get("VX_LAN_ORIGIN") != where["page"] or env.get("VX_LAN_LIVEKIT_URL") != where["call"]:
+        return None
+    store.save_block(store.files("local")[1], {**store.machine_block(), "VX_LAN_NETWORK": where["network"]})
+    doors.keep_network(where["network"])
+    return {"ok": True, "state": show()}
+
+
 # -- show --
 
 def profiles(active: str) -> list[dict]:
@@ -763,7 +974,7 @@ def _show() -> dict:
         plain = [pool.submit(store.values, p["id"], KEYS, blocks=False) for p in places]
         later = {name: pool.submit(question) for name, question in (
             ("phone", lambda: phone(env)), ("system", runtime.system), ("accounts", lambda: accounts(env)),
-            ("telegram", lambda: runtime.telegram(env)))}
+            ("usage", runtime.reported_limits), ("telegram", lambda: runtime.telegram(env)))}
         for question in ([lambda k=k: runtime.key_kept(k, env) for k in catalog.KEY_NAMES]
                          + [lambda n=n: runtime.signed_in(n) for n in catalog.SIGN_INS]
                          + [lambda n=n: runtime.own_signed_in(n) for n in catalog.OWN_SIGN_INS]):
@@ -802,6 +1013,7 @@ def _page(profile, places, env, defaults, now, saved, hers, later, applying) -> 
                      "web": runtime.web(), "phone": later["phone"].result()},
         "character": hers,
         "system": later["system"].result(),
+        "usage_status": later["usage"].result()["status"],  # (no report is never shown as zero left: from v051)
         "files": files.listed(),
         "applying": applying,
         "installing": install.running(),
@@ -816,23 +1028,10 @@ def telegram(bot: dict, saved: dict) -> dict:
 
 
 def set_presence(shown) -> str:
-    """The dots, or Soulface: asking for Soulface adds it first when it is not here (one click). Returns why not, or ""."""
+    """Both choices ship with the page. No download, helper or restart."""
     if shown not in ("dots", "soulface"):
         return "That choice does not exist."
-    adding = shown == "soulface" and not install.installed("soulface")
-    if adding and (why := install.addon_why("soulface")):  # (an add that could never work: none starts, nothing saved)
-        return why
-    # (saved before the add starts: an add that fails, however soon, puts the dots back over it, never under it)
     store.remember(lambda s: s.__setitem__("presence", shown))
-    if adding:
-        try:
-            why = install.start("soulface")
-        except Exception as error:  # noqa: BLE001 (it could not even start, its log unopened included: the dots again)
-            why = f"{install.name('soulface')} could not start being added ({type(error).__name__}). Try again."
-            install.write("soulface", state="failed", error=why)  # (its row: not left saying it is being added)
-        if why:
-            install.not_chosen("soulface")
-            return why
     return ""
 
 
@@ -853,16 +1052,10 @@ def set_call_mode(mode, at=None) -> str:
 
 
 def presence(saved: dict) -> dict:
-    """How she shows above the conversation: the dots (built in), or Soulface, an add-on that is on this Mac only once
-    asked for (settings/install.py ADDONS). "soulface" is what the page loads; "chosen" is what was asked for, kept
-    while it is still being added."""
-    chosen = saved.get("presence", "dots")
-    here = install.installed("soulface")
-    return {"chosen": chosen, "shown": "soulface" if chosen == "soulface" and here else "dots",
-            # can: it is here, or an add can work (install.addon_why; the menu bar's panel offers it by the same rule)
-            "soulface": {"here": here, "can": here or not install.addon_why("soulface"),
-                         "install": None if here else install.status("soulface"),
-                         "entry": install.addon_manifest("soulface").get("entry") if here else None}}
+    """Honour the saved switch, including an explicit choice of dots on an older Mac."""
+    chosen = "dots" if saved.get("presence") == "dots" else "soulface"
+    return {"chosen": chosen, "shown": chosen,
+            "soulface": {"here": True, "can": True, "install": None, "entry": "builtin"}}
 
 
 # -- The menu bar's panel (tools/menubar/main.swift, through ./vx settings menu) --
@@ -941,8 +1134,8 @@ def reach(target: str, saved: dict, defaults: dict) -> dict:
 
 def menu() -> dict:
     """What the menu bar's panel shows, read quickly (no Feelings, accounts list or installs): where she runs and what
-    each place still needs here; the open conversation's ears and mode (core/live.py), else the next call's mode; her
-    eyes (Soulface) when this Mac can add or show them; a change of place still being applied."""
+    each place still needs here; the open conversation's ears and mode (core/live.py), else the next call's mode; a
+    change of place still being applied. (Her living face is Settings' own switch: the panel has no eye.)"""
     from core import live
     applying = runtime.applying()
     profile = applying.get("profile") or runtime.profile_now()
@@ -951,7 +1144,6 @@ def menu() -> dict:
     plains = {p["id"]: store.values(p["id"], KEYS, blocks=False) for p in places}
     defaults = {p: choices(plain) for p, plain in plains.items()}
     talk = live.conversation()
-    adding = install.status("soulface") or {}
     return {
         "profile": profile,
         "applying": applying,
@@ -961,15 +1153,13 @@ def menu() -> dict:
         "ears": bool(talk.get("ears")),
         "mode": talk.get("mode") or saved.get("call_mode", "talk"),
         "modes": catalog.CALL_MODES,
-        "eyes": {"can": install.installed("soulface") or not install.addon_why("soulface"),
-                 "on": saved.get("presence", "dots") == "soulface", "adding": adding.get("state") == "running"},
     }
 
 
 def menu_apply(want: dict) -> dict:
-    """One change from the menu bar's panel, then the panel as it is now ({"ok", "why"?, "menu"}). Her ears, the mode
-    and her eyes at once (the open conversation follows them: core/live.py); a place the way the settings page applies
-    it (checked first, then she switches over when she is free)."""
+    """One change from the menu bar's panel, then the panel as it is now ({"ok", "why"?, "menu"}). Her ears and the
+    mode at once (the open conversation follows them: core/live.py); a place the way the settings page applies it
+    (checked first, then she switches over when she is free). Never her living face: that is Settings' own switch."""
     if runtime.tests_running():
         return {"ok": False, "why": "Viventium is being tested right now.", "menu": menu()}
     why = ""
@@ -978,14 +1168,28 @@ def menu_apply(want: dict) -> dict:
         if not voice_available(store.values(runtime.profile_now(), KEYS)):
             why = "Voice needs an API key."
         else:
-            live.ask_ears(bool(want["ears"]))
+            if "mode" in want:  # (a voice mode from the menu bar, one tap: its mode first, so her ears open in it)
+                why = set_call_mode(want["mode"])
+            if not why:
+                live.ask_ears(bool(want["ears"]))
     elif "mode" in want:
         why = set_call_mode(want["mode"])
-    elif "eyes" in want:
-        why = set_presence("soulface" if want["eyes"] else "dots")
     elif "profile" in want:
         done = apply({"profile": want["profile"]})
         why = "" if done.get("ok") else done.get("why", "")
+    elif "account" in want:  # (the setup window's switch on a subscription found on this Mac: as Settings' own switch,
+        # its Workers' use of it off or on at once; a change that would also move who manages them waits for Settings,
+        # so nothing restarts her while she starts)
+        asked = want["account"] if isinstance(want["account"], dict) else {}
+        made = account(asked, store.values(runtime.profile_now(), KEYS), dict(show()["choices"])) \
+            if asked.get("line") == "plan" else "That is not something the menu bar can change."
+        if isinstance(made, str):
+            why = made
+        elif set(made) != {"accounts_off"}:
+            why = "Change this in Settings once Viventium is on."
+        else:
+            done = apply({"account": asked})
+            why = "" if done.get("ok") else done.get("why", "")
     else:
         why = "That is not something the menu bar can change."
     return {"ok": not why, **({"why": why} if why else {}), "menu": menu()}
@@ -1049,6 +1253,12 @@ def remember_choice(saved: dict, part: str, choice: dict) -> None:
 
 
 def apply(want: dict) -> dict:
+    """One change from the page, one save at a time (runtime.saving: a second quick click sees the first one's)."""
+    with runtime.saving():
+        return _apply(want)
+
+
+def _apply(want: dict) -> dict:
     from call import tailnet  # (here, not at the top: see _TAILNET_HERE; one import for the whole function)
     now = show()
     if runtime.tests_running():
@@ -1065,8 +1275,8 @@ def apply(want: dict) -> dict:
         if now["channels"]["telegram"]["id"] != bot["id"]:
             telegram_approvals.revoke()
         if not bot["on"]:
-            return apply({"telegram": True})
-        runtime.apply_when_idle(profile)
+            return _apply({"telegram": True})
+        runtime.apply_when_idle(profile, "telegram bot")
         return {"ok": True, "state": show()}
     if want.get("telegram_disconnect") is True:  # (her bot let go: its token, its paired chat; Telegram off until
         why = runtime.disconnect_telegram(env)      # another bot is connected, which turns it on: telegram_token)
@@ -1076,7 +1286,7 @@ def apply(want: dict) -> dict:
             telegram_approvals.revoke()
         except (OSError, ValueError, TypeError):
             pass  # (its token is gone: no bot can be reached by the chat it paired)
-        return apply({"telegram": False})
+        return _apply({"telegram": False})
     if want.get("telegram_revoke") is True:
         try:
             telegram_approvals.revoke()
@@ -1099,7 +1309,7 @@ def apply(want: dict) -> dict:
             return no(why)
         if (stood_in(key, now, env) or (key == "OPENAI_API_KEY" and env.get("QUEEN_FALLBACK") == "openai")
                 or (env.get("STT_AUTO") == "1" and key in ("XAI_API_KEY", "OPENAI_API_KEY"))):
-            runtime.apply_when_idle(profile)
+            runtime.apply_when_idle(profile, f"key {key}")
         return {"ok": True, "state": show()}
     if "chatgpt" in want:
         from core import accounts, chatgpt_sign_in as sign_in
@@ -1130,6 +1340,8 @@ def apply(want: dict) -> dict:
         runtime.cancel_sign_in(str(want["sign_in_cancel"]))
         return {"ok": True, "state": show()}
     if "install" in want:  # something not on this Mac yet: a quiet helper gets it, and the page shows how far it is
+        if want["install"] == "soulface":
+            return no("Soulface is built in. Use the switch in Personality.")
         why = install.start(str(want["install"]))
         return no(why) if why else {"ok": True, "state": show()}
     if "workers_note" in want:
@@ -1155,10 +1367,12 @@ def apply(want: dict) -> dict:
     if want.get("phone") is False:  # (off at once and for good: its doors closed and its lines written first, so nothing
         # that comes after it, a check that fails included, turns it back on; her parts drop it at their next start)
         phone_off(always=True)
-        runtime.apply_when_idle(profile)
+        runtime.apply_when_idle(profile, "phone off")
         want = {k: v for k, v in want.items() if k != "phone"}
         if not want:
             return {"ok": True, "state": show()}
+    if want == {"phone": True} and now["channels"]["phone"]["on"] and (moved := move_phone(env)) is not None:
+        return moved  # (Use this Wi-Fi: only the network moved, at once and with no restart)
     if "away" in want:  # calling from away, through Tailscale: saved at once; the doors on the tailnet open (or shut)
         # within seconds by themselves (call/phone.py Doors), and the page takes (or refuses) its address at once
         if not isinstance(want["away"], bool):
@@ -1222,9 +1436,24 @@ def apply(want: dict) -> dict:
     if "add_account" in want:
         why = add_account(want["add_account"])
         return no(why) if why else {"ok": True, "state": show()}
-    if "remove_account" in want:
+    if "accounts_order" in want:  # (his order of a subscription's sign-ins: read at each question, no restart)
+        why = order_accounts(want["accounts_order"])
+        return no(why) if why else {"ok": True, "state": show()}
+    if "remove_account" in want and want["remove_account"].get("account"):
         why = remove_account(want["remove_account"])
         return no(why) if why else {"ok": True, "state": show()}
+    if "remove_account" in want or "add_back" in want:
+        # This Mac's own sign-in removed from the page: Viventium stops using it (turned off, as its switch does: every
+        # route obeys it, and the Workers keep one way to run) and forgets it; Claude and Codex here stay signed in.
+        # Put back from Add account: on again, where it was in his order. Nothing is signed in or out either way.
+        back = "add_back" in want
+        line = {"id": str((want.get("add_back") or want.get("remove_account") or {}).get("id") or ""), "line": "plan", "use": back}
+        made = account(line, env, dict(now["choices"]))
+        if isinstance(made, str):
+            return no(made)
+        harness = PLAN_HARNESS[next(a["plan"] for a in catalog.ACCOUNTS if a["id"] == line["id"])]
+        store.remember(lambda s: s.__setitem__("accounts_removed", [t for t in removed() if t != harness] + ([] if back else [harness])))
+        want = {"account": line}
     if "account_signin" in want:  # (an account you added whose sign-in ended: its sign-in again)
         why = sign_in_again(want["account_signin"])
         return no(why) if why else {"ok": True, "state": show()}
@@ -1241,6 +1470,14 @@ def apply(want: dict) -> dict:
         made = account(want["account"], env, dict(now["choices"]))
         if isinstance(made, str):
             return no(made)
+        # (the ChatGPT plan's use turned on again while it is her mind: she moves back onto it, so its sign-in is asked
+        # first, as when it is chosen below)
+        line, mind_now = want["account"], (catalog.option("mind", now["choices"]["mind"].get("id", "")) or {}).get("needs")
+        name = next((a.get("mind") for a in catalog.ACCOUNTS if a["id"] == line.get("id")), None)
+        if (line.get("line") == "mind" and line.get("use") and name == mind_now == "chatgpt_mind"
+                and (name in env.get("KEYS_OFF", "").split() or runtime.own_is_off(name))
+                and (why := runtime.chatgpt_check(turning_on=True))):
+            return no(why)
         recheck(want["account"])
         keys_off = made.pop("keys_off", None)
         if keys_off is not None:  # (her mind's own sign-in turned off or on: a call and Telegram follow it at their next
@@ -1285,6 +1522,12 @@ def apply(want: dict) -> dict:
             chosen[part] = want[part]
             if why := check(part, want[part], env):
                 return no(why)
+    # Onto the ChatGPT plan: its sign-in is asked first, by a refresh and no model turn (a sign-in already revoked
+    # would leave her backup answering every turn; ./vx ready lets a backup cover it). A dead one keeps
+    # what she has, and the page asks for the sign-in.
+    onto = [(catalog.option("mind", c.get("id", "")) or {}).get("needs") for c in (chosen["mind"], now["choices"]["mind"])]
+    if onto[0] == "chatgpt_mind" != onto[1] and (why := runtime.chatgpt_check()):
+        return no(why)
     # Work on this Mac manages itself; the Worker manager manages the online work. So the manager is this Mac's only
     # when every Worker is on this Mac, and the one you did not touch follows the other.
     if "other" not in (first("manager", chosen["manager"]), first("hands", chosen["hands"])) \
@@ -1363,14 +1606,15 @@ def apply(want: dict) -> dict:
     before = {own: store.read(own), machine: store.read(machine)}
     after = {own: store.join(store.split(before[own])[0], block), machine: store.join(store.split(before[machine])[0], mine)}
     changed = target != profile or any(before[f] != after[f] for f in before)
+    asked = ", ".join(sorted(want))  # (what changed, by name: never a value)
     if restart and not changed and set(want) <= {"talk"} and target == profile:  # (only the page's own switch moved)
-        runtime.apply_when_idle(target)
+        runtime.apply_when_idle(target, asked)
         return {"ok": True, "state": show()}
     if changed:
         for file, text in after.items():
             store.write(file, text)
         if restart and set(want) <= {"talk"} and target == profile:
-            runtime.apply_when_idle(target)
+            runtime.apply_when_idle(target, asked)
             return {"ok": True, "state": show()}
         if set(want) <= {"talk"} and target == profile:
             # Her voice alone: a call and Telegram read it from these files when they change (speech/live.py), so the
@@ -1391,7 +1635,7 @@ def apply(want: dict) -> dict:
                 return no(f"Nothing changed: {names.get(target, target)} cannot start on this Mac right now, so Viventium "
                           f"stays on {names.get(profile, profile)}.")
             return no("Nothing changed: that choice cannot start on this Mac right now, so Viventium keeps what it had.")
-        runtime.apply_when_idle(target)
+        runtime.apply_when_idle(target, asked)
         store.remember(lambda s: keep_left(s, target, left))
     store.remember(lambda s: [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want])
     return {"ok": True, "state": show()}

@@ -1,7 +1,8 @@
 'use client';
 
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
-import Link from 'next/link';
+import { ParticipantKind, type RemoteParticipant, RoomEvent } from 'livekit-client';
 import { AnimatePresence, motion } from 'motion/react';
 import {
   useAgent,
@@ -10,11 +11,19 @@ import {
   useSessionMessages,
 } from '@livekit/components-react';
 import { AgentSessionView_01 } from '@/components/agents-ui/blocks/agent-session-view-01';
-import { CallMode, ModeToast, useCallMode, useModeToast } from '@/components/app/call-mode';
+import {
+  CallMode,
+  ModeToast,
+  useCallMode,
+  useModeToast,
+  useSeen,
+} from '@/components/app/call-mode';
+import { listenForMute } from '@/components/app/conversation-state';
 import { useEarlier } from '@/components/app/earlier';
 import { useOfferedFiles } from '@/components/app/file-link';
 import { useLive } from '@/components/app/live';
-import { Mark } from '@/components/app/mark';
+import { chatReceipt, confirmed } from '@/lib/chat-receipt';
+import { hisLines } from '@/lib/his-lines';
 
 const MotionSessionView = motion.create(AgentSessionView_01);
 
@@ -31,13 +40,14 @@ const VIEW_MOTION_PROPS = {
   animate: 'visible',
   exit: 'hidden',
   transition: {
-    duration: 0.5,
+    duration: 0.16,
     ease: 'linear',
   },
 };
 
 interface ViewControllerProps {
   isVideoInputSupported: boolean;
+  onTalkingChange?: (talking: boolean) => void;
   /** Why joining did not work yet, in plain words ('' when none); the page asks again by itself. */
   problem?: string;
   /** Ask again now instead of waiting. */
@@ -46,24 +56,64 @@ interface ViewControllerProps {
 
 export function ViewController({
   isVideoInputSupported,
+  onTalkingChange,
   problem = '',
   onRetry,
 }: ViewControllerProps) {
   const session = useSessionContext();
-  const { isConnected } = session;
+  const { isConnected, room } = session;
   // Listen before the opening animation yields to the transcript. A Worker can already be waiting.
-  const { messages } = useSessionMessages(session);
+  const { messages: received } = useSessionMessages(session);
   const { isMicrophoneEnabled, localParticipant } = useLocalParticipant();
+  const his = useRef(new Set<string>()); // (their words through a call leg of this page: his-lines.ts)
+  const earlier = useEarlier(isConnected);
+  const [saved, setSaved] = useState(new Set<string>());
+  useEffect(() => {
+    const receipt = chatReceipt(room);
+    const disconnect = () => receipt.disconnect();
+    const answer = (
+      data: Uint8Array,
+      sender?: RemoteParticipant,
+      _kind?: unknown,
+      topic?: string
+    ) => {
+      if (
+        sender?.kind !== ParticipantKind.AGENT ||
+        room.remoteParticipants.get(sender.identity) !== sender
+      )
+        return;
+      if (topic !== 'viv.chat.saved' && topic !== 'viv.chat.retry') return;
+      const key = new TextDecoder().decode(data);
+      if (receipt.answer(key, topic === 'viv.chat.saved')) setSaved((old) => new Set(old).add(key));
+    };
+    room.on(RoomEvent.DataReceived, answer);
+    room.on(RoomEvent.Disconnected, disconnect);
+    return () => {
+      room.off(RoomEvent.DataReceived, answer);
+      room.off(RoomEvent.Disconnected, disconnect);
+      disconnect();
+    };
+  }, [room]);
+  const messages = useMemo(
+    () => hisLines(confirmed(received, earlier, saved), localParticipant, his.current),
+    [received, earlier, saved, localParticipant]
+  );
   const voiceAvailable = localParticipant.permissions?.canPublish !== false;
   const agent = useAgent();
   const { resolvedTheme } = useTheme();
-  const { mode, setMode, modes } = useCallMode();
+  const { mode, setMode, modes, mind, hasSettings } = useCallMode();
   useLive(setMode); // (the menu bar's ears, Wing and Listen only, and eyes, through her agent: live.ts)
-  const earlier = useEarlier(isConnected);
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
+  useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
   // One conversation: typing works at once; the microphone makes it a call in the same room, and only then does how
   // she is with you while talking (Talk, Wing, Listen only) show.
   const talking = isConnected && isMicrophoneEnabled;
+  // Display the real local microphone in Settings too, including during a reconnect.
+  useEffect(() => {
+    onTalkingChange?.(isMicrophoneEnabled);
+  }, [onTalkingChange, isMicrophoneEnabled]);
+  useEffect(() => () => onTalkingChange?.(false), [onTalkingChange]);
+  useEffect(() => listenForMute(window, localParticipant), [localParticipant]);
   // (his newest piece of speech-to-text: a new one brings the mode's toast while Wing or Listen only is on)
   const heard = messages.filter((m) => m.type === 'userTranscript').at(-1)?.id;
   const toast = useModeToast(mode, setMode, talking, agent.state === 'speaking', heard);
@@ -75,67 +125,37 @@ export function ViewController({
 
   return (
     <>
-      {/* (its own presence: in "wait" mode below, a child leaving shows only the leaving ones until it has gone) */}
+      {/* Mode changes must never unmount the transcript, microphone controls or draft. */}
+      {talking && <CallMode mode={mode} modes={modes} onChange={setMode} />}
       <AnimatePresence>
         {talking && toast && <ModeToast key="mode-toast" mode={toast} />}
       </AnimatePresence>
-      <AnimatePresence mode="wait">
-        {talking && <CallMode key="call-mode" mode={mode} modes={modes} onChange={setMode} />}
-        {/* Joining: her mark and, only when something is in the way, one plain sentence; it asks again by itself */}
-        {!isConnected && (
-          <motion.section
-            key="joining"
-            {...VIEW_MOTION_PROPS}
-            className="bg-background flex flex-col items-center justify-center text-center"
-          >
-            <Mark size={124} />
-            <p role="status" className="text-muted-foreground mt-3 max-w-xs text-sm leading-5">
-              {problem || 'Viventium is joining...'}
-            </p>
-            <div className="mt-6 flex items-center gap-6 text-xs font-medium tracking-wide">
-              {problem && onRetry && (
-                <button
-                  type="button"
-                  onClick={onRetry}
-                  className="text-muted-foreground hover:text-foreground cursor-pointer transition-colors"
-                >
-                  Try now
-                </button>
-              )}
-              <Link href="/settings" className="text-muted-foreground hover:text-foreground">
-                Settings
-              </Link>
-            </div>
-          </motion.section>
-        )}
-        {/* The conversation */}
-        {isConnected && (
-          <MotionSessionView
-            key="session-view"
-            {...VIEW_MOTION_PROPS}
-            talking={talking}
-            mode={mode}
-            earlier={earlier}
-            messages={messages}
-            preConnectMessage={
-              !agent.isConnected
-                ? 'Viventium is joining...'
-                : talking
-                  ? waiting[mode]
-                  : voiceAvailable
-                    ? 'Type, or press the microphone to talk.'
-                    : 'Type to Viventium.'
-            }
-            supportsChatInput={true}
-            supportsAudioInput={voiceAvailable}
-            supportsVideoInput={isVideoInputSupported}
-            supportsScreenShare={isVideoInputSupported}
-            isPreConnectBufferEnabled={true}
-            audioVisualizerColor={resolvedTheme === 'dark' ? '#e2c69c' : '#b8a184'}
-            className="fixed inset-0"
-          />
-        )}
-      </AnimatePresence>
+      {/* The text box, draft files and focus stay put throughout a join or reconnect. */}
+      <MotionSessionView
+        problem={problem}
+        onRetry={onRetry}
+        {...VIEW_MOTION_PROPS}
+        talking={talking}
+        mode={mode}
+        earlier={earlier}
+        messages={messages}
+        preConnectMessage={
+          !isConnected || !agent.isConnected
+            ? 'Viventium is joining...'
+            : talking
+              ? waiting[mode]
+              : voiceAvailable
+                ? 'Type, or press the microphone to talk.'
+                : 'Type to Viventium.'
+        }
+        supportsAudioInput={voiceAvailable}
+        supportsVideoInput={isVideoInputSupported}
+        supportsScreenShare={isVideoInputSupported}
+        audioVisualizerColor={resolvedTheme === 'dark' ? '#e2c69c' : '#b8a184'}
+        mind={mind}
+        hasSettings={hasSettings}
+        modeName={modes.find((item) => item.id === mode)?.name}
+      />
     </>
   );
 }

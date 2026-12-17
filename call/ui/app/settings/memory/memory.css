@@ -247,3 +247,23 @@ button.vsm-text:focus-visible {
     opacity: 1;
   }
 }
+
+.vsm-recent {
+  display: grid;
+  gap: 10px;
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.vsm-recent p {
+  margin: 0;
+}
+.vsm-recent summary {
+  cursor: pointer;
+  width: fit-content;
+}
+.vsm-recent details[open] summary {
+  margin-bottom: 8px;
+}
+.vsm-recent-note {
+  margin-top: 12px;
+}

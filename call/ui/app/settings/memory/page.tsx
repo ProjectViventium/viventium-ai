@@ -59,7 +59,21 @@ type Status = {
   core: string;
   core_due: boolean;
 };
+type Recent = {
+  on: boolean;
+  reason?: 'invalid' | 'cut' | 'cancelled';
+  state?: string;
+  checked?: number;
+  after?: number;
+  prepared?: number;
+  sources?: Record<
+    string,
+    { messages: number; skipped: number; available: boolean; limited: boolean; latest?: number }
+  >;
+  notes?: { at: number; app: string; note: string; label?: string; when?: string }[];
+};
 type Memory = {
+  recent?: Recent;
   life: boolean;
   status: Status;
   standing: Standing[];
@@ -676,8 +690,133 @@ function Changed({ change, undo }: { change: Change; undo: (id: string) => Promi
   );
 }
 
+const recentStatus: Record<string, string> = {
+  waiting: 'Waiting for a quiet moment on this Mac.',
+  restart: 'Restart Viventium AI on this Mac to use recent chats.',
+  preparing: 'Preparing notes on this Mac…',
+  no_model: 'This setup has no on-device memory model. No chats are being read.',
+  changed: 'No notes from after your last memory change yet.',
+  busy: 'This Mac is busy. Preparation will resume automatically.',
+  invalid: 'This Mac couldn’t verify the notes. Viventium will try again automatically.',
+  cut: 'The local model stopped early. Viventium will try again automatically.',
+  cancelled: 'Preparation was cancelled. Viventium will try again automatically.',
+  timeout: 'Preparing notes took too long. Viventium will try again automatically.',
+  unavailable: 'This Mac couldn’t prepare notes. Viventium will try again automatically.',
+  stale: 'The last check is out of date. Those notes are on hold.',
+  partial: 'No usable notes yet. Some messages were outside the reading limit or unavailable.',
+  empty: 'No new notes to use from the last 30 days.',
+  no_life: 'Waiting for your Life folder.',
+  held: 'Notes are on hold until your memory changes can be read.',
+};
+const checkedAt = (at: number) =>
+  new Date(at * 1000).toLocaleString([], {
+    month: 'short',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+
+function RecentChats({ recent, save }: { recent: Recent; save: Save }) {
+  const [saving, setSaving] = useState(false);
+  const notes = recent.notes ?? [];
+  const partial = Object.values(recent.sources ?? {}).some((s) => s.limited || s.skipped > 0);
+  if (!recent.on && recent.state) return null;
+  const change = async () => {
+    setSaving(true);
+    try {
+      await save({ chat_history: !recent.on });
+    } finally {
+      setSaving(false);
+    }
+  };
+  return (
+    <Pane
+      title="Recent chats"
+      aside={
+        <button
+          type="button"
+          className="vs-act"
+          data-quiet={recent.on}
+          disabled={saving}
+          onClick={change}
+        >
+          {recent.on ? 'Turn off and clear notes' : 'Allow recent chats'}
+        </button>
+      }
+    >
+      <div className="vsm-recent">
+        <p>
+          This Mac summarizes your own messages from the past 30 days in Claude Code and Codex. Your
+          chosen AI and Workers can read the notes, including when they run online.
+        </p>
+        {recent.on && (
+          <>
+            <p role="status">
+              {notes.length
+                ? `${notes.length} ${notes.length === 1 ? 'note' : 'notes'} ready`
+                : recentStatus[recent.reason ?? recent.state ?? 'waiting']}
+              {!!notes.length && partial && <span className="vs-hint"> · Partial coverage</span>}
+              {!!recent.checked && (
+                <span className="vs-hint"> · Checked {checkedAt(recent.checked)}</span>
+              )}
+            </p>
+            {!!recent.after && (
+              <p className="vs-hint">
+                To honor your memory changes, only messages after {checkedAt(recent.after)} can be
+                used.
+              </p>
+            )}
+            {recent.sources && Object.keys(recent.sources).length > 0 && (
+              <details>
+                <summary>{notes.length ? 'Review notes and sources' : 'Check sources'}</summary>
+                {Object.entries(recent.sources).map(([app, s]) => (
+                  <div className="vs-hint" key={app}>
+                    {app} ·{' '}
+                    {!s.available
+                      ? 'No local folder'
+                      : `${s.messages} ${s.messages === 1 ? 'message' : 'messages'} selected`}
+                    {!!s.latest && ` · Latest ${checkedAt(s.latest)}`}
+                    {!!s.skipped && ' · Some chats unavailable'}
+                    {s.limited && ' · Recent selection only'}
+                  </div>
+                ))}
+                {!!recent.prepared && (
+                  <div className="vs-hint">Last prepared {checkedAt(recent.prepared)}</div>
+                )}
+                {notes.map((n, i) => (
+                  <div key={i} className="vsm-recent-note">
+                    {n.note}
+                    <div className="vs-hint">
+                      {n.label && n.label + ' · '}
+                      {n.app} · {n.when ?? checkedAt(n.at)}
+                    </div>
+                  </div>
+                ))}
+              </details>
+            )}
+          </>
+        )}
+        <p className="vs-hint">
+          {recent.on
+            ? 'Turning this off stops updates and clears these notes. Original chats, past replies and work already sent stay as they are.'
+            : 'Optional. You can turn this off and clear the notes at any time.'}
+        </p>
+      </div>
+    </Pane>
+  );
+}
+
 export default function MemoryPage() {
-  const { state: kept, save: keep, notice, saved } = useKept<Memory>(PAGE);
+  const {
+    state: kept,
+    save: keep,
+    notice,
+    saved,
+  } = useKept<Memory>(PAGE, ({ recent }) =>
+    recent?.on && (recent.state === 'waiting' || recent.state === 'preparing')
+      ? recent.state
+      : undefined
+  );
   const state = kept as Memory | null;
   const save = keep as unknown as Save;
   const undo = (id: string) => save({ undo: id });
@@ -709,6 +848,7 @@ export default function MemoryPage() {
     >
       {state && (
         <>
+          {state.recent && <RecentChats recent={state.recent} save={save} />}
           <Pane
             title="Kept in mind"
             aside={
@@ -759,7 +899,7 @@ export default function MemoryPage() {
             ) : (
               <p className="vsx-empty">
                 {state.life
-                  ? 'Nothing yet. It learns who you are from your Life folder and your conversations, and this fills in after the first ones.'
+                  ? 'Long-term notes from your Life folder and conversations will appear here.'
                   : 'There is no Life folder yet, so it remembers only the conversation it is in.'}
               </p>
             )}
@@ -768,7 +908,11 @@ export default function MemoryPage() {
           {state.life && (
             <Pane
               title="Look for anything"
-              aside={<span className="vs-hint">Everything it keeps that holds those words.</span>}
+              aside={
+                <span className="vs-hint">
+                  Search your Life folder and Viventium conversations.
+                </span>
+              }
             >
               <Look save={save} undo={undo} />
             </Pane>

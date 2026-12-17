@@ -1,8 +1,446 @@
 'use client';
 
-import { usePathname } from 'next/navigation';
+import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { useTheme } from 'next-themes';
+import dynamic from 'next/dynamic';
+import { usePathname, useRouter } from 'next/navigation';
+import {
+  ArrowLeft,
+  ChevronRight,
+  MessageCircle,
+  Mic,
+  Monitor,
+  Moon,
+  Search,
+  Settings2,
+  Sun,
+  X,
+} from 'lucide-react';
+import * as Dialog from '@radix-ui/react-dialog';
 
-// The call screen's own header (her mark, viventium.ai) stays off her settings page, which has its own look.
-export function CallChrome({ children }: { children: React.ReactNode }) {
-  return usePathname().startsWith('/settings') ? null : <>{children}</>;
+// A visit that starts in Settings never allocates a room or requests a token. After the first
+// conversation the same room survives every in-app route, including a trip to Brain replay.
+const Conversation = dynamic(() => import('./app').then((m) => m.App), {
+  ssr: false,
+  loading: () => (
+    <div className="vx-opening" role="status">
+      Opening conversation…
+    </div>
+  ),
+});
+const chapters = ['Channels', 'Voice', 'Brain', 'Personality', 'Accounts'];
+const views: Record<string, string> = {
+  '/': 'Conversation',
+  '/settings': 'Settings',
+  '/settings/subconscious': 'Subconscious',
+  '/settings/subconscious/live': 'Brain',
+  '/settings/scheduling': 'Scheduling',
+  '/settings/memory': 'Memory',
+  '/settings/prompts': 'Prompts',
+};
+const brain = '/settings/subconscious';
+const locations: Record<string, string> = {
+  'account-openai': '/settings#account-openai',
+  chat: '/',
+  settings: '/settings',
+  subconscious: brain,
+  replay: brain + '/live',
+  memory: '/settings/memory',
+  prompts: '/settings/prompts',
+  scheduling: '/settings/scheduling',
+  ...Object.fromEntries(chapters.map((x) => [x.toLowerCase(), '/settings#' + x.toLowerCase()])),
+};
+const shortcuts = [
+  'chat',
+  ...chapters.map((x) => x.toLowerCase()),
+  'subconscious',
+  'replay',
+  'memory',
+];
+const themes = [
+  ['system', 'System', Monitor],
+  ['light', 'Light', Sun],
+  ['dark', 'Dark', Moon],
+] as const;
+type Result = [string, string, string];
+const index: Result[] = [
+  ['Channels', '/settings#channels', 'web mobile phone pairing telegram qr'],
+  [
+    'Voice',
+    '/settings#voice',
+    'talk listening whisper eve wing speaker assemblyai listen only call',
+  ],
+  ['Photos and videos', '/settings#media', 'images movie'],
+  [
+    'Brain',
+    '/settings#brain',
+    'models conscious mind worker manager provider effort subscription claude qwen gpt grok',
+  ],
+  ['Subconscious', brain, 'coordinator background cortex cortices'],
+  ['Working Memory', brain + '#working-memory', 'recent context'],
+  ['Brain replay', brain + '/live', 'activity live view neurons mesh'],
+  ['Scheduling', '/settings/scheduling', 'reminders sleep dream routines clock'],
+  ['Memory', '/settings/memory', 'saved notes sources chats history forget'],
+  ['Prompts', '/settings/prompts', 'edit reset overrides'],
+  ['Personality', '/settings#personality', 'character clown zen curious warm'],
+  ['Feelings', '/settings#feelings', 'emotion levels energy mood baseline'],
+  ['Soulface', '/settings#soulface', 'face presence dots'],
+  [
+    'Accounts',
+    '/settings#accounts',
+    'openai login sign in plans chatgpt grok key api billing pay cost usage',
+  ],
+  ['This Mac', '/settings#system', 'startup login menu bar status'],
+];
+function Finder({
+  go,
+  open,
+  setOpen,
+}: {
+  go: (url: string) => void;
+  open: boolean;
+  setOpen: (v: boolean) => void;
+}) {
+  const [q, setQ] = useState(''),
+    [pick, select] = useState(0),
+    [more, setMore] = useState<Result[]>([]);
+  useEffect(() => {
+    if (!open) return;
+    setQ('');
+    select(0);
+    const abort = new AbortController();
+    fetch('/api/settings/subconscious', { signal: abort.signal, cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (abort.signal.aborted || !Array.isArray(data?.cortices)) return;
+        setMore(
+          data.cortices
+            .filter((c: { id: string }) => c.id !== 'working-memory')
+            .map((c: { id: string; name: string; group: string; region: string }) => [
+              c.name,
+              brain + '#' + encodeURIComponent(c.id),
+              [c.group, c.region].join(' '),
+            ])
+        );
+      })
+      .catch(() => {});
+    return () => abort.abort();
+  }, [open]);
+  const terms = q.trim().toLowerCase().split(/\s+/);
+  const found = [...index, ...more].filter((r) =>
+    terms.every((t) => r.join(' ').toLowerCase().includes(t))
+  );
+  const rows = found.slice(0, 8);
+  return (
+    <Dialog.Root open={open} onOpenChange={setOpen}>
+      <Dialog.Trigger asChild>
+        <button className="vx-action" title="Find a setting · ⌘F" aria-label="Find a setting">
+          <Search size={18} />
+        </button>
+      </Dialog.Trigger>
+      <Dialog.Portal>
+        <Dialog.Overlay className="vx-dimmer" />
+        <Dialog.Content aria-describedby={undefined} className="vx-finder vx-colors">
+          <Dialog.Title className="sr-only">Find a setting</Dialog.Title>
+          <div className="finder">
+            <Search size={17} />
+            <input
+              autoFocus
+              autoComplete="off"
+              placeholder="Find a setting"
+              aria-label="Find a setting"
+              value={q}
+              onChange={(e) => {
+                setQ(e.target.value);
+                select(0);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && rows[pick]) go(rows[pick][1]);
+                if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  select(
+                    Math.max(0, Math.min(rows.length - 1, pick + (e.key === 'ArrowDown' ? 1 : -1)))
+                  );
+                }
+              }}
+            />
+            <Dialog.Close aria-label="Close search">
+              <X size={16} />
+            </Dialog.Close>
+          </div>
+          {rows.map(([name, path], i) => (
+            <button
+              key={path}
+              className="match"
+              data-selected={pick === i}
+              onClick={() => go(path)}
+            >
+              <span>{name}</span>
+              <ChevronRight size={15} />
+            </button>
+          ))}
+          {!rows.length && <small>No matching settings</small>}
+        </Dialog.Content>
+      </Dialog.Portal>
+    </Dialog.Root>
+  );
+}
+
+export function CallChrome({
+  children,
+  agentName,
+  tokenServerId,
+}: {
+  children: ReactNode;
+  agentName?: string;
+  tokenServerId?: string;
+}) {
+  const path = usePathname(),
+    router = useRouter(),
+    chat = path === '/',
+    settings = path === '/settings';
+  const { theme, setTheme, resolvedTheme } = useTheme();
+  const [started, start] = useState(chat),
+    [section, setSection] = useState(0),
+    [find, setFind] = useState(false);
+  const [talking, setTalking] = useState(false);
+  const [muteError, setMuteError] = useState(false);
+  useEffect(() => {
+    const failed = () => setMuteError(true);
+    window.addEventListener('viv:mute-failed', failed);
+    return () => window.removeEventListener('viv:mute-failed', failed);
+  }, []);
+  useEffect(() => {
+    if (!talking) setMuteError(false);
+  }, [talking]);
+  const [ready, setReady] = useState(false);
+  const scroll = useRef(new Map<string, number>());
+  const previous = useRef('');
+  const [parent, setParent] = useState('/settings');
+  useEffect(() => {
+    setReady(true);
+  }, []);
+  useEffect(() => {
+    if (chat) start(true);
+    if (path !== previous.current) {
+      setParent(path === brain + '/live' && previous.current === brain ? brain : '/settings');
+      previous.current = path;
+    }
+  }, [chat, path]);
+  useEffect(() => {
+    const host = window as Window & {
+      webkit?: { messageHandlers?: { appearance?: { postMessage: (s: string) => void } } };
+    };
+    if (theme) host.webkit?.messageHandlers?.appearance?.postMessage(theme);
+  }, [theme, resolvedTheme]);
+  const go = useCallback(
+    (url: string) => {
+      setFind(false);
+      const [next, hash] = url.split('#');
+      if (next === path) {
+        if (hash) {
+          history.replaceState(null, '', url);
+          window.dispatchEvent(new HashChangeEvent('hashchange'));
+        } else if (next === '/settings') {
+          history.replaceState(null, '', next);
+          scrollTo(0, 0);
+        }
+        return;
+      }
+      router.push(url, { scroll: false });
+    },
+    [path, router]
+  );
+  useEffect(() => {
+    if (!views[path]) return;
+    const offsets = scroll.current;
+    let frame = 0;
+    const jump = () => {
+      let id = '';
+      try {
+        id = decodeURIComponent(location.hash.slice(1));
+      } catch {
+        return true;
+      }
+      if (id && path === brain) {
+        const el = document.querySelector<HTMLElement>('[data-id="' + CSS.escape(id) + '"]');
+        if (!el) return false;
+        if (el.dataset.open === 'false')
+          el.querySelector<HTMLButtonElement>('button[aria-expanded=false]')?.click();
+        el.scrollIntoView({ block: 'start' });
+      } else if (!id) {
+        const top = offsets.get(path) ?? 0;
+        if (document.documentElement.scrollHeight < top + innerHeight) return false;
+        scrollTo(0, top);
+      }
+      return true;
+    };
+    const observer = new MutationObserver(() => {
+      if (jump()) observer.disconnect();
+    });
+    const navigate = () => {
+      if (!jump()) observer.observe(document.body, { subtree: true, childList: true });
+    };
+    const stop = () => observer.disconnect();
+    navigate();
+    const timer = setTimeout(stop, 7000);
+    let last = scrollY;
+    const measure = () => {
+      frame = 0;
+      last = scrollY;
+      if (!settings) return;
+      let active = 0;
+      chapters.forEach((c, i) => {
+        const y = document.getElementById(c.toLowerCase())?.getBoundingClientRect().top;
+        if (y != null && y < Math.max(138, innerHeight * 0.22)) active = i;
+      });
+      if (scrollY > 0 && scrollY + innerHeight >= document.documentElement.scrollHeight - 3)
+        active = 4;
+      setSection(active);
+    };
+    const follow = () => {
+      if (!frame) frame = requestAnimationFrame(measure);
+    };
+    measure();
+    window.addEventListener('scroll', follow, { passive: true });
+    window.addEventListener('resize', follow);
+    window.addEventListener('hashchange', navigate);
+    window.addEventListener('wheel', stop, { passive: true });
+    return () => {
+      offsets.set(path, last);
+      cancelAnimationFrame(frame);
+      stop();
+      clearTimeout(timer);
+      window.removeEventListener('scroll', follow);
+      window.removeEventListener('resize', follow);
+      window.removeEventListener('hashchange', navigate);
+      window.removeEventListener('wheel', stop);
+    };
+  }, [path, settings]);
+  useEffect(() => {
+    const handle = (name: string) => {
+      if (name === 'find') setFind((v) => !v);
+      else if (locations[name]) go(locations[name]);
+    };
+    const key = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || !views[path]) return;
+      if (e.key === 'Escape') {
+        if (
+          find ||
+          chat ||
+          document.querySelector(
+            '[role="dialog"],[role="menu"],[role="listbox"],[data-state="open"][role="combobox"]'
+          )
+        )
+          return;
+        if (
+          e.target instanceof HTMLElement &&
+          e.target.matches('input,textarea,[contenteditable=true]')
+        ) {
+          e.target.blur();
+          return;
+        }
+        e.preventDefault();
+        go(settings ? '/' : parent);
+      }
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        const name =
+          e.key === 'f'
+            ? 'find'
+            : e.key === ','
+              ? 'settings'
+              : e.key.length === 1 && e.key >= '0' && e.key <= '8'
+                ? shortcuts[Number(e.key)]
+                : undefined;
+        if (name) {
+          e.preventDefault();
+          handle(name);
+        }
+      }
+    };
+    const mac = (e: Event) => handle((e as CustomEvent<string>).detail);
+    window.addEventListener('keydown', key);
+    window.addEventListener('viventium:command', mac);
+    return () => {
+      window.removeEventListener('keydown', key);
+      window.removeEventListener('viventium:command', mac);
+    };
+  }, [find, path, parent, go, settings, chat]);
+  if (!views[path]) return <>{children}</>;
+  return (
+    <>
+      <header className="vx-toolbar vx-colors">
+        <div className="startcap">
+          <button
+            className="vx-action"
+            onClick={() => go(chat ? '/settings' : settings ? '/' : parent)}
+          >
+            {chat ? (
+              <Settings2 size={17} />
+            ) : settings ? (
+              <MessageCircle size={17} />
+            ) : (
+              <ArrowLeft size={16} />
+            )}
+            {chat ? 'Settings' : settings ? 'Conversation' : views[parent]}
+          </button>
+          {!chat && talking && (
+            <button
+              className="vx-action vx-mic"
+              title={muteError ? 'Could not mute. Try again.' : 'Microphone on · Mute'}
+              aria-label={muteError ? 'Mute failed. Try again' : 'Mute microphone'}
+              onClick={() => window.dispatchEvent(new Event('viv:mute'))}
+            >
+              <Mic size={16} />
+              <span>{muteError ? 'Retry' : 'Mute'}</span>
+            </button>
+          )}
+        </div>
+        {settings ? (
+          <nav className="anchors" aria-label="Settings sections">
+            {chapters.map((c, i) => (
+              <button
+                key={c}
+                title={c + ' · ⌘' + (i + 1)}
+                aria-current={section === i ? 'location' : undefined}
+                onClick={() => go(locations[c.toLowerCase()])}
+              >
+                {c}
+              </button>
+            ))}
+          </nav>
+        ) : (
+          <div className="crumb">{views[path]}</div>
+        )}
+        <div className="endcap">
+          <Finder go={go} open={find} setOpen={setFind} />
+          <div className="schemes" role="group" aria-label="Appearance">
+            {themes.map(([key, title, Icon]) => (
+              <button
+                key={key}
+                title={title}
+                aria-label={title}
+                aria-pressed={ready && key === theme}
+                onClick={() => setTheme(key)}
+              >
+                <Icon size={15.5} />
+              </button>
+            ))}
+          </div>
+        </div>
+      </header>
+      {(chat || started) && (
+        <div hidden={!chat} className="vx-room">
+          <Conversation
+            onTalkingChange={setTalking}
+            tokenServerId={tokenServerId}
+            tokenEndpoint="/api/token"
+            agentName={agentName}
+            isVideoInputSupported={false}
+          />
+        </div>
+      )}
+      {children}
+    </>
+  );
 }

@@ -8,24 +8,41 @@
 // It starts reliably or says why not: drawn in 3D where the browser can, else (no WebGL 2, a frame that came out black
 // even without the glow, a 3D view that did not start, a lost context that did not come back) the same brain flat,
 // with a line saying so.
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Link from 'next/link';
-import { ArrowLeft, Clock3, MessageSquare, Phone, RotateCcw, Send, Workflow } from 'lucide-react';
+import {
+  ArrowLeft,
+  Clock3,
+  MessageSquare,
+  Phone,
+  RotateCcw,
+  Send,
+  Workflow,
+  X,
+} from 'lucide-react';
+import { Block, defaultRemarkPlugins } from 'streamdown';
 import {
   COLORS,
   CORE,
   type Cortex,
+  GLOW,
+  PULSE,
   type Placed,
   type Region,
+  type Seen,
+  type Signal,
   type Step,
   type Trace,
+  activityLabel,
   ago,
+  arrivals,
   cortexRegions,
   crowded,
+  inferredSources,
   inside,
+  resultAt,
   schedule,
-  sources,
   wires as wiresOf,
 } from './brain';
 import Flat, { flatPlace } from './flat';
@@ -34,9 +51,7 @@ import type { Health, Live } from './scene';
 
 const Scene = dynamic(() => import('./scene'), { ssr: false });
 
-const PULSE = 0.5; // (the scene's: a signal's time along a wire; a region lights when it arrives)
-const GLOW = 1.8; // (the scene's: seconds a lit region takes to settle)
-const LOOK = 1500; // ms between looks at what she did
+const LOOK = 650; // delay after a successful, visible follow request
 const START = 8000; // ms of the tab being seen that the 3D view may take to draw its first frame
 const RETURN = 3000; // ms a lost WebGL context may take to come back before the view starts afresh
 
@@ -85,16 +100,51 @@ function Channel({ trace }: { trace: Trace }) {
   );
 }
 
+// Use Chat's Markdown parser, but emit one text node. A recorded reply must never
+// load an image, open a link or put a second control inside a turn button.
+type Part = { type: string; value?: string; alt?: string; children?: Part[] };
+function textOnly() {
+  const text = (node: Part): string => {
+    if (node.type === 'break') return ' ';
+    const block = ['root', 'list', 'listItem', 'blockquote', 'table', 'tableRow'].includes(
+      node.type
+    );
+    return node.value ?? node.alt ?? (node.children ?? []).map(text).join(block ? ' ' : '');
+  };
+  return (tree: Part) => {
+    tree.children = [{ type: 'text', value: text(tree) }];
+  };
+}
+
+const previewPlugins = [defaultRemarkPlugins.gfm, textOnly];
+function ReplyPreview({ source }: { source: string }) {
+  return (
+    <Block
+      content={source}
+      index={0}
+      shouldParseIncompleteMarkdown={false}
+      remarkPlugins={previewPlugins}
+      rehypePlugins={[]}
+    />
+  );
+}
+
+type FeelingsIssue = 'incomplete' | 'unavailable';
+
 export default function LivePage() {
   const [traces, setTraces] = useState<Trace[] | null>(null);
   const [skew, setSkew] = useState(0); // the server's clock minus this one, in seconds
   const [failed, setFailed] = useState(false);
+  const [feelingsIssue, setFeelingsIssue] = useState<FeelingsIssue>();
   const [cortices, setCortices] = useState<Cortex[]>([]);
   const [bands, setBands] = useState<Record<string, { name: string; color: string }>>({});
   const [following, setFollowing] = useState(true);
+  const [playback, setPlayback] = useState<'step' | 'playing' | 'complete'>('complete');
   const [showing, setShowing] = useState<Showing | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
+  const focus = picked ?? hovered;
+  const card = useRef<HTMLElement>(null);
   const [draw, setDraw] = useState<'3d' | 'flat' | null>(null);
   const [why, setWhy] = useState<Why | null>(null); // why it is drawn flat
   const [bloom, setBloom] = useState(true);
@@ -109,13 +159,16 @@ export default function LivePage() {
     []
   );
 
+  // The same interactive map covers a cold start and every retry until the GPU proves it can draw.
+  const flat = draw !== '3d' || paused || !drawn;
+  const display = useRef({ flat, still });
   const live = useRef<Live>({ lit: new Map(), pulses: [] });
   const labels = useRef<Map<string, HTMLElement>>(new Map());
   const stage = useRef<HTMLDivElement>(null);
-  const timers = useRef<number[]>([]);
+  const timers = useRef(new Set<number>());
   const glows = useRef<Map<string, { on: number[]; off: number[] }>>(new Map()); // each name's own lights, on and off
   const queueEnd = useRef(0);
-  const played = useRef<Map<string, Set<string>> | null>(null);
+  const played = useRef<Seen | null>(null);
   const losses = useRef<number[]>([]);
   const waiting = useRef<number | null>(null);
 
@@ -130,11 +183,7 @@ export default function LivePage() {
       setDraw('flat');
       setWhy('none');
     }
-    const clock = setInterval(() => setTick((t) => t + 1), 10000);
-    return () => {
-      motion.removeEventListener('change', set);
-      clearInterval(clock);
-    };
+    return () => motion.removeEventListener('change', set);
   }, []);
 
   // The 3D view must draw its first frames while the tab is seen; else the plain view, saying so. (A hidden tab draws
@@ -200,7 +249,9 @@ export default function LivePage() {
   useEffect(() => {
     fetch('/api/settings/subconscious', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
-      .then((s) => s && setCortices(s.cortices))
+      .then(
+        (s) => s && setCortices(s.cortices.filter((c: Cortex) => c.hands_back !== 'working_memory'))
+      )
       .catch(() => {});
     fetch('/api/settings', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
@@ -215,30 +266,75 @@ export default function LivePage() {
       .catch(() => {});
   }, []);
 
-  // What she did: looked at again every LOOK ms while this tab is seen.
+  // Keep at most one request in flight. A replay is a fixed snapshot. The first check after
+  // returning to the window is immediate, with no background polling while the view is hidden.
   useEffect(() => {
-    let gone = false;
+    if (!following) return;
+    let revision: string | null = null;
+    let snapshot = true;
+    let current: AbortController | null = null;
+    let next: number;
     const look = async () => {
-      if (document.hidden) return;
+      if (document.hidden || current) return;
+      const controller = new AbortController();
+      current = controller;
+      const timeout = window.setTimeout(() => controller.abort(), 5000);
+      let delay = LOOK;
       try {
-        const reply = await fetch('/api/brain', { cache: 'no-store' });
+        const reply = await fetch('/api/brain', {
+          cache: 'no-store',
+          signal: controller.signal,
+          headers: revision ? { 'X-Brain-Revision': revision } : undefined,
+        });
         if (!reply.ok) throw new Error();
-        const data = (await reply.json()) as { traces: Trace[]; now: number };
-        if (gone) return;
-        setTraces(data.traces);
-        setSkew(data.now - Date.now() / 1000);
-        setFailed(false);
+        if (reply.status !== 204) {
+          const data = (await reply.json()) as {
+            traces: Trace[];
+            feelingsIssue?: FeelingsIssue;
+            now: number;
+            revision: string | null;
+          };
+          if (current !== controller) return;
+          if (snapshot) played.current = null;
+          snapshot = false;
+          revision = data.revision;
+          setFeelingsIssue(data.feelingsIssue);
+          if (data.feelingsIssue === 'unavailable') delay = 2200;
+          setTraces(data.traces);
+          setSkew(data.now - Date.now() / 1000);
+        }
+        if (current === controller) setFailed(false);
       } catch {
-        if (!gone) setFailed(true);
+        if (current === controller) setFailed(true);
+        delay = 2200;
+      } finally {
+        clearTimeout(timeout);
+        if (current === controller) {
+          current = null;
+          next = window.setTimeout(look, delay);
+        }
       }
     };
-    look();
-    const again = setInterval(look, LOOK);
-    return () => {
-      gone = true;
-      clearInterval(again);
+    const cancel = () => {
+      clearTimeout(next);
+      current?.abort();
+      current = null;
     };
-  }, []);
+    const visibility = () => {
+      cancel();
+      if (!document.hidden) {
+        snapshot = true;
+        revision = null;
+        void look();
+      }
+    };
+    document.addEventListener('visibilitychange', visibility);
+    void look();
+    return () => {
+      cancel();
+      document.removeEventListener('visibilitychange', visibility);
+    };
+  }, [following]);
 
   const regions: Region[] = useMemo(() => [...CORE, ...cortexRegions(cortices)], [cortices]);
   const byId = useMemo(() => new Map(regions.map((r) => [r.id, r])), [regions]);
@@ -268,9 +364,31 @@ export default function LivePage() {
     for (const t of had.off) clearTimeout(t);
     glows.current.set(id, {
       on: [...had.on.slice(-8), window.setTimeout(() => (el.dataset.lit = state), after)],
-      off: [window.setTimeout(() => delete el.dataset.lit, after + GLOW * 1000)],
+      off: [
+        window.setTimeout(
+          () => {
+            delete el.dataset.lit;
+            // One reset instead of a continuous frame loop in reduced motion.
+            if (display.current.still && !display.current.flat) {
+              live.current.lit.delete(id);
+              setVersion((v) => v + 1);
+            }
+          },
+          after + GLOW * 1000
+        ),
+      ],
     });
   }, []);
+
+  // Timers can outlive a renderer switch. Send each new step only to the active surface and
+  // never restart old flights when the GPU or the motion preference changes.
+  useEffect(() => {
+    display.current = { flat, still };
+    live.current.lit.clear();
+    live.current.pulses = [];
+    setSparks([]);
+    setFlatLit({});
+  }, [flat, still]);
 
   // One step shown: its signals run along their wires, and the region lights as they arrive. A region switched off
   // is never lit, and no signal runs into it.
@@ -280,27 +398,30 @@ export default function LivePage() {
       if (!step) return;
       const t = performance.now() / 1000;
       const color = tint(step);
+      const { flat, still } = display.current;
       const region = byId.get(step.region);
       const runs = Boolean(region?.runs);
-      const from =
-        runs && trace.kind !== 'unknown'
-          ? sources(step.region, trace.steps.slice(0, i)).filter(
-              (s) => wired.has(`${s}>${step.region}`) && byId.get(s)?.runs
-            )
-          : [];
-      for (const s of from) live.current.pulses.push({ from: s, to: step.region, start: t, color });
+      const from = still ? [] : inferredSources(trace, i, byId, wired);
+      if (!flat)
+        for (const s of from)
+          live.current.pulses.push({ from: s, to: step.region, start: t, color });
       if (runs) {
-        live.current.lit.set(step.region, { at: from.length ? t + PULSE : t, state: step.state });
+        if (!flat)
+          live.current.lit.set(step.region, {
+            at: from.length ? t + PULSE : t,
+            state: step.state,
+            pending: !still && !document.hidden,
+          });
         glow(step.region, step.state, from.length ? PULSE * 1000 : 0);
       }
       setShowing({ id: trace.id, upto: i });
       setVersion((v) => v + 1);
-      if (runs)
+      if (runs && flat)
         setFlatLit((had) => ({
-          ...had,
+          ...(still ? {} : had),
           [step.region]: { state: step.state, n: (had[step.region]?.n ?? 0) + 1 },
         }));
-      if (from.length) {
+      if (flat && from.length) {
         const made = from.map((s) => ({
           id: `${trace.id}:${i}:${s}`,
           from: s,
@@ -315,7 +436,7 @@ export default function LivePage() {
 
   const stop = useCallback(() => {
     for (const t of timers.current) clearTimeout(t);
-    timers.current = [];
+    timers.current.clear();
     queueEnd.current = 0;
   }, []);
 
@@ -323,55 +444,69 @@ export default function LivePage() {
   const enqueue = useCallback(
     (trace: Trace, first: number, last: number, total: number) => {
       const plan = schedule({ ...trace, steps: trace.steps.slice(first, last) }, total);
-      const base = Math.max(performance.now() + 120, queueEnd.current + 280);
+      const base = Math.max(performance.now(), queueEnd.current + 280);
       plan.forEach(({ at }, k) => {
         const when = base + at * 1000;
-        timers.current.push(
-          window.setTimeout(() => fire(trace, first + k), when - performance.now())
-        );
+        const timer = window.setTimeout(() => {
+          timers.current.delete(timer);
+          fire(trace, first + k);
+        }, when - performance.now());
+        timers.current.add(timer);
         queueEnd.current = when;
       });
     },
     [fire]
   );
 
-  // A turn shown again from its first step: it only reads the record, and changes nothing.
+  // A change of playback mode cannot leave delayed signals or labels on another record.
+  const clear = useCallback(() => {
+    stop();
+    live.current.lit.clear();
+    live.current.pulses = [];
+    for (const { on, off } of glows.current.values())
+      for (const t of [...on, ...off]) clearTimeout(t);
+    glows.current.clear();
+    for (const el of labels.current.values()) delete el.dataset.lit;
+    setFlatLit({});
+    setSparks([]);
+    setVersion((v) => v + 1);
+  }, [stop]);
+
+  useEffect(() => {
+    const hide = () => {
+      if (!document.hidden) return;
+      if (following) clear();
+      // Keep the selected replay step, but never revive a flight that finished off screen.
+      else for (const light of live.current.lit.values()) light.pending = false;
+    };
+    document.addEventListener('visibilitychange', hide);
+    return () => document.removeEventListener('visibilitychange', hide);
+  }, [following, clear]);
+
   const replay = useCallback(
-    (trace: Trace) => {
-      stop();
-      live.current.lit.clear();
-      live.current.pulses = [];
-      for (const { on, off } of glows.current.values())
-        for (const t of [...on, ...off]) clearTimeout(t);
-      glows.current.clear();
-      for (const el of labels.current.values()) delete el.dataset.lit;
-      setFlatLit({});
-      setSparks([]);
-      setShowing({ id: trace.id, upto: -1 });
-      enqueue(trace, 0, trace.steps.length, 4.2);
+    (trace: Trace, index?: number) => {
+      clear();
+      setFollowing(false);
+      setPlayback(index !== undefined ? 'step' : trace.steps.length ? 'playing' : 'complete');
+      if (index !== undefined) fire(trace, index);
+      else {
+        setShowing({ id: trace.id, upto: -1 });
+        enqueue(trace, 0, trace.steps.length, 4.2);
+      }
     },
-    [enqueue, stop]
+    [clear, enqueue, fire]
   );
 
   // Track step identities across all turns. A late result must be shown on its source, even after a newer turn.
   useEffect(() => {
-    if (!following || !traces?.length) return;
+    if (!following || !traces) return;
+    const { seen, fresh } = arrivals(traces, played.current);
     const first = played.current === null;
-    const seen = played.current ?? new Map<string, Set<string>>();
-    const fresh: { trace: Trace; i: number }[] = [];
-    for (const trace of traces) {
-      const had = seen.get(trace.id) ?? new Set<string>();
-      trace.steps.forEach((step, i) => {
-        const key = JSON.stringify([step.at, step.region, step.what, step.band]);
-        if (!had.has(key)) fresh.push({ trace, i });
-        had.add(key);
-      });
-      seen.set(trace.id, had);
-    }
-    played.current = new Map(traces.map((trace) => [trace.id, seen.get(trace.id)!]));
-    if (first) replay(traces[traces.length - 1]);
-    else {
-      fresh.sort((a, b) => a.trace.steps[a.i].at - b.trace.steps[b.i].at);
+    played.current = seen;
+    const newest = traces[traces.length - 1];
+    if (first || !newest || (!fresh.length && !newest.steps.length)) {
+      setShowing(newest ? { id: newest.id, upto: newest.steps.length - 1 } : null);
+    } else {
       // Keep recorded gaps within each consecutive group. Flattening every batch to 280 ms can replace a region's
       // first light before it is drawn when that region occurs twice in the batch.
       for (let at = 0; at < fresh.length; ) {
@@ -387,13 +522,18 @@ export default function LivePage() {
         at = end;
       }
     }
-  }, [traces, following, replay, enqueue]);
+  }, [traces, following, enqueue]);
 
-  useEffect(() => stop, [stop]);
-
-  // The flat drawing's labels sit where its regions are drawn.
-  const flat = draw === 'flat' || paused;
   useEffect(() => {
+    const pending = glows.current;
+    return () => {
+      stop();
+      for (const { on, off } of pending.values()) for (const t of [...on, ...off]) clearTimeout(t);
+    };
+  }, [stop]);
+
+  // Position the interactive labels before the first paint and the WebGL capability check.
+  useLayoutEffect(() => {
     if (!flat || !stage.current) return;
     const box = stage.current;
     const place = () => {
@@ -424,7 +564,48 @@ export default function LivePage() {
     return () => watch.disconnect();
   }, [flat, regions]);
 
-  const pick = useCallback((id: string) => setPicked((had) => (id && had !== id ? id : null)), []);
+  const dismiss = useCallback(() => {
+    if (picked && card.current?.contains(document.activeElement))
+      labels.current.get(picked)?.focus({ preventScroll: true });
+    setPicked(null);
+    setHovered(null);
+  }, [picked]);
+
+  useEffect(() => {
+    if (!focus) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.isComposing) return;
+      if (e.target !== document.body && !(e.target instanceof Element && e.target.closest('.vlx')))
+        return;
+      e.preventDefault(); // Dismiss the card before the Mac toolbar navigates away.
+      dismiss();
+    };
+    const clock = setInterval(() => {
+      if (!document.hidden) setTick((t) => t + 1);
+    }, 10000);
+    window.addEventListener('keydown', escape, true);
+    return () => {
+      clearInterval(clock);
+      window.removeEventListener('keydown', escape, true);
+    };
+  }, [dismiss, focus]);
+
+  function pick(id: string | null, keyboard = false) {
+    if (!id || picked === id) return dismiss();
+    setPicked(id);
+    if (keyboard) requestAnimationFrame(() => card.current?.focus({ preventScroll: true }));
+  }
+
+  // A history entry points to an exact step. Never jump by label or by time.
+  function inspect(id: string, index: number) {
+    const trace = traces?.find((t) => t.id === id);
+    if (!trace) return;
+    replay(trace, index);
+    const region = trace.steps[index].region;
+    setPicked(byId.has(region) ? region : null);
+    setHovered(null);
+    if (card.current) card.current.scrollTop = 0;
+  }
 
   // What a pointer or a finger is on, in 3D and flat alike, from where each region's sphere shows (its name says:
   // data-ball, centre and radius) and where its name is: inside a sphere, the nearest one; else on a name that is
@@ -447,7 +628,8 @@ export default function LivePage() {
         if (d <= r && d < a) [inside, a] = [id, d];
         if (d <= Math.max(r * 1.25, 22) && d < b) [near, b] = [id, d];
         const name = el.querySelector('b')?.getBoundingClientRect();
-        if (name && getComputedStyle(el).visibility !== 'hidden') {
+        const style = getComputedStyle(el);
+        if (name && style.visibility !== 'hidden' && style.opacity !== '0') {
           const [l, t] = [name.left - box.left, name.top - box.top];
           if (x >= l - 4 && x <= l + name.width + 4 && y >= t - 3 && y <= t + name.height + 3)
             named = id;
@@ -457,19 +639,47 @@ export default function LivePage() {
     },
     []
   );
-  const shownTrace = traces?.find((t) => t.id === showing?.id);
-  const upto = showing?.upto ?? -1;
+  const shownTrace =
+    showing && traces?.find((t) => t.id === showing.id || t.replyTrace === showing.id);
+  const shownLabel = shownTrace && activityLabel(shownTrace);
+  const upto =
+    shownTrace && showing?.id !== shownTrace.id
+      ? shownTrace.steps.length - 1
+      : (showing?.upto ?? -1);
+  const cursor = Math.max(0, Math.min(upto, (shownTrace?.steps.length ?? 0) - 1));
+  // A scrubbed or finished step stays readable after the one-shot light settles.
+  // Opening Live or returning from a hidden window never lights old activity.
+  const selection = useMemo<Signal | null>(() => {
+    const step = shownTrace?.steps[upto];
+    if (following || !shownTrace || !step || !byId.get(step.region)?.runs) return null;
+    return {
+      from: inferredSources(shownTrace, upto, byId, wired),
+      to: step.region,
+      color: tint(step),
+    };
+  }, [following, shownTrace, upto, byId, wired, tint]);
+  const pathLabel = selection?.from.length
+    ? selection.from.map((id) => byId.get(id)?.name).join(' + ') +
+      ' → ' +
+      byId.get(selection.to)?.name
+    : null;
+  useEffect(() => {
+    if (following || playback !== 'playing' || !shownTrace || upto < shownTrace.steps.length - 1)
+      return;
+    const settled = window.setTimeout(() => setPlayback('complete'), (GLOW + PULSE) * 1000);
+    return () => window.clearTimeout(settled);
+  }, [following, playback, shownTrace, upto]);
+
   const spoke = shownTrace ? shownTrace.steps.findIndex((s) => s.region === 'voice') : -1;
-  const focus = hovered || picked;
   const now = Date.now() / 1000 + skew;
 
   // A region's recent history, across every turn this page has: newest last.
   const history = useMemo(() => {
-    const out = new Map<string, (Step & { trace: string; words: string })[]>();
+    const out = new Map<string, (Step & { trace: string; words: string; index: number })[]>();
     for (const trace of traces ?? []) {
-      for (const step of trace.steps) {
+      for (const [index, step] of trace.steps.entries()) {
         const list = out.get(step.region) ?? [];
-        list.push({ ...step, trace: trace.id, words: trace.words });
+        list.push({ ...step, index, trace: trace.id, words: trace.words });
         out.set(step.region, list);
       }
     }
@@ -480,6 +690,12 @@ export default function LivePage() {
   const region = focus ? byId.get(focus) : undefined;
   const past = focus ? (history.get(focus) ?? []).slice(-24) : [];
   const latest = past[past.length - 1];
+  const selected =
+    !following && shownTrace && focus ? resultAt(shownTrace, focus, upto) : undefined;
+  const results =
+    selected && (selected.trace !== latest?.trace || selected.index !== latest.index)
+      ? [selected, latest]
+      : [latest];
   const timed = past.flatMap((s) => (s.took !== undefined ? [s.took] : [])); // (a bar's height: how long it took)
   const slowest = Math.max(1, ...timed);
 
@@ -491,15 +707,46 @@ export default function LivePage() {
           Subconscious
         </Link>
         <div className="vlx-head">
-          <h1 className="vlx-title">Live</h1>
-          <span className="vlx-state" data-on={following}>
+          <h1 className="vlx-title">{following ? 'Live' : 'Replay'}</h1>
+          <span
+            className="vlx-state"
+            role="status"
+            data-on={following && !failed && traces !== null}
+          >
             <i aria-hidden="true" />
-            {following ? 'Following recorded turns' : 'Replaying a turn'} · long gaps compressed
+            {following
+              ? failed
+                ? 'Reconnecting'
+                : traces
+                  ? 'Following recorded turns'
+                  : 'Connecting'
+              : playback === 'step'
+                ? 'Inspecting a recorded step'
+                : playback === 'complete'
+                  ? 'Replay complete'
+                  : 'Replaying a turn'}{' '}
+            · long gaps compressed
           </span>
+          {pathLabel && (
+            <span
+              className="vlx-path"
+              title={pathLabel}
+              style={{
+                flex: '1 1 0',
+                minWidth: 0,
+                overflow: 'hidden',
+                textOverflow: 'ellipsis',
+                whiteSpace: 'nowrap',
+                color: 'var(--vlx-soft)',
+                fontSize: 13.5,
+              }}
+            >
+              Inferred · {pathLabel}
+            </span>
+          )}
         </div>
         <p className="vlx-lede">
-          Recorded steps in their real order; playback timing is adjusted for readability. Nothing
-          here is simulated: a light is a step it took, and a cortex switched off stays dark.
+          Choose a region or a step to inspect it. Nothing here is simulated. Paths are inferred.
         </p>
       </header>
 
@@ -520,7 +767,7 @@ export default function LivePage() {
           }}
           onClick={(e) => {
             const id = under(e);
-            if (id !== undefined) pick(id ?? ''); // (nowhere near a region: what was open is put away)
+            if (id !== undefined) pick(id);
           }}
         >
           {draw === '3d' && (
@@ -528,8 +775,9 @@ export default function LivePage() {
               key={round}
               regions={regions}
               wires={wires}
+              selection={selection}
               live={live}
-              labels={labels}
+              labels={flat ? null : labels}
               version={version}
               hovered={hovered}
               picked={picked}
@@ -543,6 +791,7 @@ export default function LivePage() {
               <Flat
                 regions={regions}
                 wires={wires}
+                selection={selection}
                 lit={flatLit}
                 sparks={sparks}
                 hovered={hovered}
@@ -566,12 +815,17 @@ export default function LivePage() {
                 data-runs={r.runs}
                 data-focus={focus === r.id}
                 aria-pressed={picked === r.id}
+                aria-label={`${r.name} · ${r.part}${r.runs ? '' : ' · Off'}`}
+                title={`${r.name} · ${r.runs ? 'Show history' : 'Off'}`}
                 style={{ ['--glow' as string]: r.runs ? r.color : 'transparent' }}
                 onClick={(e) => {
                   e.stopPropagation();
-                  pick(r.id);
+                  pick(r.id, e.detail === 0);
                 }}
-                onFocus={() => setHovered(r.id)}
+                onFocus={() => {
+                  setPicked(null);
+                  setHovered(r.id);
+                }}
                 onBlur={() => setHovered(null)}
               >
                 <b style={{ color: r.runs ? undefined : 'var(--vlx-quiet)' }}>{r.name}</b>
@@ -582,28 +836,52 @@ export default function LivePage() {
 
           {shownTrace && (
             <div className="vlx-words" key={shownTrace.id}>
-              <span className="vlx-who">
-                {shownTrace.kind === 'unknown'
-                  ? 'Turn unknown'
-                  : shownTrace.kind === 'words'
-                    ? 'You'
-                    : 'What woke it'}
-              </span>
-              <p>{shownTrace.words}</p>
+              <span className="vlx-who">{shownLabel?.source}</span>
+              <p title={shownLabel?.title}>{shownTrace.words}</p>
             </div>
           )}
-          {shownTrace?.reply && spoke >= 0 && upto >= spoke && (
-            <div className="vlx-reply" key={`${shownTrace.id}:reply`}>
-              <span className="vlx-who">Viventium</span>
-              <p>{shownTrace.reply}</p>
-            </div>
-          )}
+          {shownTrace &&
+            (shownTrace.reply || shownTrace.voiceOutcome === 'lost') &&
+            (spoke >= 0 ? upto >= spoke : upto >= shownTrace.steps.length - 1) && (
+              <div className="vlx-reply" key={`${shownTrace.id}:reply`}>
+                <span className="vlx-who">
+                  {shownTrace.voiceOutcome === 'interrupted' ? 'Voice · Interrupted' : 'Viventium'}
+                </span>
+                <p>
+                  {shownTrace.voiceOutcome === 'lost' ? (
+                    'Interrupted before a reply was recorded'
+                  ) : (
+                    <ReplyPreview source={shownTrace.replyMarkdown ?? shownTrace.reply} />
+                  )}
+                </p>
+              </div>
+            )}
 
           {flat && why && <p className="vlx-plain-note">{PLAIN[why]}</p>}
           {paused && draw === '3d' && <p className="vlx-plain-note">{PLAIN.lost}</p>}
 
           {region && (
-            <aside className="vlx-card" aria-live="polite">
+            <aside
+              key={region.id}
+              ref={card}
+              className="vlx-card"
+              data-left={region.at[0] > 0}
+              data-upper={region.at[1] < 0}
+              data-pinned={!!picked}
+              tabIndex={-1}
+              aria-label={region.name + ' history'}
+              aria-live="polite"
+            >
+              {picked && (
+                <button
+                  type="button"
+                  className="vlx-close"
+                  aria-label="Close history"
+                  onClick={dismiss}
+                >
+                  <X size={16} />
+                </button>
+              )}
               <span
                 className="vlx-dot"
                 style={{ background: region.runs ? region.color : 'var(--vlx-quiet)' }}
@@ -616,18 +894,38 @@ export default function LivePage() {
                 </p>
               ) : latest ? (
                 <>
-                  <span className="vlx-cap">Last</span>
-                  <p className="vlx-last">
-                    {latest.what}
-                    {latest.late && <em> · Late</em>}
-                    {latest.took !== undefined && <em> · {took(latest.took)}</em>}
-                    {latest.where && <em> · {latest.where}</em>}
-                    <em> · {ago(now - latest.at)}</em>
-                  </p>
-                  <p className="vlx-part">{latest.words}</p>
-                  {latest.full && <blockquote className="vlx-full">{latest.full}</blockquote>}
+                  {!following && !selected && (
+                    <p className="vlx-none">No step here yet in this replay.</p>
+                  )}
+                  {results.map((result, i) => (
+                    <div key={i} data-replay={i === 0 && !!selected}>
+                      <div className="vlx-cap">
+                        {i === 0 && selected
+                          ? 'This turn · step ' + (selected.index + 1)
+                          : 'Latest · all turns'}
+                      </div>
+                      <p className="vlx-part">{result.words}</p>
+                      <div className={result === latest ? 'vlx-last' : 'vlx-selected'}>
+                        {result.full ? (
+                          <blockquote className="vlx-full">{result.full}</blockquote>
+                        ) : (
+                          result.what
+                        )}
+                        <em>
+                          {[
+                            result.late && 'Late',
+                            took(result.took),
+                            result.where,
+                            ago(now - result.at),
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </em>
+                      </div>
+                    </div>
+                  ))}
                   <span className="vlx-cap">
-                    The last {past.length} {past.length === 1 ? 'time' : 'times'}
+                    All turns · last {past.length}
                     {timed.length > 1 && ` · median ${took(median(timed))}`}
                   </span>
                   <div className="vlx-strip" data-timed={timed.length > 0}>
@@ -650,18 +948,30 @@ export default function LivePage() {
                     {past
                       .slice(-5)
                       .reverse()
-                      .map((s, i) => (
-                        <li key={`${s.trace}:${i}`} data-state={s.state}>
-                          <i style={{ background: s.state === 'quiet' ? undefined : tint(s) }} />
-                          <span>
-                            {s.what}
-                            <small>{s.words}</small>
-                          </span>
-                          <em>
-                            {s.late && <b className="vlx-late">Late · </b>}
-                            {s.took !== undefined ? `${took(s.took)} · ` : ''}
-                            {ago(now - s.at)}
-                          </em>
+                      .map((s) => (
+                        <li key={`${s.trace}:${s.index}`} data-state={s.state}>
+                          <button
+                            type="button"
+                            tabIndex={picked ? 0 : -1}
+                            title={s.full ?? s.what}
+                            aria-current={
+                              selected?.trace === s.trace && selected.index === s.index
+                                ? 'step'
+                                : undefined
+                            }
+                            onClick={() => inspect(s.trace, s.index)}
+                          >
+                            <i style={{ background: s.state === 'quiet' ? undefined : tint(s) }} />
+                            <span>
+                              {s.full ?? s.what}
+                              <small>{s.words}</small>
+                            </span>
+                            <em>
+                              {s.late && <b className="vlx-late">Late · </b>}
+                              {s.took !== undefined ? `${took(s.took)} · ` : ''}
+                              {ago(now - s.at)}
+                            </em>
+                          </button>
                         </li>
                       ))}
                   </ol>
@@ -683,7 +993,7 @@ export default function LivePage() {
             </span>
             <span>
               <i style={{ background: COLORS.warn }} />
-              switched to a backup
+              warning
             </span>
             <span>
               <i style={{ background: COLORS.error }} />
@@ -696,14 +1006,12 @@ export default function LivePage() {
           <div className="vlx-talk-head">
             <h2>Turns</h2>
             <div className="vlx-talk-do">
-              {shownTrace && (
+              {shownTrace && shownTrace.steps.length > 0 && (
                 <button
                   type="button"
                   className="vlx-again"
-                  onClick={() => {
-                    setFollowing(false);
-                    replay(shownTrace);
-                  }}
+                  title={`Replay · ${shownLabel?.title}`}
+                  onClick={() => replay(shownTrace)}
                 >
                   <RotateCcw aria-hidden="true" />
                   Replay
@@ -713,7 +1021,9 @@ export default function LivePage() {
                 <button
                   type="button"
                   className="vlx-follow"
+                  title="Return to the latest recorded activity"
                   onClick={() => {
+                    clear();
                     played.current = null;
                     setFollowing(true);
                   }}
@@ -723,35 +1033,77 @@ export default function LivePage() {
               )}
             </div>
           </div>
-          {failed && !traces && (
-            <p className="vlx-none">It could not be read. Is Viventium running?</p>
+          {shownTrace && shownTrace.steps.length > 1 && (
+            <label className="vlx-seek">
+              <span>
+                {!following ? 'Step' : 'Recorded'} {Math.max(0, upto + 1)} /{' '}
+                {shownTrace.steps.length}
+              </span>
+              <input
+                type="range"
+                min="1"
+                max={shownTrace.steps.length}
+                value={cursor + 1}
+                aria-label="Inspect recorded step"
+                title="Move through the recorded steps"
+                aria-valuetext={`Step ${cursor + 1} of ${shownTrace.steps.length} · ${shownTrace.steps[cursor].what}`}
+                onChange={(e) => replay(shownTrace, e.currentTarget.valueAsNumber - 1)}
+              />
+            </label>
           )}
-          {traces && !traces.length && (
+          {failed && following && (
+            <p className="vlx-none" role="status">
+              {traces
+                ? 'Showing the last saved view. Retrying…'
+                : 'It could not be read. Is Viventium running?'}
+            </p>
+          )}
+          {!failed && feelingsIssue && (
+            <p className="vlx-none" role="status">
+              {feelingsIssue === 'incomplete'
+                ? 'Some Feelings history could not be read.'
+                : 'Feelings history is unavailable. Retrying…'}
+            </p>
+          )}
+          {traces && !failed && !feelingsIssue && !traces.length && (
             <p className="vlx-none">
-              No turns yet. Talk to Viventium on a call, in Chat or on Telegram, and each turn shows
-              here from its record.
+              No activity yet. Send a message or start a call to see the recorded steps here.
             </p>
           )}
           <ol className="vlx-turns">
-            {[...(traces ?? [])].reverse().map((trace) => {
-              const on = trace.id === showing?.id;
+            {[...(traces ?? [])].reverse().map((trace, index) => {
+              const on = trace.id === shownTrace?.id;
+              const label = activityLabel(trace);
+              const answer = trace.reply || trace.voiceOutcome ? `vlx-answer-${index}` : undefined;
               return (
-                <li key={trace.id} data-on={on}>
+                <li key={trace.id} data-on={on} data-kind={trace.kind}>
                   <button
                     type="button"
                     className="vlx-turn"
-                    onClick={() => {
-                      setFollowing(false);
-                      replay(trace);
-                    }}
+                    aria-label={label.title}
+                    aria-describedby={answer}
+                    title={label.title}
+                    aria-pressed={on}
+                    onClick={() => replay(trace)}
                   >
                     <span className="vlx-turn-head">
                       <Channel trace={trace} />
-                      <span>{ago(now - trace.start)}</span>
-                      {trace.kind === 'unknown' && <span>Turn unknown</span>}
+                      <span>{label.when}</span>
+                      {(trace.kind === 'unknown' || trace.kind === 'worker') && (
+                        <span>{label.source}</span>
+                      )}
                     </span>
                     <span className="vlx-turn-words">{trace.words}</span>
-                    {trace.reply && <span className="vlx-turn-reply">{trace.reply}</span>}
+                    {(trace.reply || trace.voiceOutcome) && (
+                      <span id={answer} className="vlx-turn-reply" title={trace.reply || undefined}>
+                        {trace.voiceOutcome === 'interrupted' && 'Interrupted · '}
+                        {trace.voiceOutcome === 'lost' ? (
+                          'Interrupted before a reply was recorded'
+                        ) : (
+                          <ReplyPreview source={trace.replyMarkdown ?? trace.reply} />
+                        )}
+                      </span>
+                    )}
                   </button>
                   {on && (
                     <ol className="vlx-steps">
@@ -762,22 +1114,30 @@ export default function LivePage() {
                           data-now={i === upto}
                           data-late={Boolean(step.late)}
                         >
-                          <i style={{ background: tint(step) }} data-state={step.state} />
-                          <span className="vlx-step-where">
-                            {byId.get(step.region)?.name ?? step.region}
-                          </span>
-                          <span
-                            className="vlx-step-what"
-                            data-detail={Boolean(step.detail)}
+                          <button
+                            type="button"
+                            className="vlx-step"
+                            onClick={() => inspect(trace.id, i)}
+                            aria-current={i === upto ? 'step' : undefined}
                             title={step.full ?? step.what}
                           >
-                            {step.detail ?? step.what}
-                          </span>
-                          <span className="vlx-step-when">
-                            {step.late && <b className="vlx-late">Late · </b>}+
-                            {(step.at - trace.start).toFixed(1)} s
-                            {step.took !== undefined && <small>took {took(step.took)}</small>}
-                          </span>
+                            <i style={{ background: tint(step) }} data-state={step.state} />
+                            <span className="vlx-step-where">
+                              {byId.get(step.region)?.name ?? step.region}
+                            </span>
+                            <span
+                              className="vlx-step-what"
+                              data-detail={Boolean(step.detail)}
+                              title={step.full ?? step.what}
+                            >
+                              {step.detail ?? step.what}
+                            </span>
+                            <span className="vlx-step-when">
+                              {step.late && <b className="vlx-late">Late · </b>}+
+                              {(step.at - trace.start).toFixed(1)} s
+                              {step.took !== undefined && <small>took {took(step.took)}</small>}
+                            </span>
+                          </button>
                         </li>
                       ))}
                     </ol>

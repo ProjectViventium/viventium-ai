@@ -1,7 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
 import { type Change, type Settings, look, save as post, show } from './api';
+import { recall, remember } from './last';
 
 const BUSY = 2000; // ms between looks while something is under way (a change applied, an install, a sign-in)
 const CALM = 8000; // ms between the server's cheap answers otherwise, only while this tab is seen
@@ -10,9 +12,10 @@ const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a
 // The settings, live. They show at once (the server's last look), and a fresh look replaces them silently. A change
 // shows at once (what you chose), is saved by itself, and is put back with a plain reason if this Mac cannot run it.
 // While something is under way the page looks afresh every two seconds; otherwise it asks the server's cheap answer
-// every eight, and not at all while its tab is hidden (seen again, it looks afresh at once).
+// every eight, and not at all while its tab is hidden (seen again, it looks afresh at once). Opened again in this
+// window, it shows what it last showed at once, before any answer (lib/last.ts).
 export function useSettings() {
-  const [settings, setSettings] = useState<Settings | null>(null);
+  const [settings, setSettings] = useState<Settings | null>(() => recall<Settings>('settings'));
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(0);
   const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
@@ -21,7 +24,11 @@ export function useSettings() {
   const pending = useRef(0);
   const asked = useRef(0); // (each look in order: an answer to an older one never paints over a newer one's)
   const painted = useRef(0);
+  const read = useRef(false); // (a good answer since this page opened)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    remember('settings', settings);
+  }, [settings]);
 
   const say = useCallback((text: string) => {
     setNotice(text);
@@ -35,16 +42,19 @@ export function useSettings() {
       const mine = ++asked.current;
       try {
         const answer = await look(fresh);
+        read.current = true;
         if (!pending.current && mine > painted.current) {
           painted.current = mine;
           setSettings(answer.settings);
         }
+        if (!fresh && answer.changed) {
+          void refresh(true); // (something changed since that look: the newer one at once, quietly)
+          return undefined;
+        }
         return answer.age;
       } catch {
-        setSettings((had) => {
-          if (!had) say('The settings could not be read. Is Viventium running?');
-          return had;
-        });
+        // (what it last showed stays, but never as if current: nothing read since this page opened says so)
+        if (!read.current) say('The settings could not be read. Is Viventium running?');
       }
     },
     [say]
@@ -110,6 +120,9 @@ export function useSettings() {
         setSaving((n) => n - 1);
         painted.current = asked.current; // (a look asked before this answer is older than it)
         if (saved.ok && saved.state) {
+          // A successful off and on can both happen while the conversation is hidden.
+          // Deliver both in save order so the hidden renderer releases resources and can retry.
+          window.dispatchEvent(new CustomEvent(SOUL_SAVED, { detail: soulView(saved.state) }));
           if (!pending.current) setSettings(saved.state);
           setSaved((n) => n + 1);
           return true;

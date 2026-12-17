@@ -1,11 +1,11 @@
 'use client';
 
-import { type ComponentProps } from 'react';
+import { type ComponentProps, useLayoutEffect, useMemo, useRef } from 'react';
 import { Streamdown, defaultRemarkPlugins } from 'streamdown';
 import { type AgentState, type ReceivedMessage } from '@livekit/components-react';
 import { AgentChatIndicator } from '@/components/agents-ui/agent-chat-indicator';
 import { AttachedFiles, type SentFile } from '@/components/app/attached-files';
-import { FileLink } from '@/components/app/file-link';
+import { FileLink, OfferedInReply } from '@/components/app/file-link';
 import { type ApprovalReply, WorkerApproval } from '@/components/app/worker-approval';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker';
@@ -17,8 +17,11 @@ import {
   MessageScrollerItem,
   MessageScrollerProvider,
   MessageScrollerViewport,
+  useMessageScroller,
 } from '@/components/ui/message-scroller';
 import { numbersAsText } from '@/lib/her-numbers';
+import { fileLabel, fileOnlyAnswer, replyFiles } from '@/lib/offered-once';
+import { speechStatus } from '@/lib/speech-status';
 
 // Every line break she wrote is a line break on screen. Markdown reads a single one inside a paragraph or a list item
 // as a space; this turns each into a real break, after Streamdown's own steps (GFM, math, CJK). Her code keeps its own
@@ -52,6 +55,8 @@ function markLoneFileLinks() {
   const visit = (node: MarkdownNode) => {
     for (const child of node.children ?? []) {
       if (child.type === 'paragraph') {
+        const tail = child.children?.at(-1);
+        if (tail?.type === 'text' && tail.value) tail.value = fileLabel(tail.value);
         const parts = (child.children ?? []).filter(
           (part) => part.type !== 'break' && !(part.type === 'text' && !part.value?.trim())
         );
@@ -116,6 +121,8 @@ export interface AgentChatTranscriptProps
    * @defaultValue true
    */
   autoScroll?: boolean;
+  /** The latest confirmed local chat send in this session, excluding loaded history. */
+  localSendId?: string;
   onApprovalReply?: ApprovalReply;
   /**
    * The scroll anchor to use when auto-scrolling.
@@ -149,6 +156,19 @@ export interface AgentChatTranscriptProps
   className?: string;
 }
 
+// Reading older messages pauses automatic scrolling. An explicit Send resumes the
+// scroller's own follow mode once. Incoming words and history never move a reader.
+function FollowLocalSend({ id }: { id?: string }) {
+  const { scrollToEnd } = useMessageScroller();
+  const previous = useRef(id);
+  useLayoutEffect(() => {
+    if (!id || previous.current === id) return;
+    previous.current = id;
+    scrollToEnd({ behavior: 'instant' });
+  }, [id, scrollToEnd]);
+  return null;
+}
+
 /**
  * A chat transcript component that displays a conversation between the user and agent.
  * Shows messages with timestamps and origin indicators, plus a thinking indicator
@@ -168,6 +188,7 @@ export interface AgentChatTranscriptProps
 export function AgentChatTranscript({
   scrollAnchor,
   autoScroll = true,
+  localSendId,
   onApprovalReply,
   scrollMargin,
   scrollEdgeThreshold,
@@ -183,6 +204,7 @@ export function AgentChatTranscript({
   className,
   ...props
 }: AgentChatTranscriptProps) {
+  const files = useMemo(() => replyFiles(messages), [messages]);
   const codes = new Set(messages.map(approvalCode).filter(Boolean));
   const results = new Map(
     messages
@@ -203,7 +225,7 @@ export function AgentChatTranscript({
             spacerClassName={spacerClassName}
             aria-busy={agentState === 'thinking'}
           >
-            {messages.map((receivedMessage) => {
+            {messages.map((receivedMessage, index) => {
               const { id, timestamp, from, message } = receivedMessage;
               if (
                 receivedMessage.attributes?.['viv.approval.choice'] ||
@@ -211,6 +233,15 @@ export function AgentChatTranscript({
                   codes.has(receivedMessage.attributes['viv.approval.code']))
               )
                 return null;
+              const interruption = speechStatus(receivedMessage);
+              if (interruption === 'live')
+                return (
+                  <MessageScrollerItem key={id} messageId={id}>
+                    <Marker role="status" className="text-xs" variant="separator">
+                      <MarkerContent>Speech interrupted</MarkerContent>
+                    </Marker>
+                  </MessageScrollerItem>
+                );
               const time = new Date(timestamp);
               const isUser = from?.isLocal;
               const approvalFormat = receivedMessage.attributes?.['viv.approval'];
@@ -262,16 +293,31 @@ export function AgentChatTranscript({
                                 {message}
                               </p>
                             ) : (
-                              <Streamdown
-                                components={{ a: FileLink }}
-                                parseIncompleteMarkdown={false}
-                                remarkPlugins={HER_MARKDOWN}
+                              <OfferedInReply.Provider
+                                value={
+                                  fileOnlyAnswer(messages, index)
+                                    ? 'only'
+                                    : files.get(receivedMessage)
+                                }
                               >
-                                {message}
-                              </Streamdown>
+                                <Streamdown
+                                  // This control exports the displayed code. Only FileLink has a published file.
+                                  className="[&_[data-streamdown=code-block-download-button]]:inline-flex [&_[data-streamdown=code-block-download-button]]:items-center [&_[data-streamdown=code-block-download-button]]:gap-1.5 [&_[data-streamdown=code-block-download-button]]:text-xs [&_[data-streamdown=code-block-download-button]]:after:content-['Save_inline_copy']"
+                                  components={{ a: FileLink }}
+                                  parseIncompleteMarkdown={false}
+                                  remarkPlugins={HER_MARKDOWN}
+                                >
+                                  {message}
+                                </Streamdown>
+                              </OfferedInReply.Provider>
                             ))}
                         </BubbleContent>
                       </Bubble>
+                      {interruption === 'history' && (
+                        <Marker className="text-xs">
+                          <MarkerContent>Speech interrupted</MarkerContent>
+                        </Marker>
+                      )}
                     </MessageContent>
                   </Message>
                 </MessageScrollerItem>
@@ -291,6 +337,8 @@ export function AgentChatTranscript({
             )}
           </MessageScrollerContent>
         </MessageScrollerViewport>
+
+        {autoScroll && <FollowLocalSend id={localSendId} />}
 
         {/* Scroll to bottom button */}
         <MessageScrollerButton

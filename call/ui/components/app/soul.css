@@ -1,0 +1,219 @@
+.vx-orbit button.vx-soul-touch,
+.vx-orbit button.vx-soul-touch:is(:hover, [aria-expanded='true']) {
+  background: transparent;
+  width: calc(0.88 * var(--face-side));
+  aspect-ratio: 1;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  border-radius: 50%;
+  padding: 0;
+  touch-action: manipulation;
+}
+.vx-orbit button.vx-soul-touch:focus-visible {
+  outline: 2px solid var(--chat-ink);
+  outline-offset: 4px;
+}
+.vx-worker-count {
+  font-variant-numeric: tabular-nums;
+  color: var(--chat-ink);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-soul-label [data-brief='true'] {
+    display: inline-block;
+    animation: vx-brief 1.8s ease both;
+  }
+  @keyframes vx-brief {
+    0%,
+    100% {
+      opacity: 0;
+      transform: translateY(2px);
+    }
+    12%,
+    84% {
+      opacity: 1;
+      transform: none;
+    }
+  }
+}
+
+.vx-compact-touch {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  width: max(44px, 0.88 * var(--face-side));
+  aspect-ratio: 1;
+  border-radius: 50%;
+  cursor: pointer;
+  background: transparent;
+}
+.vx-active-work {
+  position: absolute;
+  top: 50%;
+  left: 16px;
+  translate: 0 -50%;
+  display: inline-flex;
+  gap: 0.35em;
+  align-items: center;
+  color: var(--chat-soft);
+  font-size: 13px;
+  pointer-events: none;
+}
+.vx-active-work::before {
+  content: '';
+  margin-right: 3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--chat-ink);
+  box-shadow: 0 0 8px var(--chat-soft);
+}
+
+/* Hints add context without hiding the choices. The shortest stages only have room for the names. */
+.vx-dot-hint {
+  display: none;
+}
+@container (min-height: 226px) {
+  .vx-orbit [data-topic] .vx-dot-hint {
+    display: block;
+    position: absolute;
+    bottom: 93%;
+    inset-inline: 0;
+    width: max-content;
+    max-width: min(158px, 25cqw);
+    color: var(--chat-soft);
+    font-size: 12px;
+    line-height: 1.25;
+    text-align: left;
+    pointer-events: none;
+    opacity: 0;
+  }
+  .vx-orbit [data-topic='Work'] .vx-dot-hint,
+  .vx-orbit [data-topic='Active'] .vx-dot-hint {
+    left: auto;
+    text-align: right;
+  }
+  .vx-orbit [data-topic]:is(:hover, :focus-visible) .vx-dot-hint {
+    opacity: 1;
+  }
+}
+
+.vx-orbit .vx-topics {
+  /* The stage extends beyond the central face on roomy windows. Use that space before shrinking a result. */
+  bottom: calc(50% - min(50cqh, 290px));
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: safe center;
+  overflow-x: auto;
+  overscroll-behavior-inline: contain;
+  scrollbar-width: thin;
+  padding: 4px;
+}
+.vx-orbit .vx-topics :is(a, button) {
+  position: static;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.vx-orbit .vx-topics button,
+.vx-topic-detail {
+  color: var(--chat-ink);
+  background: var(--chat-glass);
+  border: 1px solid var(--chat-line);
+}
+.vx-orbit .vx-topics > button {
+  display: grid;
+  gap: 0;
+  padding: 5px 15px;
+  text-align: left;
+  font-size: 14px;
+  max-width: min(230px, 62cqw);
+  line-height: 1.3;
+  border-radius: 18px;
+}
+.vx-orbit .vx-topics button:hover {
+  background: var(--chat-hover);
+}
+.vx-topics button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.vx-topics :is(small, time, [role='status']) {
+  font-size: 12px;
+  color: var(--chat-soft);
+}
+.vx-topics [role='status'] {
+  padding: 0 6px;
+  white-space: nowrap;
+}
+.vx-topic-detail {
+  min-width: 0;
+  width: min(100%, 570px);
+  display: flex;
+  align-items: center;
+  border-radius: 20px;
+  padding: 5px;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.vx-orbit .vx-topic-detail :is(a, button) {
+  background: transparent;
+  border: none;
+  padding: 0 6px;
+}
+.vx-topic-detail > div {
+  flex: 1;
+  min-width: 0;
+  max-height: min(calc(28cqh - 22px), 100px);
+  overflow: auto;
+  white-space: pre-wrap;
+  padding: 2px 0;
+}
+.vx-topic-detail :focus-visible {
+  outline: 2px solid var(--chat-ink);
+}
+@container (max-height: 260px) {
+  .vx-orbit .vx-topics :is(a, button) {
+    min-height: 34px;
+  }
+  .vx-orbit .vx-topics > button {
+    display: flex;
+    gap: 6px;
+    min-height: 36px;
+    padding: 3px 9px;
+  }
+  .vx-orbit .vx-topic-detail {
+    font-size: 13px;
+    padding: 1px 3px;
+  }
+}
+@container (max-height: 225px) {
+  .vx-orbit:has(.vx-topics) [data-topic] {
+    min-height: min(44px, 26cqh);
+  }
+  .vx-orbit:has(.vx-topics) :is([data-topic='Life'], [data-topic='Active']) {
+    bottom: max(30%, 49px);
+  }
+  .vx-orbit button.vx-soul-touch[aria-expanded='true'] {
+    top: min(50%, calc(79% - 49px));
+  }
+  .vx-topic-detail > div {
+    max-height: max(32px, calc(28cqh - 12px));
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-orbit [data-topic] .vx-dot-hint {
+    transition: opacity 0.14s;
+  }
+  .vx-topics {
+    animation: vx-arrive 0.18s ease-out;
+  }
+  @keyframes vx-arrive {
+    from {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+}

@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { statSync } from 'node:fs';
+import { soulView } from '@/lib/soul-signals';
 import { allowed, headers, settings } from './carry';
 
 // Her settings: what she runs on now (GET) and saving one change (POST). Both are answered by the
@@ -7,8 +8,11 @@ import { allowed, headers, settings } from './carry';
 export const dynamic = 'force-dynamic';
 
 // The last look, kept by this server in its memory only (never on disk: it names her accounts). A GET answers from it at
-// once while none of the files that look read has changed since (settings/runtime.py watched()); one that has, or no look
-// yet, or a page asking afresh (?fresh=1: while something is under way, or on its first answer), waits for a new look.
+// once while none of the files that look read has changed since (settings/runtime.py watched()). One that has: the
+// Settings page's own ask (?now=1, lib/api.ts look) gets that look at once all the same, told so (X-Settings-Changed),
+// and asks afresh at once (Settings opens at once right after something changed), while a new look runs behind;
+// any other reader (one-shot, it would not ask again) waits for the new look, as before. No look yet, or a page asking
+// afresh (?fresh=1: while something is under way, or on its first answer), waits for a new look.
 // What no file tells (the Keychain, a sign-in, an added account) is looked at again behind the answer once the look is a
 // minute old, and sooner by the page whenever it asks afresh. Only one look runs at a time; a look that began before a
 // change was saved never replaces what that change answered with.
@@ -57,12 +61,21 @@ function look(): Promise<Look> {
 export async function GET(req: Request) {
   if (!allowed(req, false)) return new NextResponse('Not from here.', { status: 403 });
   try {
-    const afresh = new URL(req.url).searchParams.has('fresh');
+    const asked = new URL(req.url).searchParams;
+    const afresh = asked.has('fresh');
     let now = last;
-    if (afresh || !now || changed(now)) now = await look();
-    else if (Date.now() - now.at > AGE) look().catch(() => undefined);
-    return NextResponse.json(now.body, {
-      headers: { ...headers, 'X-Settings-Age': String(Date.now() - now.at) },
+    const moved = !!now && changed(now);
+    const stale = !afresh && moved && asked.has('now');
+    if (afresh || !now || (moved && !stale)) now = await look();
+    else if (stale || Date.now() - now.at > AGE) look().catch(() => undefined);
+    // One cached read for the animation switch, enabled levels and the starter's pending flag.
+    const payload = new URL(req.url).searchParams.has('presence') ? soulView(now.body) : now.body;
+    return NextResponse.json(payload, {
+      headers: {
+        ...headers,
+        'X-Settings-Age': String(Date.now() - now.at),
+        ...(stale ? { 'X-Settings-Changed': '1' } : {}),
+      },
     });
   } catch {
     return new NextResponse('Her settings could not be read.', { status: 500 });

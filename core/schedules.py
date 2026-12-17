@@ -227,10 +227,30 @@ def _tell_clock(action: str, *args) -> None:
         pass
 
 
+def _repeat(repeat: str) -> str:
+    """How a moment repeats, as it is kept: "" for a one-off ("once", empty, or a way of repeating that is not kept)."""
+    return repeat if repeat in (*REPEATS, "weekdays") else ""
+
+
+def gone(when: dt.datetime, repeat: str = "", zone: str = "", now: dt.datetime | None = None) -> dt.datetime | None:
+    """For a one-off (as add keeps one) whose instant is not after now: now, read where `when` is read (in `zone`, else
+    on this Mac's clock), so whoever set it can set it again. None when it is still to come, and for a repeating one
+    (its next turn is found from any start). The doors that take a time from a person or her mind ask this before
+    add: her schedule tool and the settings page. add itself keeps any moment it is given."""
+    if _repeat(repeat):
+        return None
+    zone = zone if _zone(zone) else ""
+    at = instant(dt.datetime.now(dt.timezone.utc) if now is None else now)
+    if instant(when, zone) > at:
+        return None
+    place = _zone(zone)
+    return at.astimezone(place) if place else at.astimezone()
+
+
 def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str = "") -> dict:
     """A moment to keep. A one-off keeps its instant (the offset it was set with); a repeating one is a wall-clock
     time, where this Mac is or in `zone`. to: the channel it was asked for (one of TAKERS), when it names one."""
-    repeat = repeat if repeat in (*REPEATS, "weekdays") else ""
+    repeat = _repeat(repeat)
     zone = zone if _zone(zone) else ""
     if repeat:
         wall = (when.astimezone(_zone(zone)).replace(tzinfo=None) if zone else local(when)) if when.tzinfo else when

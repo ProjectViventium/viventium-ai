@@ -164,7 +164,7 @@ const DENDRITE = {
     void main() {
       float along = clamp(vUv.x, 0.0, 1.0);
       float fade = (1.0 - along) * (1.0 - along);
-      float bead = 1.0 - smoothstep(0.0, 0.06, abs(fract(along * 1.4 - uTime * 0.35 - vSeed) - 0.5));
+      float bead = uGlow * (1.0 - smoothstep(0.0, 0.08, abs(fract(along - uTime * 0.8 - vSeed) - 0.5)));
       float alpha = fade * (0.3 + uGlow * 0.6) + bead * (0.2 + 0.8 * (1.0 - along)) * (0.5 + uGlow);
       gl_FragColor = vec4(uColor * (1.1 + bead * 2.4 + uGlow * 2.2), clamp(alpha, 0.0, 1.0));
     }`,
@@ -376,7 +376,7 @@ export function Neuron({
         uRadius: { value: region.size },
         uWidth: { value: region.size * 0.05 },
       }),
-    [region.color]
+    [region.color, region.size]
   );
   const dots = useMemo(
     () =>
@@ -440,7 +440,7 @@ export function Neuron({
     for (const m of [membrane, halo, dots, buds, wire, aura]) {
       m.uniforms.uColor.value.copy(tint);
       if (m.uniforms.uTime) m.uniforms.uTime.value = t;
-      m.uniforms.uGlow.value = glow;
+      m.uniforms.uGlow.value = m === wire ? (still ? 0 : k) : glow;
     }
     aura.uniforms.uColor.value.offsetHSL(0, 0.14, -0.04); // (its aura a little deeper in colour than its light)
     aura.uniforms.uBreath.value = breathing;
@@ -458,7 +458,7 @@ export function Neuron({
   return (
     <group ref={group} position={region.at}>
       <mesh material={membrane}>
-        <sphereGeometry args={[region.size, 48, 48]} />
+        <sphereGeometry args={[region.size, 32, 32]} />
       </mesh>
       <mesh material={nucleus}>
         <icosahedronGeometry args={[region.size * 0.38, 3]} />
@@ -469,7 +469,7 @@ export function Neuron({
             <planeGeometry args={[region.size * 8, region.size * 8]} />
           </mesh>
           <mesh ref={ring} material={halo}>
-            <ringGeometry args={[region.size * 1.55, region.size * 1.6, 192, 1]} />
+            <ringGeometry args={[region.size * 1.55, region.size * 1.6, 96, 1]} />
           </mesh>
           <mesh ref={ripple} material={wave} visible={false}>
             <planeGeometry args={[region.size * 8, region.size * 8]} />

@@ -1,13 +1,14 @@
 'use client';
 
-import { type ComponentProps, useCallback, useEffect, useRef, useState } from 'react';
+import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
+import { usePathname } from 'next/navigation';
 import { Track } from 'livekit-client';
 import {
+  ArrowUp,
   Loader,
   MessageSquareTextIcon,
   Paperclip,
-  SendHorizontal,
-  Settings,
   Square,
   Volume2,
   VolumeX,
@@ -21,6 +22,8 @@ import {
   agentTrackToggleVariants,
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
+import { useConversationDraft } from '@/components/app/conversation-draft';
+import type { ConversationMind } from '@/components/app/conversation-state';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import {
@@ -29,7 +32,10 @@ import {
   usePublishPermissions,
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
+import { DeliveryUnconfirmed, chatReceipt } from '@/lib/chat-receipt';
+import { handOff, nativeCall } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
+import { StartProblem } from '@/lib/start-call';
 
 // A phone or tablet (a touch screen, even with a mouse or iPhone Mirroring's pointer on it): its keyboard comes up
 // only when he taps the box. On iPhone and iPad (WebKit's touch-callout) the box's text is 16px, so Safari does not
@@ -104,40 +110,59 @@ function AgentChatInput({
   onWantOpen,
   className,
 }: AgentChatInputProps) {
-  const inputRef = useRef<HTMLTextAreaElement>(null);
+  // The room stays mounted behind Settings. Only the visible conversation may take focus or files.
+  const here = usePathname() === '/';
   const pickerRef = useRef<HTMLInputElement>(null);
-  const [isSending, setIsSending] = useState(false);
-  const [message, setMessage] = useState<string>('');
-  // Files to send with the next message (attach, drop anywhere on the page, or paste), each removable before it goes
-  const [files, setFiles] = useState<File[]>([]);
-  const [notice, setNotice] = useState('');
-  const [sent, setSent] = useState(0);
+  const {
+    message,
+    setMessage,
+    files,
+    setFiles,
+    notice,
+    setNotice,
+    isSending,
+    setIsSending,
+    sent,
+    setSent,
+    setAccepted,
+    caret,
+    inputRef,
+  } = useConversationDraft();
   const isDisabled = waiting || isSending || (message.trim().length === 0 && files.length === 0);
   // While she thinks or answers and nothing is typed, the same button stops her (words typed meanwhile still send:
   // a new message takes her turn as before).
   const stops =
     busy && !!onStop && !waiting && !isSending && message.trim().length === 0 && files.length === 0;
-  // Ready once Viventium has joined: the box is where you type, at once (on a computer; never by itself on a
-  // phone: there the keyboard would come up over her as each call ends, and Safari zooms into the page).
+  // A draft is local. Waiting to join gates sending, never typing or choosing files.
+  // Only a deliberate tap may bring up the phone keyboard.
   useEffect(() => {
-    if (!waiting && chatOpen && !touchScreen()) inputRef.current?.focus();
-  }, [waiting, chatOpen]);
-
-  const add = useCallback((picked: Iterable<File> | ArrayLike<File>) => {
-    const fits: File[] = [];
-    const over: string[] = [];
-    for (const file of Array.from(picked)) {
-      if (file.size > MAX_FILE_BYTES) over.push(file.name);
-      else fits.push(file);
+    if (!here) return;
+    if (chatOpen && !touchScreen()) inputRef.current?.focus();
+    const saved = caret.current;
+    if (saved && document.activeElement === inputRef.current) {
+      inputRef.current?.setSelectionRange(saved.start, saved.end);
     }
-    if (fits.length) setFiles((now) => [...now, ...fits]);
-    setNotice(
-      over.length ? `${over.join(', ')}: over the ${fileSize(MAX_FILE_BYTES)} chat limit.` : ''
-    );
-  }, []);
+  }, [chatOpen, here, caret, inputRef]);
+
+  const add = useCallback(
+    (picked: Iterable<File> | ArrayLike<File>) => {
+      const fits: File[] = [];
+      const over: string[] = [];
+      for (const file of Array.from(picked)) {
+        if (file.size > MAX_FILE_BYTES) over.push(file.name);
+        else fits.push(file);
+      }
+      if (fits.length) setFiles((now) => [...now, ...fits]);
+      setNotice(
+        over.length ? `${over.join(', ')}: over the ${fileSize(MAX_FILE_BYTES)} chat limit.` : ''
+      );
+    },
+    [setFiles, setNotice]
+  );
 
   // Drop files anywhere on the page: they join the next message (and the chat opens).
   useEffect(() => {
+    if (!here) return;
     const carriesFiles = (event: DragEvent) =>
       Array.from(event.dataTransfer?.types ?? []).includes('Files');
     const over = (event: DragEvent) => {
@@ -146,10 +171,10 @@ function AgentChatInput({
     const drop = (event: DragEvent) => {
       if (!carriesFiles(event)) return;
       event.preventDefault();
-      if (!event.dataTransfer?.files.length) return;
+      if (isSending || !event.dataTransfer?.files.length) return;
       add(event.dataTransfer.files);
       onWantOpen?.();
-      inputRef.current?.focus();
+      if (!touchScreen()) inputRef.current?.focus();
     };
     window.addEventListener('dragover', over);
     window.addEventListener('drop', drop);
@@ -157,7 +182,7 @@ function AgentChatInput({
       window.removeEventListener('dragover', over);
       window.removeEventListener('drop', drop);
     };
-  }, [add, onWantOpen]);
+  }, [add, here, isSending, onWantOpen, inputRef]);
 
   const handleSend = async () => {
     if (isDisabled) {
@@ -169,18 +194,20 @@ function AgentChatInput({
       setNotice('');
       setSent(0);
       await onSend(message.trim(), files, setSent);
+      setAccepted((count) => count + 1);
       setMessage('');
       setFiles([]);
+      caret.current = null;
     } catch (error) {
-      console.error(error);
-      setNotice('Not sent. Try again.'); // (the words and files stay, ready to send again)
+      // The page draft keeps its text, files and caret through Settings and reconnects.
+      setNotice(error instanceof DeliveryUnconfirmed ? error.message : 'Not sent. Try again.');
     } finally {
       setIsSending(false);
     }
   };
 
   const handleKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
@@ -192,13 +219,14 @@ function AgentChatInput({
   };
 
   useEffect(() => {
+    if (!here) return;
     if (chatOpen || touchScreen()) return;
     // when not disabled refocus on input
     inputRef.current?.focus();
-  }, [chatOpen]);
+  }, [chatOpen, here, inputRef]);
 
   return (
-    <div className={cn('mb-3 flex grow flex-col gap-2 pl-1 text-sm', className)}>
+    <div className={cn('vx-draft mb-3 flex min-w-0 grow flex-col gap-2 text-sm', className)}>
       <AttachedFiles
         files={files}
         onRemove={
@@ -228,7 +256,7 @@ function AgentChatInput({
           size="icon"
           type="button"
           variant="ghost"
-          disabled={!chatOpen || isSending || waiting}
+          disabled={!chatOpen || isSending}
           aria-label="Attach files"
           title="Attach files (or drop them anywhere)"
           onClick={() => pickerRef.current?.click()}
@@ -238,10 +266,15 @@ function AgentChatInput({
         </Button>
         <textarea
           ref={inputRef}
+          aria-label="What’s on your mind?"
           value={message}
-          disabled={!chatOpen || isSending || waiting}
-          placeholder={waiting ? 'One moment...' : 'Type something...'}
+          disabled={!chatOpen || isSending}
+          placeholder={waiting ? 'Draft while connecting…' : 'What’s on your mind?'}
           onKeyDown={handleKeyDown}
+          onSelect={(e) => {
+            const { selectionStart, selectionEnd } = e.currentTarget;
+            caret.current = { start: selectionStart, end: selectionEnd };
+          }}
           onChange={(e) => setMessage(e.target.value)}
           onPaste={(e) => {
             if (!e.clipboardData.files.length) return;
@@ -279,7 +312,7 @@ function AgentChatInput({
             onClick={handleButtonClick}
             className="self-end disabled:cursor-not-allowed"
           >
-            {isSending ? <Loader className="animate-spin" /> : <SendHorizontal />}
+            {isSending ? <Loader className="animate-spin" /> : <ArrowUp />}
           </Button>
         )}
       </div>
@@ -376,6 +409,12 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   onIsChatOpenChange?: (open: boolean) => void;
   /** The callback for when a device error occurs. */
   onDeviceError?: (error: { source: Track.Source; error: Error }) => void;
+  /** How she is on the call now (Talk, Wing, Listen only): handed to their phone's app with the call. */
+  callMode?: string;
+  /** Selected options as reported by this Mac. Settings are unavailable on a paired phone. */
+  modeName?: string;
+  mind?: ConversationMind;
+  hasSettings?: boolean;
 }
 
 /**
@@ -414,6 +453,10 @@ export function AgentControlBar({
   onDisconnect,
   onDeviceError,
   onIsChatOpenChange,
+  callMode = 'talk',
+  modeName,
+  mind,
+  hasSettings = false,
   className,
   ...props
 }: AgentControlBarProps & ComponentProps<'div'>) {
@@ -436,6 +479,17 @@ export function AgentControlBar({
     handleMicrophoneDeviceSelectError,
     handleCameraDeviceSelectError,
   } = useInputControls({ onDeviceError, saveUserChoices });
+  // In their phone's app, the microphone hands the call to the app (lib/native-call.ts); in a browser, as before.
+  const bridge = useMemo(() => nativeCall(), []);
+  const toggleMicrophone = useCallback(
+    async (on: boolean) => {
+      if (!on || !bridge) return microphoneToggle.toggle(on);
+      const page = { room: room.name, identity: room.localParticipant.identity };
+      const why = await handOff(bridge, page, callMode);
+      if (why) onDeviceError?.({ source: Track.Source.Microphone, error: new StartProblem(why) });
+    },
+    [bridge, microphoneToggle, room, callMode, onDeviceError]
+  );
 
   // Words and files go as one chat message: LiveKit's own attachments (each file a byte stream the message names),
   // which her agent keeps whole and reads (core/attachments.py).
@@ -444,7 +498,10 @@ export function AgentControlBar({
     files: File[],
     onProgress: (part: number) => void
   ) => {
-    await send(message, files.length ? { attachments: files, onProgress } : undefined);
+    await chatReceipt(room).send(message, files, (key) => {
+      const attachments = files.length ? { attachments: files, onProgress } : undefined;
+      return send(message, key ? { ...attachments, attributes: { 'viv.turn': key } } : attachments);
+    });
   };
   const openChat = useCallback(() => {
     if (!onIsChatOpenChange) setIsChatOpenUncontrolled(true);
@@ -470,7 +527,7 @@ export function AgentControlBar({
     <div
       aria-label="Voice assistant controls"
       className={cn(
-        'bg-background border-input/50 dark:border-muted flex flex-col border p-3 drop-shadow-md/3',
+        'vx-composer bg-background border-input/50 dark:border-muted flex flex-col border p-3 drop-shadow-md/3',
         variant === 'livekit' ? 'rounded-[31px]' : 'rounded-lg',
         className
       )}
@@ -493,8 +550,24 @@ export function AgentControlBar({
         />
       </motion.div>
 
-      <div className="flex gap-1">
-        <div className="flex grow gap-1">
+      <div className="vx-compose-foot flex items-center gap-1">
+        {hasSettings && (
+          <Link
+            className="vx-mind"
+            href="/settings#brain"
+            prefetch={false}
+            data-state={mind?.state}
+            title={mind?.detail ?? 'Choose a mind in Brain'}
+          >
+            <span>{mind?.label ?? 'Brain'}</span>
+          </Link>
+        )}
+        {hasSettings && (
+          <Link className="vx-mode" href="/settings#voice" prefetch={false} title="Voice settings">
+            {visibleControls.microphone ? modeName || 'Voice' : 'Voice off'}
+          </Link>
+        )}
+        <div className="vx-input-devices flex gap-1">
           {/* Toggle Microphone */}
           {visibleControls.microphone && (
             <AgentTrackControl
@@ -503,9 +576,9 @@ export function AgentControlBar({
               aria-label="Toggle microphone"
               source={Track.Source.Microphone}
               pressed={microphoneToggle.enabled}
-              disabled={microphoneToggle.pending}
+              disabled={microphoneToggle.pending || (waiting && !microphoneToggle.enabled)}
               audioTrack={microphoneTrack}
-              onPressedChange={microphoneToggle.toggle}
+              onPressedChange={toggleMicrophone}
               onActiveDeviceChange={handleAudioDeviceChange}
               onMediaDeviceError={handleMicrophoneDeviceSelectError}
               className={cn(
@@ -572,8 +645,7 @@ export function AgentControlBar({
           )}
         </div>
 
-        {/* Her sound on this device (off: she still hears you; her words are in the transcript), and the settings,
-            in their own tab so the call goes on */}
+        {/* Sound on this device. Muting playback leaves speech recognition and the transcript alone. */}
         {visibleControls.microphone && (
           <Toggle
             variant={variant === 'outline' ? 'outline' : 'default'}
@@ -599,20 +671,6 @@ export function AgentControlBar({
             {speakerOff ? <VolumeX /> : <Volume2 />}
           </Toggle>
         )}
-        <Button
-          asChild
-          variant="ghost"
-          size="icon"
-          className={cn(
-            'size-9 shrink-0',
-            variant === 'livekit' && 'bg-accent hover:bg-foreground/10 rounded-full'
-          )}
-        >
-          <a href="/settings" target="viventium-settings" aria-label="Settings" title="Settings">
-            <Settings />
-          </a>
-        </Button>
-
         {/* Disconnect */}
         {visibleControls.leave && (
           <AgentDisconnectButton

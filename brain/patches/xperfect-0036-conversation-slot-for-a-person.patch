@@ -1,0 +1,228 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+index 300139a..1521ced 100644
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -1865,6 +1865,21 @@ def settle_closed_worker_work_conn(
+     )
+ 
+ 
++# A conversation run that only reports Workers' results: its coordinator turn carries no person's message.
++_RESULT_REPORT_RUN = """EXISTS (
++    SELECT 1 FROM provider_requests report_request
++    JOIN provider_sessions report_session ON report_session.session_id = report_request.session_id
++    JOIN coordinator_turns report_turn ON report_turn.conversation_id = report_session.conversation_id
++        AND report_turn.turn_id = report_request.message_id
++    WHERE report_request.run_id = {run} AND report_session.agent_id = 'coordinator'
++      AND report_turn.origin <> 'interactive')"""
++
++
++def _has_coordinator_turns(conn: sqlite3.Connection) -> bool:
++    return conn.execute(
++        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'coordinator_turns'"
++    ).fetchone() is not None
++
+ class Store:
+     # Opening a connection makes SQLite parse this store's large schema again, and concurrent
+     # parses serialize on SQLite's process-wide allocator mutex. Operations therefore reuse idle
+@@ -10990,8 +11005,11 @@ class Store:
+ 
+         with self._connect() as conn:
+             conn.execute("BEGIN IMMEDIATE")
++            # A freed conversation slot goes to a waiting person's message before a waiting report.
++            reports_last = (f"{_RESULT_REPORT_RUN.format(run='runs.run_id')} ASC, "
++                            if normalized_run_mode == "conversation" and _has_coordinator_turns(conn) else "")
+             rows = conn.execute(
+-                """
++                f"""
+                 SELECT
+                     runs.run_id,
+                     runs.worker_id,
+@@ -11004,7 +11022,7 @@ class Store:
+                   AND runs.retry_after != ''
+                   AND workers.profile = ?
+                   AND workers.execution_mode = ?
+-                ORDER BY runs.queued_at ASC, runs.run_id ASC
++                ORDER BY {reports_last}runs.queued_at ASC, runs.run_id ASC
+                 """,
+                 (normalized_profile, normalized_execution_mode),
+             ).fetchall()
+@@ -16369,6 +16387,25 @@ class Store:
+                     ),
+                     next_retry_at=capacity_next_retry_at,
+                 )
++            # Turns that only report Workers' results hold at most all but one of a conversation
++            # lane's slots, so a person's message always finds one at once. One slot: unchanged.
++            if (clean_lane == "conversation" and lane_limit > 1 and _has_coordinator_turns(conn)
++                    and conn.execute(f"SELECT {_RESULT_REPORT_RUN.format(run='?')}", (run_id,)).fetchone()[0]):
++                report_count = int(conn.execute(
++                    "SELECT COUNT(*) FROM host_run_leases WHERE status = 'active' AND runtime_family = ? "
++                    f"AND lane = ? AND {_RESULT_REPORT_RUN.format(run='host_run_leases.run_id')}",
++                    (clean_family, clean_lane),
++                ).fetchone()[0])
++                if report_count >= lane_limit - 1:
++                    conn.execute("ROLLBACK")
++                    raise HostRunLeaseCapacityError(
++                        f"The {clean_family} {clean_lane} host lane keeps its last slot for a person's message.",
++                        capacity_class="family_lane",
++                        **_slot_capacity_facts(
++                            f"{clean_family}ResultReportSlots", configured=lane_limit - 1, used=report_count
++                        ),
++                        next_retry_at=capacity_next_retry_at,
++                    )
+ 
+             if clean_lane == "mission":
+                 account_count = int(
+diff --git a/runtime_phase1/tests/test_conversation_slot_for_a_person.py b/runtime_phase1/tests/test_conversation_slot_for_a_person.py
+new file mode 100644
+index 0000000..1714a2c
+--- /dev/null
++++ b/runtime_phase1/tests/test_conversation_slot_for_a_person.py
+@@ -0,0 +1,148 @@
++"""A person's message never waits for a conversation slot behind turns that only report Workers' results."""
++import pytest
++from workers_projects_runtime.api import create_app
++from workers_projects_runtime.coordinator import CoordinatorConfig, CoordinatorScope, Dispatch, Goal
++from workers_projects_runtime.openclaw_runtime import HostCapacityError, StubRuntime
++from workers_projects_runtime.failure_classification import classify_runtime_error
++
++
++@pytest.fixture(params=[2])
++def lane(tmp_path, monkeypatch, background_consumers_disabled, request):
++    monkeypatch.setenv('WPR_HOST_CONVERSATION_SLOTS_PER_CLI', str(request.param))  # read once, at start
++    # Every run is made before any lease is taken, and a lease outlives a slow machine: these leases have no process.
++    monkeypatch.setenv('WPR_HOST_LEASE_TTL_S', '600')
++    for name, value in {
++        'WPR_API_TOKEN': 'runtime-admin-token', 'GLASSHIVE_PROVIDER_API_KEY': 'provider-test-token',
++        'GLASSHIVE_PROVIDER_PRINCIPAL_ID': 'owner-a', 'GLASSHIVE_PROVIDER_TENANT_ID': 'local',
++        'GLASSHIVE_PROVIDER_ALLOW_FULL_ACCESS': '1', 'GLASSHIVE_PROVIDER_DEFAULT_ACCESS': 'full',
++        'GLASSHIVE_PROVIDER_DEFAULT_WORKSPACE': str(tmp_path), 'GLASSHIVE_HOST_WORKERS_ENABLED': '1',
++        'GLASSHIVE_ALLOWED_WORKER_PROFILES': 'codex-cli,claude-code,direct-xai',
++        'GLASSHIVE_PROVIDER_ALLOWED_WORKSPACE_ROOTS': str(tmp_path),
++    }.items():
++        monkeypatch.setenv(name, value)
++    app = create_app(str(tmp_path / 'runtime.db'), runtime_backend='stub', runtime=StubRuntime(),
++                     reconcile_on_startup=False)
++    service, provider = app.state.service, app.state.conversation_provider
++    monkeypatch.setattr(service, 'start_assigned_run', lambda *_args, **_kwargs: None)
++    # No processor thread runs these runs: the test takes the scheduler's own admission steps itself.
++    monkeypatch.setattr(service, '_ensure_worker_processor', lambda *_args, **_kwargs: None)
++    monkeypatch.setattr(provider, '_ensure_detached_reconciliation', lambda *_args: None)
++    project = app.state.store.create_project('owner-a', 'Slots', 'Synthetic', 'codex-cli')
++    yield app, project
++    service.shutdown()
++
++
++def conversation(lane):
++    app, project = lane
++    config = CoordinatorConfig(model='direct-xai:grok-4.7', effort='high',
++                               scope=CoordinatorScope(project_id=project['project_id']))
++    return app.state.coordinator.create('local', 'owner-a', config)['conversation_id']
++
++
++def native_run(lane, cid, turn_id):
++    """The run that carries one of the conversation's turns, as the provider queued it."""
++    app, _ = lane
++    store = app.state.store
++    turn = next(t for t in app.state.coordinator.snapshot('local', 'owner-a', cid)['turns'] if t['turn_id'] == turn_id)
++    run = store.get_run(store.get_provider_request(turn['request_id'])['run_id'])
++    return store.get_worker(run['worker_id']), run, turn['origin']
++
++
++def person(lane, cid, turn_id='message'):
++    app, _ = lane
++    core = app.state.coordinator
++    core.accept_turn('local', 'owner-a', cid, turn_id, "A synthetic person's message.", [])
++    core.start_turn('local', 'owner-a', cid, turn_id)
++    return native_run(lane, cid, turn_id)
++
++
++def report(lane):
++    """A conversation whose Worker finished: xPerfect wakes it with a turn that reports the result."""
++    app, project = lane
++    store, core = app.state.store, app.state.coordinator
++    cid = conversation(lane)
++    core.accept_turn('local', 'owner-a', cid, 'ask', 'Synthetic request.', [Goal(id='work', text='Synthetic work')])
++    core.start_turn('local', 'owner-a', cid, 'ask')
++    _, asked, _ = native_run(lane, cid, 'ask')
++    worker = store.create_worker(project['project_id'], 'owner-a', 'Morgan', 'Synthetic lead', 'openclaw-general',
++                                 'openclaw', 'openclaw-stub', 'stub-model')
++    store.update_worker(worker['worker_id'], state='idle')
++    work = core.dispatch('local', 'owner-a', cid, Dispatch(goal_id='work', worker_id=worker['worker_id'],
++                                                         instruction='Synthetic work'))['run_id']
++    store.update_run(asked['run_id'], state='completed', output_text='Synthetic answer.')
++    store.update_provider_request(core.snapshot('local', 'owner-a', cid)['turns'][0]['request_id'], state='completed')
++    store.update_run(work, state='completed', output_text='FINAL REPORT:\nSynthetic result')
++    core.reconcile_once()
++    results = [t for t in core.snapshot('local', 'owner-a', cid)['turns'] if t['origin'] == 'worker_results']
++    assert len(results) == 1 and results[0]['request_id']
++    return native_run(lane, cid, results[0]['turn_id'])
++
++
++def admit(lane, held):
++    """The scheduler's own admission; a refused run is requeued as the scheduler requeues it."""
++    service = lane[0].state.service
++    worker, run, _ = held
++    try:
++        return service._acquire_host_run_lease(worker, run)
++    except HostCapacityError as exc:
++        service._release_host_run_lease(str(run['run_id']), reason='capacity_wait')
++        service._requeue_retryable_run(worker, run, exc, failure_fields=classify_runtime_error(
++            exc, runtime_name=str(worker.get('profile') or 'worker')).as_store_fields())
++        return exc
++
++
++def test_reports_hold_all_but_one_slot_and_a_message_starts_at_once(lane):
++    first, second = report(lane), report(lane)
++    assert first[2] == second[2] == 'worker_results'
++    assert admit(lane, first)['run_id'] == first[1]['run_id']
++    refused = admit(lane, second)
++    assert isinstance(refused, HostCapacityError) and refused.capacity_class == 'family_lane'
++    assert refused.dimension == 'direct-xaiResultReportSlots'
++    message = person(lane, conversation(lane))
++    assert message[2] == 'interactive'
++    assert admit(lane, message)['run_id'] == message[1]['run_id']
++
++
++def test_her_running_turn_and_one_report_share_the_lane(lane):
++    first, second = report(lane), report(lane)
++    message = person(lane, conversation(lane))
++    assert admit(lane, message)['run_id'] == message[1]['run_id']
++    assert admit(lane, first)['run_id'] == first[1]['run_id']
++    assert isinstance(admit(lane, second), HostCapacityError)
++
++
++def test_a_freed_slot_goes_to_a_waiting_message_before_an_older_report(lane):
++    app, _ = lane
++    store, service = app.state.store, app.state.service
++    running, waiting_report = report(lane), report(lane)
++    holder = person(lane, conversation(lane))
++    waiting_message = person(lane, conversation(lane))
++    leases = [admit(lane, holder), admit(lane, running)]
++    assert isinstance(admit(lane, waiting_report), HostCapacityError)
++    assert isinstance(admit(lane, waiting_message), HostCapacityError)
++    for held in (waiting_report, waiting_message):
++        run = store.get_run(held[1]['run_id'])
++        assert run['state'] == 'queued' and run['failure_class'] == 'host_capacity' and run['retry_after']
++    store.release_host_run_lease(leases[0]['lease_id'], executor_id=service._executor_id, reason='synthetic_completed')
++    service._wake_host_capacity_waiters(holder[0])
++    assert not store.get_run(waiting_message[1]['run_id'])['retry_after']
++    assert store.get_run(waiting_report[1]['run_id'])['retry_after']
++    assert admit(lane, waiting_message)['run_id'] == waiting_message[1]['run_id']
++
++
++@pytest.mark.parametrize('lane', [1], indirect=True)
++def test_one_slot_stays_first_come(lane):
++    first = report(lane)
++    message = person(lane, conversation(lane))
++    assert admit(lane, first)['run_id'] == first[1]['run_id']
++    refused = admit(lane, message)
++    assert isinstance(refused, HostCapacityError) and refused.dimension == 'direct-xaiConversationSlots'
++
++
++def test_work_with_no_coordinator_turn_counts_as_a_persons(lane):
++    from test_conversation_provider_capacity import synthetic_lease
++    app, _ = lane
++    first = report(lane)
++    assert admit(lane, first)['run_id'] == first[1]['run_id']
++    # Work xPerfect cannot trace to a results turn is not held to the reports' share.
++    assert synthetic_lease(app.state.store, app.state.service, name='unknown')[2]['lease_id']
