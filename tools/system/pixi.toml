@@ -1,0 +1,19 @@
+# Her system tools on a Mac without Homebrew: from conda-forge into her own folder, with no administrator and no
+# password. pixi.lock pins every package with its sha256; setup installs it with --frozen, so nothing else is
+# resolved or fetched. A Mac with Homebrew keeps using its own tools (vx: brewed). The same majors as Homebrew's.
+# One environment for every Mac: whisper.cpp is in it too (a few MB), so turning on hearing on this Mac later needs
+# no second install.
+[workspace]
+name = "viventium-system-tools"
+channels = ["conda-forge"]
+platforms = ["osx-arm64"]
+
+[dependencies]
+uv = "0.11.*"
+pnpm = "11.*"
+nodejs = "26.*"
+python = "3.14.*"
+ffmpeg = "9.0.*"
+ripgrep = "15.*"
+git = "2.55.*"
+"whisper.cpp" = "1.9.*"

@@ -1,0 +1,237 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -197,6 +197,19 @@
+
+ def canonical(value: Any) -> str:
+     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
++
++
++def page_results(message: str, excess: int) -> str:
++    """Keep every run and its evidence. Move only as many inline outputs as necessary to read_result."""
++    notice = json.loads(message)
++    results = [item["result"] for item in notice["items"] if item.get("result", {}).get("output_text")]
++    for result in sorted(results, key=lambda r: len(canonical(r["output_text"]).encode()), reverse=True):
++        before = len(canonical(result).encode())
++        result.update(output_text="", next_offset=0)
++        excess -= before - len(canonical(result).encode())
++        if excess <= 0:
++            break
++    return canonical(notice)
+
+
+ def digest(value: Any) -> str:
+@@ -1848,7 +1861,7 @@
+         return wanted if model is not None and wanted in tuple(model.effort_choices) else config.effort
+
+     def start_turn(self, tenant: str, owner: str, conversation_id: str, turn_id: str) -> dict:
+-        from .conversation_provider import ChatCompletionRequest
++        from .conversation_provider import ChatCompletionRequest, _caller_history_count
+
+         conversation = self._conversation(tenant, owner, conversation_id)
+         if conversation.get("stop_scope"):
+@@ -1936,7 +1949,14 @@
+                 serialized = turn["payload_json"]
+         try:
+             self._assert_foreground_allowed_ai(conversation, config)
+-            record = self.provider.start(ChatCompletionRequest.model_validate_json(serialized), tenant_id=tenant)
++            request = ChatCompletionRequest.model_validate_json(serialized)
++            if turn["origin"] == "worker_results":
++                # A retry can repeat an earlier notice. Only this turn, before any Library reference, is due.
++                index = _caller_history_count(request) - 1
++                if index < 0 or request.messages[index].role != "tool" or request.messages[index].content != turn["message"]:
++                    raise CoordinatorConflict("Current result notice changed")
++                request._result_index = index
++            record = self.provider.start(request, tenant_id=tenant)
+         except Exception as exc:
+             blocker = _safe_blocker_code(exc)
+             with self.store._connect() as conn:
+diff --git a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+--- a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
++++ b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+@@ -29,7 +29,7 @@
+ )
+ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse, StreamingResponse
+-from pydantic import BaseModel, ConfigDict, Field, model_validator
++from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+
+ from .runtime_requirements import CLAUDE_CODE_EFFORT_LEVELS
+
+@@ -938,6 +938,7 @@
+
+ class ChatCompletionRequest(BaseModel):
+     model_config = ConfigDict(extra="forbid")
++    _result_index: int | None = PrivateAttr(default=None)  # set by the coordinator, never on the wire
+
+     model: str
+     messages: list[ChatMessage] = Field(min_length=1)
+@@ -1703,6 +1704,7 @@
+     observed_chars_per_token: float | None = None,
+     context_window: int | None = None,
+     include_indices: set[int] | None = None,
++    result_index: int | None = None,
+     protected_indices: set[int] | None = None,
+     current_input_indices: set[int] | None = None,
+     source_ordinals_by_index: dict[int, list[int]] | None = None,
+@@ -1719,6 +1721,13 @@
+         if str(message.role or "").strip().lower() not in {"system", "developer"}
+     ]
+     current_input_indices = current_input_indices or set()
++    if result_index is not None:
++        # Keep the current tool evidence whole without treating it as a user instruction.
++        start_at = min(start_at, result_index)
++        protected_indices = (protected_indices or set()) | {result_index}
++        if include_indices is not None:
++            include_indices = include_indices | {result_index}
++    paged = None
+     # A new invocation can explicitly reuse an accepted turn (for example Regenerate).
+     # History deduplication must retain the current turn even when older, newly seen
+     # history is also included. Request idempotency and visible-source admission
+@@ -1837,7 +1846,10 @@
+                     )
+                     if descriptor:
+                         text = f"[tool_result {descriptor}]\n{text}".strip()
+-                if role in {"tool", "function"} and index not in protected_indices:
++                if index == result_index and paged is not None:
++                    text = paged
++                    tool_payloads_pruned += 1
++                elif role in {"tool", "function"} and index not in protected_indices:
+                     text, pruned = _clip_utf8(text, CONVERSATION_TOOL_RESULT_MAX_BYTES)
+                     tool_payloads_pruned += int(pruned)
+                 if text or index in current_input_indices:
+@@ -1879,6 +1891,11 @@
+         admitted = [item for group in admitted_groups for item in group]
+         instruction, compaction, tool_payloads_pruned = render(admitted, omitted)
+
++    excess = len(instruction.encode("utf-8")) - budget_bytes
++    if excess > 0 and result_index is not None:
++        from .coordinator import page_results
++        paged = page_results(all_messages[result_index].content, excess)
++        instruction, compaction, tool_payloads_pruned = render(admitted, omitted)
+     if len(instruction.encode("utf-8")) > budget_bytes:
+         raise HTTPException(
+             status_code=413,
+@@ -5677,7 +5694,8 @@
+                     observed_chars_per_token=session_manifest.get("observed_chars_per_token"),
+                     context_window=_effective_native_context_window(model, session_manifest)[0],
+                     include_indices=include_indices, protected_indices=protected,
+-                    current_input_indices=current_input, source_ordinals_by_index=source_ordinals_by_index, attachment_context=attachment_context,
++                    result_index=payload._result_index, current_input_indices=current_input,
++                    source_ordinals_by_index=source_ordinals_by_index, attachment_context=attachment_context,
+                     historical_attachment_context=historical_attachment_context,
+                     delivery_by_index=_message_delivery_indices(payload, keys),
+                 )
+@@ -5702,7 +5720,7 @@
+                                 context_window=_effective_native_context_window(model, session_manifest)[0],
+                                 include_indices=None,
+                                 protected_indices=protected,
+-                                current_input_indices=current_input,
++                                result_index=payload._result_index, current_input_indices=current_input,
+                                 source_ordinals_by_index=source_ordinals_by_index,
+                                 attachment_context=attachment_context,
+                                 historical_attachment_context=historical_attachment_context,
+@@ -5825,7 +5843,7 @@
+                         observed_chars_per_token=session_manifest.get("observed_chars_per_token"),
+                         context_window=_effective_native_context_window(fallback_model, session_manifest)[0],
+                         protected_indices=protected,
+-                        current_input_indices=current_input,
++                        result_index=payload._result_index, current_input_indices=current_input,
+                         source_ordinals_by_index=source_ordinals_by_index,
+                         attachment_context=attachment_context,
+                         historical_attachment_context=historical_attachment_context,
+@@ -5898,6 +5916,7 @@
+                     "messages": [message.model_dump() for message in payload.messages],
+                     "turn_context": turn_context,
+                     "observed_chars_per_token": session_manifest.get("observed_chars_per_token"),
++                    "result_index": payload._result_index,
+                     "protected_indices": list(protected),
+                     "current_input_indices": list(current_input),
+                     "source_ordinals_by_index": source_ordinals_by_index,
+@@ -8724,6 +8743,7 @@
+                     turn_context=str(source["turn_context"]), model=model,
+                     observed_chars_per_token=source.get("observed_chars_per_token"),
+                     context_window=_effective_native_context_window(model, current_manifest)[0],
++                    result_index=source.get("result_index"),
+                     protected_indices=set(source["protected_indices"]),
+                     current_input_indices=set(source["current_input_indices"]),
+                     source_ordinals_by_index=source["source_ordinals_by_index"],
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -1590,6 +1590,75 @@
+     assert state['turns'][1]['origin'] == 'worker_results'
+
+
++@pytest.mark.parametrize('prior,outputs,paged', [
++    (False, ('é' * 8000, 'Eight.'), False),
++    (True, ('a' * 7000, 'b' * 7000), False),
++    (False, ('界' * 12000, 'Eight.'), True),
++])
++def test_current_results_reach_review_together(coordinator, tmp_path, monkeypatch, prior, outputs, paged):
++    """Read back the provider's actual input, including a retry with the same earlier tool message."""
++    import hashlib
++    import json
++    from workers_projects_runtime.conversation_provider import ConversationProvider, HarnessModel
++    from workers_projects_runtime.coordinator import canonical
++
++    monkeypatch.setenv('GLASSHIVE_PROVIDER_DEFAULT_WORKSPACE', str(tmp_path))
++    monkeypatch.setenv('GLASSHIVE_CONVERSATION_REPLAY_MAX_BYTES', '32768')
++    cid = create(coordinator)
++    scope = ('local', 'owner', cid)
++    store = coordinator.store
++    project = coordinator.snapshot(*scope)['scope']['project_id']
++    worker = store.create_worker(project, 'owner', 'Reviewer', 'Coordinator', 'openclaw-general',
++                                 'openclaw', 'openclaw-stub', 'stub-model')['worker_id']
++    notice = {'kind': 'worker_result_notifications', 'items': [
++        {'goal_id': key, 'run_id': 'run-' + key, 'state': 'completed', 'result': {
++            'output_text': value, 'total_chars': len(value), 'next_offset': None,
++            'sha256': hashlib.sha256(value.encode()).hexdigest()}}
++        for key, value in zip(('a', 'b'), outputs)
++    ]}
++    saved = canonical(notice)
++    with store._connect() as conn:
++        for turn in (['old', 'retry'] if prior else ['retry']):
++            conn.execute("INSERT INTO coordinator_turns(conversation_id,turn_id,message,origin,created_at) "
++                         "VALUES(?,?,?,'worker_results',?)", (cid, turn, saved, '2026-09-23T00:00:00+00:00'))
++
++    class Review(ConversationProvider):
++        def _model(self, model_id, **kwargs):
++            return HarnessModel(id=model_id, display_name='Test', harness_profile='codex-cli', native_model='test',
++                                effort_choices=('high',), recommended_effort='high', context_window=128000)
++
++        def _session(self, payload, model, workspace, effort, *, tenant_id):
++            return store.upsert_provider_session(tenant_id=tenant_id, owner_id='owner', conversation_id=cid,
++                agent_id='coordinator', model_id=model.id, project_id=project, worker_id=worker,
++                workspace_dir=str(workspace), access_mode='workspace'), True
++
++        def _native_bundle(self, *args, **kwargs):
++            return {}
++
++        def _assign_pre_run_request(self, record, **kwargs):
++            return record
++
++    service = SimpleNamespace(set_provider_request_reconciler=lambda callback: None,
++                              set_provider_run_start_fence=lambda callback: None,
++                              _host_resource_capacity_error=lambda **kwargs: None)
++    coordinator.provider = Review(store, service)
++    try:
++        accepted = coordinator.start_turn(*scope, 'retry')
++        request = store.get_provider_request(accepted['request_id'])
++    finally:
++        coordinator.provider.shutdown()
++    decision = json.loads(request['replay_decision_json'])
++    index = decision['admitted_message_indices'][-1]
++    instruction = request['admitted_instruction']
++    assert len(instruction.encode()) <= 32768
++    current = instruction.split(f'[message {index} tool]\n')[1].splitlines()[0]
++    if paged:
++        notice['items'][0]['result'].update(output_text='', next_offset=0)
++    assert current == canonical(notice)
++    assert decision['tool_payloads_pruned'] == int(prior) + int(paged)
++    assert coordinator.snapshot(*scope)['turns'][-1]['message'] == saved
++
++
+ @pytest.mark.parametrize('output', ['ALPHA-23', 'ALPHA-23 ' + 'x' * 14000])
+ def test_result_wake_carries_exact_small_output_and_marks_large_remainder(coordinator, output):
+     from workers_projects_runtime.coordinator import canonical, now

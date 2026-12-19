@@ -1,0 +1,77 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -24,7 +24,13 @@
+ 
+ 
+ class CoordinatorConflict(ValueError):
+-    pass
++    """A request that conflicts with the conversation's state. code: a typed reason a client can act on beside the
++    words (goal_budget_exceeded: the conversation already holds as many goals as its configuration allows, so a new
++    conversation can take them); "" for every other conflict."""
++
++    def __init__(self, message: str = "", *, code: str = "") -> None:
++        super().__init__(message)
++        self.code = code
+ 
+ 
+ class CoordinatorScopeError(PermissionError):
+@@ -831,7 +837,8 @@
+         if len({g.id for g in goals}) != len(goals):
+             raise CoordinatorConflict("Duplicate goal IDs in batch")
+         if len(set(existing) | {g.id for g in goals}) > maximum:
+-            raise CoordinatorConflict("Configured goal budget exceeded; no goals in this batch were accepted")
++            raise CoordinatorConflict("Configured goal budget exceeded; no goals in this batch were accepted",
++                                      code="goal_budget_exceeded")
+         for goal in goals:
+             if goal.id in existing and (existing[goal.id]["text"] != goal.text or existing[goal.id]["source_turn_id"] != turn_id):
+                 raise CoordinatorConflict("Goal identity changed content or source")
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+@@ -64,8 +64,8 @@
+             return fn(*args)
+         except CoordinatorScopeError as exc:
+             raise HTTPException(403, str(exc)) from exc
+-        except CoordinatorConflict as exc:
+-            raise HTTPException(409, str(exc)) from exc
++        except CoordinatorConflict as exc:  # (a typed one as a file admission's is: its code beside the words)
++            raise HTTPException(409, {"code": exc.code, "message": str(exc)} if exc.code else str(exc)) from exc
+         except FileAdmissionError as exc:
+             raise HTTPException(exc.status_code, {"code": exc.code, "message": str(exc)}) from exc
+         except RuntimeErrorBase as exc:
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -604,6 +604,31 @@
+     state = coordinator.snapshot('local', 'owner', cid)
+     assert len(state['goals']) == 1
+     assert len(state['turns']) == 1
++
++
++def test_goal_budget_conflict_carries_its_typed_code(coordinator):
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++    from workers_projects_runtime.coordinator_api import install_coordinator_routes
++    cid = create(coordinator, max_goals=10)
++    coordinator.accept_turn('local', 'owner', cid, 'first', 'first', [Goal(id='a', text='a')])
++    with pytest.raises(CoordinatorConflict) as full:
++        coordinator.accept_turn('local', 'owner', cid, 'second', 'second', [Goal(id=str(i), text=str(i)) for i in range(10)])
++    assert full.value.code == 'goal_budget_exceeded'
++    with pytest.raises(CoordinatorConflict) as other:
++        coordinator.accept_turn('local', 'owner', cid, 'third', 'third', [Goal(id='b', text='b'), Goal(id='b', text='b')])
++    assert other.value.code == ''
++    app = FastAPI()
++    config = CoordinatorConfig(model='exact-native-model', effort='high')
++    install_coordinator_routes(app, coordinator, lambda request: ('local', 'owner'), lambda tenant, owner: config)
++    client = TestClient(app)
++    answer = client.post(f'/v1/coordinator/conversations/{cid}/turns', json={
++        'idempotency_key': 'fourth', 'message': 'fourth', 'goals': [{'id': str(i), 'text': str(i)} for i in range(10)]})
++    assert answer.status_code == 409, answer.text
++    assert answer.json()['detail']['code'] == 'goal_budget_exceeded', answer.text
++    plain = client.post(f'/v1/coordinator/conversations/{cid}/turns', json={
++        'idempotency_key': 'fifth', 'message': 'fifth', 'goals': [{'id': 'c', 'text': 'c'}, {'id': 'c', 'text': 'c'}]})
++    assert plain.status_code == 409 and isinstance(plain.json()['detail'], str), plain.text
+ 
+ 
+ def test_batch_replay_and_changed_goal_are_not_silent(coordinator):

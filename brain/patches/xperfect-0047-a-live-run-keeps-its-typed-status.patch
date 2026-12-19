@@ -1,0 +1,59 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index ed7f71d..92945fd 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -4102,6 +4102,11 @@ class BaseCliWorkerRuntime:
+             stderr=stderr,
+             exit_code=exit_code,
+         )
++        # The typed status its harness reported (a 403 in Claude Code's result) is kept with the run, as for a run
++        # collected after its process ended and a conversation's own run: never read from words.
++        classification = _private_cli_failure_classification(
++            classification, exit_code=exit_code, stdout=stdout, stderr=stderr,
++        )
+         error = _provider_process_exit_error(
+             runtime_name=self.runtime_name,
+             exit_code=exit_code,
+diff --git a/runtime_phase1/tests/test_live_claude_failure_status.py b/runtime_phase1/tests/test_live_claude_failure_status.py
+new file mode 100644
+index 0000000..87b8db1
+--- /dev/null
++++ b/runtime_phase1/tests/test_live_claude_failure_status.py
+@@ -0,0 +1,37 @@
++"""A Claude Code run that ends in its own live process keeps the provider's typed status, as a collected run and a
++conversation's own run do (_private_cli_failure_classification): a 403 in its result stays a 403 on the run, so a
++caller can tell a refused account from a rejected request without reading words."""
++import json
++
++from workers_projects_runtime.failure_classification import classify_runtime_error
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime
++
++
++def _stored(tmp_path, result: dict) -> dict:
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    stdout = "\n".join(json.dumps(line) for line in (
++        {"type": "system", "subtype": "init", "session_id": "s"}, {**result, "session_id": "s"})) + "\n"
++    error = runtime._provider_process_exit_error_for_run(
++        worker={"worker_id": "worker-synthetic", "project_id": "project-synthetic", "owner_id": "owner"},
++        run_id="run-synthetic", exit_code=1, stdout=stdout, stderr="", message="claude-code exited with code 1")
++    return classify_runtime_error(error, runtime_name="claude-code").as_store_fields()
++
++
++def test_live_claude_403_keeps_its_typed_status(tmp_path):
++    fields = _stored(tmp_path, {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 403,
++                                "result": "API Error: 403 synthetic-private-transcript-marker"})
++    assert fields["failure_class"] == "provider_request_rejected"
++    assert fields["failure_status_code"] == 403 and fields["failure_status_source"] == "harness_reported"
++    assert "synthetic-private-transcript-marker" not in json.dumps(fields)
++
++
++def test_live_claude_400_stays_a_rejected_request(tmp_path):
++    fields = _stored(tmp_path, {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400,
++                                "result": "API Error: 400 bad request"})
++    assert fields["failure_class"] == "provider_request_rejected" and fields["failure_status_code"] == 400
++
++
++def test_live_claude_rate_limit_keeps_its_class_and_status(tmp_path):
++    fields = _stored(tmp_path, {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
++                                "result": "API Error: 429 rate limited"})
++    assert fields["failure_class"] == "provider_rate_limited" and fields["failure_status_code"] == 429

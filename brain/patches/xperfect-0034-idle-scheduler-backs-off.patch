@@ -1,0 +1,224 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index da7e82a..84fb2ba 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -218,6 +218,8 @@ from .worker_isolation_audit import capture_worker_isolation_audit
+ 
+ 
+ logger = logging.getLogger(__name__)
++# The longest the scheduler waits while a due run is held (_next_scheduler_wait_s).
++DUE_RETRY_MAX_WAIT_S = 1.0
+ TERMINAL_CALLBACK_MESSAGE_LIMIT = 4000
+ VIVENTIUM_CALLBACK_PATH = "/api/viventium/glasshive/callback"
+ SCHEDULING_CORTEX_CALLBACK_PATH = "/internal/scheduled-prompts/glasshive-callback"
+@@ -1946,6 +1948,8 @@ class WorkersProjectsService:
+         self._projection_settlement_not_before: dict[str, float] = {}
+         # Members held while their projection waits for a crashed holder's lease.
+         self._projection_settling: set[str] = set()
++        # When the scheduler first saw each due Worker due, while it stays due (_next_scheduler_wait_s).
++        self._scheduler_due_since: dict[str, float] = {}
+         self._runtime_start_locks: dict[str, Lock] = {}
+         self._worker_create_lock = Lock()
+         self._deliverable_promotions_lock = Lock()
+@@ -15474,6 +15478,9 @@ class WorkersProjectsService:
+         # Grant-waiter registrations are owned by this processor generation, so a
+         # superseded generation's cleanup cannot drop the live generation's wait.
+         grant_waiter_owner = (str(worker_id), generation)
++        # Its claim declined the queued run (a stop, a lease not this
++        # processor's, a blocking run ...): it ends without starting itself again.
++        declined = False
+         try:
+             while True:
+                 current_run = None
+@@ -15600,6 +15607,7 @@ class WorkersProjectsService:
+                                     "This work is saved and will retry when its conversation is ready.",
+                                 ),
+                             )
++                    declined = bool(queued_run)
+                     self._schedule_worker_retry_after(
+                         worker_id,
+                         self.store.next_retry_after_for_worker(worker_id),
+@@ -16668,6 +16676,10 @@ class WorkersProjectsService:
+                         not in {"paused", "needs_input", "stopping", "terminated"}
+                         and not str(pending.get("compute_release_token") or "").strip()
+                         and not self.store.has_unconfirmed_host_run_start(worker_id)
++                        # Declined, a start now meets the same claim: about 25 a
++                        # second, three quarters of a core. The scheduler retries
++                        # due Workers, backing off while they stay due.
++                        and not declined
+                     ):
+                         if self.store.peek_next_queued_run(worker_id):
+                             self._ensure_worker_processor(worker_id)
+@@ -19757,17 +19769,29 @@ class WorkersProjectsService:
+         now = self._now_datetime()
+         # A member held for its projection settlement is woken when released.
+         settling = set(self._projection_settling)
+-        if any(
+-            worker_id not in settling
+-            for worker_id in self.store.list_due_retry_worker_ids(
+-                now_iso=now.isoformat(),
+-                limit=len(settling) + 1,
+-            )
+-        ):
+-            # A due retry can briefly collide with the processor that just
+-            # requeued it. Keep the scheduler eligible to retry after that
+-            # local owner exits instead of sleeping the full idle interval.
+-            return 0.01
++        due = [
++            worker_id
++            for worker_id in self.store.list_due_retry_worker_ids(now_iso=now.isoformat())
++            if worker_id not in settling
++        ]
++        # A due retry can briefly collide with the processor that just
++        # requeued it. Keep the scheduler eligible to retry after that
++        # local owner exits instead of sleeping the full idle interval.
++        # A Worker still due after that is one no processor takes now (an
++        # operator pause, a compute-release claim, an unconfirmed host
++        # termination, a stop, a held coordinator goal, a spend hold): the wait
++        # grows with the time the most recently due Worker has been due, up to
++        # DUE_RETRY_MAX_WAIT_S, so its run still starts within that once its
++        # hold ends. Kept at 0.01 s, an idle service cycled about 50 times a
++        # second (a third of a core on a large history).
++        stamp = now.timestamp()
++        since = self._scheduler_due_since
++        self._scheduler_due_since = {worker_id: since.get(worker_id, stamp) for worker_id in due}
++        if due:
++            backoff = min(DUE_RETRY_MAX_WAIT_S, max(0.01, stamp - max(self._scheduler_due_since.values())))
++            if backoff <= 0.01:
++                return 0.01
++            interval = min(interval, backoff)
+         candidates = [
+             value
+             for value in (
+@@ -22637,12 +22661,18 @@ class WorkersProjectsService:
+             return
+         if parsed.tzinfo is None:
+             parsed = parsed.replace(tzinfo=timezone.utc)
+-        delay_s = max(
+-            0.1,
++        delay_s = (
+             parsed.astimezone(timezone.utc).timestamp()
+-            - datetime.now(timezone.utc).timestamp(),
++            - datetime.now(timezone.utc).timestamp()
+         )
+-        self._wake_worker_processor_later(worker_id, delay_s)
++        if delay_s <= 0:
++            # Already due, and its claim was just declined (a stop, a held
++            # coordinator goal, a spend hold ...): the scheduler retries due
++            # Workers. A timer here restarted the processor every 0.1 s while
++            # the claim kept declining, each start measuring host resources and
++            # taking a lease (three quarters of a core).
++            return
++        self._wake_worker_processor_later(worker_id, max(0.1, delay_s))
+ 
+     def process_due_worker_retries_once(self, *, limit: int = 1000) -> list[str]:
+         if self._shutdown_event.is_set():
+diff --git a/runtime_phase1/tests/test_api.py b/runtime_phase1/tests/test_api.py
+index 12c6600..7df804b 100644
+--- a/runtime_phase1/tests/test_api.py
++++ b/runtime_phase1/tests/test_api.py
+@@ -53,6 +53,7 @@ from workers_projects_runtime.openclaw_runtime import (
+ )
+ from workers_projects_runtime.profile_runtime import HostCodexCliRuntime, ProfiledWorkerRuntime
+ from workers_projects_runtime.service import (
++    DUE_RETRY_MAX_WAIT_S,
+     GlassHiveQuotaExceededError,
+     WorkersProjectsService,
+     merge_bootstrap_bundle,
+@@ -2454,6 +2455,96 @@ def test_overdue_capacity_retry_keeps_scheduler_eligible(
+         service.shutdown()
+ 
+ 
++@pytest.mark.parametrize(
++    "hold", ["operator_pause", "termination_unconfirmed", "compute_release", "work_stop"]
++)
++def test_overdue_retry_no_processor_takes_backs_off_to_interval(
++    tmp_path, background_consumers_disabled, hold
++):
++    # A due queued run no processor takes now must not hold the scheduler's wait
++    # at 0.01 s: on an idle service that cycled about 50 times a second (a third
++    # of a core on a large history). The wait grows with the time it has been
++    # due, up to DUE_RETRY_MAX_WAIT_S; a Worker newly due is retried at once; a processor
++    # whose claim declines it neither starts itself again nor sets a 0.1 s timer
++    # (each start measured host resources and took a lease: three quarters of a
++    # core); the held run is taken once its hold ends.
++    store = Store(str(tmp_path / "runtime.db"))
++    service = WorkersProjectsService(store, StubRuntime(), max_workers=2)
++    try:
++        project = store.create_project("owner", "Held Retry", "Retry after a hold.", "codex-cli")
++
++        def worker_with_due_run(name):
++            worker = store.create_worker(
++                project_id=project["project_id"], owner_id="owner", name=name, role="worker",
++                profile="codex-cli", backend="openclaw", runtime="codex-cli", model="stub/codex-cli",
++            )
++            run = store.create_run(worker["worker_id"], project["project_id"], "retry held work", state="queued")
++            store.update_run(run["run_id"], retry_after=(datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat())
++            return worker, run
++
++        held, held_run = worker_with_due_run("Held Worker")
++        if hold == "operator_pause":
++            store.add_event(project["project_id"], held["worker_id"], None, "worker.paused", "Paused by its operator")
++        elif hold == "termination_unconfirmed":
++            earlier = store.create_run(held["worker_id"], project["project_id"], "earlier work", state="queued")
++            store.update_run(earlier["run_id"], state="failed")
++            with store._connect() as conn:
++                conn.execute(
++                    "INSERT INTO host_run_leases(lease_id,runtime_family,lane,tenant_id,owner_id,worker_id,run_id,"
++                    "executor_id,startup_state,status,acquired_at,heartbeat_at,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
++                    ("lease-held", "host", "mission", held["tenant_id"], "owner", held["worker_id"], earlier["run_id"],
++                     "another-executor", "termination_unconfirmed", "active", "2026-12-01T00:00:00+00:00",
++                     "2026-12-01T00:00:00+00:00", "2999-01-01T00:00:00+00:00"))
++        else:
++            column = "compute_release_token" if hold == "compute_release" else "work_stop_id"
++            with store._connect() as conn:
++                conn.execute(f"UPDATE workers SET {column}='held-by-test' WHERE worker_id=?", (held["worker_id"],))
++
++        assert store.list_due_retry_worker_ids() == [held["worker_id"]]
++        clock = [datetime.now(timezone.utc)]
++        service._now_datetime = lambda: clock[0]
++
++        def wait_after(seconds):
++            clock[0] += timedelta(seconds=seconds)
++            return service._next_scheduler_wait_s(5.0)
++        assert [wait_after(0), wait_after(0), wait_after(0.25), wait_after(0.5), wait_after(3), wait_after(60)] == [
++            0.01, 0.01, 0.25, 0.75, DUE_RETRY_MAX_WAIT_S, DUE_RETRY_MAX_WAIT_S]
++
++        free, _ = worker_with_due_run("Free Worker")
++        assert wait_after(0) == 0.01
++        assert wait_after(0.5) == 0.5
++        store.update_worker_state(free["worker_id"], "paused")
++        assert wait_after(0) == DUE_RETRY_MAX_WAIT_S
++
++        starts = []
++        process = service._process_worker_queue
++
++        def counted(worker_id, generation):
++            starts.append(worker_id)
++            return process(worker_id, generation)
++        service._process_worker_queue = counted
++        service._ensure_worker_processor(held["worker_id"])
++        time.sleep(1.0)
++        assert store.get_run(held_run["run_id"])["state"] == "queued"
++        # (a stop is seen by the claim alone: its processor starts once and ends)
++        assert len(starts) == (1 if hold == "work_stop" else 0)
++        if hold == "operator_pause":
++            store.add_event(project["project_id"], held["worker_id"], None, "worker.resumed", "Resumed by its operator")
++        elif hold == "termination_unconfirmed":
++            with store._connect() as conn:
++                conn.execute("UPDATE host_run_leases SET status='released' WHERE lease_id='lease-held'")
++        else:
++            with store._connect() as conn:
++                conn.execute(f"UPDATE workers SET {column}='' WHERE worker_id=?", (held["worker_id"],))
++        service._ensure_worker_processor(held["worker_id"])
++        deadline = time.monotonic() + 10
++        while store.get_run(held_run["run_id"])["state"] == "queued" and time.monotonic() < deadline:
++            time.sleep(0.05)
++        assert store.get_run(held_run["run_id"])["state"] != "queued"
++    finally:
++        service.shutdown()
++
++
+ def test_service_startup_resumes_eligible_queued_run(tmp_path):
+     store = Store(str(tmp_path / "runtime.db"))
+     project = store.create_project("owner", "Startup Queue", "Resume queued work.", "codex-cli")

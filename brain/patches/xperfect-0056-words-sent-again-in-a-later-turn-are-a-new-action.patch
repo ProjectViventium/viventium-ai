@@ -1,0 +1,117 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -15,7 +15,7 @@
+ from typing import Any, Literal
+ 
+ from fastapi import HTTPException
+-from pydantic import BaseModel, ConfigDict, Field, model_validator
++from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+ 
+ from .failure_classification import _redact_failure_text, is_user_resumable_failure
+ from .workspace_continuation import build_workspace_continuation_context, continuation_instruction
+@@ -144,6 +144,7 @@
+     idempotency_key: str = Field(default="", max_length=160)  # (none given with words: made from them, below)
+     message: str = Field(default="", max_length=524288)
+     from_goal_id: str = Field(default="", max_length=160)  # (the accepted goal whose words this passes on)
++    _from_words: bool = PrivateAttr(default=False)  # (its key was made from its words, below: none was given)
+ 
+     @model_validator(mode="after")
+     def _key_from_words(self) -> "Control":
+@@ -153,10 +154,25 @@
+         if not self.idempotency_key:
+             if not self.message:
+                 raise ValueError("idempotency_key is required for an action without a message")
+-            made = hashlib.sha256(json.dumps(["control-words-v1", self.action, self.run_id, self.from_goal_id,
+-                                              self.message], ensure_ascii=False).encode()).hexdigest()
+-            self.idempotency_key = f"words-{made[:40]}"
++            self.idempotency_key, self._from_words = self._words_key(), True
+         return self
++
++    def _words_key(self, turn: str = "") -> str:
++        made = hashlib.sha256(json.dumps(["control-words-v2", turn, self.action, self.run_id, self.from_goal_id,
++                                          self.message] if turn else
++                                         ["control-words-v1", self.action, self.run_id, self.from_goal_id,
++                                          self.message], ensure_ascii=False).encode()).hexdigest()
++        return f"words-{made[:40]}"
++
++    def in_turn(self, turn: str) -> "Control":
++        """This control as the coordinator's turn that sends it (its own native run): a key made from words names that
++        turn too, so the same words in two turns of theirs are two actions, and a call replayed in one turn is one. A
++        key that was given is kept as it is."""
++        if not (turn and self._from_words):
++            return self
++        keyed = self.model_copy(update={"idempotency_key": self._words_key(turn)})
++        keyed._from_words = True
++        return keyed
+ 
+     def payload(self) -> str:
+         # Earlier receipts stay byte-exact: from_goal_id is part of the payload only when named.
+@@ -1281,7 +1297,9 @@
+                 "foreground_native_runs": foreground_native_runs,
+                 "goals": [self._goal_summary(self.goal_snapshot(tenant, owner, conversation_id, r["goal_id"])) for r in goals]}
+ 
+-    def control(self, tenant: str, owner: str, conversation_id: str, goal_id: str, control: Control) -> dict:
++    def control(self, tenant: str, owner: str, conversation_id: str, goal_id: str, control: Control,
++                turn: str = "") -> dict:
++        control = control.in_turn(turn)  # (turn: the native run of the coordinator turn that sends it)
+         conversation = self._conversation(tenant, owner, conversation_id)
+         self._assert_accepting(conversation)
+         goal = self.goal_snapshot(tenant, owner, conversation_id, goal_id)
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py b/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
+@@ -64,7 +64,8 @@
+ 
+     @server.tool(name="coordinator_control", description=descriptions["coordinator_control"])
+     def control(goal_id: str, control: Control, ctx: Context):
+-        return coordinator.control(*identity(ctx), goal_id, control)
++        caller = principal(ctx)  # (its turn's own native run: words sent again in a later turn are a new action)
++        return coordinator.control(*coordinator.native_identity(caller), goal_id, control, turn=caller["run_id"])
+ 
+     return server
+ 
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -689,6 +689,13 @@
+                 words(action='queue').idempotency_key, words(from_goal_id='g3').idempotency_key,
+                 first.idempotency_key}) == 5
+     assert words(idempotency_key='given').idempotency_key == 'given'
++    # In a coordinator turn (its own native run), the turn is part of the key: the same words in another turn are
++    # another key, the same turn's are the same; a key that was given stays as it is, and a key without a turn as before.
++    assert words().in_turn('run_t1').idempotency_key == first.in_turn('run_t1').idempotency_key
++    assert len({first.in_turn('run_t1').idempotency_key, first.in_turn('run_t2').idempotency_key,
++                first.idempotency_key}) == 3
++    assert first.in_turn('').idempotency_key == first.idempotency_key
++    assert words(idempotency_key='given').in_turn('run_t1').idempotency_key == 'given'
+     with pytest.raises(ValueError, match='idempotency_key is required'):
+         Control(action='pause', run_id='run_a')
+     assert 'idempotency_key' not in (Control.model_json_schema().get('required') or [])
+@@ -2405,6 +2412,26 @@
+ 
+ 
+ @pytest.mark.parametrize('source_state', ['paused'])
++def test_the_same_words_in_two_turns_are_two_actions_and_a_replayed_turn_one(delegated_coordinator, source_state):
++    # The coordinator's tool passes the native run of the turn that sends it (coordinator_mcp: turn=). The person says
++    # the same thing in two of their turns: both reach the Worker. A call replayed in the same turn acts once.
++    core, cid, work = delegated_coordinator
++    core.store.update_worker_state(work['worker_id'], 'paused')
++    words = 'Keep going with the next chapter.'
++
++    def queue(turn):
++        return core.control('local', 'owner', cid, 'child',
++                            Control(action='queue', run_id=work['run_id'], message=words), turn=turn)
++    first = queue('run_turn_1')
++    assert queue('run_turn_1')['run_id'] == first['run_id']
++    assert queue('run_turn_2')['run_id'] != first['run_id']
++    with core.store._connect() as conn:
++        keys = [r[0] for r in conn.execute(
++            "SELECT idempotency_key FROM coordinator_actions WHERE conversation_id=? AND goal_id='child'", (cid,))]
++    assert len(keys) == 2
++
++
++@pytest.mark.parametrize('source_state', ['paused'])
+ def test_native_queen_interleaved_followups_save_their_own_effect_receipts(delegated_coordinator, monkeypatch, source_state):
+     core, cid, work = delegated_coordinator
+     core.store.update_worker_state(work['worker_id'], 'paused')

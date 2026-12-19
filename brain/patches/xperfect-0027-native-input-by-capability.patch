@@ -1,0 +1,1023 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+index 9951d9d..f28e714 100644
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -6513,8 +6513,19 @@ def create_app(
+         return ScheduleResponse(**schedule)
+ 
+     @app.get("/v1/workers/{worker_id}/native-control")
+-    def native_control_state(worker_id: str, request: Request) -> dict:
++    def native_control_state(worker_id: str, request: Request, run_id: str = "", message_id: str = "") -> dict:
+         worker = require_worker(worker_id, request)
++        if message_id:
++            # (what became of one message sent into a run's turn, answered also after that turn has ended: taken
++            # (queued), refused, pending, or not_taken, settled once, then the caller's to send as the next turn)
++            if not run_id or not re.fullmatch(r"[a-f0-9]{32,64}", message_id):
++                raise HTTPException(status_code=422, detail="A message's outcome is asked with its run_id and message_id")
++            try:
++                outcome = service.native_message_outcome(worker_id, run_id, message_id)
++            except (ValueError, RuntimeErrorBase) as exc:
++                raise HTTPException(status_code=409, detail=str(exc)) from exc
++            return {"run_id": run_id, "message_id": message_id, "status": str(outcome.get("status") or "unknown"),
++                    **({"error": str(outcome["error"])} if outcome.get("error") else {})}
+         try:
+             run = store.get_active_run(worker_id)
+             if not run or str(run.get("state") or "") != "running":
+diff --git a/runtime_phase1/src/workers_projects_runtime/claude_native_hooks.py b/runtime_phase1/src/workers_projects_runtime/claude_native_hooks.py
+index e35b084..e543f5a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/claude_native_hooks.py
++++ b/runtime_phase1/src/workers_projects_runtime/claude_native_hooks.py
+@@ -19,7 +19,16 @@ except ImportError:  # Private run-local copy, invoked directly by the native CL
+     from grok_control import control_digest, write_private
+ 
+ 
+-REVIEWED_VERSION = "2.1.285 (Claude Code)"
++# What Claude Code takes from one hook as added context (the program's own limits: 8000 code units and 200 lines).
++# A message goes in whole or waits for the next event; it is never cut.
++CONTEXT_LIMIT, LINE_LIMIT = 8000, 200
++
++
++def fits(text: str, before=()) -> bool:
++    joined = "\n\n".join([*before, text])
++    return len(joined.encode("utf-16-le")) // 2 <= CONTEXT_LIMIT and joined.count("\n") < LINE_LIMIT
++
++
+ EVENTS = ("SessionStart", "PostToolBatch", "Stop", "SessionEnd")
+ 
+ 
+@@ -57,6 +66,8 @@ def handle(context_path: Path, event: dict) -> dict:
+                 receipt = path.with_suffix(".response")
+                 if receipt.exists():
+                     continue
++                if texts and isinstance(request.get("text"), str) and not fits(request["text"], texts):
++                    break  # (this one and the later ones go in at the next event, in their order)
+                 valid = (request.get("run_id") == context.get("runId")
+                     and request.get("attempt_id") == context.get("attemptId")
+                     and request.get("session_id") == session
+@@ -64,7 +75,8 @@ def handle(context_path: Path, event: dict) -> dict:
+                     and isinstance(request.get("text"), str) and bool(request["text"])
+                     and isinstance(request.get("message_id"), str)
+                     and request.get("message_id") == path.stem
+-                    and isinstance(request.get("request_fingerprint"), str))
++                    and isinstance(request.get("request_fingerprint"), str)
++                    and fits(request["text"]))
+                 result = ({"status": "queued", "message_id": path.stem,
+                     "native_hook_event": name, "native_session_id": session}
+                     if valid else {"status": "rejected", "error": "native_input_stale"})
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 4249263..ad670a1 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1106,6 +1106,8 @@ class CoordinatorService:
+                     started_at=run.get("started_at", ...),
+                 )
+             )
++        if goal["worker_id"] and (steers := self._native_steer_outcomes(conversation_id, goal_id, goal["worker_id"])):
++            result["native_steers"] = steers
+         if goal["blocker"] == RetiredChatGPTPlan.code:
+             result.update(state="failed", retryable=False, error_text=str(RetiredChatGPTPlan()))
+         if goal["work_ref"]:
+@@ -1256,6 +1258,7 @@ class CoordinatorService:
+             return self._delegated_goal_control(tenant, owner, conversation_id, goal_id, control)
+         worker_id = goal["worker_id"]
+         stop_outcome = None
++        steered = None
+         if control.run_id:
+             if control.action == "stop":
+                 # The exact work-stop lifecycle also handles paused and
+@@ -1275,15 +1278,18 @@ class CoordinatorService:
+             else:
+                 if not control.message:
+                     raise CoordinatorConflict("Steer message required")
+-                result = self.service.steer_worker(worker_id, control.message, run_id=control.run_id,
+-                                                   idempotency_key=control.idempotency_key)
+-                replacement = str(result.get("replacement_run_id") or result.get("run_id") or "")
+-                if replacement and replacement != control.run_id:
+-                    run = self.store.get_run(replacement)
+-                    if not run or run["worker_id"] != worker_id:
+-                        raise CoordinatorConflict("Invalid steer replacement receipt")
+-                    with self.store._connect() as conn:
+-                        conn.execute("UPDATE coordinator_goals SET run_id=? WHERE conversation_id=? AND goal_id=?", (replacement, conversation_id, goal_id))
++                steered = self._steer_into_running_turn(conversation_id, goal_id, worker_id, control)
++                if steered is None:
++                    result = self.service.steer_worker(worker_id, control.message, run_id=control.run_id,
++                                                       idempotency_key=control.idempotency_key)
++                    replacement = str(result.get("replacement_run_id") or result.get("run_id") or "")
++                    if replacement and replacement != control.run_id:
++                        run = self.store.get_run(replacement)
++                        if not run or run["worker_id"] != worker_id:
++                            raise CoordinatorConflict("Invalid steer replacement receipt")
++                        with self.store._connect() as conn:
++                            conn.execute("UPDATE coordinator_goals SET run_id=? WHERE conversation_id=? AND goal_id=?", (replacement, conversation_id, goal_id))
++                    steered = {"way": "replaced", "run_id": replacement or control.run_id}
+         if stop_outcome is not None:
+             stopped = self.store.get_run(control.run_id)
+             terminal = bool(stopped and stopped["state"] in {"completed", "failed", "cancelled", "interrupted"})
+@@ -1305,6 +1311,8 @@ class CoordinatorService:
+                 for run_id in pending:
+                     self.service.cancel_run(worker_id, run_id)
+         response = self.goal_snapshot(tenant, owner, conversation_id, goal_id)
++        if steered is not None:
++            response = {**response, "steer": steered}
+         if stop_outcome is not None:
+             if stop_outcome.get("confirmation_pending") or not terminal:
+                 # A pending stop is not a completed idempotent response. The
+@@ -1314,6 +1322,52 @@ class CoordinatorService:
+             conn.execute("UPDATE coordinator_actions SET response_json=? WHERE conversation_id=? AND goal_id=? AND idempotency_key=?", (canonical(response), conversation_id, goal_id, control.idempotency_key))
+         return response
+ 
++    def _steer_into_running_turn(self, conversation_id: str, goal_id: str, worker_id: str,
++                                 control: Control) -> dict | None:
++        """A steer goes into the exact running turn when that run takes native input now; None when it does not,
++        and the run is replaced as before. One message id per control, so the words go one way, never both."""
++        run = self.store.get_run(control.run_id) or {}
++        attempt = str(run.get("active_attempt_id") or "")
++        if run.get("worker_id") != worker_id or run.get("state") != "running" or not attempt:
++            return None
++        try:
++            state = self.service.native_worker_control(worker_id, run_id=control.run_id, attempt_id=attempt)
++        except (ValueError, RuntimeError):
++            return None
++        if not isinstance(state, dict) or (state.get("capabilities") or {}).get("interject") is not True:
++            return None
++        identity = ["coordinator-steer-v1", conversation_id, goal_id, control.idempotency_key]
++        message_id = hashlib.sha256(canonical(identity).encode()).hexdigest()
++        fingerprint = hashlib.sha256(canonical([*identity, control.run_id, attempt, control.message]).encode()).hexdigest()
++        try:
++            receipt = self.service.native_worker_control(
++                worker_id, run_id=control.run_id, attempt_id=attempt, action="interject",
++                payload={"text": control.message, "message_id": message_id, "request_fingerprint": fingerprint})
++        except (ValueError, RuntimeError):
++            return None
++        if not isinstance(receipt, dict) or receipt.get("status") not in {"queued", "pending"}:
++            return None
++        return {"way": "into_running_turn", "run_id": control.run_id, "attempt_id": attempt,
++                "message_id": message_id, "status": receipt["status"]}
++
++    def _native_steer_outcomes(self, conversation_id: str, goal_id: str, worker_id: str) -> list[dict]:
++        """Each steer this goal sent into a running turn, with what became of it (native_message_outcome)."""
++        with self.store._connect() as conn:
++            rows = conn.execute(
++                "SELECT response_json FROM coordinator_actions WHERE conversation_id=? AND goal_id=? "
++                "AND json_valid(response_json) AND json_extract(response_json,'$.steer.way')='into_running_turn' "
++                "ORDER BY rowid", (conversation_id, goal_id)).fetchall()
++        outcomes = []
++        for row in rows:
++            steer = json.loads(row[0])["steer"]
++            try:
++                outcome = self.service.native_message_outcome(worker_id, steer["run_id"], steer["message_id"])
++            except (ValueError, RuntimeError, KeyError):
++                outcome = {"status": "unknown"}
++            outcomes.append({**steer, "status": outcome.get("status", "unknown"),
++                             **({"error": outcome["error"]} if outcome.get("error") else {})})
++        return outcomes
++
+     def _delegated_goal_control(self, tenant: str, owner: str, conversation_id: str,
+                                 goal_id: str, control: Control) -> dict:
+         goal = self._goal(conversation_id, goal_id)
+diff --git a/runtime_phase1/src/workers_projects_runtime/models.py b/runtime_phase1/src/workers_projects_runtime/models.py
+index 8dc6dc0..4e06d55 100644
+--- a/runtime_phase1/src/workers_projects_runtime/models.py
++++ b/runtime_phase1/src/workers_projects_runtime/models.py
+@@ -1082,6 +1082,8 @@ class NativeControlRequest(BaseModel):
+     attempt_id: str = Field(min_length=1, max_length=128)
+     action: Literal["interject", "cancel", "permission"]
+     text: str | None = Field(default=None, max_length=65536)
++    # (the caller's own identity for this message: the same id is never taken twice)
++    message_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32,64}$")
+     request_id: str | None = Field(default=None, max_length=128)
+     option_id: str | None = Field(default=None, max_length=128)
+     request_fingerprint: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_input.py b/runtime_phase1/src/workers_projects_runtime/native_input.py
+index caa7c46..241b890 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_input.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_input.py
+@@ -676,8 +676,48 @@ def codex_event(value, session_id, turn_id):
+     return None
+ 
+ 
+-CODEX_EXEC_REVIEWED_VERSION = "codex-cli 0.162.0-alpha.17.2"
+-CODEX_EXEC_REVIEWED_VERSIONS = frozenset({CODEX_EXEC_REVIEWED_VERSION, "codex-cli 0.164.0-alpha.11.1"})
++UNAVAILABLE = "native-input-unavailable.json"
++UNSUPPORTED = "Native control targets an ended or unsupported run attempt"
++
++
++def note_unavailable(run_root: Path, reason: str) -> None:
++    """Why this run was not opened for native input, as a typed code its native-control answer gives."""
++    try:
++        publish(run_root / UNAVAILABLE, {"version": 1, "reason": reason})
++    except (OSError, ValueError, NativeInputError):
++        pass
++
++
++def unavailable_message(run_root: Path, otherwise: str = "") -> str:
++    """The refusal for a run that cannot take native input now, with its typed reason when one is known."""
++    try:
++        reason = str(read_object(run_root / UNAVAILABLE).get("reason") or "") or otherwise
++    except (OSError, ValueError, NativeInputError):
++        reason = otherwise
++    return UNSUPPORTED + (f" (native_input_unavailable: {reason})" if reason else "")
++
++
++def message_outcome(root: Path, message_id: str, *, ended: bool) -> dict:
++    """What became of one native message: its receipt (queued is taken into the running turn, rejected names why),
++    pending while its turn still runs, or, once that turn has ended unread, not_taken: settled once and kept, so the
++    caller sends it as the next turn and the program can never also read it."""
++    request, receipt = root / f"{message_id}.request", root / f"{message_id}.response"
++    try:
++        if receipt.is_file():
++            return {k: v for k, v in read_object(receipt).items() if not k.startswith("_")}
++        if not request.is_file():
++            return {"status": "unknown", "message_id": message_id}
++        if not ended:
++            return {"status": "pending", "message_id": message_id}
++        body = read_object(request)
++        unread = {"status": "not_taken", "error": "native_turn_ended", "message_id": message_id}
++        publish(receipt, {**unread, "_request": body})
++        request.unlink(missing_ok=True)
++        return unread
++    except (OSError, ValueError, NativeInputError):
++        return {"status": "unknown", "message_id": message_id}
++
++
+ CODEX_EXEC_REQUEST_REJECTIONS = {
+     "item/commandExecution/requestApproval": ("command execution approval", "threadId"),
+     "item/fileChange/requestApproval": ("file change approval", "threadId"),
+@@ -694,19 +734,21 @@ CODEX_EXEC_REQUEST_METHODS = {*CODEX_EXEC_REQUEST_REJECTIONS, "mcpServer/elicita
+ 
+ 
+ def codex_exec_response(event: dict) -> dict:
+-    """Keep the reviewed native exec's typed server-request behavior, including bees.
++    """Keep the native exec's typed server-request behavior, including bees.
+ 
+-    Source: openai/codex rust-v0.162.0-alpha.17.2 and 0.164.0-alpha.11.1, exec/src/lib.rs,
+-    canceled_mcp_server_elicitation_response and handle_server_request.
+-    This does not advertise interactive request_user_input support.
++    Source: openai/codex exec/src/lib.rs, canceled_mcp_server_elicitation_response and
++    handle_server_request. This does not advertise interactive request_user_input support.
++    A request this relay has no answer of its own for is declined, typed, as exec declines
++    what it does not support: nothing is granted and the run goes on. Which program can take
++    native input is asked of the installed program (its schema), never of a version list.
+     """
+     method = event["method"]
+     if method == "mcpServer/elicitation/request":
+         return {"id": event["id"], "result": {"action": "cancel", "content": None, "_meta": None}}
+     route = CODEX_EXEC_REQUEST_REJECTIONS.get(method)
+     if route is None:
+-        # Preflight excludes unreviewed server-request schemas before inference.
+-        raise NativeInputError("native_server_request_unreviewed")
++        return {"id": event["id"], "error": {"code": -32601,
++            "message": f"{method} is not supported in exec mode", "data": None}}
+     name, thread_key = route
+     message = f"{name} {'are' if name == 'dynamic tool calls' else 'is'} not supported in exec mode"
+     if thread_key:
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index f24a712..c1506b7 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -2045,6 +2045,14 @@ class ProfiledWorkerRuntime:
+             raise RuntimeErrorBase("This runtime does not expose native control requests")
+         return handler(worker, **kwargs)
+ 
++    def native_message_outcome(self, worker: dict, *, run_id: str, message_id: str, ended: bool) -> dict:
++        runtime = self._runtime_for_worker(worker)
++        root = getattr(runtime, "_run_root", None)
++        if not callable(root):
++            return {"status": "unknown", "message_id": message_id}
++        return native_input.message_outcome(root(str(worker["worker_id"]), run_id) / "native-control",
++                                            message_id, ended=ended)
++
+     def shared_workspace_readiness(self, workspace: dict) -> dict:
+         shared = getattr(self, "_shared_workspace_runtimes", None)
+         if shared is None:
+@@ -15868,8 +15876,21 @@ def _codex_binary_with_discoverable_companion(binary: str) -> str:
+ from .codex_native_warm import CodexNativeWarmMixin
+ 
+ 
++def _native_unavailable_on(runtime, worker, run_id, context_file):
++    """The typed refusal of a run that cannot take native input now: why its launch did not open it, else, when it
++    opened one that is not (or no longer) active, session_not_active."""
++    try:
++        root = runtime._run_root(str(worker["worker_id"]), run_id)
++    except Exception:  # (no run folder to read: the plain refusal)
++        return native_input.UNSUPPORTED
++    return native_input.unavailable_message(root, "session_not_active" if (root / context_file).exists() else "")
++
++
+ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRuntime):
+     worker_root_name = "host_codex_cli_runtime"
++
++    def _native_unavailable(self, worker, run_id, context_file):
++        return _native_unavailable_on(self, worker, run_id, context_file)
+     binary_env_var = "WPR_CODEX_BIN"
+ 
+     def __init__(
+@@ -15895,36 +15916,41 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+             identity = (str(Path(binary).resolve()), Path(binary).stat().st_mtime_ns)
+         except OSError:
+             return False
+-        cached = self.__dict__.get("_native_midstream_schema_cache")
+-        if cached and cached[0] == identity:
+-            return cached[1]
+-        supported = False
+-        try:
+-            version = subprocess.run([self.binary, "--version"], capture_output=True, text=True,
+-                timeout=5, check=False)
+-            if version.returncode != 0 or version.stdout.strip() not in native_input.CODEX_EXEC_REVIEWED_VERSIONS:
+-                self.__dict__["_native_midstream_schema_cache"] = (identity, False)
++        with self.__dict__.setdefault("_native_probe_lock", Lock()):  # (one question at a time)
++            cached = self.__dict__.get("_native_midstream_schema_cache")
++            if cached and cached[0] == identity:
++                return cached[1]
++            supported = self._native_schema_answer()
++            if supported is None:  # (no answer from the program: nothing kept; asked again at its next launch)
+                 return False
++            self.__dict__["_native_midstream_schema_cache"] = (identity, supported)
++            return supported
++
++    def _native_schema_answer(self) -> bool | None:
++        supported = False
++        try:  # (what the installed program can do, from its own schema: never a version list)
+             with tempfile.TemporaryDirectory(prefix="xperfect-native-schema-") as directory:
+-                result = subprocess.run([self.binary, "app-server", "generate-json-schema", "--experimental", "--out", directory],
+-                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
++                try:
++                    result = subprocess.run([self.binary, "app-server", "generate-json-schema", "--experimental",
++                        "--out", directory], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
++                except (OSError, subprocess.TimeoutExpired):
++                    return None
+                 if result.returncode == 0:
+                     root = Path(directory) / "v2"
+                     steer = json.loads((root / "TurnSteerParams.json").read_text())
+                     start = json.loads((root / "ThreadStartParams.json").read_text())
+                     resume = json.loads((root / "ThreadResumeParams.json").read_text())
+-                    requests = json.loads((Path(directory) / "ServerRequest.json").read_text())
+-                    methods = {entry["properties"]["method"]["enum"][0] for entry in requests.get("oneOf") or []}
++                    # (a server request this relay has no answer of its own for is declined, typed:
++                    # native_input.codex_exec_response)
+                     supported = (set(steer.get("required") or []) == {"threadId", "input", "expectedTurnId"}
+-                        and methods == native_input.CODEX_EXEC_REQUEST_METHODS
+                         and all({"runtimeWorkspaceRoots", "model", "sandbox", "approvalPolicy", "config"}
+                             <= set(schema.get("properties") or {}) for schema in (start, resume)))
+-        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.TimeoutExpired):
+-            pass
+-        self.__dict__["_native_midstream_schema_cache"] = (identity, supported)
++        except (OSError, ValueError, KeyError, TypeError, IndexError):
++            pass  # (the program answered with a schema that is not this one)
+         return supported
+ 
+     def _prepare_native_midstream_command(self, worker, command, *, run_root):
++        (run_root / native_input.UNAVAILABLE).unlink(missing_ok=True)  # (a retry: only this launch's own reason)
+         config = None
+         if command[2:3] == ["--profile"]:
+             # Only the profile just projected for this selected account/worker
+@@ -15932,6 +15958,7 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+             expected = "xperfect-" + hashlib.sha256(str(worker["worker_id"]).encode()).hexdigest()[:24]
+             if (not worker.get("_glasshive_provider_account_bound")
+                     or len(command) < 4 or command[3] != expected):
++                native_input.note_unavailable(run_root, "account_profile_unbound")
+                 return command
+             home = Path(str((worker.get("_glasshive_provider_account_env") or {}).get("CODEX_HOME") or ""))
+             path = home / (expected + ".config.toml")
+@@ -15948,9 +15975,11 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+                 raise RuntimeErrorBase("The selected account's private worker configuration is unavailable or unsafe.") from exc
+         launch = native_input.codex_app_launch(command, native_profile=config)
+         if launch is None or not self._native_midstream_schema_supported():
++            native_input.note_unavailable(run_root, "launch_unsupported" if launch is None else "program_cannot")
+             return command
+         attempt = str(worker.get("_run_attempt_id") or "")
+         if not attempt:
++            native_input.note_unavailable(run_root, "no_attempt")
+             return command
+         bundle = self._bootstrap_bundle_for_worker(worker)
+         graph = normalized_graph_transfer_control(bundle.get("agent_builder_control"))
+@@ -16016,7 +16045,7 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+     def native_control_state(self, worker, *, run_id, attempt_id):
+         context = self._native_midstream_context(worker, run_id=run_id, attempt_id=attempt_id)
+         if not context:
+-            raise RuntimeErrorBase("Native control targets an ended or unsupported run attempt")
++            raise RuntimeErrorBase(self._native_unavailable(worker, run_id, "native-input-context.json"))
+         return {"run_id": run_id, "attempt_id": attempt_id, "session_id": context["nativeSessionId"],
+             "interject_graph_control": context.get("nativeGraphControl"), "pending_requests": [],
+             "capabilities": self._native_control_capabilities(context)}
+@@ -16024,7 +16053,7 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+     def native_control(self, worker, *, run_id, attempt_id, action, payload=None):
+         context = self._native_midstream_context(worker, run_id=run_id, attempt_id=attempt_id)
+         if not context or self._native_control_capabilities(context).get(action) is not True:
+-            raise RuntimeErrorBase("Native control targets an ended or unsupported run attempt")
++            raise RuntimeErrorBase(self._native_unavailable(worker, run_id, "native-input-context.json"))
+         from .grok_control import submit_control
+         body = {**(payload or {}), "run_id": run_id, "attempt_id": attempt_id,
+                 "session_id": context["nativeSessionId"], "action": action}
+@@ -16626,17 +16655,38 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+     worker_root_name = "host_claude_code_runtime"
+ 
++    def _native_unavailable(self, worker, run_id, context_file):
++        return _native_unavailable_on(self, worker, run_id, context_file)
++
++    def _prepare_native_authority_command(self, worker, command, *, run_root, timeout_sec):
++        # A Worker's run (mission lane) takes words in through the same hooks as a conversation's: words only.
++        return self._prepare_conversation_authority_command(worker, command, run_root=run_root, timeout_sec=timeout_sec)
++
+     def _native_context_hooks_supported(self):
+-        from .claude_native_hooks import REVIEWED_VERSION
++        """Whether the installed program takes native hooks, asked of it and kept per program identity (its path
++        and change time), never a version list: it names itself Claude Code and takes --settings, where the hooks
++        ride. Whether a run can take words is then shown by that run itself: its SessionStart hook marks the
++        session active, and interject is offered only from then on."""
+         binary = shutil.which(self.binary) or self.binary
+         try:
+             identity = (str(Path(binary).resolve()), Path(binary).stat().st_mtime_ns)
++        except OSError:
++            return False
++        with self.__dict__.setdefault("_native_probe_lock", Lock()):  # (one question at a time)
+             cached = self.__dict__.get("_native_context_hooks_cache")
+             if cached and cached[0] == identity:
+                 return cached[1]
++            return self._native_hooks_answer(identity)
++
++    def _native_hooks_answer(self, identity):
++        try:  # (no answer from the program, an error or a timeout: nothing kept; asked again at its next launch)
+             version = subprocess.run([self.binary, "--version"], capture_output=True,
+                 text=True, timeout=5, check=False)
+-            supported = version.returncode == 0 and version.stdout.strip() == REVIEWED_VERSION
++            supported = version.returncode == 0 and version.stdout.strip().endswith("(Claude Code)")
++            if supported:
++                usage = subprocess.run([self.binary, "--help"], capture_output=True,
++                    text=True, timeout=5, check=False)
++                supported = usage.returncode == 0 and "--settings" in usage.stdout
+             self.__dict__["_native_context_hooks_cache"] = (identity, supported)
+             return supported
+         except (OSError, subprocess.TimeoutExpired):
+@@ -16646,9 +16696,11 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         from . import claude_native_hooks, grok_control
+         attempt = str(worker.get("_run_attempt_id") or "")
+         bundle = self._bootstrap_bundle_for_worker(worker)
+-        if (not attempt or _native_tools_disabled(bundle)
+-                or str(bundle.get("access_mode") or "full").strip().lower() == "workspace"
+-                or not self._native_context_hooks_supported()):
++        (run_root / native_input.UNAVAILABLE).unlink(missing_ok=True)  # (a retry: only this launch's own reason)
++        # (in workspace access too, as a coordinator runs: the hooks only take words in, its access stays as it is)
++        if not attempt or _native_tools_disabled(bundle) or not self._native_context_hooks_supported():
++            native_input.note_unavailable(run_root, "no_attempt" if not attempt else "native_tools_disabled"
++                                          if _native_tools_disabled(bundle) else "program_cannot")
+             return command
+         settings = {}
+         command = list(command)
+@@ -16659,6 +16711,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             command.extend(["--settings", "{}"])
+             at = len(command) - 1
+         if settings.get("disableAllHooks") is True:
++            native_input.note_unavailable(run_root, "hooks_disabled")
+             return command
+         hooks = settings.setdefault("hooks", {})
+         if not isinstance(hooks, dict):
+@@ -16706,7 +16759,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+     def native_control_state(self, worker, *, run_id, attempt_id):
+         context = self._native_midstream_context(worker, run_id=run_id, attempt_id=attempt_id)
+         if not context:
+-            raise RuntimeErrorBase("Native control targets an ended or unsupported run attempt")
++            raise RuntimeErrorBase(self._native_unavailable(worker, run_id, "claude-hook-context.json"))
+         return {"run_id": run_id, "attempt_id": attempt_id,
+             "session_id": context["nativeSessionId"], "pending_requests": [],
+             "capabilities": self._native_control_capabilities(context)}
+@@ -16714,11 +16767,18 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+     def native_control(self, worker, *, run_id, attempt_id, action, payload=None):
+         context = self._native_midstream_context(worker, run_id=run_id, attempt_id=attempt_id)
+         if not context or self._native_control_capabilities(context).get(action) is not True:
+-            raise RuntimeErrorBase("Native control targets an ended or unsupported run attempt")
++            raise RuntimeErrorBase(self._native_unavailable(worker, run_id, "claude-hook-context.json"))
+         from .grok_control import submit_control
++        from .claude_native_hooks import fits
+         body = {**(payload or {}), "run_id": run_id, "attempt_id": attempt_id,
+             "session_id": context["nativeSessionId"], "action": action}
+         identity = body.pop("message_id", None)
++        if action == "interject" and not fits(str(body.get("text") or "")):
++            raise RuntimeErrorBase(native_input.UNSUPPORTED + " (native_input_unavailable: longer_than_the_program_takes)")
++        if action == "interject" and not body.get("request_fingerprint"):
++            # (the hook takes only a request that carries its fingerprint)
++            body["request_fingerprint"] = hashlib.sha256(json.dumps({**body, "message_id": identity},
++                sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+         return submit_control(self._run_root(str(worker["worker_id"]), run_id) / "native-control",
+             body, message_id=identity, timeout=0)
+     binary_env_var = "WPR_CLAUDE_CODE_BIN"
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index f0f66fc..da7e82a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -13149,6 +13149,19 @@ class WorkersProjectsService:
+                     for name in ("interject", "cancel", "permission")}}
+             return self.runtime.native_control(runtime_worker, run_id=current_run, attempt_id=current_attempt, action=action, payload=payload)
+ 
++    def native_message_outcome(self, worker_id: str, run_id: str, message_id: str) -> dict:
++        """What became of one message sent into this run's turn: taken (queued), refused, still pending, or not
++        taken because its turn ended first (then it is the caller's to send as the next turn)."""
++        worker = self.require_worker(worker_id)
++        run = self.store.get_run(run_id) or {}
++        if str(run.get("worker_id") or "") != worker_id:
++            raise ValueError("Native message targets an unrelated run")
++        reader = getattr(self.runtime, "native_message_outcome", None)
++        if not callable(reader):
++            return {"status": "unknown", "message_id": message_id}
++        ended = str(run.get("state") or "") in TERMINAL_RUN_STATES
++        return reader(self._runtime_worker_for_run(worker, run), run_id=run_id, message_id=message_id, ended=ended)
++
+     def steer_worker(
+         self,
+         worker_id: str,
+diff --git a/runtime_phase1/tests/test_api.py b/runtime_phase1/tests/test_api.py
+index f462cfa..12c6600 100644
+--- a/runtime_phase1/tests/test_api.py
++++ b/runtime_phase1/tests/test_api.py
+@@ -15002,3 +15002,48 @@ def test_live_console_never_attributes_a_previous_native_attempt_to_the_current_
+         assert bool(live["console"]["stderr"]) is expected
+     finally:
+         app.state.service.shutdown(); app.state.store.close()
++
++
++def test_a_messages_outcome_is_answered_also_after_its_turn_has_ended(tmp_path):
++    """GET native-control with a run_id and a message_id tells what became of one message sent into that run's
++    turn: taken, pending while it runs, and once it ended unread, not_taken, settled once and kept."""
++    from workers_projects_runtime import native_input
++    root = tmp_path / "native-control"
++    root.mkdir(mode=0o700)
++
++    class OutcomeRuntime(StubRuntime):
++        def native_message_outcome(self, worker, *, run_id, message_id, ended):
++            return native_input.message_outcome(root, message_id, ended=ended)
++
++    app = create_app(str(tmp_path / "runtime.db"), runtime_backend="stub", runtime=OutcomeRuntime())
++    client = TestClient(app)
++    project = client.post("/v1/projects", json={"owner_id": "demo-owner", "title": "Steer", "goal": "Take words."}).json()
++    worker, other = (client.post(f"/v1/projects/{project['project_id']}/workers",
++                                 json={"owner_id": "demo-owner", "name": name, "role": "operator"}).json()
++                     for name in ("Worker", "Other"))
++    store = app.state.store
++    run = store.create_run(worker["worker_id"], project["project_id"], "work")
++
++    def update(**values) -> None:
++        with store._connect() as conn:
++            for column, value in values.items():
++                conn.execute(f"UPDATE runs SET {column}=? WHERE run_id=?", (value, run["run_id"]))
++
++    def ask(message_id, *, worker_id=worker["worker_id"], **params):
++        return client.get(f"/v1/workers/{worker_id}/native-control",
++                          params={"run_id": run["run_id"], "message_id": message_id, **params})
++
++    taken, unread = "a" * 32, "b" * 32
++    native_input.publish(root / f"{taken}.response", {"status": "queued", "message_id": taken, "_request": {"x": 1}})
++    native_input.publish(root / f"{unread}.request", {"text": "Item 5: lime."})
++    update(state="running", active_attempt_id="att_1")
++    assert ask(taken).json() == {"run_id": run["run_id"], "message_id": taken, "status": "queued"}
++    assert ask(unread).json()["status"] == "pending"
++    update(state="completed")
++    ended = {"run_id": run["run_id"], "message_id": unread, "status": "not_taken", "error": "native_turn_ended"}
++    assert ask(unread).json() == ended and ask(unread).json() == ended  # (settled once and kept)
++    assert not (root / f"{unread}.request").exists()  # (the program can never also read it)
++    assert ask(taken).json()["status"] == "queued" and ask("c" * 32).json()["status"] == "unknown"
++    assert ask("not-hex").status_code == 422
++    assert client.get(f"/v1/workers/{worker['worker_id']}/native-control", params={"message_id": taken}).status_code == 422
++    assert ask(taken, worker_id=other["worker_id"]).status_code == 409  # (another Worker's run)
+diff --git a/runtime_phase1/tests/test_claude_native_hooks.py b/runtime_phase1/tests/test_claude_native_hooks.py
+index 4ee6d63..3f2cbc8 100644
+--- a/runtime_phase1/tests/test_claude_native_hooks.py
++++ b/runtime_phase1/tests/test_claude_native_hooks.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import json
++import sys
+ from pathlib import Path
+ 
+ import pytest
+@@ -87,7 +88,7 @@ def test_prepare_keeps_existing_hooks_settings_and_native_command(tmp_path, monk
+     assert (root / "claude_native_hooks.py").is_file()
+ 
+ 
+-@pytest.mark.parametrize("case", ["unsupported", "workspace", "disabled-hooks", "missing-attempt"])
++@pytest.mark.parametrize("case", ["unsupported", "disabled-hooks", "missing-attempt"])
+ def test_prepare_preserves_unsupported_native_path(tmp_path, monkeypatch, case):
+     runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
+     monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: case != "unsupported")
+@@ -99,6 +100,47 @@ def test_prepare_preserves_unsupported_native_path(tmp_path, monkeypatch, case):
+     assert runtime._prepare_conversation_authority_command(worker, command,
+         run_root=tmp_path, timeout_sec=None) == command
+     assert not (tmp_path / "claude-hook-context.json").exists()
++    # the run says why, typed
++    reason = {"unsupported": "program_cannot", "disabled-hooks": "hooks_disabled", "missing-attempt": "no_attempt"}[case]
++    assert native_input.read_object(tmp_path / native_input.UNAVAILABLE)["reason"] == reason
++    monkeypatch.setattr(runtime, "_run_root", lambda worker, run: tmp_path)
++    with pytest.raises(Exception, match=rf"\(native_input_unavailable: {reason}\)"):
++        runtime.native_control_state(worker, run_id="run-fixture", attempt_id="attempt-fixture")
++
++
++def test_workspace_access_takes_words_in_and_its_access_stays(tmp_path, monkeypatch):
++    """A coordinator runs in workspace access: its hooks only take words in; every other setting stays."""
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: True)
++    monkeypatch.setattr(runtime, "_bootstrap_bundle_for_worker", lambda worker: {"access_mode": "workspace"})
++    settings = {"permissions": {"deny": ["Bash(rm:*)"], "defaultMode": "dontAsk"}, "sandbox": {"enabled": True}}
++    original = ["claude", "-p", "--settings", json.dumps(settings)]
++    worker = {"worker_id": "worker-fixture", "_active_run_id": "run-fixture", "_run_attempt_id": "attempt-fixture"}
++    actual = json.loads(runtime._prepare_conversation_authority_command(worker, original,
++        run_root=tmp_path, timeout_sec=None)[-1])
++    assert {k: v for k, v in actual.items() if k != "hooks"} == settings
++    assert all(name in actual["hooks"] for name in hooks.EVENTS)
++    assert native_input.read_object(tmp_path / "claude-hook-context.json")["attemptId"] == "attempt-fixture"
++
++
++@pytest.mark.parametrize("version, usage, expected", [
++    ("2.1.332 (Claude Code)", "  --settings <file-or-json>  Load settings", True),
++    ("9.0.0 (Claude Code)", "  --settings <file-or-json>  Load settings", True),
++    ("2.1.332 (Something Else)", "  --settings <file-or-json>", False),
++    ("2.1.332 (Claude Code)", "  --model <model>", False)])
++def test_hooks_are_asked_of_the_installed_program_never_its_version(tmp_path, monkeypatch, version, usage, expected):
++    import subprocess
++    from types import SimpleNamespace
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    runtime.binary = sys.executable
++    calls = []
++    def answer(command, **kwargs):
++        calls.append(command[-1])
++        return SimpleNamespace(returncode=0, stdout=version if command[-1] == "--version" else usage)
++    monkeypatch.setattr(subprocess, "run", answer)
++    assert runtime._native_context_hooks_supported() is expected
++    asked = len(calls)
++    assert runtime._native_context_hooks_supported() is expected and len(calls) == asked  # (kept per identity)
+ 
+ 
+ def test_capability_requires_exact_running_host_attempt(tmp_path, monkeypatch):
+@@ -116,3 +158,99 @@ def test_capability_requires_exact_running_host_attempt(tmp_path, monkeypatch):
+     assert not runtime.supports_native_control(worker, "interject_graph_output", run_id="run-fixture", attempt_id="attempt-fixture")
+     hooks.handle(context, {"hook_event_name": "SessionEnd", "session_id": "session-fixture"})
+     assert not runtime.supports_native_control(worker, "interject", run_id="run-fixture", attempt_id="attempt-fixture")
++
++
++def test_messages_go_in_whole_within_what_the_program_takes(tmp_path):
++    """Claude Code takes at most 8000 code units and 200 lines from a hook: a message goes in whole, or waits for
++    the next event in its order; it is never cut."""
++    import os
++    import time
++    context = fixture(tmp_path)
++    first, second = "a" * 5000, "b" * 5000
++    for identity, text in (("1" * 64, first), ("2" * 64, second)):
++        submit_control(tmp_path / "native-control", {"run_id": "run-fixture", "attempt_id": "attempt-fixture",
++            "session_id": "session-fixture", "action": "interject", "text": text,
++            "request_fingerprint": identity[0] * 64}, message_id=identity, timeout=0)
++        os.utime(tmp_path / "native-control" / f"{identity}.request", ns=(time.time_ns(), time.time_ns()))
++        time.sleep(0.01)
++    event = {"hook_event_name": "PostToolBatch", "session_id": "session-fixture"}
++    assert hooks.handle(context, event)["hookSpecificOutput"]["additionalContext"] == first
++    assert hooks.handle(context, event)["hookSpecificOutput"]["additionalContext"] == second
++    assert hooks.handle(context, event) == {}
++    assert hooks.fits("x\n" * 200) is False and hooks.fits("x\n" * 199) is True  # (201 lines, 200 lines)
++
++
++def _running(runtime, tmp_path, monkeypatch):
++    root = tmp_path / "run"
++    root.mkdir()
++    context = fixture(root)
++    monkeypatch.setattr(runtime, "_run_root", lambda worker, run: root)
++    monkeypatch.setattr(runtime, "_read_active_session", lambda worker:
++        {"run_id": "run-fixture", "attempt_id": "attempt-fixture"})
++    monkeypatch.setattr(runtime, "host_process_identity", lambda worker, run: {"pid": 123})
++    return root, context
++
++
++def test_one_message_identity_is_taken_once_and_a_long_one_is_refused_typed(tmp_path, monkeypatch):
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    root, context = _running(runtime, tmp_path, monkeypatch)
++    worker = {"worker_id": "worker-fixture"}
++    ask = dict(run_id="run-fixture", attempt_id="attempt-fixture", action="interject")
++    identity = "c" * 32
++    assert runtime.native_control(worker, **ask, payload={"text": "exact", "message_id": identity})["status"] == "pending"
++    assert runtime.native_control(worker, **ask, payload={"text": "exact", "message_id": identity})["status"] == "pending"
++    assert [p.name for p in (root / "native-control").glob("*.request")] == [identity + ".request"]
++    out = hooks.handle(context, {"hook_event_name": "PostToolBatch", "session_id": "session-fixture"})
++    assert out["hookSpecificOutput"]["additionalContext"] == "exact"
++    assert runtime.native_control(worker, **ask, payload={"text": "exact", "message_id": identity})["status"] == "queued"
++    assert hooks.handle(context, {"hook_event_name": "Stop", "session_id": "session-fixture"}) == {}
++    with pytest.raises(Exception, match=r"native_input_unavailable: longer_than_the_program_takes"):
++        runtime.native_control(worker, **ask, payload={"text": "x" * 8001, "message_id": "d" * 32})
++
++
++def test_a_workers_run_takes_words_in_the_same_way(tmp_path, monkeypatch):
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: True)
++    monkeypatch.setattr(runtime, "_bootstrap_bundle_for_worker", lambda worker: {"access_mode": "full"})
++    worker = {"worker_id": "worker-fixture", "_active_run_id": "run-fixture", "_run_attempt_id": "attempt-fixture",
++              "trusted_run_lane": "mission"}
++    assert not runtime._conversation_mode_from_worker(worker)
++    command = runtime._prepare_native_authority_command(worker, ["claude", "-p"], run_root=tmp_path, timeout_sec=None)
++    assert command[:3] == ["claude", "-p", "--settings"]
++    assert all(name in json.loads(command[-1])["hooks"] for name in hooks.EVENTS)
++
++
++def test_a_message_its_turn_never_read_is_not_taken_once(tmp_path):
++    root = tmp_path / "native-control"
++    root.mkdir()
++    native_input.publish(root / ("e" * 32 + ".request"), {"text": "late", "message_id": "e" * 32})
++    assert native_input.message_outcome(root, "e" * 32, ended=False)["status"] == "pending"
++    assert native_input.message_outcome(root, "e" * 32, ended=True)["status"] == "not_taken"
++    assert not (root / ("e" * 32 + ".request")).exists()
++    assert native_input.message_outcome(root, "e" * 32, ended=True)["status"] == "not_taken"
++
++
++def test_the_native_control_door_carries_the_callers_message_identity():
++    from workers_projects_runtime.models import NativeControlRequest
++    body = NativeControlRequest(run_id="r", attempt_id="a", action="interject", text="t", message_id="ab" * 16)
++    assert body.model_dump(exclude={"run_id", "attempt_id", "action"}, exclude_none=True) == {
++        "text": "t", "message_id": "ab" * 16}
++    with pytest.raises(ValueError):
++        NativeControlRequest(run_id="r", attempt_id="a", action="interject", text="t", message_id="not-hex")
++
++
++def test_no_answer_from_claude_is_not_kept(tmp_path, monkeypatch):
++    import subprocess
++    from types import SimpleNamespace
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "runtime"))
++    runtime.binary = sys.executable
++    calls = []
++    def silent(command, **kwargs):
++        calls.append(command)
++        raise subprocess.TimeoutExpired(command, 5)
++    monkeypatch.setattr(subprocess, "run", silent)
++    assert runtime._native_context_hooks_supported() is False
++    assert runtime._native_context_hooks_supported() is False and len(calls) == 2
++    monkeypatch.setattr(subprocess, "run", lambda command, **kwargs: SimpleNamespace(
++        returncode=0, stdout="2.1.332 (Claude Code)" if command[-1] == "--version" else "  --settings <file-or-json>"))
++    assert runtime._native_context_hooks_supported() is True
+diff --git a/runtime_phase1/tests/test_codex_native_midstream.py b/runtime_phase1/tests/test_codex_native_midstream.py
+index 9799755..1e0ff27 100644
+--- a/runtime_phase1/tests/test_codex_native_midstream.py
++++ b/runtime_phase1/tests/test_codex_native_midstream.py
+@@ -97,16 +97,18 @@ def test_private_profile_preserves_each_nested_cli_restriction():
+         'enabled': False, 'enabled_tools': ['read']}
+ 
+ 
+-@pytest.mark.parametrize('reviewed', sorted(owner.CODEX_EXEC_REVIEWED_VERSIONS))
+-@pytest.mark.parametrize('drift', [None, 'config_missing', 'new_request'])
+-def test_reviewed_native_abi_still_requires_exact_control_and_config_schema(tmp_path, monkeypatch, reviewed, drift):
++@pytest.mark.parametrize('drift', [None, 'config_missing', 'steer_changed', 'new_request'])
++def test_native_abi_is_asked_of_the_installed_program_never_its_version(tmp_path, monkeypatch, drift):
++    """Whether a run can take native input is the installed program's own schema: no version list. A server
++    request this relay has no answer of its own for is declined, typed, so a new one never keeps a program out."""
+     runtime = object.__new__(HostCodexCliRuntime)
+     runtime.binary = sys.executable
++    calls = []
+     def schema(command, **kwargs):
+-        if command[-1] == '--version':
+-            return SimpleNamespace(returncode=0, stdout=reviewed)
++        calls.append(command)
+         target = Path(command[-1]); (target/'v2').mkdir()
+-        (target/'v2/TurnSteerParams.json').write_text(json.dumps({'required':['threadId','input','expectedTurnId']}))
++        required = ['threadId','input','expectedTurnId'] + (['newField'] if drift == 'steer_changed' else [])
++        (target/'v2/TurnSteerParams.json').write_text(json.dumps({'required': required}))
+         for name in ('ThreadStartParams','ThreadResumeParams'):
+             fields = ['runtimeWorkspaceRoots','model','sandbox','approvalPolicy']
+             if drift != 'config_missing': fields.append('config')
+@@ -116,7 +118,16 @@ def test_reviewed_native_abi_still_requires_exact_control_and_config_schema(tmp_
+             {*owner.CODEX_EXEC_REQUEST_METHODS, *(['new/authority/request'] if drift == 'new_request' else [])}]}))
+         return SimpleNamespace(returncode=0)
+     monkeypatch.setattr(subprocess, 'run', schema)
+-    assert runtime._native_midstream_schema_supported() is (drift is None)
++    assert runtime._native_midstream_schema_supported() is (drift in (None, 'new_request'))
++    assert not any(command[-1] == '--version' for command in calls)
++
++
++def test_a_request_with_no_answer_of_its_own_is_declined_typed_and_the_run_goes_on():
++    answer = owner.codex_exec_response({'id': 7, 'method': 'new/authority/request', 'params': {}})
++    assert answer == {'id': 7, 'error': {'code': -32601,
++        'message': 'new/authority/request is not supported in exec mode', 'data': None}}
++    assert owner.codex_exec_response({'id': 8, 'method': 'item/tool/requestUserInput',
++        'params': {'threadId': 't'}})['error']['code'] == -32000
+ 
+ 
+ @pytest.mark.parametrize('matches', [True, False])
+@@ -267,16 +278,16 @@ def test_real_relay_preserves_exec_typed_server_requests_and_exact_native_ids(tm
+     assert owner.read_object(context_path)['nativeSessionActive'] is False
+ 
+ 
+-def test_unreviewed_native_version_keeps_exec_before_start(tmp_path, monkeypatch):
++def test_a_program_without_the_schema_keeps_exec_before_start(tmp_path, monkeypatch):
+     runtime = object.__new__(HostCodexCliRuntime)
+     runtime.binary = sys.executable
+     calls = []
+-    def version_only(command, **kwargs):
++    def no_schema(command, **kwargs):
+         calls.append(command)
+-        return SimpleNamespace(returncode=0, stdout='codex-cli unreviewed-version')
+-    monkeypatch.setattr(subprocess, 'run', version_only)
++        return SimpleNamespace(returncode=2)
++    monkeypatch.setattr(subprocess, 'run', no_schema)
+     assert runtime._native_midstream_schema_supported() is False
+-    assert calls == [[sys.executable, '--version']]
++    assert len(calls) == 1 and calls[0][1:4] == ['app-server', 'generate-json-schema', '--experimental']
+ 
+ 
+ def test_real_relay_process_mailbox_replays_once_and_terminal_fences(tmp_path, monkeypatch):
+@@ -375,3 +386,48 @@ def test_native_model_mismatch_is_refused_before_user_turn(tmp_path, monkeypatch
+     assert 'native_binding_mismatch' in result.stdout
+     assert [json.loads(line)['method'] for line in receipt.read_text().splitlines()] == ['initialize', 'initialized', 'thread/start']
+     assert owner.read_object(path)['nativeSessionActive'] is False
++
++
++def test_a_run_the_program_cannot_open_says_so_typed(tmp_path, monkeypatch):
++    runtime = object.__new__(HostCodexCliRuntime)
++    runtime._native_midstream_schema_supported = lambda: False
++    worker = {'worker_id': 'worker-synthetic', '_active_run_id': 'run-synthetic', '_run_attempt_id': 'attempt-synthetic'}
++    command = ['codex', 'exec', '-c', 'approval_policy="never"', '-']
++    assert runtime._prepare_native_midstream_command(worker, command, run_root=tmp_path) == command
++    assert owner.read_object(tmp_path / owner.UNAVAILABLE)['reason'] == 'program_cannot'
++    runtime._run_root = lambda worker_id, run_id: tmp_path
++    runtime._native_midstream_context = lambda worker, **kwargs: {}
++    with pytest.raises(Exception, match=r'\(native_input_unavailable: program_cannot\)'):
++        runtime.native_control_state(worker, run_id='run-synthetic', attempt_id='attempt-synthetic')
++
++
++def test_no_answer_from_the_program_is_not_kept_and_it_is_asked_one_at_a_time(monkeypatch):
++    import threading
++    import time
++    runtime = object.__new__(HostCodexCliRuntime)
++    runtime.binary = sys.executable
++    calls = []
++    def silent(command, **kwargs):
++        calls.append(command)
++        raise subprocess.TimeoutExpired(command, 5)
++    monkeypatch.setattr(subprocess, 'run', silent)
++    assert runtime._native_midstream_schema_supported() is False
++    assert runtime._native_midstream_schema_supported() is False and len(calls) == 2  # (asked again: nothing kept)
++    def schema(command, **kwargs):
++        calls.append(command)
++        time.sleep(0.2)
++        target = Path(command[-1]); (target/'v2').mkdir()
++        (target/'v2/TurnSteerParams.json').write_text(json.dumps({'required':['threadId','input','expectedTurnId']}))
++        for name in ('ThreadStartParams','ThreadResumeParams'):
++            (target/f'v2/{name}.json').write_text(json.dumps({'properties':dict.fromkeys(
++                ['runtimeWorkspaceRoots','model','sandbox','approvalPolicy','config'], {})}))
++        return SimpleNamespace(returncode=0)
++    monkeypatch.setattr(subprocess, 'run', schema)
++    answers = []
++    launches = [threading.Thread(target=lambda: answers.append(runtime._native_midstream_schema_supported()))
++                for _ in range(5)]
++    for launch in launches:
++        launch.start()
++    for launch in launches:
++        launch.join()
++    assert answers == [True] * 5 and len(calls) == 3  # (five launches at once: the program is asked once)
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 94edc42..741267d 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -2723,3 +2723,72 @@ def test_terminal_worker_run_records_the_result_and_wakes_existing_scheduler(coo
+         ).fetchone()[0] == run["run_id"]
+     core.reconcile_once()
+     assert len(_result_turn_ids(core, cid)) == 1
++
++
++def _running_child(coordinator, tmp_path, *, offers):
++    """A goal dispatched to a Worker whose exact run is running; its native control offers interject or not."""
++    from workers_projects_runtime import native_input
++    cid = create(coordinator)
++    coordinator.accept_turn('local', 'owner', cid, 'turn', 'raw', [Goal(id='a', text='goal')])
++    project_id = coordinator.snapshot('local', 'owner', cid)['scope']['project_id']
++    worker = coordinator.store.create_worker(
++        project_id, 'owner', 'Child', 'Child', 'claude-code',
++        'claude-code', 'claude-code', 'exact-worker-model', execution_mode='host',
++    )
++    initial = coordinator.store.create_run(worker['worker_id'], project_id, 'goal')
++    replacement = coordinator.store.create_run(worker['worker_id'], project_id, 'continue goal')
++    coordinator.service.reserve_delegation = lambda **kwargs: {
++        'work_ref': 'work-a', 'worker_id': worker['worker_id'], 'initial_run_id': initial['run_id']}
++    coordinator.service.start_assigned_run = lambda worker_id: None
++    assert coordinator.dispatch('local', 'owner', cid, Dispatch(goal_id='a', route_id='route', instruction='exact'))
++    # (the store makes a run running only through its own claim; here only that read stands in for it)
++    stored, live = coordinator.store.get_run, {'state': 'running', 'active_attempt_id': 'attempt-a'}
++    coordinator.store.get_run = lambda run_id: (
++        {**stored(run_id), **live} if run_id == initial['run_id'] else stored(run_id))
++    root = tmp_path / 'native-control'
++    root.mkdir()
++    calls = {'interject': [], 'replaced': []}
++
++    def native(worker_id, *, run_id='', attempt_id='', action=None, payload=None):
++        assert (worker_id, run_id, attempt_id) == (worker['worker_id'], initial['run_id'], 'attempt-a')
++        if action is None:
++            return {'run_id': run_id, 'attempt_id': attempt_id, 'capabilities': {'interject': offers}}
++        calls['interject'].append(payload)
++        native_input.publish(root / f"{payload['message_id']}.request", {**payload, 'action': action})
++        return {'status': 'pending', 'message_id': payload['message_id']}
++
++    def outcome(worker_id, run_id, message_id):
++        run = coordinator.store.get_run(run_id)
++        return native_input.message_outcome(root, message_id, ended=run['state'] in {'completed', 'failed', 'cancelled', 'interrupted'})
++
++    coordinator.service.native_worker_control = native
++    coordinator.service.native_message_outcome = outcome
++    coordinator.service.steer_worker = lambda *args, **kwargs: (
++        calls['replaced'].append(args) or {'replacement_run_id': replacement['run_id']})
++    return cid, initial, replacement, root, calls, live
++
++
++def test_steer_goes_into_the_running_turn_where_its_run_takes_words(coordinator, tmp_path):
++    cid, initial, _, root, calls, live = _running_child(coordinator, tmp_path, offers=True)
++    steer = Control(action='steer', run_id=initial['run_id'], idempotency_key='more-a', message='exact words')
++    receipt = coordinator.control('local', 'owner', cid, 'a', steer)
++    assert receipt['steer']['way'] == 'into_running_turn' and receipt['steer']['status'] == 'pending'
++    assert receipt['run_id'] == initial['run_id'] and calls['replaced'] == []
++    assert [p['text'] for p in calls['interject']] == ['exact words']
++    # the same control again: the stored receipt, never a second message
++    assert coordinator.control('local', 'owner', cid, 'a', steer) == receipt and len(calls['interject']) == 1
++    # its turn ends before reading it: not taken, settled once, and the program can no longer read it
++    live['state'] = 'completed'
++    goal = coordinator.goal_snapshot('local', 'owner', cid, 'a')
++    assert [(s['message_id'], s['status']) for s in goal['native_steers']] == [(receipt['steer']['message_id'], 'not_taken')]
++    assert not list(root.glob('*.request'))
++    assert coordinator.goal_snapshot('local', 'owner', cid, 'a')['native_steers'] == goal['native_steers']
++
++
++def test_steer_replaces_the_run_where_it_does_not_take_words_and_says_so(coordinator, tmp_path):
++    cid, initial, replacement, _, calls, _ = _running_child(coordinator, tmp_path, offers=False)
++    receipt = coordinator.control('local', 'owner', cid, 'a', Control(
++        action='steer', run_id=initial['run_id'], idempotency_key='more-a', message='exact words'))
++    assert receipt['steer'] == {'way': 'replaced', 'run_id': replacement['run_id']}
++    assert receipt['run_id'] == replacement['run_id'] and calls['interject'] == [] and len(calls['replaced']) == 1
++    assert 'native_steers' not in receipt
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 86f9b23..b0372e2 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -12893,6 +12893,8 @@ def test_host_mission_publishes_native_progress_before_exit(tmp_path, monkeypatc
+ 
+     monkeypatch.setattr(runtime, "ensure_worker_ready", lambda _: runtime._host_runtime_info(worker))
+     monkeypatch.setattr(runtime, "_build_command", lambda *_: ([profile], {}))
++    # (a Claude launch asks the installed program once whether it takes native input; Popen is faked here)
++    monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: False, raising=False)
+     monkeypatch.setattr(runtime, "_process_identity_sha256", lambda _: "1" * 64)
+     monkeypatch.setattr(runtime, "_process_group_identity", lambda pid: pid)
+     monkeypatch.setattr(runtime, "_process_start_identity", lambda _: "synthetic-process-identity")
+@@ -13326,6 +13328,8 @@ def test_host_typed_stop_skips_completion_preview_redaction(
+ 
+     monkeypatch.setattr(runtime, "ensure_worker_ready", lambda _: runtime._host_runtime_info(worker))
+     monkeypatch.setattr(runtime, "_build_command", lambda *_: ([profile], {}))
++    # (a Claude launch asks the installed program once whether it takes native input; Popen is faked here)
++    monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: False, raising=False)
+     monkeypatch.setattr(runtime, "_process_identity_sha256", lambda _: "1" * 64)
+     monkeypatch.setattr(runtime, "_process_group_identity", lambda pid: pid)
+     monkeypatch.setattr(runtime, "_process_start_identity", lambda _: "synthetic-process-identity")
+@@ -13429,3 +13433,55 @@ def test_host_claude_ignores_an_endpoint_in_the_ambient_environment(tmp_path, mo
+ 
+     assert "ANTHROPIC_BASE_URL" not in env
+ 
++
++
++def test_a_claude_workers_run_launches_with_its_hooks_and_takes_words_once_its_session_starts(tmp_path, monkeypatch):
++    """A Worker's run (mission lane) is launched with the hooks; interject is offered once its SessionStart fired."""
++    from workers_projects_runtime import claude_native_hooks
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "private-state"))
++    worker = {
++        "worker_id": "wrk_hooked_mission", "profile": "claude-code", "execution_mode": "host",
++        "workspace_root": str(tmp_path / "missions"), "model": "configured-model",
++        "_run_attempt_id": "attempt-hooked", "bootstrap_bundle_json": json.dumps({"run_mode": "mission"}),
++    }
++    run_id = "run_hooked_mission"
++    seen = {}
++
++    class Process:
++        pid = 12346
++        returncode = None
++
++        @classmethod
++        def __class_getitem__(cls, item):
++            return cls
++
++        def __init__(self, command, **kwargs):
++            _mark_fake_host_supervisor_ready(list(command), self.pid)
++
++        def wait(self, timeout=None):
++            root = runtime._run_root(worker["worker_id"], run_id)
++            ask = dict(run_id=run_id, attempt_id="attempt-hooked")
++            seen["before_session"] = runtime.supports_native_control(worker, "interject", **ask)
++            claude_native_hooks.handle(root / "claude-hook-context.json",
++                                       {"hook_event_name": "SessionStart", "session_id": "session-hooked"})
++            seen["after_session"] = runtime.supports_native_control(worker, "interject", **ask)
++            runtime._note_stop_reason(worker["worker_id"], "paused", run_id=run_id, attempt_id="attempt-hooked")
++            self.returncode = 0
++            return 0
++
++        def poll(self):
++            return self.returncode
++
++    monkeypatch.setattr(runtime, "ensure_worker_ready", lambda _: runtime._host_runtime_info(worker))
++    monkeypatch.setattr(runtime, "_build_command", lambda *_: (["claude-code", "-p"], {}))
++    monkeypatch.setattr(runtime, "_native_context_hooks_supported", lambda: True)
++    monkeypatch.setattr(runtime, "_process_identity_sha256", lambda _: "1" * 64)
++    monkeypatch.setattr(runtime, "_process_group_identity", lambda pid: pid)
++    monkeypatch.setattr(runtime, "_process_start_identity", lambda _: "synthetic-process-identity")
++    monkeypatch.setattr(runtime, "host_process_identity", lambda worker, run: {"pid": 12346})
++    monkeypatch.setattr(profile_runtime_module.subprocess, "Popen", Process)
++    with pytest.raises(profile_runtime_module.WorkerPausedError):
++        runtime.run_task(worker, "Complete the assigned work.", run_id=run_id)
++    context = json.loads((runtime._run_root(worker["worker_id"], run_id) / "claude-hook-context.json").read_text())
++    assert context["attemptId"] == "attempt-hooked" and context["runId"] == run_id
++    assert seen == {"before_session": False, "after_session": True}

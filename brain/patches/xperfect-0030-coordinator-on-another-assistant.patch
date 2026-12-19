@@ -1,0 +1,248 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index a3b7f39..1074e90 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -173,6 +173,8 @@ _SAFE_HTTP_BLOCKER_CODES = frozenset(
+ _SAFE_FOREGROUND_FAILURE_CODES = frozenset({
+     "native_input_expired", "model_configuration_required", "provider_auth_missing",
+     "provider_connected_account_reconnect_required", "provider_unauthorized",
++    # An account's own typed limits and refusal: the caller can move the conversation to another account.
++    "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden",
+ })
+ _RETRYABLE_ADMISSION_CODES = frozenset({
+     "shared_capacity_busy",
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+index 9e39381..d9f85e1 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+@@ -2,6 +2,7 @@
+ from __future__ import annotations
+ 
+ from collections.abc import Callable
++from typing import Literal
+ from fastapi import APIRouter, HTTPException, Request
+ from pydantic import Field
+ 
+@@ -28,6 +29,9 @@ class ConversationCreateInput(StrictModel):
+     account_id: str = Field(default="", max_length=512)
+     model_id: str = Field(default="", max_length=1024)
+     owned_worker_ids: list[str] = Field(default_factory=list, max_length=100)
++    # The assistant this conversation runs on, chosen by name (another one than the configured
++    # model's: its own model; an account given must be for it).
++    profile: Literal["", "claude-code", "codex-cli", "grok-build"] = ""
+ 
+ 
+ class GoalInput(StrictModel):
+@@ -72,7 +76,7 @@ def install_coordinator_routes(app, coordinator, principal: Callable, default_co
+                 "message": "Current work changed. Check its status and try again.",
+             }) from exc
+ 
+-    def connected_config(tenant: str, owner: str, account_id: str, model_id: str = ""):
++    def connected_config(tenant: str, owner: str, account_id: str, model_id: str = "", chosen: str = ""):
+         account = coordinator.service.control_plane_store.get_provider_account(
+             account_id=account_id, tenant_id=tenant, owner_id=owner,
+         )
+@@ -83,6 +87,8 @@ def install_coordinator_routes(app, coordinator, principal: Callable, default_co
+         }.get(str((account or {}).get("provider") or "").lower())
+         if not account or account.get("status") != "ready" or not profile:
+             raise HTTPException(409, "Choose a connected assistant before starting a conversation")
++        if chosen and chosen != profile:
++            raise HTTPException(409, "The chosen account is not for the named assistant")
+         from .coordinator_config import explicit_coordinator_config, connected_account_execution_mode
+         explicit = invoke(explicit_coordinator_config)
+         if model_id and account.get("auth_method") != "bedrock":
+@@ -96,6 +102,12 @@ def install_coordinator_routes(app, coordinator, principal: Callable, default_co
+                 model = coordinator.provider._model(explicit.model, tenant_id=tenant, owner_id=owner)
+             except HTTPException as exc:
+                 raise HTTPException(409, "The configured conversation model is unavailable") from exc
++            wanted = explicit.effort
++            if chosen and chosen == profile and model.harness_profile != profile:
++                # The caller chose this account's assistant by name: its own model, never a silent swap.
++                other = CoordinatorConfig.model_validate(invoke(default_config, tenant, owner, profile))
++                model = coordinator.provider._model(other.model, tenant_id=tenant, owner_id=owner)
++                wanted = other.effort
+             from .direct_runtime import DIRECT_PROVIDERS
+             if model.harness_profile in DIRECT_PROVIDERS:
+                 from .control_plane import PROFILE_ACCOUNT_PROVIDERS
+@@ -113,9 +125,9 @@ def install_coordinator_routes(app, coordinator, principal: Callable, default_co
+                 raise HTTPException(409, "The configured model belongs to a different connection")
+             if account.get("auth_method") == "bedrock" and getattr(model, "connection_id", "") != account_id:
+                 raise HTTPException(409, "Choose a declared conversation model for this Bedrock connection")
+-            if explicit.effort not in tuple(model.effort_choices):
++            if wanted not in tuple(model.effort_choices):
+                 raise HTTPException(409, "The configured conversation effort is unavailable for its model")
+-            effort = explicit.effort
++            effort = wanted
+         elif account.get("auth_method") == "bedrock":
+             from .bedrock_connections import account_config, conversation_model_id, selected_model
+             native_model = selected_model({}, account_config(account)) if not model_id else ""
+@@ -164,11 +176,12 @@ def install_coordinator_routes(app, coordinator, principal: Callable, default_co
+     def create(request: Request, payload: ConversationCreateInput | None = None):
+         tenant, owner = principal(request)
+         if payload is not None and payload.account_id:
+-            selected, _, _ = connected_config(tenant, owner, payload.account_id, payload.model_id)
++            selected, _, _ = connected_config(tenant, owner, payload.account_id, payload.model_id, payload.profile)
+         else:
+             if payload is not None and payload.model_id:
+                 raise HTTPException(422, "Select the model's owned connection")
+-            config = invoke(default_config, tenant, owner)
++            config = (invoke(default_config, tenant, owner, payload.profile) if payload is not None and payload.profile
++                      else invoke(default_config, tenant, owner))
+             if config is None:
+                 raise HTTPException(409, {"code": "coordinator_not_configured", "message": "Connect an assistant in Connections to start a conversation."})
+             selected = CoordinatorConfig.model_validate(config)
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_config.py b/runtime_phase1/src/workers_projects_runtime/coordinator_config.py
+index 23f39b0..8f4367f 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_config.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_config.py
+@@ -32,12 +32,35 @@ def connected_account_execution_mode(profile: str) -> str:
+     return "docker"
+ 
+ 
++def _on_another_assistant(service, provider, explicit: CoordinatorConfig, profile: str,
++                          tenant_id: str, owner_id: str) -> CoordinatorConfig:
++    """The configured coordinator on another assistant the caller chose by name: that assistant's own
++    worker model, the configured effort where that model offers it (else its recommended one), and
++    every other configured choice unchanged. Only an explicit choice reaches here, never a fallback."""
++    from fastapi import HTTPException
++    mode = explicit.scope.execution_mode
++    try:
++        native = service._resolve_worker_model(profile, mode, tenant_id=tenant_id, owner_id=owner_id)
++        model = provider._model(f"{profile}:{native}", tenant_id=tenant_id, owner_id=owner_id)
++    except (HTTPException, KeyError, ValueError) as exc:
++        raise CoordinatorConflict("The selected assistant model is unavailable for conversations") from exc
++    if model.harness_profile != profile or model.native_model != native:
++        raise CoordinatorConflict("The selected assistant model is unavailable for conversations")
++    effort = explicit.effort if explicit.effort in tuple(model.effort_choices) else model.recommended_effort
++    routes = explicit.routes or [Route(id="default", profile=profile, model=model.id, effort=effort,
++                                       execution_mode=mode)]
++    return explicit.model_copy(update={"model": model.id, "effort": effort, "routes": routes})
++
++
+ def configured_coordinator(service, provider, tenant_id: str = "local", owner_id: str = "",
+                            selected_profile: str = "") -> CoordinatorConfig:
+     # Optional advanced deployment/owner configuration is explicit. It never becomes
+     # a model-routing heuristic and never falls back after an invalid selection.
+     explicit = explicit_coordinator_config()
+     if explicit is not None:
++        if selected_profile and explicit.model.split(":", 1)[0] != selected_profile and provider._model(
++                explicit.model, tenant_id=tenant_id, owner_id=owner_id).harness_profile != selected_profile:
++            return _on_another_assistant(service, provider, explicit, selected_profile, tenant_id, owner_id)
+         if explicit.routes:
+             return explicit
+         # Without configured helper routes, one route uses the conversation's own exact model.
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 03f2b95..f176166 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -439,6 +439,10 @@ def test_plain_foreground_turn_exposes_only_owned_running_native_control(coordin
+     (0, 'provider_connected_account_reconnect_required', 'failed'),
+     (1, 'provider_unauthorized', 'provider_unauthorized'),
+     (0, 'provider_unauthorized', 'failed'),
++    (1, 'provider_rate_limited', 'provider_rate_limited'),
++    (1, 'provider_quota_exhausted', 'provider_quota_exhausted'),
++    (1, 'provider_forbidden', 'provider_forbidden'),
++    (0, 'provider_forbidden', 'failed'),
+     (1, 'unclassified', 'failed'),
+ ])
+ def test_foreground_failure_keeps_only_a_safe_typed_recovery_reason(
+@@ -1940,6 +1944,99 @@ def test_choosing_the_conversation_account_keeps_the_configured_model_and_helper
+         ('default', 'claude-code', 'claude-acct')]
+ 
+ 
++def test_a_conversation_on_another_assistant_chosen_by_name_runs_its_own_model(coordinator, monkeypatch):
++    """With a configured conversation model, a caller may choose another assistant by name (profile):
++    the conversation runs that assistant's own model, the configured effort where it offers it, every
++    other configured choice kept; on that assistant's account, or this computer's own sign-in with none.
++    An account for another assistant than the one named, or with none named, is still refused."""
++    from fastapi import FastAPI
++    from fastapi.testclient import TestClient
++    from workers_projects_runtime.coordinator import Route
++    from workers_projects_runtime.coordinator_api import install_coordinator_routes
++    from workers_projects_runtime.coordinator_config import configured_coordinator
++
++    accounts = {'claude-acct': 'claude', 'codex-acct': 'codex'}
++    coordinator.service.control_plane_store = SimpleNamespace(
++        get_provider_account=lambda *, account_id, tenant_id, owner_id: (
++            {'account_id': account_id, 'provider': accounts[account_id], 'status': 'ready'}
++            if account_id in accounts and owner_id == 'owner' else None
++        ),
++        list_connections=lambda **kwargs: [],
++    )
++    coordinator.service.store = coordinator.store
++    coordinator.store.get_user_preferences = lambda tenant, owner: {}
++    catalog = {
++        'claude-code:claude-opus-5-5': SimpleNamespace(
++            id='claude-code:claude-opus-5-5', harness_profile='claude-code', native_model='claude-opus-5-5',
++            recommended_effort='medium', effort_choices=('low', 'medium', 'high')),
++        'codex-cli:gpt-6.1-sol': SimpleNamespace(
++            id='codex-cli:gpt-6.1-sol', harness_profile='codex-cli', native_model='gpt-6.1-sol',
++            recommended_effort='medium', effort_choices=('low', 'medium', 'high', 'xhigh')),
++    }
++
++    def exact_model(model_id, *, tenant_id='local', owner_id=''):
++        if model_id not in catalog:
++            raise HTTPException(400, 'unsupported')
++        return catalog[model_id]
++
++    coordinator.provider._model = exact_model
++    coordinator.service._resolve_worker_model = lambda profile, mode, **_: {
++        'claude-code': 'claude-opus-5-5', 'codex-cli': 'gpt-6.1-sol'}[profile]
++    configured = CoordinatorConfig(model='claude-code:claude-opus-5-5', effort='high', max_goals=1000,
++                                   developer_instructions='Place each message.',
++                                   scope=CoordinatorScope(execution_mode='host'))
++    monkeypatch.setenv('GLASSHIVE_COORDINATOR_CONFIG_JSON', configured.model_dump_json())
++    app = FastAPI()
++    install_coordinator_routes(app, coordinator, lambda request: ('local', 'owner'),
++                               lambda tenant, owner, profile='': configured_coordinator(
++                                   coordinator.service, coordinator.provider, tenant, owner, profile))
++    client = TestClient(app)
++
++    def saved_config(body):
++        created = client.post('/v1/coordinator/conversations', json=body)
++        assert created.status_code == 200, created.text
++        with coordinator.store._connect() as conn:
++            row = conn.execute('SELECT config_json FROM coordinator_conversations WHERE conversation_id=?',
++                               (created.json()['conversation_id'],)).fetchone()
++        return CoordinatorConfig.model_validate_json(row['config_json'])
++
++    # Nothing named: the configured model, as before.
++    plain = saved_config({})
++    assert (plain.model, plain.effort) == ('claude-code:claude-opus-5-5', 'high')
++    # Codex named, on this computer's own sign-in: its own model, the configured effort, the brief kept.
++    host = saved_config({'profile': 'codex-cli'})
++    assert (host.model, host.effort, host.max_goals) == ('codex-cli:gpt-6.1-sol', 'high', 1000)
++    assert host.developer_instructions == 'Place each message.' and host.scope.connection_id == ''
++    assert [(route.profile, route.model) for route in host.routes] == [('codex-cli', 'codex-cli:gpt-6.1-sol')]
++    # Codex named, on a Codex account: that account answers.
++    connected = saved_config({'profile': 'codex-cli', 'account_id': 'codex-acct'})
++    assert (connected.model, connected.scope.connection_id) == ('codex-cli:gpt-6.1-sol', 'codex-acct')
++    # The configured assistant named: unchanged.
++    same = saved_config({'profile': 'claude-code', 'account_id': 'claude-acct'})
++    assert (same.model, same.effort, same.scope.connection_id) == ('claude-code:claude-opus-5-5', 'high', 'claude-acct')
++    # A Codex account with no assistant named, or with another one named, is still refused.
++    assert 'configured conversation model' in client.post(
++        '/v1/coordinator/conversations', json={'account_id': 'codex-acct'}).text
++    assert 'the named assistant' in client.post('/v1/coordinator/conversations',
++                                                json={'account_id': 'claude-acct', 'profile': 'codex-cli'}).text
++    # Only an assistant this runtime knows can be named.
++    assert client.post('/v1/coordinator/conversations', json={'profile': 'another'}).status_code == 422
++    # An effort the other model does not offer becomes its recommended one.
++    monkeypatch.setenv('GLASSHIVE_COORDINATOR_CONFIG_JSON',
++                       configured.model_copy(update={'effort': 'max'}).model_dump_json())
++    assert saved_config({'profile': 'codex-cli'}).effort == 'medium'
++    # Another assistant whose model this runtime cannot run is refused, and nothing is saved.
++    def conversations():
++        with coordinator.store._connect() as conn:
++            return conn.execute('SELECT COUNT(*) FROM coordinator_conversations').fetchone()[0]
++
++    coordinator.service._resolve_worker_model = lambda profile, mode, **_: 'retired'
++    before = conversations()
++    refused = client.post('/v1/coordinator/conversations', json={'profile': 'codex-cli'})
++    assert refused.status_code == 409 and 'unavailable for conversations' in refused.text
++    assert conversations() == before
++
++
+ def test_readiness_reports_what_a_new_conversation_would_meet_and_creates_nothing(coordinator):
+     """Read before anything is sent: a connected account's conversation needs the shared
+     container placement, one without an account needs this computer's default CLI."""

@@ -1,0 +1,75 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -43,9 +43,12 @@
+ 
+ 
+ class CoordinatorWorkerBlocked(CoordinatorConflict):
++    """A Worker a goal cannot run on now. code: its typed reason (worker_unavailable,
++    worker_account_reconnect_required, worker_review_required), kept as the goal's blocker and given beside the
++    words, as every typed conflict's is."""
++
+     def __init__(self, code: str):
+-        self.code = code
+-        super().__init__(code)
++        super().__init__(code, code=code)
+ 
+ 
+ COORDINATOR_SCHEMA_VERSION = 6
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+@@ -12,7 +12,7 @@
+ 
+ from .coordinator import (
+     Control, CoordinatorConfig, CoordinatorConflict, CoordinatorScope,
+-    CoordinatorScopeError, Route,
++    CoordinatorScopeError, CoordinatorWorkerBlocked, Route,
+     Dispatch, Goal, StrictModel,
+ )
+ 
+@@ -64,8 +64,10 @@
+             return fn(*args)
+         except CoordinatorScopeError as exc:
+             raise HTTPException(403, str(exc)) from exc
+-        except CoordinatorConflict as exc:  # (a typed one as a file admission's is: its code beside the words)
+-            raise HTTPException(409, {"code": exc.code, "message": str(exc)} if exc.code else str(exc)) from exc
++        except CoordinatorConflict as exc:  # (a typed one as a file admission's is: its code beside the words; a
++            # blocked Worker's keeps its bare words, the form its readers show as they are)
++            typed = exc.code and not isinstance(exc, CoordinatorWorkerBlocked)
++            raise HTTPException(409, {"code": exc.code, "message": str(exc)} if typed else str(exc)) from exc
+         except FileAdmissionError as exc:
+             raise HTTPException(exc.status_code, {"code": exc.code, "message": str(exc)}) from exc
+         except RuntimeErrorBase as exc:
+diff --git a/runtime_phase1/tests/test_coordinator_blocked_code.py b/runtime_phase1/tests/test_coordinator_blocked_code.py
+new file mode 100644
+--- /dev/null
++++ b/runtime_phase1/tests/test_coordinator_blocked_code.py
+@@ -0,0 +1,27 @@
++"""A blocked Worker's typed reason: it survives to its goal's blocker, a code its caller passes still wins, and its 409
++keeps the bare words its readers show."""
++from fastapi import FastAPI
++from fastapi.testclient import TestClient
++from test_coordinator_existing_worker import existing  # noqa: F401 (an existing Worker's conversation)
++from workers_projects_runtime.coordinator import CoordinatorConflict, CoordinatorWorkerBlocked
++from workers_projects_runtime.coordinator_api import install_coordinator_routes
++
++
++def test_a_code_its_subclass_sets_survives():
++    blocked=CoordinatorWorkerBlocked('worker_account_reconnect_required')
++    assert (blocked.code,str(blocked))==('worker_account_reconnect_required','worker_account_reconnect_required')
++
++
++def test_a_code_the_caller_passes_still_wins():
++    assert CoordinatorConflict('Goal budget exceeded',code='goal_budget_exceeded').code=='goal_budget_exceeded'
++    assert CoordinatorConflict('Conversation was stopped').code==''
++
++
++def test_a_closed_workers_409_keeps_its_bare_words(existing):  # noqa: F811
++    core,cid,worker_id,command=existing
++    core.store.update_worker(worker_id,state='terminated')
++    app=FastAPI()
++    install_coordinator_routes(app,core,lambda request:('local','owner'),lambda *args:None)
++    response=TestClient(app).post(f'/v1/coordinator/conversations/{cid}/dispatch',json=command.request_payload())
++    assert response.status_code==409,response.text
++    assert response.json()['detail']=='worker_unavailable'

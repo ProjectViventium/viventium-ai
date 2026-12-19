@@ -1,0 +1,345 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { usePathname } from 'next/navigation';
+import { RoomEvent, type Track, createAudioAnalyser } from 'livekit-client';
+import {
+  useIsSpeaking,
+  useLocalParticipant,
+  useRemoteParticipants,
+  useSessionContext,
+  type useVoiceAssistant,
+} from '@livekit/components-react';
+import { usePhonePresence } from '@/hooks/use-phone-presence';
+import { useSoulWork } from '@/hooks/use-soul-work';
+import { useSpeakerOff } from '@/hooks/use-speaker';
+import { LOOK_AGAIN } from '@/lib/live';
+import { legIn, nativePair } from '@/lib/native-call';
+import { cn } from '@/lib/shadcn/utils';
+import { useSoulBody } from '@/lib/soul-choice';
+import {
+  FEELINGS_CHANGED,
+  SOUL_SAVED,
+  type SoulCue,
+  liveBands,
+  performanceState,
+  type soulView,
+} from '@/lib/soul-signals';
+import { useConversationDraft } from './conversation-draft';
+import { useOrbitReport } from './conversation-orbit';
+
+type Choice = ReturnType<typeof soulView>;
+type Handle = Awaited<ReturnType<typeof import('@/lib/soul/presence').mount>>;
+const NONE: Choice = { shown: 'dots', bands: {} };
+
+export function usePresence(): Choice {
+  const [choice, setChoice] = useState<Choice>(NONE);
+  const here = usePathname() === '/';
+  useEffect(() => {
+    // Paired phones get the existing Field and live room signals. Mac settings stay local.
+    if (nativePair()) {
+      const levels = (event: Event) =>
+        setChoice({ shown: 'soulface', bands: (event as CustomEvent<Choice['bands']>).detail });
+      setChoice({ shown: 'soulface', bands: {} });
+      if (here) window.addEventListener(FEELINGS_CHANGED, levels);
+      return () => window.removeEventListener(FEELINGS_CHANGED, levels);
+    }
+    let pending: AbortController | undefined;
+    let timer: number | undefined;
+    let latest: Choice['bands'] | undefined;
+    function later() {
+      window.clearTimeout(timer);
+      if (here && !document.hidden) timer = window.setTimeout(look, 60000);
+    }
+    async function look() {
+      window.clearTimeout(timer);
+      pending?.abort();
+      if (document.hidden) return;
+      const request = (pending = new AbortController());
+      const before = latest;
+      try {
+        const reply = await fetch('/api/settings?presence=1', {
+          cache: 'no-store',
+          signal: request.signal,
+        });
+        if (!reply.ok) throw Error();
+        const value: Choice = await reply.json();
+        if (request.signal.aborted) return;
+        // Keep a newer room observation, but always honor a switch to dots.
+        if (value.shown === 'soulface' && latest && latest !== before) value.bands = latest;
+        else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
+        setChoice(value);
+      } catch {
+        if (!request.signal.aborted && latest === before)
+          setChoice((old) => ({ shown: old.shown, bands: {} }));
+      } finally {
+        if (!request.signal.aborted) later();
+      }
+    }
+    function levels(event: Event) {
+      const bands = (event as CustomEvent<Choice['bands']>).detail;
+      latest = bands;
+      setChoice((old) => (old.shown === 'soulface' ? { ...old, bands } : old));
+      later();
+    }
+    function saved(event: Event) {
+      pending?.abort();
+      const next = (event as CustomEvent<Choice>).detail;
+      // Switching off disposes Chat immediately. Switching on under Settings must
+      // not build an invisible second scene. Returning to Chat reads the saved choice.
+      if (here || next.shown === 'dots') setChoice(next);
+      later();
+    }
+    window.addEventListener(SOUL_SAVED, saved);
+    if (here) look();
+    if (here) document.addEventListener('visibilitychange', look);
+    if (here) window.addEventListener(LOOK_AGAIN, look);
+    if (here) window.addEventListener(FEELINGS_CHANGED, levels);
+    return () => {
+      pending?.abort();
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', look);
+      window.removeEventListener(SOUL_SAVED, saved);
+      window.removeEventListener(LOOK_AGAIN, look);
+      window.removeEventListener(FEELINGS_CHANGED, levels);
+    };
+  }, [here]);
+  return choice;
+}
+
+// Sample only existing call tracks, on the draw clock. No capture request, clones or per-frame React updates.
+function useLevel(track: Track | undefined, enabled: boolean) {
+  const read = useRef<() => number>(() => 0);
+  useEffect(() => {
+    if (!enabled || !track || track.kind !== 'audio') return;
+    try {
+      const meter = createAudioAnalyser(track as Parameters<typeof createAudioAnalyser>[0], {
+        fftSize: 256,
+        smoothingTimeConstant: 0.5,
+        minDecibels: -70,
+        maxDecibels: -16,
+        cloneTrack: false,
+      });
+      let tail = 0;
+      read.current = () => {
+        if (
+          track.isMuted ||
+          !track.mediaStreamTrack.enabled ||
+          track.mediaStreamTrack.readyState !== 'live'
+        )
+          return 0;
+        const value = Math.min(1, meter.calculateVolume() * 2.7);
+        const now = performance.now();
+        if (value > 0.075) tail = now + 130;
+        return value > 0.054 ? value : now < tail ? 0.055 : 0;
+      };
+      return () => {
+        read.current = () => 0;
+        void meter.cleanup().catch(() => undefined);
+      };
+    } catch {
+      // A denied audio graph must never interrupt the call or make the body pretend to speak.
+    }
+  }, [track, enabled]);
+  return read;
+}
+
+type Props = {
+  voice: Pick<ReturnType<typeof useVoiceAssistant>, 'state' | 'audioTrack'>;
+  joined: boolean;
+  talking: boolean;
+  mode: string;
+  bands: Choice['bands'];
+  themeMode?: 'dark' | 'light';
+  onFailed: () => void;
+  className?: string;
+};
+
+export function Soulface({
+  voice: { state: agent, audioTrack },
+  joined,
+  talking,
+  mode,
+  bands,
+  themeMode = 'dark',
+  onFailed,
+  className,
+}: Props) {
+  const box = useRef<HTMLDivElement>(null);
+  const handle = useRef<Handle | null>(null);
+  const { localParticipant, microphoneTrack } = useLocalParticipant();
+  const { room } = useSessionContext();
+  const others = useRemoteParticipants({ room });
+  const muted = useSpeakerOff();
+  const onPhone = legIn(localParticipant.identity, others);
+  const [playable, setPlayable] = useState(room.canPlaybackAudio);
+  useEffect(() => {
+    const read = () => setPlayable(room.canPlaybackAudio);
+    read();
+    room.on(RoomEvent.AudioPlaybackStatusChanged, read);
+    return () => {
+      room.off(RoomEvent.AudioPlaybackStatusChanged, read);
+    };
+  }, [room]);
+  const here = usePathname() === '/';
+  const [visible, setVisible] = useState(false);
+  const connectedOnce = useRef(joined);
+  useEffect(() => {
+    if (joined) connectedOnce.current = true;
+  }, [joined]);
+  const active = here && visible && joined && agent !== 'failed' && agent !== 'disconnected';
+  const speaker = !muted && !onPhone && playable;
+  const input = useLevel(microphoneTrack?.track, active && talking && !onPhone);
+  const output = useLevel(
+    audioTrack?.publication?.track,
+    active && speaker && (!talking || mode !== 'listen')
+  );
+  const speaking = useIsSpeaking(localParticipant);
+  const [cue, setCue] = useState<SoulCue>();
+  const receive = useCallback((name: string) => {
+    if (name === 'surprise') return handle.current?.react('surprise');
+    if (
+      name === 'finished' ||
+      name === 'success' ||
+      name === 'failure' ||
+      name === 'partial' ||
+      name === 'cancelled' ||
+      name === 'work_changed'
+    ) {
+      if (name === 'finished') handle.current?.react('acknowledge');
+      else if (name !== 'cancelled' && name !== 'work_changed') handle.current?.react(name);
+    } else if (
+      name === 'observing' ||
+      name === 'remembering' ||
+      name === 'reflecting' ||
+      name === 'searching'
+    )
+      setCue(name);
+    else {
+      const bands = liveBands(name);
+      if (bands) window.dispatchEvent(new CustomEvent(FEELINGS_CHANGED, { detail: bands }));
+    }
+  }, []);
+  const workload = useSoulWork(active, receive);
+  useEffect(() => {
+    if (!active) return setCue(undefined);
+    if (!cue) return;
+    const timer = window.setTimeout(() => setCue(undefined), 1100);
+    return () => window.clearTimeout(timer);
+  }, [active, cue]);
+  const { isSending, files, accepted, notice } = useConversationDraft();
+  const [body, , art] = useSoulBody();
+  const report = useOrbitReport();
+  const [activity, setActivity] = useState('present');
+  const latest = useRef({ body, art, bands, themeMode, onFailed, sample: sampleNow });
+  const previous = useRef({ accepted, notice });
+  const shown = useRef('present');
+  const wake = useCallback(() => handle.current?.invalidate(), []);
+  const meter = usePhonePresence(wake);
+  function sampleNow() {
+    const call = meter.current;
+    const state = performanceState(
+      {
+        joined: call?.live ?? joined,
+        lost: call ? !call.live : !joined && connectedOnce.current,
+        cue: active ? cue : undefined,
+        agent,
+        talking: call ? call.live : talking,
+        mode: call?.mode ?? mode,
+        speaker: call ? call.output > 0 : speaker,
+        sending: isSending,
+        attaching: files.length > 0,
+        workload,
+      },
+      call?.input ?? input.current(),
+      call?.output ?? output.current()
+    );
+    if (shown.current !== state.activity) {
+      shown.current = state.activity;
+      setActivity(state.activity);
+    }
+    return state;
+  }
+  latest.current = { body, art, bands, themeMode, onFailed, sample: sampleNow };
+  useEffect(() => {
+    report(visible ? { activity, workload } : null);
+  }, [report, activity, visible, workload]);
+  useEffect(() => () => report(null), [report]);
+  useEffect(() => {
+    let gone = false;
+    const lifetime = new AbortController();
+    const failed = () => {
+      if (!gone) latest.current.onFailed();
+    };
+    import('@/lib/soul/presence')
+      .then(async ({ mount }) => {
+        if (gone || !box.current) return;
+        const made = await mount(box.current, {
+          signal: lifetime.signal,
+          theme: latest.current.themeMode,
+          body: latest.current.body,
+          art: latest.current.art,
+          motion: 'alien',
+          sample: () => (gone ? undefined : latest.current.sample()),
+          onFailed: failed,
+          onVisible: (v: boolean) => {
+            if (!gone) setVisible(v);
+          },
+        });
+        if (gone || !made.ok) {
+          made.destroy();
+          return;
+        }
+        handle.current = made;
+        made.setTheme(latest.current.themeMode);
+        void made.setBody(latest.current.body, latest.current.art);
+        made.update({ bands: latest.current.bands });
+      })
+      .catch(failed);
+    return () => {
+      gone = true;
+      lifetime.abort();
+      handle.current = null;
+    };
+  }, []);
+  useEffect(() => {
+    // Chat stays mounted under Settings. Build only the final choice when it returns.
+    if (here && visible) void handle.current?.setBody(body, art);
+    else handle.current?.retireArtUnless(art);
+  }, [body, art, here, visible]);
+  useEffect(() => {
+    handle.current?.setTheme(themeMode);
+  }, [themeMode]);
+  useEffect(() => {
+    handle.current?.update({ bands });
+  }, [bands]);
+  useEffect(() => {
+    handle.current?.invalidate();
+  }, [
+    active,
+    cue,
+    agent,
+    speaking,
+    mode,
+    talking,
+    speaker,
+    isSending,
+    workload,
+    microphoneTrack?.track,
+    audioTrack?.publication?.track,
+  ]);
+  useEffect(() => {
+    const old = previous.current;
+    if (notice && notice !== old.notice) handle.current?.react('failure');
+    else if (accepted > old.accepted) handle.current?.react('acknowledge');
+    previous.current = { accepted, notice };
+  }, [accepted, notice]);
+  return (
+    <div
+      ref={box}
+      role="img"
+      aria-label={'Viventium AI · ' + body + ' · ' + (activity === 'present' ? 'here' : activity)}
+      className={cn('pointer-events-none', className)}
+    />
+  );
+}

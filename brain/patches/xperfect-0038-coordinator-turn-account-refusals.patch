@@ -1,0 +1,117 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 895da50..bbe45d9 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -189,6 +189,17 @@ _SAFE_FOREGROUND_FAILURE_CODES = frozenset({
+     # An account's own typed limits and refusal: the caller can move the conversation to another account.
+     "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden",
+ })
++
++
++def _forbidden(run: dict | None) -> bool:
++    """A turn's run its provider refused for this account, by the provider's own typed status: a structured request
++    rejection that kept the provider's 403 (a plan or project that will not serve it, as Claude Code's answer for a
++    payment past due). A 400 stays the request's own failure. Never read from words."""
++    return (bool(run) and run.get("failure_structured") == 1
++            and run.get("failure_class") == "provider_request_rejected"
++            and type(run.get("failure_status_code")) is int and run["failure_status_code"] == 403)
++
++
+ _RETRYABLE_ADMISSION_CODES = frozenset({
+     "shared_capacity_busy",
+     "shared_resource_authority_unavailable",
+@@ -1962,6 +1973,8 @@ class CoordinatorService:
+                     if (run and run.get("failure_structured") == 1
+                             and run.get("failure_class") in _SAFE_FOREGROUND_FAILURE_CODES):
+                         blocker = run["failure_class"]
++                    elif _forbidden(run):
++                        blocker = "provider_forbidden"
+                 with self.store._connect() as conn:
+                     conn.execute("UPDATE coordinator_turns SET blocker=? WHERE conversation_id=? AND turn_id=?", (blocker, conversation_id, turn["turn_id"]))
+                 if ended and not self._request_may_resume(record):
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index f898be4..cbe2cda 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -545,6 +545,8 @@ def classify_cli_failure(
+             ),
+             diagnostic_summary=diagnostic_summary,
+             personal_account_reconnect=structured_authentication_failed,
++            # (the provider's own result code said so, as _has_structured_authentication_failed reads it)
++            structured=True,
+         )
+     if "response.failed" in lowered or "turn.failed" in lowered:
+         stated = provider_stated_reason(stdout, stderr)
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 16e7f54..42544f0 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -459,6 +459,25 @@ def test_foreground_failure_keeps_only_a_safe_typed_recovery_reason(
+     assert refreshed['turns'][0]['blocker'] == expected
+ 
+ 
++@pytest.mark.parametrize('structured,status,expected', [
++    (1, 403, 'provider_forbidden'),  # (the provider's own 403: a plan that will not serve this account)
++    (1, 400, 'failed'),  # (the request's own fault)
++    (1, None, 'failed'),
++    (0, 403, 'failed'),  # (not the provider's own typed answer)
++])
++def test_foreground_request_rejected_with_its_providers_403_is_a_refused_account(coordinator, structured, status, expected):
++    cid = create(coordinator)
++    coordinator.accept_turn('local', 'owner', cid, 'turn', 'synthetic request')
++    with coordinator.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET request_id='request' WHERE conversation_id=? AND turn_id='turn'", (cid,))
++    coordinator.store.get_provider_request = lambda _request_id: {'request_id': 'request', 'run_id': 'run', 'state': 'failed'}
++    coordinator.store.get_run = lambda _run_id: {'failure_structured': structured, 'failure_class': 'provider_request_rejected',
++                                                 'failure_status_code': status}
++    coordinator.provider._sync = lambda record: record
++    refreshed = coordinator.refresh('local', 'owner', cid)
++    assert refreshed['turns'][0]['blocker'] == expected
++
++
+ @pytest.mark.parametrize(
+     "blocker_code",
+     ["provider_account_busy", "provider_unavailable", "provider_auth_missing"],
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index b0372e2..ff61ba6 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -9800,6 +9800,30 @@ def test_cli_failure_classifies_expired_claude_oauth_session():
+     assert "provider credentials" in failure.user_message
+ 
+ 
++def test_cli_failure_claude_not_logged_in_is_a_structured_missing_sign_in():
++    failure = classify_cli_failure(
++        stdout="\n".join(
++            (
++                json.dumps(
++                    {
++                        "type": "assistant",
++                        "error": "authentication_failed",
++                        "message": {"content": [{"type": "text", "text": "Not logged in \u00b7 Please run /login"}]},
++                    }
++                ),
++                json.dumps({"type": "result", "subtype": "success", "is_error": True,
++                            "result": "Not logged in \u00b7 Please run /login"}),
++            )
++        ),
++        stderr="",
++        runtime_name="claude-code",
++        exit_code=1,
++    )
++
++    assert failure.failure_class == "provider_auth_missing"
++    assert failure.structured is True
++
++
+ def test_cli_failure_classifies_split_expired_claude_oauth_session():
+     failure = classify_cli_failure(
+         stdout="\n".join(
+@@ -9827,6 +9851,7 @@ def test_cli_failure_classifies_split_expired_claude_oauth_session():
+ 
+     assert failure.failure_class == "provider_auth_missing"
+     assert failure.personal_account_reconnect is True
++    assert failure.structured is True  # (the provider's own result code: a coordinator's turn keeps its class)
+ 
+ 
+ def test_cli_failure_ignores_non_event_noise_between_native_auth_events():

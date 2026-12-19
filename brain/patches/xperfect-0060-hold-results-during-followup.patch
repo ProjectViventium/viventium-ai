@@ -1,0 +1,358 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1244,6 +1244,56 @@
+                 result["actions"] = sorted(actions)
+         return result
+
++    def _pending_followups(self, conn, tenant: str, owner: str, conversation_id: str) -> set[str]:
++        """Goals whose completed run can still change through recovery of a recorded control."""
++        pending = set()
++        rows = conn.execute(
++            "SELECT a.goal_id,a.idempotency_key,a.payload_json,g.worker_id,g.run_id,g.work_ref,"
++            "r.first_queued_at,r.state FROM coordinator_actions a "
++            "JOIN coordinator_goals g USING(conversation_id,goal_id) JOIN runs r ON r.run_id=g.run_id "
++            "WHERE a.conversation_id=? AND a.response_json='' AND g.intent_state='accepted' "
++            "AND CASE WHEN json_valid(a.payload_json) THEN json_extract(a.payload_json,'$.action') END "
++            "IN ('queue','message','retry')",
++            (conversation_id,),
++        )
++        for row in rows:
++            goal_id = row["goal_id"]
++            if goal_id in pending:
++                continue
++            try:
++                control = Control.model_validate_json(row["payload_json"])
++            except ValueError:
++                continue
++            if control.action == "retry":
++                if row["work_ref"] and row["run_id"] == control.run_id and row["state"] == "failed":
++                    pending.add(goal_id)
++                continue
++            if source := control.from_goal_id:
++                if _passed_on(conn, conversation_id, source) or not conn.execute(
++                    "SELECT 1 FROM coordinator_goals WHERE conversation_id=? AND goal_id=? "
++                    "AND intent_state='accepted' AND run_id='' AND dispatch_json=''", (conversation_id, source),
++                ).fetchone():
++                    continue
++            key = f"coordinator-{control.action}:{conversation_id}:{goal_id}:{row['idempotency_key']}"
++            effect_id = self.service.active_work_effect_run_id(dict(row), idempotency_key=key)
++            effect = conn.execute("SELECT state,started_at,first_queued_at FROM runs WHERE run_id=?", (effect_id,)).fetchone()
++            if effect_id == row["run_id"]:
++                continue  # already attached, only its receipt is missing
++            if row["work_ref"]:
++                if not effect:
++                    live = self.store.get_delegation(row["work_ref"], tenant_id=tenant, owner_id=owner)
++                    if not live or control.run_id not in (live["run_id"], live["current_run_id"]):
++                        continue  # a delegation checks the exact generation before reserving
++                if effect and not effect["started_at"] and effect["state"] in {"completed", "failed", "interrupted", "cancelled"}:
++                    continue  # an unstarted terminal reservation cannot attach
++            if (effect and datetime.fromisoformat(effect["first_queued_at"]) <= datetime.fromisoformat(row["first_queued_at"])
++                    and self._owns_followup(conn, conversation_id, goal_id, dict(row), row["run_id"])):
++                continue  # binding preserves a newer follow-up, including a tie
++            # A queued action on an existing worker can still reserve a new run from an earlier source.
++            if conn.execute("SELECT 1 FROM runs WHERE run_id=? AND worker_id=?", (control.run_id, row["worker_id"])).fetchone():
++                pending.add(goal_id)
++        return pending
++
+     def snapshot(self, tenant: str, owner: str, conversation_id: str) -> dict:
+         conversation = self._conversation(tenant, owner, conversation_id)
+         with self.store._connect() as conn:
+@@ -1252,6 +1302,7 @@
+                 "SELECT conversation_id,turn_id,message,origin,request_id,blocker,response_json,created_at,restore_hold,retry_after_at,retry_attempts,"
+                 "COALESCE((SELECT p.run_id FROM provider_requests p WHERE p.request_id=coordinator_turns.request_id),'') AS run_id "
+                 "FROM coordinator_turns WHERE conversation_id=? ORDER BY created_at,turn_id", (conversation_id,))]
++            pending = self._pending_followups(conn, tenant, owner, conversation_id)
+             prepared_library = conn.execute(
+                 "SELECT json_extract(payload_json,'$.metadata.bootstrap_bundle.library_selection.refs') AS refs, "
+                 "json_extract(payload_json,'$.metadata.bootstrap_bundle.library_selection.context') AS context "
+@@ -1285,6 +1336,13 @@
+                     continue
+                 turn["response_json"] = canonical(project_coordinator_response(
+                     self.service, tenant, owner, str(turn["request_id"]), response))
++
++        def summary(goal_id):
++            goal = self._goal_summary(self.goal_snapshot(tenant, owner, conversation_id, goal_id))
++            if goal_id in pending and goal["state"] in {"completed", "failed", "interrupted", "cancelled"}:
++                goal.update(state="accepted", has_result=False)
++            return goal
++
+         return {"conversation_id": conversation_id, "model": config.model, "effort": config.effort,
+                 **self._available_workers(tenant, owner, conversation),
+                 "max_goals": config.max_goals, "routes": [{k: v for k, v in r.model_dump().items() if k != "bootstrap_bundle"} for r in config.routes],
+@@ -1300,7 +1358,7 @@
+                 "restore_hold_set_hash": str(conversation.get("restore_hold_set_hash") or ""),
+                 "turns": [{k: v for k, v in t.items() if k not in {"payload_json", "library_json"}} for t in turns],
+                 "foreground_native_runs": foreground_native_runs,
+-                "goals": [self._goal_summary(self.goal_snapshot(tenant, owner, conversation_id, r["goal_id"])) for r in goals]}
++                "goals": [summary(r["goal_id"]) for r in goals]}
+
+     def _turn_reason(self, turn: dict) -> str:
+         """A turn that ended failed keeps its run's reason in a person's words beside its blocker, as a Worker's
+@@ -1313,7 +1371,7 @@
+         return failure_reason(run) if run else ""
+
+     def control(self, tenant: str, owner: str, conversation_id: str, goal_id: str, control: Control,
+-                turn: str = "") -> dict:
++                turn: str = "", *, attempt: str | None = None) -> dict:
+         control = control.in_turn(turn)  # (turn: the native run of the coordinator turn that sends it)
+         conversation = self._conversation(tenant, owner, conversation_id)
+         self._assert_accepting(conversation)
+@@ -1357,6 +1415,11 @@
+                 raise CoordinatorConflict("Control idempotency key changed content")
+             if previous and previous["response_json"]:
+                 return json.loads(previous["response_json"])
++            # Admission and recording use different transactions. Only a live attempt can create a new intent.
++            if not previous and attempt is not None and not conn.execute(
++                "SELECT 1 FROM runs WHERE run_id=? AND active_attempt_id=? AND state='running'", (turn, attempt),
++            ).fetchone():
++                raise CoordinatorConflict("The originating coordinator turn has ended or changed")
+             if not previous and control.action in {"queue", "message", "dismiss"} and control.action not in goal.get("actions", []):
+                 raise _unavailable(goal.get("actions"))
+             if control.run_id != goal.get("control_run_id", held["run_id"]) and not previous:
+@@ -1613,6 +1676,17 @@
+             self.service.start_assigned_run(worker_id)
+         return response
+
++    def _owns_followup(self, conn, conversation_id: str, goal_id: str, goal: dict, run_id: str) -> bool:
++        receipts = conn.execute(
++            "SELECT idempotency_key,json_extract(payload_json,'$.action') AS action "
++            "FROM coordinator_actions WHERE conversation_id=? AND goal_id=? "
++            "AND json_valid(payload_json) AND json_extract(payload_json,'$.action') IN ('queue','message')",
++            (conversation_id, goal_id),
++        ).fetchall()
++        return any(run_id == self.service.active_work_effect_run_id(
++            goal, idempotency_key=f"coordinator-{receipt['action']}:{conversation_id}:{goal_id}:{receipt['idempotency_key']}",
++        ) for receipt in receipts)
++
+     def _bind_goal_replacement(self, tenant: str, owner: str, conversation_id: str,
+                                goal_id: str, goal: dict, source_run_id: str, replacement_id: str,
+                                *, preserve_newer_effect: bool = False) -> None:
+@@ -1638,16 +1712,7 @@
+                 if current:
+                     if current["run_id"] == replacement_id:
+                         return
+-                    receipts = conn.execute(
+-                        "SELECT idempotency_key,json_extract(payload_json,'$.action') AS action "
+-                        "FROM coordinator_actions WHERE conversation_id=? AND goal_id=? "
+-                        "AND json_valid(payload_json) AND json_extract(payload_json,'$.action') IN ('queue','message')",
+-                        (conversation_id, goal_id),
+-                    ).fetchall()
+-                    owns_effect = any(current["run_id"] == self.service.active_work_effect_run_id(
+-                        goal, idempotency_key=f"coordinator-{receipt['action']}:{conversation_id}:{goal_id}:{receipt['idempotency_key']}",
+-                    ) for receipt in receipts)
+-                    if owns_effect:
++                    if self._owns_followup(conn, conversation_id, goal_id, goal, current["run_id"]):
+                         if datetime.fromisoformat(current["first_queued_at"]) >= datetime.fromisoformat(current["replacement_queued_at"]):
+                             return
+                         source_run_id = current["run_id"]
+@@ -2621,15 +2686,15 @@
+         with self.store._connect() as conn:
+             rows = conn.execute(
+                 "SELECT goal_id,payload_json FROM coordinator_actions "
+-                "WHERE conversation_id=? AND response_json='' ORDER BY rowid LIMIT 50",
++                "WHERE conversation_id=? AND response_json='' AND CASE WHEN json_valid(payload_json) "
++                "THEN json_extract(payload_json,'$.action') END IN ('retry','queue','message','dismiss') "
++                "ORDER BY rowid LIMIT 50",
+                 (conversation_id,),
+             ).fetchall()
+         for row in rows:
+             try:
+                 control = Control.model_validate_json(row["payload_json"])
+             except ValueError:
+-                continue
+-            if control.action not in {"retry", "queue", "message", "dismiss"}:
+                 continue
+             try:
+                 self.control(tenant, owner, conversation_id, row["goal_id"], control)
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py b/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_mcp.py
+@@ -65,7 +65,8 @@
+     @server.tool(name="coordinator_control", description=descriptions["coordinator_control"])
+     def control(goal_id: str, control: Control, ctx: Context):
+         caller = principal(ctx)  # (its turn's own native run: words sent again in a later turn are a new action)
+-        return coordinator.control(*coordinator.native_identity(caller), goal_id, control, turn=caller["run_id"])
++        return coordinator.control(*coordinator.native_identity(caller), goal_id, control, turn=caller["run_id"],
++                                   attempt=caller["attempt_id"])
+
+     return server
+
+diff --git a/runtime_phase1/tests/test_coordinator_existing_worker.py b/runtime_phase1/tests/test_coordinator_existing_worker.py
+--- a/runtime_phase1/tests/test_coordinator_existing_worker.py
++++ b/runtime_phase1/tests/test_coordinator_existing_worker.py
+@@ -7,7 +7,7 @@
+ import pytest
+ from fastapi import FastAPI
+ from fastapi.testclient import TestClient
+-from test_coordinator import Provider
++from test_coordinator import Provider, delegated_coordinator  # noqa: F401
+ from workers_projects_runtime.coordinator import (
+     CoordinatorConfig, CoordinatorConflict, CoordinatorScope, CoordinatorScopeError,
+     Control, CoordinatorService, Dispatch, Goal, canonical, digest, guard_coordinator_run,
+@@ -493,3 +493,95 @@
+         action='message', run_id=first['run_id'], idempotency_key='pass-more', message='For the work above.',
+         from_goal_id='more')) == receipt and len(sent) == 1
+     assert [j['goal_id'] for j in core.goal_snapshot('local', 'owner', cid, 'more')['joined']] == ['followup']
++
++
++def summary(core, cid, goal_id):
++    return next(g for g in core.snapshot("local", "owner", cid)["goals"] if g["goal_id"] == goal_id)
++
++
++def interrupted(existing, monkeypatch, action="queue", first=None):
++    core, cid, _, command = existing
++    first = first or dispatch(existing)["run_id"]
++    core.store.update_run(first, state="completed", output_text="First revision")
++    control = Control(action=action, run_id=first, message="Verify the export.", idempotency_key="verify")
++
++    def paused(*args, **kwargs):
++        raise RuntimeError("reservation interrupted")
++
++    with monkeypatch.context() as m:
++        m.setattr(core.service, "assign_run", paused)
++        with pytest.raises(CoordinatorConflict):
++            core.control("local", "owner", cid, command.goal_id, control)
++    return control
++
++
++@pytest.mark.parametrize("action", ["queue", "message"])
++def test_earlier_source_can_still_replace_the_current_run(existing, monkeypatch, action):
++    core, cid, _, command = existing
++    scope = ("local", "owner", cid)
++    control = interrupted(existing, monkeypatch, action)
++    goal = summary(core, cid, command.goal_id)
++    assert goal["run_id"] == control.run_id and goal["state"] == "accepted" and not goal["has_result"]
++    assert core.store.get_run(control.run_id)["state"] == "completed"
++    second = core.control(*scope, command.goal_id, Control(
++        action="queue", run_id=control.run_id, message="Revise it.", idempotency_key="revise"))["run_id"]
++    core.store.update_run(second, state="completed", output_text="Second revision")
++    goal = summary(core, cid, command.goal_id)
++    assert goal["run_id"] == second and goal["state"] == "accepted" and not goal["has_result"]
++    core.recover_retry_actions(*scope)
++    third = summary(core, cid, command.goal_id)
++    assert third["run_id"] not in (control.run_id, second) and third["state"] == "queued"
++    assert core.control(*scope, command.goal_id, control)["run_id"] == third["run_id"]
++    core.store.update_run(third["run_id"], state="completed", output_text="Verified")
++    assert summary(core, cid, command.goal_id)["has_result"]
++
++
++def test_unrelated_and_stopped_goals_do_not_wait(existing, monkeypatch):
++    core, cid, _, command = existing
++    scope = ("local", "owner", cid)
++    interrupted(existing, monkeypatch)
++    core.accept_goals(*scope, "turn", [Goal(id="other", text="Independent work")])
++    other = core.dispatch(*scope, command.model_copy(update={"goal_id": "other"}))
++    core.store.update_run(other["run_id"], state="completed", output_text="Independent result")
++    assert summary(core, cid, "other")["state"] == "completed"
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_goals SET intent_state='cancelled' WHERE conversation_id=? AND goal_id=?",
++                     (cid, command.goal_id))
++    assert summary(core, cid, command.goal_id)["state"] == "completed"
++
++
++def test_nonrecoverable_controls_do_not_consume_recovery_slots(existing, monkeypatch):
++    core, cid, _, command = existing
++    scope = ("local", "owner", cid)
++    old = dispatch(existing)["run_id"]
++    core.store.update_run(old, state="completed", output_text="First revision")
++    with core.store._connect() as conn:
++        for i in range(50):
++            failed = Control(action="steer", run_id=old, message="Old request", idempotency_key=f"old-{i}")
++            conn.execute("INSERT INTO coordinator_actions VALUES(?,?,?,?, '')",
++                         (cid, command.goal_id, failed.idempotency_key, failed.payload()))
++    assert summary(core, cid, command.goal_id)["state"] == "completed"
++    control = interrupted(existing, monkeypatch, first=old)
++    core.recover_retry_actions(*scope)
++    assert summary(core, cid, command.goal_id)["run_id"] != control.run_id
++
++
++@pytest.mark.parametrize("source_state", ["paused"])
++def test_an_older_reservation_cannot_hold_a_newer_result(delegated_coordinator, monkeypatch, source_state):
++    core, cid, source = delegated_coordinator
++    core.store.update_worker_state(source["worker_id"], "paused")
++    earlier = Control(action="queue", run_id=source["run_id"], message="Earlier", idempotency_key="early")
++
++    def crash(*args, **kwargs):
++        raise RuntimeError("binding interrupted")
++
++    with monkeypatch.context() as m:
++        m.setattr(core, "_bind_goal_replacement", crash)
++        with pytest.raises(RuntimeError, match="binding interrupted"):
++            core.control("local", "owner", cid, "child", earlier)
++    later = core.control("local", "owner", cid, "child", Control(
++        action="queue", run_id=source["run_id"], message="Later", idempotency_key="later"))
++    core.store.update_run(later["run_id"], state="completed", output_text="Current result")
++    assert summary(core, cid, "child")["state"] == "completed"
++    core.recover_retry_actions("local", "owner", cid)
++    assert summary(core, cid, "child")["run_id"] == later["run_id"]
+diff --git a/runtime_phase1/tests/test_coordinator_turn_run.py b/runtime_phase1/tests/test_coordinator_turn_run.py
+--- a/runtime_phase1/tests/test_coordinator_turn_run.py
++++ b/runtime_phase1/tests/test_coordinator_turn_run.py
+@@ -1,9 +1,14 @@
+ """Each turn of a conversation's snapshot serves the native run its request has, beside the goals' own run ids: a goal the
+ coordinator did in its own turn (coordinator_handle) carries that same id, a goal given to a Worker another. A client can
+ then tell a result that needs no results turn from one whose report is still to come."""
++from types import SimpleNamespace
++
++import pytest
+ from test_coordinator_ended_turns import native
+ from test_coordinator_existing_worker import dispatch, existing  # noqa: F401
+-from workers_projects_runtime.coordinator import Goal
++from workers_projects_runtime.coordinator import Control, CoordinatorConflict, Goal
++from workers_projects_runtime.coordinator_mcp import native_coordinator_server
++from workers_projects_runtime.peer_collaboration import PeerCollaboration
+
+
+ def in_its_own_turn(core, cid, worker_id, turn_id):
+@@ -46,3 +51,50 @@
+     assert served(core, cid, 'turn') == ''  # (no request yet)
+     native(core, cid, 'turn', worker_id)
+     assert served(core, cid, 'turn') == ''  # (its request waits, no run admitted yet)
++
++
++@pytest.mark.parametrize("ended", [True, False])
++def test_only_a_live_reviewer_can_queue_more_work(existing, monkeypatch, ended):  # noqa: F811
++    core, cid, worker, command = existing
++    scope = ("local", "owner", cid)
++    first = dispatch(existing)["run_id"]
++    core.store.update_run(first, state="completed", output_text="Export")
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET response_json='{}' WHERE conversation_id=?", (cid,))
++    core.record_run_result(worker, first)
++    review = core.queue_result_turn(*scope)
++    assert review
++    actor = core.store.create_worker(core.store.get_worker(worker)["project_id"], "owner", "Coordinator",
++                                     "Coordinator", "openclaw-general", "openclaw", "openclaw-stub", "stub-model")
++    turn = in_its_own_turn(core, cid, actor["worker_id"], review)
++    peers = PeerCollaboration(core.store, core.service)
++    token = peers.mint_native_session(actor["worker_id"], turn)
++    # Call the in-process tool directly. No listener or network request.
++    server = native_coordinator_server(core, peers, "http://127.0.0.1:8766/v1/native/coordinator/")
++    tool = server._tool_manager.get_tool("coordinator_control")
++    ctx = SimpleNamespace(request_context=SimpleNamespace(request=SimpleNamespace(
++        headers={"authorization": "Bearer " + token})))
++    control = Control(action="queue", run_id=first, message="Verify.")
++    if not ended:
++        receipt = tool.fn(goal_id=command.goal_id, control=control, ctx=ctx)
++        assert receipt["run_id"] != first
++        assert core.goal_snapshot(*scope, command.goal_id)["run_id"] == receipt["run_id"]
++        assert tool.fn(goal_id=command.goal_id, control=control, ctx=ctx) == receipt
++        return
++    payload = Control.payload
++
++    def finish_before_recording(control):
++        data = payload(control)
++        core.store.update_run(turn, state="completed", output_text="Review finished")
++        assert core.goal_snapshot(*scope, command.goal_id)["run_id"] == first
++        return data
++
++    with monkeypatch.context() as m:
++        m.setattr(Control, "payload", finish_before_recording)
++        with pytest.raises(CoordinatorConflict, match="originating coordinator turn"):
++            tool.fn(goal_id=command.goal_id, control=control, ctx=ctx)
++    assert core.store.get_run(turn)["state"] == "completed"
++    with core.store._connect() as conn:
++        assert not conn.execute("SELECT 1 FROM coordinator_actions WHERE conversation_id=?", (cid,)).fetchone()
++    core.recover_retry_actions(*scope)
++    assert core.goal_snapshot(*scope, command.goal_id)["run_id"] == first

@@ -1,0 +1,108 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index cbe2cda..1a9e36d 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -2107,6 +2107,23 @@ def _looks_failure_related(value: str) -> bool:
+     )
+ 
+ 
++def _token_like(match: re.Match[str]) -> str:
++    """A token-like string, by its shape alone: a part of 16 or more letters and digits mixed as a random string is
++    (3 or more of each, switching between them 4 or more times), behind a prefix (tok_, sk_live_, xoxp-) or in both
++    cases of letters. A bare digest in one case of letters (a sha256, a commit) is kept, and so is a number, a word,
++    a date or a file name, whose parts are short."""
++    token = match.group(0)
++    for at, part in enumerate(re.split(r"[_-]", token)):
++        if len(part) < 16:
++            continue
++        digits = sum(c.isdigit() for c in part)
++        switches = sum(a.isdigit() != b.isdigit() for a, b in zip(part, part[1:]))
++        mixed = part.lower() != part and part.upper() != part
++        if digits >= 3 and len(part) - digits >= 3 and switches >= 4 and (at > 0 or mixed):
++            return "[REDACTED]"
++    return token
++
++
+ _FAILURE_REDACTIONS: tuple[RedactionRule, ...] = (
+     *CREDENTIAL_REDACTIONS,
+     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]{12,}"), r"\1[REDACTED]"),
+@@ -2116,6 +2133,22 @@ _FAILURE_REDACTIONS: tuple[RedactionRule, ...] = (
+     (re.compile(r"(?:~\/|\/Users\/|\/home\/|\/private\/var\/|\/var\/folders\/|[A-Za-z]:\\Users\\)[^\s`'\"<>]+"), "[local path]"),
+     (re.compile(r"(?i)data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]{256,}"), "[REDACTED_IMAGE_BASE64]"),
+     (re.compile(r"(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{512,}={0,2}(?![A-Za-z0-9+/=])"), "[REDACTED_LONG_BASE64]"),
++    # A person's own: an e-mail address; an id named as an account's, a user's or another holder's (its value has a
++    # digit; the name may be quoted, as in JSON); a token-like string by its shape (_token_like). Each is anchored where
++    # its text begins.
++    (
++        re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24}\b"),
++        "[email address]",
++    ),
++    (
++        re.compile(
++            r"(?i)\b((?:account|acct|user|customer|member|org|organization|tenant|team|subscription|billing|client"
++            r"|device|session)(?:[ _-]?(?:id|number|no))?|id)([\"']?\s*[:=#]\s*[\"']?|\s+)"
++            r"(?=[A-Za-z0-9_.-]*\d)[A-Za-z0-9][A-Za-z0-9_.-]{5,}"
++        ),
++        r"\1\2[id]",
++    ),
++    (re.compile(r"(?<![A-Za-z0-9_-])[A-Za-z0-9_-]{16,}(?![A-Za-z0-9_-])"), _token_like),
+ )
+ 
+ 
+diff --git a/runtime_phase1/tests/test_credential_redaction.py b/runtime_phase1/tests/test_credential_redaction.py
+index fb3af9d..16727a0 100644
+--- a/runtime_phase1/tests/test_credential_redaction.py
++++ b/runtime_phase1/tests/test_credential_redaction.py
+@@ -101,3 +101,52 @@ def test_large_native_log_token_does_not_block_shared_response_threads(redact):
+     assert elapsed < 1.5
+     assert 'synthetic_api_credential_value' not in result
+     assert 'REDACTED' in result
++
++
++@pytest.mark.parametrize('value, private', [
++    ('Codex stopped for pat.quill@example.invalid', 'pat.quill@example.invalid'),
++    ('on account acct-7f3c9e21-5b4d-4a1e-9c2f-0d8e6b1a3c57', 'acct-7f3c9e21'),
++    ('user id: 4815162342', '4815162342'),
++    ('org org-Synth3tic9Org8Id', 'Synth3tic9Org8Id'),
++    ('Request ID req_011CSynthetic9Id8Value7', 'req_011CSynthetic9Id8Value7'),
++    ('(token tok_synthetic_9a8b7c6d5e4f3a2b1c0d)', '9a8b7c6d5e4f3a2b1c0d'),
++    ('key Zq3vT8pL2mN7xR4kW9sB6yH1 refused', 'Zq3vT8pL2mN7xR4kW9sB6yH1'),
++    ('{"account_id": "7f3c9e21-5b4d-4a1e-9c2f-0d8e6b1a3c57", "error": "denied"}', '7f3c9e21-5b4d'),
++    ("user_id='4815162342'", '4815162342'),
++    ('{"id": "msg_01ABCdef234"}', 'msg_01ABCdef234'),
++])
++def test_failure_text_redacts_an_email_an_id_and_a_token_like_string(value, private):
++    assert private not in redact_failure(value)
++
++
++@pytest.mark.parametrize('value, expected', [
++    ("Codex ran out of room in the model's context window.", None),
++    ('The account reached its usage limit; try again at 3pm. The session ended after 120 s.', None),
++    ('Rate limited (HTTP 429) after 1,310 steps in 3.5 s at 14:46:04 on 2026-12-18T14:46:04Z.', None),
++    ('It wrote quarterly_report_2026-12-18_v2.docx and IMG_20261218_144604.jpg.', None),
++    ('Model claude-opus-5-5-20261201 on gpt-5.1-codex-max, version 0.5.1.', None),
++    ('sha256 ' + 'abcdef0123456789' * 4 + ', commit 242d3a6308de9645f156752277f3ca86ef89502d', None),
++    ('for run_0123456789abcdef0123456789abcdef', 'for [glasshive-id]'),
++])
++def test_failure_text_keeps_ordinary_words_times_numbers_files_and_digests(value, expected):
++    assert redact_failure(value) == (value if expected is None else expected)
++
++
++def test_a_failed_runs_served_reason_has_no_email_id_or_token():
++    from workers_projects_runtime.coordinator import failure_reason
++
++    said = ('Codex stopped for pat.quill@example.invalid on account acct-7f3c9e21-5b4d-4a1e-9c2f-0d8e6b1a3c57 '
++            '(token tok_synthetic_9a8b7c6d5e4f3a2b1c0d) while it wrote /Users/synthetic-person/Projects/plan.md')
++    served = failure_reason({'state': 'failed', 'failure_user_message': said})
++    for private in ('pat.quill', 'acct-7f3c9e21', '9a8b7c6d5e4f3a2b1c0d', 'synthetic-person'):
++        assert private not in served
++    assert served.startswith('Codex stopped for ')
++
++
++def test_failure_text_rules_stay_linear_on_long_unbroken_text():
++    import time
++
++    value = ('x' * 64 + '@') * 2000 + 'id ' + 'Ab1' * 4000 + ' ' + 'tok_' + 'a1B2' * 5000
++    started = time.monotonic()
++    redact_failure(value)
++    assert time.monotonic() - started < 1.5

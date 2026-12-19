@@ -1,0 +1,88 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -36,6 +36,7 @@
+     preview_media_type, preview_text_limit, render_artifact_page,
+ )
+ from .workspace_files import FileAdmissionError
++from .native_input import refusal_detail as native_refusal_detail
+ from .workspace_api import install_execution_workspace_routes
+ 
+ from .auth import (
+@@ -6568,8 +6569,8 @@
+             ):
+                 raise ValueError("Native control state is stale")
+             return state
+-        except (ValueError, RuntimeErrorBase) as exc:
+-            raise HTTPException(status_code=409, detail=str(exc)) from exc
++        except (ValueError, RuntimeErrorBase) as exc:  # (a typed one with its code and reason: native_input)
++            raise HTTPException(status_code=409, detail=native_refusal_detail(str(exc))) from exc
+ 
+     @app.post("/v1/workers/{worker_id}/native-control")
+     def native_control(worker_id: str, payload: NativeControlRequest, request: Request) -> dict:
+@@ -6577,8 +6578,8 @@
+         try:
+             return service.native_worker_control(worker_id, run_id=payload.run_id, attempt_id=payload.attempt_id,
+                 action=payload.action, payload=payload.model_dump(exclude={"run_id","attempt_id","action"}, exclude_none=True))
+-        except (ValueError, RuntimeErrorBase) as exc:
+-            raise HTTPException(status_code=409, detail=str(exc)) from exc
++        except (ValueError, RuntimeErrorBase) as exc:  # (a typed one with its code and reason: native_input)
++            raise HTTPException(status_code=409, detail=native_refusal_detail(str(exc))) from exc
+ 
+     @app.post("/v1/workers/{worker_id}/steer", response_model=RunResponse, status_code=202)
+     def steer_worker(worker_id: str, payload: SendMessageRequest, request: Request) -> RunResponse:
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_input.py b/runtime_phase1/src/workers_projects_runtime/native_input.py
+--- a/runtime_phase1/src/workers_projects_runtime/native_input.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_input.py
+@@ -4,6 +4,7 @@
+ import hashlib
+ import json
+ import queue
++import re
+ import threading
+ import tomllib
+ import os
+@@ -695,6 +696,23 @@
+     except (OSError, ValueError, NativeInputError):
+         reason = otherwise
+     return UNSUPPORTED + (f" (native_input_unavailable: {reason})" if reason else "")
++
++
++def refusal_detail(message: str) -> dict | str:
++    """A native-control refusal as the API answers it. One of this module's own carries a typed code and reason
++    beside its words, so a client decides by them: run_attempt_not_open (UNSUPPORTED with no reason known: its program
++    may still be launching) or native_input_unavailable (with the reason unavailable_message names, or none). Any
++    other refusal stays its words."""
++    if message == "native_input_unavailable":
++        return {"code": "native_input_unavailable", "reason": "", "message": message}
++    if not message.startswith(UNSUPPORTED):
++        return message
++    rest = message[len(UNSUPPORTED):]
++    named = re.fullmatch(r" \(native_input_unavailable: ([A-Za-z0-9_]+)\)", rest)
++    if rest and not named:
++        return message
++    return {"code": "native_input_unavailable" if named else "run_attempt_not_open",
++            "reason": named.group(1) if named else "", "message": message}
+ 
+ 
+ def message_outcome(root: Path, message_id: str, *, ended: bool) -> dict:
+diff --git a/runtime_phase1/tests/test_native_control_refusal_detail.py b/runtime_phase1/tests/test_native_control_refusal_detail.py
+new file mode 100644
+--- /dev/null
++++ b/runtime_phase1/tests/test_native_control_refusal_detail.py
+@@ -0,0 +1,15 @@
++from workers_projects_runtime import native_input
++
++
++def test_native_control_refusals_carry_their_typed_code_and_reason(tmp_path):
++    plain = native_input.unavailable_message(tmp_path)
++    assert native_input.refusal_detail(plain) == {"code": "run_attempt_not_open", "reason": "", "message": plain}
++    native_input.note_unavailable(tmp_path, "program_cannot")
++    named = native_input.unavailable_message(tmp_path)
++    assert native_input.refusal_detail(named) == {
++        "code": "native_input_unavailable", "reason": "program_cannot", "message": named}
++    assert native_input.refusal_detail("native_input_unavailable") == {
++        "code": "native_input_unavailable", "reason": "", "message": "native_input_unavailable"}
++    assert native_input.refusal_detail("There is no running native turn") == "There is no running native turn"
++    odd = native_input.UNSUPPORTED + " (something else)"
++    assert native_input.refusal_detail(odd) == odd

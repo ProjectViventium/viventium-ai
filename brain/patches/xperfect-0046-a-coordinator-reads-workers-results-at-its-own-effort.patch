@@ -1,0 +1,201 @@
+diff --git a/deployment/linux/launch.py b/deployment/linux/launch.py
+index 72f9e3e..0c40921 100644
+--- a/deployment/linux/launch.py
++++ b/deployment/linux/launch.py
+@@ -263,8 +263,8 @@ def model_environment(models: dict[str, str]) -> dict[str, str]:
+ # routes it may delegate to, each with its own exact model and connected account. The
+ # launcher only checks its shape and carries it; the runtime validates it again on use.
+ COORDINATOR_CONFIG_KEY = 'GLASSHIVE_COORDINATOR_CONFIG_JSON'
+-_COORDINATOR_FIELDS = {'model', 'effort', 'max_goals', 'wake_on_results', 'routes', 'bootstrap_bundle',
+-                       'context_manifest', 'developer_instructions', 'scope'}
++_COORDINATOR_FIELDS = {'model', 'effort', 'results_effort', 'max_goals', 'wake_on_results', 'routes',
++                       'bootstrap_bundle', 'context_manifest', 'developer_instructions', 'scope'}
+ _COORDINATOR_ROUTE_FIELDS = {'id', 'profile', 'model', 'effort', 'execution_mode', 'connection_id',
+                              'resource_class', 'bootstrap_bundle'}
+ _COORDINATOR_SCOPE_FIELDS = {'project_id', 'workspace_id', 'connection_id', 'execution_mode'}
+@@ -299,6 +299,7 @@ def validate_coordinator_config(value: object) -> str:
+     max_goals = value.get('max_goals', 100)
+     if (isinstance(max_goals, bool) or not isinstance(max_goals, int) or not 10 <= max_goals <= 1000
+             or not isinstance(value.get('wake_on_results', True), bool)
++            or not optional_text(value.get('results_effort', ''), 50)
+             or not isinstance(value.get('developer_instructions', ''), str)
+             or not all(isinstance(value.get(key, {}), dict) for key in ('bootstrap_bundle', 'context_manifest'))):
+         raise ValueError('The coordinator configuration has an invalid goal limit, flag, instructions or bundle')
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 7283fa2..164f398 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -85,6 +85,10 @@ class CoordinatorScope(StrictModel):
+ class CoordinatorConfig(StrictModel):
+     model: str = Field(min_length=1, max_length=200)
+     effort: str = Field(min_length=1, max_length=50)
++    # The effort of a turn that reads Workers' results (origin worker_results); empty: effort, as every other turn.
++    # The deployment's own: read as each such turn starts and never stored with a conversation (create), so a change
++    # takes effect at its next such turn and a runtime without this field reads every conversation this one made.
++    results_effort: str = Field(default="", max_length=50)
+     max_goals: int = Field(default=100, ge=10, le=1000)
+     wake_on_results: bool = True
+     routes: list[Route] = Field(default_factory=list, max_length=32)
+@@ -643,7 +647,7 @@ class CoordinatorService:
+                     identity,
+                     tenant,
+                     owner,
+-                    canonical(config.model_dump()),
++                    canonical(config.model_dump(exclude={"results_effort"})),
+                     canonical(prompt_manifest()),
+                     canonical(scope),
+                     now(),
+@@ -1710,6 +1714,18 @@ class CoordinatorService:
+             ).fetchone()
+         return json.loads(saved["response_json"]) if saved and saved["response_json"] else response
+ 
++    def _results_effort(self, config: CoordinatorConfig, tenant: str, owner: str) -> str:
++        """The effort of a turn that reads Workers' results: the deployment's results_effort as it is now, where the
++        conversation's exact model offers it; else the conversation's effort (a model without that level, or none
++        set)."""
++        from .coordinator_config import explicit_coordinator_config
++        try:
++            wanted = getattr(explicit_coordinator_config(), "results_effort", "")
++            model = self.provider._model(config.model, tenant_id=tenant, owner_id=owner) if wanted else None
++        except Exception:  # (no such configuration or model now: the turn itself meets that; its effort is the usual)
++            return config.effort
++        return wanted if model is not None and wanted in tuple(model.effort_choices) else config.effort
++
+     def start_turn(self, tenant: str, owner: str, conversation_id: str, turn_id: str) -> dict:
+         from .conversation_provider import ChatCompletionRequest
+ 
+@@ -1744,6 +1760,7 @@ class CoordinatorService:
+                 )
+             return {"turn_id": turn_id, "state": "blocked", "blocker": blocker,
+                     "message": "Selected Library material is unavailable. Refresh the selection and try again."}
++        reading = self._results_effort(config, tenant, owner)
+         with self.store._connect() as conn:
+             conn.execute("BEGIN IMMEDIATE")
+             live_conversation = conn.execute("SELECT restore_hold,stop_scope FROM coordinator_conversations WHERE conversation_id=?", (conversation_id,)).fetchone()
+@@ -1775,7 +1792,8 @@ class CoordinatorService:
+                                 messages.append({"role": "assistant", "content": authored["content"]})
+                 if library_packet:
+                     messages.append(library_packet["message"])
+-                packet = {"model": config.model, "reasoning_effort": config.effort,
++                effort = reading if turn["origin"] == "worker_results" else config.effort
++                packet = {"model": config.model, "reasoning_effort": effort,
+                           "messages": messages, "metadata": {
+                             "tenant_id": tenant, "owner_id": owner, "conversation_id": conversation_id,
+                             "agent_id": "coordinator", "message_id": turn_id, "stream_id": turn_id,
+diff --git a/runtime_phase1/tests/test_coordinator_results_effort.py b/runtime_phase1/tests/test_coordinator_results_effort.py
+new file mode 100644
+index 0000000..28f70d6
+--- /dev/null
++++ b/runtime_phase1/tests/test_coordinator_results_effort.py
+@@ -0,0 +1,111 @@
++"""A coordinator turn that reads Workers' results runs at the deployment's results_effort as it is when that turn
++starts, where the conversation's exact model offers it; every other turn, and a results turn when none is set or the
++model has no such level, at the conversation's effort. A conversation never stores it, so a change takes effect at its
++next results turn and a runtime without the field reads every conversation this one made."""
++import json
++from types import SimpleNamespace
++
++import pytest
++
++from workers_projects_runtime.coordinator import CoordinatorConfig, CoordinatorService, Route
++from workers_projects_runtime.store import Store
++
++KEY = 'GLASSHIVE_COORDINATOR_CONFIG_JSON'
++
++
++class Provider:
++    def __init__(self):
++        self.efforts = []
++
++    def _model(self, model, *, tenant_id='local', owner_id=''):
++        return SimpleNamespace(effort_choices=('low', 'high'))
++
++    def start(self, payload, **kwargs):
++        self.efforts.append(payload.reasoning_effort)
++        return {'request_id': f'request-{len(self.efforts)}', 'state': 'queued'}
++
++
++def deployment(monkeypatch, results_effort=''):
++    monkeypatch.setenv(KEY, json.dumps({'model': 'exact-native-model', 'effort': 'high',
++                                        **({'results_effort': results_effort} if results_effort else {})}))
++
++
++def made(tmp_path, **config):
++    provider = Provider()
++    core = CoordinatorService(Store(tmp_path / 'state.sqlite3'), SimpleNamespace(), provider)
++    cid = core.create('local', 'owner', CoordinatorConfig(
++        model='exact-native-model', effort='high', **config,
++        routes=[Route(id='route', profile='codex-cli', model='exact-worker-model', effort='high',
++                      execution_mode='host')]))['conversation_id']
++    return core, provider, cid
++
++
++def turn(core, cid, name, origin='worker_results'):
++    with core.store._connect() as conn:
++        conn.execute("INSERT INTO coordinator_turns(conversation_id,turn_id,message,origin,created_at) "
++                     "VALUES(?,?,?,?,?)", (cid, name, '{"kind":"worker_result_notifications","items":[]}',
++                                           origin, f'2026-09-23T00:00:0{len(name) % 10}+00:00'))
++    core.reconcile_once()
++
++
++def stored(core, cid):
++    with core.store._connect() as conn:
++        return json.loads(conn.execute("SELECT config_json FROM coordinator_conversations WHERE conversation_id=?",
++                                       (cid,)).fetchone()[0])
++
++
++def test_a_results_turn_runs_at_results_effort(tmp_path, monkeypatch):
++    deployment(monkeypatch, 'low')
++    core, provider, cid = made(tmp_path, results_effort='low')
++    turn(core, cid, 'results')
++    assert provider.efforts == ['low']
++    core.store.close()
++
++
++def test_a_results_turn_runs_at_effort_when_none_is_set(tmp_path, monkeypatch):
++    deployment(monkeypatch)
++    core, provider, cid = made(tmp_path)
++    turn(core, cid, 'results')
++    assert provider.efforts == ['high']
++    core.store.close()
++
++
++def test_a_results_effort_the_model_does_not_offer_falls_back_to_effort(tmp_path, monkeypatch):
++    deployment(monkeypatch, 'max')
++    core, provider, cid = made(tmp_path, results_effort='max')  # (never refused: the coordinator is made)
++    turn(core, cid, 'results')
++    assert provider.efforts == ['high']
++    core.store.close()
++
++
++def test_a_conversation_never_stores_it_and_a_change_takes_effect_at_its_next_results_turn(tmp_path, monkeypatch):
++    deployment(monkeypatch, 'low')
++    core, provider, cid = made(tmp_path, results_effort='low')
++    assert 'results_effort' not in stored(core, cid)
++    CoordinatorConfig.model_validate_json(json.dumps(stored(core, cid)))
++    turn(core, cid, 'results')
++    deployment(monkeypatch)  # (the deployment's configuration changed: the kept conversation follows it)
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET response_json='{\"choices\":[]}' WHERE turn_id='results'")
++    turn(core, cid, 'results-after')
++    assert provider.efforts[0] == 'low' and provider.efforts[-1] == 'high'
++    core.store.close()
++
++
++def test_a_conversation_stored_with_the_field_still_reads(tmp_path, monkeypatch):
++    deployment(monkeypatch)
++    core, provider, cid = made(tmp_path)
++    with core.store._connect() as conn:
++        conn.execute("UPDATE coordinator_conversations SET config_json=? WHERE conversation_id=?",
++                     (json.dumps({**stored(core, cid), 'results_effort': 'low'}), cid))
++    assert core.snapshot('local', 'owner', cid)['conversation_id'] == cid
++    core.store.close()
++
++
++@pytest.mark.parametrize('origin', ['interactive'])
++def test_every_other_turn_runs_at_effort(tmp_path, monkeypatch, origin):
++    deployment(monkeypatch, 'low')
++    core, provider, cid = made(tmp_path, results_effort='low')
++    turn(core, cid, 'asked', origin)
++    assert provider.efforts == ['high']
++    core.store.close()

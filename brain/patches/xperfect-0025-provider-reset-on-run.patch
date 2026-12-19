@@ -1,0 +1,275 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index c36e297..f898be4 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -4,7 +4,7 @@ from .secret_redaction import CREDENTIAL_REDACTIONS, RedactionRule
+ 
+ import json
+ import re
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from datetime import datetime, timezone
+ from email.utils import parsedate_to_datetime
+ from typing import Any
+@@ -404,9 +404,16 @@ def classify_cli_failure(
+     if core_proxy_failure is not None:
+         return core_proxy_failure
+     if terminal_result is not None:
+-        return _classify_terminal_native_provider_error(
++        terminal = _classify_terminal_native_provider_error(
+             terminal_result, diagnostic_summary=terminal_diagnostic
+         )
++        if (
++            terminal.failure_class in {"provider_rate_limited", "provider_quota_exhausted"}
++            and terminal.retry_after_s is None
++            and (provider_reset_s := _rejected_rate_limit_reset_seconds(stdout)) is not None
++        ):
++            terminal = replace(terminal, retry_after_s=provider_reset_s)
++        return terminal
+     if _structured_provider_auth_projection_unavailable(stdout, stderr):
+         return FailureClassification(
+             failure_class="provider_auth_projection_unavailable",
+@@ -439,6 +446,7 @@ def classify_cli_failure(
+             provider_event_source="provider_native",
+         )
+     if structured_capacity == "provider_rate_limited":
++        provider_reset_s = _rejected_rate_limit_reset_seconds(stdout)
+         return FailureClassification(
+             failure_class="provider_rate_limited",
+             retryable=True,
+@@ -452,7 +460,9 @@ def classify_cli_failure(
+             ),
+             diagnostic_summary=diagnostic_summary,
+             structured=True,
+-            retry_after_s=extract_structured_retry_after_seconds(stdout, stderr),
++            retry_after_s=provider_reset_s
++            if provider_reset_s is not None
++            else extract_structured_retry_after_seconds(stdout, stderr),
+             provider_event_source="provider_native",
+         )
+     if _structured_provider_auth_failure(stdout, stderr):
+@@ -1053,6 +1063,34 @@ def _has_structured_authentication_failed(*texts: str) -> bool:
+     return False
+ 
+ 
++def _rejected_rate_limit_reset_seconds(stdout: str, *, now: datetime | None = None) -> float | None:
++    """Seconds until the provider's own reset of a limit that rejected this attempt, from Claude Code's native
++    top-level ``rate_limit_event`` (``rate_limit_info.status == "rejected"`` with an epoch ``resetsAt``), as the Codex
++    path keeps ``resetsAt`` from its rate-limit snapshot: an exact reset (a weekly window can be days ahead), never a
++    guess. Only the current attempt's stdout; never assistant, tool or task text (those are nested in message events,
++    never a top-level event of this type). None when the provider gave no reset in the next 400 days."""
++
++    current = (now or datetime.now(timezone.utc)).timestamp()
++    resets: list[float] = []
++    for line in str(stdout or "").splitlines():
++        raw = line.strip()
++        if not raw.startswith("{"):
++            continue
++        try:
++            decoded = json.loads(raw)
++        except json.JSONDecodeError:
++            continue
++        if not isinstance(decoded, dict) or str(decoded.get("type") or "").strip().lower() != "rate_limit_event":
++            continue
++        info = decoded.get("rate_limit_info")
++        if not isinstance(info, dict) or str(info.get("status") or "").strip().lower() != "rejected":
++            continue
++        reset = info.get("resetsAt")
++        if isinstance(reset, int) and not isinstance(reset, bool) and current < reset <= current + 400 * 86_400:
++            resets.append(float(reset))
++    return max(resets) - current if resets else None
++
++
+ def extract_structured_retry_after_seconds(*texts: str) -> float | None:
+     """Read provider Retry-After only from JSONL control events, never prose."""
+ 
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index 41b0401..f0f66fc 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -6936,7 +6936,7 @@ class WorkersProjectsService:
+             evidence_id = "run_evidence:" + hashlib.sha256(
+                 evidence_material.encode("utf-8")
+             ).hexdigest()
+-        return self.store.record_provider_route_failure(
++        health = self.store.record_provider_route_failure(
+             **route,
+             failure_class=evidence_failure_class,
+             failure_structured=True,
+@@ -6948,6 +6948,16 @@ class WorkersProjectsService:
+             attempt_id=attempt_id,
+             evidence_kind=evidence_source,
+         )
++        # The run that met the limit carries the cooldown it opened, as a run
++        # skipped or moved behind it already does: a client reading this run
++        # learns when the route may be tried again without a turn.
++        if isinstance(health, dict) and health.get("cooldown_until") and run.get("run_id"):
++            self.store.set_run_provider_route_cooldown(
++                str(run["run_id"]),
++                failure_class=evidence_failure_class,
++                cooldown_until=str(health["cooldown_until"]),
++            )
++        return health
+ 
+     def _clear_provider_route_health(self, worker: dict, run: dict) -> None:
+         route = self._provider_route(worker)
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+index e72f892..300139a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -22905,6 +22905,22 @@ class Store:
+             conn.execute("COMMIT")
+         return self._row(row)
+ 
++    def set_run_provider_route_cooldown(
++        self, run_id: str, *, failure_class: str, cooldown_until: str
++    ) -> None:
++        """Record on one run the route cooldown its own structured provider
++        failure opened. Only these two route fields; never its state."""
++
++        with self._connect() as conn:
++            conn.execute(
++                """
++                UPDATE runs SET provider_route_failure_class = ?,
++                    provider_route_cooldown_until = ?
++                WHERE run_id = ?
++                """,
++                (str(failure_class or ""), str(cooldown_until or "") or None, str(run_id)),
++            )
++
+     def get_provider_route_health(
+         self,
+         *,
+diff --git a/runtime_phase1/tests/test_host_run_leases.py b/runtime_phase1/tests/test_host_run_leases.py
+index b85e97c..04df6ed 100644
+--- a/runtime_phase1/tests/test_host_run_leases.py
++++ b/runtime_phase1/tests/test_host_run_leases.py
+@@ -4835,6 +4835,8 @@ def test_runtime_owned_codex_evidence_opens_exact_provider_circuit(tmp_path, mon
+     assert recorded["failure_class"] == "provider_quota_exhausted"
+     assert recorded["cooldown_source"] == "provider_exact"
+     assert recorded["cooldown_until"] == reset_at.replace(microsecond=0).isoformat()
++    kept = store.get_run(str(run["run_id"]))
++    assert kept["provider_route_cooldown_until"] == recorded["cooldown_until"]
+ 
+ 
+ def test_generic_process_exit_cannot_mutate_provider_health(tmp_path):
+@@ -10128,3 +10130,77 @@ def test_pending_native_inputs_do_not_starve_later_stalled_runs(tmp_path, limit,
+         now=due, inactivity_seconds=900, limit=limit,
+         native_input_waiting=lambda run, worker: run['run_id'] in waiting)
+     assert [item['run_id'] for item in transitions] == [all_runs[-1]['run_id']]
++
++
++def test_claude_rejected_limit_opens_exact_circuit_and_its_run_carries_it(tmp_path):
++    store = Store(str(tmp_path / "provider-claude-reset.sqlite3"))
++    project = store.create_project(
++        "owner-a", "Project claude reset", "Goal", "claude-code", tenant_id="tenant-a"
++    )
++    worker = store.create_worker(
++        project_id=project["project_id"],
++        owner_id="owner-a",
++        name="Worker claude reset",
++        role="worker",
++        profile="claude-code",
++        backend="claude-code",
++        runtime="claude-code",
++        model="test",
++        execution_mode="host",
++        tenant_id="tenant-a",
++    )
++    run = store.create_run(worker["worker_id"], project["project_id"], "Instruction claude reset")
++    runtime = ProfiledWorkerRuntime(base_dir=str(tmp_path / "runtime"))
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False)
++    reset_at = int((datetime.now(timezone.utc) + timedelta(days=3)).timestamp())
++    stdout = "\n".join(
++        [
++            json.dumps({"type": "system", "subtype": "init", "session_id": "synthetic-session"}),
++            json.dumps(
++                {
++                    "type": "rate_limit_event",
++                    "session_id": "synthetic-session",
++                    "rate_limit_info": {
++                        "status": "rejected",
++                        "resetsAt": reset_at,
++                        "rateLimitType": "seven_day",
++                    },
++                }
++            ),
++            json.dumps(
++                {
++                    "type": "result",
++                    "subtype": "success",
++                    "is_error": True,
++                    "terminal_reason": "api_error",
++                    "api_error_status": 429,
++                    "result": "API Error: synthetic",
++                    "session_id": "synthetic-session",
++                }
++            ),
++        ]
++    )
++    source = runtime.host_claude._provider_process_exit_error_for_run(
++        worker=worker,
++        run_id=str(run["run_id"]),
++        exit_code=1,
++        stdout=stdout,
++        stderr="",
++        message="claude-code exited with code 1",
++    )
++    fields = classify_runtime_error(source, runtime_name="claude-code").as_store_fields()
++
++    try:
++        recorded = service._record_provider_route_failure(worker, run, fields, source)
++    finally:
++        service.shutdown()
++
++    assert recorded is not None
++    assert recorded["failure_class"] == "provider_rate_limited"
++    assert recorded["cooldown_source"] == "provider_exact"
++    until = datetime.fromisoformat(recorded["cooldown_until"])
++    assert abs(until.timestamp() - reset_at) < 5  # (days ahead: never capped at a day)
++    kept = store.get_run(str(run["run_id"]))
++    assert kept["provider_route_cooldown_until"] == recorded["cooldown_until"]
++    assert kept["provider_route_failure_class"] == "provider_rate_limited"
++    assert kept["state"] == run["state"]  # (its state is never touched here)
+diff --git a/runtime_phase1/tests/test_native_provider_error_classification.py b/runtime_phase1/tests/test_native_provider_error_classification.py
+index 4fe5f78..bdcd4d4 100644
+--- a/runtime_phase1/tests/test_native_provider_error_classification.py
++++ b/runtime_phase1/tests/test_native_provider_error_classification.py
+@@ -338,3 +338,37 @@ def test_quoted_terminal_status_alias_is_not_provider_authority():
+                                        runtime_name="codex-cli", exit_code=1)
+         assert failure.failure_class not in {"provider_request_rejected", "model_configuration_required"}
+         assert not failure.structured
++
++
++def _rate_limit_event(reset, status="rejected"):
++    return json.dumps({"type": "rate_limit_event", "session_id": "synthetic-session",
++                       "rate_limit_info": {"status": status, "resetsAt": reset, "rateLimitType": "seven_day"}})
++
++
++def test_claude_rejected_limit_keeps_the_providers_own_reset():
++    import time
++
++    reset = int(time.time()) + 3 * 86_400  # (a weekly window: days ahead, never capped at a day)
++    stdout = "\n".join((_rate_limit_event(reset), _result_line(api_error_status=429)))
++    failure = classify_cli_failure(stdout=stdout, stderr="", runtime_name="claude-code", exit_code=1)
++    assert failure.failure_class == "provider_rate_limited" and failure.structured
++    assert failure.retry_after_s is not None and abs(failure.retry_after_s - 3 * 86_400) < 5
++
++
++def test_claude_limit_without_a_reset_says_none():
++    allowed = _rate_limit_event(1, status="allowed")
++    failure = classify_cli_failure(stdout="\n".join((allowed, _result_line(api_error_status=429))), stderr="",
++                                   runtime_name="claude-code", exit_code=1)
++    assert failure.failure_class == "provider_rate_limited"
++    assert failure.retry_after_s is None
++
++
++def test_a_reset_quoted_in_task_text_is_never_read():
++    import time
++
++    quoted = json.dumps({"type": "assistant", "message": {"content": [
++        {"type": "text", "text": _rate_limit_event(int(time.time()) + 86_400 * 9)}]}})
++    failure = classify_cli_failure(stdout="\n".join((quoted, _result_line(api_error_status=429))), stderr="",
++                                   runtime_name="claude-code", exit_code=1)
++    assert failure.failure_class == "provider_rate_limited"
++    assert failure.retry_after_s is None

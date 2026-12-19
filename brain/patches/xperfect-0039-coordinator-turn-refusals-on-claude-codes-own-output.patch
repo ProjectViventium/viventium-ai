@@ -1,0 +1,101 @@
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 42544f0..55d88ec 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -459,6 +459,65 @@ def test_foreground_failure_keeps_only_a_safe_typed_recovery_reason(
+     assert refreshed['turns'][0]['blocker'] == expected
+ 
+ 
++# Claude Code's own stream-json end with no sign-in to find (as the program writes it; its ids and its time made
++# synthetic, nothing else changed)
++_CLAUDE_NOT_LOGGED_IN = "\n".join((
++    '{"type": "assistant", "message": {"diagnostics": null, "id": "00000000-0000-4000-8000-000000000001", "container": null, '
++    '"model": "<synthetic>", "role": "assistant", "stop_details": null, "stop_reason": "stop_sequence", "stop_sequence": "", '
++    '"type": "message", "usage": {"output_tokens_details": null, "input_tokens": 0, "output_tokens": 0, '
++    '"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "server_tool_use": {"web_search_requests": 0, '
++    '"web_fetch_requests": 0}, "service_tier": null, "cache_creation": {"ephemeral_1h_input_tokens": 0, '
++    '"ephemeral_5m_input_tokens": 0}, "inference_geo": null, "iterations": null, "speed": null, "fallback_credit": null}, '
++    '"content": [{"type": "text", "text": "Not logged in \\u00b7 Please run /login"}], "context_management": null}, '
++    '"parent_tool_use_id": null, "session_id": "00000000-0000-4000-8000-000000000002", '
++    '"uuid": "00000000-0000-4000-8000-000000000003", "timestamp": "2026-01-01T00:00:00.000Z", '
++    '"error": "authentication_failed", "is_api_error_message": true}',
++    '{"duration_api_ms": 0, "stop_reason": "stop_sequence", "session_id": "00000000-0000-4000-8000-000000000002", '
++    '"total_cost_usd": 0, "usage": {"output_tokens_details": {"thinking_tokens": 0}, "input_tokens": 0, '
++    '"cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 0, "server_tool_use": '
++    '{"web_search_requests": 0, "web_fetch_requests": 0}, "service_tier": "standard", "cache_creation": '
++    '{"ephemeral_1h_input_tokens": 0, "ephemeral_5m_input_tokens": 0}, "inference_geo": "", "iterations": [], '
++    '"speed": "standard", "fallback_credit": null}, "modelUsage": {}, "permission_denials": [], "terminal_reason": '
++    '"api_error", "fast_mode_state": "off", "fast_mode_disabled_reason": "sdk_opt_in_required", "safety_stops": 0, '
++    '"is_error": true, "num_turns": 1, "subtype": "success", "api_error_status": null, '
++    '"result": "Not logged in \\u00b7 Please run /login", "type": "result", "duration_ms": 333, '
++    '"uuid": "00000000-0000-4000-8000-000000000004", "queued_turn_count": 0, "result_index": 0, '
++    '"model_usage_since_last_result": {}}',
++))
++# A Claude Code run's end refused by its account (typed is_error with api_error_status 403, exit 1; its words made
++# up)
++_CLAUDE_FORBIDDEN = "\n".join((
++    '{"type": "system", "subtype": "init", "session_id": "synthetic-session"}',
++    '{"type": "result", "subtype": "success", "is_error": true, "api_error_status": 403, '
++    '"result": "API Error: 403 synthetic refusal", "session_id": "synthetic-session"}',
++))
++
++
++def _turn_run(stdout: str) -> dict:
++    """The run row her coordinator's turn would keep for this program output (as the host runtime keeps it)."""
++    from workers_projects_runtime.failure_classification import classify_cli_failure
++    from workers_projects_runtime.profile_runtime import _private_cli_failure_classification
++    found = classify_cli_failure(stdout=stdout, stderr="", runtime_name="claude-code", exit_code=1)
++    return _private_cli_failure_classification(found, exit_code=1, stdout=stdout).as_store_fields()
++
++
++@pytest.mark.parametrize('output,expected', [
++    (_CLAUDE_NOT_LOGGED_IN, 'provider_auth_missing'),
++    (_CLAUDE_FORBIDDEN, 'provider_forbidden'),
++])
++def test_foreground_turn_refused_by_the_programs_own_output_keeps_its_account_class(coordinator, output, expected):
++    cid = create(coordinator)
++    coordinator.accept_turn('local', 'owner', cid, 'turn', 'synthetic request')
++    with coordinator.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET request_id='request' WHERE conversation_id=? AND turn_id='turn'", (cid,))
++    coordinator.store.get_provider_request = lambda _request_id: {'request_id': 'request', 'run_id': 'run', 'state': 'failed'}
++    run = _turn_run(output)
++    coordinator.store.get_run = lambda _run_id: run
++    coordinator.provider._sync = lambda record: record
++    refreshed = coordinator.refresh('local', 'owner', cid)
++    assert refreshed['turns'][0]['blocker'] == expected
++
++
+ @pytest.mark.parametrize('structured,status,expected', [
+     (1, 403, 'provider_forbidden'),  # (the provider's own 403: a plan that will not serve this account)
+     (1, 400, 'failed'),  # (the request's own fault)
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index ff61ba6..d2ee83a 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -9801,24 +9801,8 @@ def test_cli_failure_classifies_expired_claude_oauth_session():
+ 
+ 
+ def test_cli_failure_claude_not_logged_in_is_a_structured_missing_sign_in():
+-    failure = classify_cli_failure(
+-        stdout="\n".join(
+-            (
+-                json.dumps(
+-                    {
+-                        "type": "assistant",
+-                        "error": "authentication_failed",
+-                        "message": {"content": [{"type": "text", "text": "Not logged in \u00b7 Please run /login"}]},
+-                    }
+-                ),
+-                json.dumps({"type": "result", "subtype": "success", "is_error": True,
+-                            "result": "Not logged in \u00b7 Please run /login"}),
+-            )
+-        ),
+-        stderr="",
+-        runtime_name="claude-code",
+-        exit_code=1,
+-    )
++    from test_coordinator import _CLAUDE_NOT_LOGGED_IN  # (the real program's own lines)
++    failure = classify_cli_failure(stdout=_CLAUDE_NOT_LOGGED_IN, stderr="", runtime_name="claude-code", exit_code=1)
+ 
+     assert failure.failure_class == "provider_auth_missing"
+     assert failure.structured is True

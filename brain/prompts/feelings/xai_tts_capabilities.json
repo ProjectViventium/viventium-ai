@@ -1,0 +1,41 @@
+{
+  "_source": "Grok Text to Speech, Speech tags reference",
+  "provider": "xai",
+  "source_urls": [
+    "https://docs.grok.com/developers/model-capabilities/audio/text-to-speech#speech-tags",
+    "https://docs.livekit.io/agents/models/tts/xai/",
+    "https://docs.livekit.io/reference/python/livekit/plugins/xai/index.html"
+  ],
+  "speech_tags": {
+    "inline": [
+      "[pause]",
+      "[long-pause]",
+      "[hum-tune]",
+      "[laugh]",
+      "[chuckle]",
+      "[giggle]",
+      "[cry]",
+      "[tsk]",
+      "[tongue-click]",
+      "[lip-smack]",
+      "[breath]",
+      "[inhale]",
+      "[exhale]",
+      "[sigh]"
+    ],
+    "wrapping": [
+      "soft",
+      "whisper",
+      "loud",
+      "build-intensity",
+      "decrease-intensity",
+      "higher-pitch",
+      "lower-pitch",
+      "slow",
+      "fast",
+      "sing-song",
+      "singing",
+      "emphasis"
+    ]
+  }
+}

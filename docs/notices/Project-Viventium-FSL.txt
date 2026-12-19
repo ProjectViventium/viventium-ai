@@ -1,0 +1,10 @@
+Project Viventium
+Functional Source License, Version 1.1, ALv2 Future License (FSL-1.1-ALv2)
+
+Copyright 2026 Project Viventium Contributors
+
+The licence terms are the text of the LICENSE file at the top of this source tree: the same licence text, with the
+copyright line above.
+
+Kept for the parts copied from Project Viventium: the media package (viventium_v0_4/MCPs/local-media) and the Life
+template (templates/life-v0.01).

@@ -1,0 +1,49 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -17311,10 +17311,12 @@
+                     "host Claude Chrome support only when that locked-down mode is intended."
+                 ),
+             )
+-        if not enterprise_authentication_enabled():
++        if not enterprise_authentication_enabled() and not claude_code_custom_route():
+             # Fail before a provider session, worker, or run is reserved. The
+             # command builder repeats this check at execution time because
+-            # credentials can still be revoked after admission.
++            # credentials can still be revoked after admission. A Worker on an
++            # explicit endpoint never uses the owner's sign-in: none is read for
++            # it here (its own token is checked where it is launched).
+             self._inject_private_subscription_auth(dict(os.environ))
+ 
+     def _inject_private_subscription_auth(self, env: dict[str, str]) -> str:
+diff --git a/runtime_phase1/tests/test_host_claude_mission_auth.py b/runtime_phase1/tests/test_host_claude_mission_auth.py
+--- a/runtime_phase1/tests/test_host_claude_mission_auth.py
++++ b/runtime_phase1/tests/test_host_claude_mission_auth.py
+@@ -117,6 +117,27 @@
+     runtime.preflight_worker_profile('claude-code', 'host')
+ 
+ 
++def test_custom_route_preflight_never_reads_the_owner_login(mission, monkeypatch, tmp_path):
++    """A Claude Code Worker on an explicit endpoint (a model on this computer) and no Claude sign-in anywhere: its
++    preflight reads no keychain, runs no `claude auth status`, and refuses nothing for the sign-in it never uses."""
++    runtime, _worker, _info, _isolated = mission
++    monkeypatch.setenv('WPR_CLAUDE_CODE_BASE_URL', 'http://127.0.0.1:11546')
++    monkeypatch.setenv('WPR_CLAUDE_CODE_AUTH_TOKEN', 'synthetic-local-endpoint')
++    monkeypatch.delenv('CLAUDE_CODE_OAUTH_TOKEN', raising=False)
++    called = tmp_path / 'called'
++    stand_ins = tmp_path / 'bin'
++    stand_ins.mkdir()
++    for name in ('security', 'claude'):  # (any call is recorded and fails: the keychain, or the CLI's own sign-in)
++        (stand_ins / name).write_text(f'#!/bin/sh\necho "{name} $*" >> "{called}"\nexit 44\n')
++        (stand_ins / name).chmod(0o755)
++    monkeypatch.setenv('PATH', f'{stand_ins}:/usr/bin:/bin')
++    monkeypatch.setattr(runtime, 'binary', str(stand_ins / 'claude'))
++    monkeypatch.setattr(runtime_module.HostNativeCliMixin, 'preflight_worker_profile', lambda *_: None)
++    monkeypatch.setattr(runtime, '_chrome_supported', lambda: True)
++    runtime.preflight_worker_profile('claude-code', 'host')
++    assert not called.exists(), called.read_text()
++
++
+ def test_host_mission_explicit_api_key_keeps_selected_route(mission, monkeypatch):
+     runtime, worker, info, isolated = mission
+     isolated['ANTHROPIC_API_KEY'] = 'synthetic-api-key'

@@ -1,0 +1,204 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index dced247..532ff4f 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -9966,6 +9966,7 @@ class ClaudeCodeRuntime(BaseCliWorkerRuntime):
+             return info.session_key, ""
+         session_key = str(payload.get("session_id") or info.session_key or "").strip() or None
+         result = str(payload.get("result") or "")
++        worker = {**worker, "_native_edits": _claude_native_edits(raw, str(info.workspace_dir or ""))}
+         return session_key, self._select_native_agent_output(worker, info, [result])
+ 
+     @staticmethod
+@@ -10356,6 +10357,59 @@ class ClaudeCodeRuntime(BaseCliWorkerRuntime):
+             return telemetry
+ 
+ 
++_CLAUDE_FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
++
++
++def _claude_native_edits(stdout: str, workspace_dir: str) -> tuple[tuple[str, str], ...]:
++    """The workspace files this run's own Claude Code tools wrote or edited, from its stream-json transcript: each file
++    tool use whose result came back without an error, as (path in the workspace, its digest now). Reading or naming a
++    file is no edit. Paths outside the workspace are left out here, so an operational write never becomes a rejection."""
++    workspace = Path(workspace_dir or "")
++    if not workspace.is_absolute():
++        return ()
++    try:
++        root = workspace.resolve(strict=True)
++    except OSError:
++        return ()
++    asked: dict[str, str] = {}
++    done: list[str] = []
++    for line in stdout.splitlines():
++        try:
++            event = json.loads(line)
++        except json.JSONDecodeError:
++            continue
++        message = event.get("message") if isinstance(event, dict) else None
++        content = message.get("content") if isinstance(message, dict) else None
++        for block in content if isinstance(content, list) else []:
++            if not isinstance(block, dict):
++                continue
++            if block.get("type") == "tool_use" and block.get("name") in _CLAUDE_FILE_TOOLS:
++                arguments = block.get("input") if isinstance(block.get("input"), dict) else {}
++                path = arguments.get("file_path") or arguments.get("notebook_path")
++                if isinstance(path, str) and path and isinstance(block.get("id"), str):
++                    asked[block["id"]] = path
++            elif (block.get("type") == "tool_result" and block.get("tool_use_id") in asked
++                  and block.get("is_error") is not True):
++                done.append(asked[block["tool_use_id"]])
++    edits: dict[str, str] = {}
++    for path in done:
++        candidate = Path(path) if Path(path).is_absolute() else workspace / path
++        try:
++            real = candidate.resolve(strict=True)
++            relative = real.relative_to(root)
++            if not real.is_file() or not relative.parts:
++                continue
++            digest = hashlib.sha256()
++            with real.open("rb") as handle:
++                for chunk in iter(lambda: handle.read(1 << 20), b""):
++                    digest.update(chunk)
++        except (OSError, ValueError):
++            continue
++        edits.pop(relative.as_posix(), None)
++        edits[relative.as_posix()] = digest.hexdigest()
++    return tuple(edits.items())
++
++
+ _LOCAL_MARKDOWN_CITATION = re.compile(
+     r"!?\[([^\]\r\n]+)\]\(\s*"
+     r"(?:<(?:file://)?(?:/(?:Users|home|root|Volumes|private/var)/|~/)[^>\r\n]*>"
+@@ -10973,7 +11027,8 @@ class HostNativeCliMixin:
+         if not run_id or not worker.get("_run_attempt_id"):
+             return
+         scope = self._read_native_image_scope(str(worker.get("worker_id") or ""), run_id)
+-        self._capture_native_output_files(worker, str(info.workspace_dir or ""), scope, run_id, output)
++        self._capture_native_output_files(worker, str(info.workspace_dir or ""), scope, run_id, output,
++                                          native_edits=tuple(worker.get("_native_edits") or ()))
+ 
+     def _release_run_transcript(self, run_root: Path) -> None:
+         """End every earlier launch's claim on the run root, then its exit code and start permit,
+@@ -11786,7 +11841,8 @@ raise SystemExit(exit_code)
+         destinations = [(match.group(2).strip(), None)
+                         for match in NATIVE_MARKDOWN_LINK_OR_ESCAPE.finditer(body)
+                         if match.group(2) is not None]
+-        destinations.extend(native_edits)
++        if not destinations:  # (only where the answer selects no file by a link: a Worker whose model names its files
++            destinations.extend(native_edits)  # in code, never linking them, still delivers what it made this run)
+         for destination, expected_digest in destinations:
+             if expected_digest is None:
+                 if destination.startswith("<") and destination.endswith(">"):
+diff --git a/runtime_phase1/tests/test_native_edit_output_files.py b/runtime_phase1/tests/test_native_edit_output_files.py
+new file mode 100644
+index 0000000..f809a4c
+--- /dev/null
++++ b/runtime_phase1/tests/test_native_edit_output_files.py
+@@ -0,0 +1,106 @@
++"""A Claude Code Worker whose final answer names its files in code, never linking them, still delivers the files its
++own tools wrote in that run (its stream-json transcript), as a Worker that links them does. A link still decides where
++there is one; reading or naming a file, a failed edit and a write outside the workspace deliver nothing."""
++import hashlib
++import json
++
++from workers_projects_runtime import profile_runtime
++from test_native_image_output import fixture
++
++RUN, ATTEMPT = "run-current", "attempt-current"
++
++
++def mission(tmp_path):
++    runtime, worker, info, scope, _ = fixture(tmp_path, "claude")
++    worker = {**worker, "bootstrap_bundle_json": "{}", "trusted_run_lane": "mission", "_active_run_id": RUN,
++              "_run_attempt_id": ATTEMPT}
++    scope.update(images=[], file_output_transport="artifact_sha256", attempt_id=ATTEMPT)
++    scope.pop("output_transport", None)
++    run_root = runtime._run_root(worker["worker_id"], RUN)
++    run_root.mkdir(parents=True, exist_ok=True)
++    profile_runtime._atomic_write_private_text(run_root / "native-image-scope.json", json.dumps(scope, sort_keys=True))
++    return runtime, worker, info
++
++
++def transcript(*events, result="Created `counted.txt` in the workspace."):
++    lines = [json.dumps({"type": "system", "subtype": "init", "session_id": "native-session"})]
++    for n, (tool, arguments, ok) in enumerate(events):
++        lines.append(json.dumps({"type": "assistant", "message": {"content": [
++            {"type": "tool_use", "id": f"tool-{n}", "name": tool, "input": arguments}]}}))
++        lines.append(json.dumps({"type": "user", "message": {"content": [
++            {"type": "tool_result", "tool_use_id": f"tool-{n}", "content": "done" if ok else "failed",
++             **({} if ok else {"is_error": True})}]}}))
++    lines.append(json.dumps({"type": "result", "subtype": "success", "result": result, "session_id": "native-session"}))
++    return "\n".join(lines) + "\n"
++
++
++def listed(runtime, worker):
++    return runtime.published_output_files(worker, RUN, ATTEMPT)
++
++
++def test_files_its_own_tools_wrote_are_its_files_when_it_links_none(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    workspace = tmp_path / "workspace"
++    made = workspace / "counted.txt"
++    made.write_text("1\n2\n3\n")
++    edited = workspace / "notes" / "plan.md"
++    edited.parent.mkdir()
++    edited.write_text("# Plan\nstep two\n")
++    read_only = workspace / "input.csv"
++    read_only.write_text("a,b\n")
++    stdout = transcript(("Write", {"file_path": str(made), "content": "1\n2\n3\n"}, True),
++                        ("Edit", {"file_path": "notes/plan.md", "old_string": "one", "new_string": "two"}, True),
++                        ("Read", {"file_path": str(read_only)}, True))
++    _session, answer = runtime._parse_output(worker, stdout, "", info)
++    assert answer == "Created `counted.txt` in the workspace."
++    assert listed(runtime, worker) == [
++        {"path": "counted.txt", "sha256": hashlib.sha256(made.read_bytes()).hexdigest()},
++        {"path": "notes/plan.md", "sha256": hashlib.sha256(edited.read_bytes()).hexdigest()},
++    ]
++    assert runtime.provider_native_output_file_rejections(worker, {"run_id": RUN, "worker_id": worker["worker_id"],
++                                                                   "active_attempt_id": ATTEMPT}) == []
++
++
++def test_a_link_still_decides_where_there_is_one(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    workspace = tmp_path / "workspace"
++    chosen, scratch = workspace / "report.txt", workspace / "scratch.txt"
++    chosen.write_text("the report\n")
++    scratch.write_text("working notes\n")
++    stdout = transcript(("Write", {"file_path": str(chosen), "content": "the report\n"}, True),
++                        ("Write", {"file_path": str(scratch), "content": "working notes\n"}, True),
++                        result=f"Done: [the report]({chosen.as_uri()}).")
++    runtime._parse_output(worker, stdout, "", info)
++    assert [item["path"] for item in listed(runtime, worker)] == ["report.txt"]
++
++
++def test_a_failed_edit_a_write_elsewhere_or_nothing_written_delivers_nothing(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    workspace = tmp_path / "workspace"
++    failed = workspace / "failed.txt"
++    failed.write_text("old\n")
++    elsewhere = tmp_path / "outside" / "private.txt"
++    elsewhere.parent.mkdir()
++    elsewhere.write_text("not the workspace\n")
++    stdout = transcript(("Edit", {"file_path": str(failed), "old_string": "x", "new_string": "y"}, False),
++                        ("Write", {"file_path": str(elsewhere), "content": "not the workspace\n"}, True),
++                        ("Write", {"file_path": str(workspace / ".hidden" / "state.json"), "content": "{}"}, True),
++                        ("Write", {"file_path": str(workspace / "gone.txt"), "content": "removed after"}, True))
++    (workspace / ".hidden").mkdir()
++    (workspace / ".hidden" / "state.json").write_text("{}")
++    runtime._parse_output(worker, stdout, "", info)
++    assert listed(runtime, worker) == []
++    assert runtime.provider_native_output_file_rejections(worker, {"run_id": RUN, "worker_id": worker["worker_id"],
++                                                                   "active_attempt_id": ATTEMPT}) == []
++
++
++def test_the_workers_words_are_still_kept_free_of_local_paths(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    made = tmp_path / "workspace" / "counted.txt"
++    made.write_text("1\n")
++    words = "Created /Users/synthetic/Workers/job/counted.txt with the numbers."
++    _session, answer = runtime._parse_output(
++        worker, transcript(("Write", {"file_path": str(made), "content": "1\n"}, True), result=words), "", info)
++    assert [item["path"] for item in listed(runtime, worker)] == ["counted.txt"]
++    assert "/Users/" not in profile_runtime._redact_text(answer)
++    assert "[REDACTED_LOCAL_PATH]" in profile_runtime._redact_text(answer)

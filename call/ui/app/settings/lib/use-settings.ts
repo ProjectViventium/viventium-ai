@@ -1,0 +1,148 @@
+'use client';
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
+import { type Change, type Settings, look, save as post, show } from './api';
+import { recall, remember } from './last';
+
+const BUSY = 2000; // ms between looks while something is under way (a change applied, an install, a sign-in)
+const CALM = 8000; // ms between the server's cheap answers otherwise, only while this tab is seen
+const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a fresh look at once
+
+// The settings, live. They show at once (the server's last look), and a fresh look replaces them silently. A change
+// shows at once (what you chose), is saved by itself, and is put back with a plain reason if this Mac cannot run it.
+// While something is under way the page looks afresh every two seconds; otherwise it asks the server's cheap answer
+// every eight, and not at all while its tab is hidden (seen again, it looks afresh at once). Opened again in this
+// window, it shows what it last showed at once, before any answer (lib/last.ts).
+export function useSettings() {
+  const [settings, setSettings] = useState<Settings | null>(() => recall<Settings>('settings'));
+  const [notice, setNotice] = useState('');
+  const [saving, setSaving] = useState(0);
+  const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
+  const [seen, setSeen] = useState(true); // (a tab opened in the background: corrected on mount, below)
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const pending = useRef(0);
+  const asked = useRef(0); // (each look in order: an answer to an older one never paints over a newer one's)
+  const painted = useRef(0);
+  const read = useRef(false); // (a good answer since this page opened)
+  const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    remember('settings', settings);
+  }, [settings]);
+
+  const say = useCallback((text: string) => {
+    setNotice(text);
+    if (noticeTimer.current) clearTimeout(noticeTimer.current);
+    if (text) noticeTimer.current = setTimeout(() => setNotice(''), 7000);
+  }, []);
+
+  const refresh = useCallback(
+    async (fresh = true) => {
+      if (pending.current) return; // never paint an older answer over a choice still being saved
+      const mine = ++asked.current;
+      try {
+        const answer = await look(fresh);
+        read.current = true;
+        if (!pending.current && mine > painted.current) {
+          painted.current = mine;
+          setSettings(answer.settings);
+        }
+        if (!fresh && answer.changed) {
+          void refresh(true); // (something changed since that look: the newer one at once, quietly)
+          return undefined;
+        }
+        return answer.age;
+      } catch {
+        // (what it last showed stays, but never as if current: nothing read since this page opened says so)
+        if (!read.current) say('The settings could not be read. Is Viventium running?');
+      }
+    },
+    [say]
+  );
+
+  useEffect(() => {
+    (async () => {
+      const age = await refresh(false); // (what the server last saw, at once)
+      if (age !== undefined && age > OLD) refresh(true); // (then a fresh look, replacing it silently)
+    })();
+  }, [refresh]);
+
+  useEffect(() => {
+    const look = () => {
+      const now = document.visibilityState !== 'hidden';
+      setSeen(now);
+      if (now) refresh(true); // (seen again: whatever changed meanwhile, a sign-in in the browser too)
+    };
+    setSeen(document.visibilityState !== 'hidden'); // (opened in the background: no looks until it is seen)
+    document.addEventListener('visibilitychange', look);
+    return () => document.removeEventListener('visibilitychange', look);
+  }, [refresh]);
+
+  const busy = settings
+    ? (settings.applying.state !== 'idle' && settings.applying.state !== 'failed') ||
+      settings.installing ||
+      settings.accounts.some(
+        (a) =>
+          a.plan?.accounts?.some((added) => added.status === 'connecting') ||
+          a.plan?.signing_in ||
+          !!a.mind?.setup ||
+          a.mind?.pending ||
+          a.mind?.checking
+      ) || // (a sign-in runs, or the Keychain has not said yet)
+      // (calling from away with a step left: Tailscale's state is asked in a fresh look, never watched; away.tsx)
+      !!(settings.channels.phone.away?.on && settings.channels.phone.away.step !== 'ready')
+    : false;
+  useEffect(() => {
+    const now = () => refresh(true);
+    window.addEventListener('vs-look', now); // an install was just started (components/install.tsx)
+    return () => window.removeEventListener('vs-look', now);
+  }, [refresh]);
+  useEffect(() => {
+    if (!seen) return;
+    const timer = setInterval(() => refresh(busy), busy ? BUSY : CALM);
+    return () => clearInterval(timer);
+  }, [busy, seen, refresh]);
+
+  // One change at a time, in the order you made them. `now` paints your choice before the answer comes.
+  const save = useCallback(
+    (change: Change, now?: (s: Settings) => Settings) => {
+      pending.current += 1;
+      setSaving((n) => n + 1);
+      let before: Settings | null = null;
+      if (now)
+        setSettings((had) => {
+          before = had;
+          return had ? now(had) : had;
+        });
+      const run = queue.current.then(async () => {
+        const saved = await post(change);
+        pending.current -= 1;
+        setSaving((n) => n - 1);
+        painted.current = asked.current; // (a look asked before this answer is older than it)
+        if (saved.ok && saved.state) {
+          // A successful off and on can both happen while the conversation is hidden.
+          // Deliver both in save order so the hidden renderer releases resources and can retry.
+          window.dispatchEvent(new CustomEvent(SOUL_SAVED, { detail: soulView(saved.state) }));
+          if (!pending.current) setSettings(saved.state);
+          setSaved((n) => n + 1);
+          return true;
+        }
+        say(saved.why || 'That could not be saved.');
+        if (!pending.current) {
+          if (before) setSettings(before); // (put back as it was at once; the fresh look follows)
+          try {
+            setSettings(await show(true));
+          } catch {
+            /* the next look will bring it */
+          }
+        }
+        return false;
+      });
+      queue.current = run.catch(() => undefined);
+      return run;
+    },
+    [say]
+  );
+
+  return { settings, save, notice, say, saving: saving > 0, saved, refresh };
+}

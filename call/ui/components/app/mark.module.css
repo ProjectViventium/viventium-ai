@@ -1,0 +1,12 @@
+/* Viventium's mark (components/app/mark.tsx): a photoreal render of the V, made alive with light only. */
+.mark {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  user-select: none;
+}
+/* On the light page the same render is read as ink on pearl. */
+:global(html:not(.dark)) .mark > img,
+:global(html:not(.dark)) .mark > canvas {
+  filter: invert(1) hue-rotate(180deg) contrast(1.35);
+}

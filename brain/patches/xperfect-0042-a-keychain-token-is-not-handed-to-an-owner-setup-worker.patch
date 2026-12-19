@@ -1,0 +1,78 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index c24a6dd..01ecfa2 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -845,14 +845,24 @@ _TELEMETRY_TOKEN_PATTERNS = {
+ _OWNER_SIGN_IN_SOURCES = frozenset({"owner_managed", "keychain_access_token", "explicit_access_token"})
+ 
+ 
+-def _owner_setup_environment(env: dict[str, str]) -> None:
+-    """The owner's own home and Claude Code folder, as this service itself runs (the Worker's private session folder
+-    is left): Claude Code then reads the owner's settings, plugins, skills, agents and servers as it does by itself.
+-    Credential selection is unchanged (CLAUDE_SECURESTORAGE_CONFIG_DIR, a token in the environment)."""
++def _owner_setup_environment(env: dict[str, str], *, keychain_token: bool = False) -> None:
++    """The owner's own home, user and Claude Code folder, as this service itself runs (the Worker's private session
++    folder is left): Claude Code then reads the owner's settings, plugins, skills, agents and servers as it does by
++    itself. keychain_token: the access token read from the owner's own keychain is not handed over; with the owner's
++    home, user and folder Claude Code reaches that sign-in itself and renews it there, and the account's own skills
++    come with it (a bare access token leaves them out). Any other credential selection is unchanged (an explicit
++    token is the operator's choice)."""
++    from .provider_accounts import _owner_identity
++
+     home = Path(str(os.environ.get("HOME") or ""))
+     if not home.is_absolute() or home.is_symlink() or not home.is_dir():
+         raise RuntimeErrorBase("The owner's home is unavailable for the owner's Claude Code setup")
+-    env["HOME"] = str(home)
++    identity = _owner_identity()
++    env.update(HOME=str(home), USER=identity["USER"], LOGNAME=identity["LOGNAME"])
++    if keychain_token:
++        for name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES"):
++            env.pop(name, None)
++        env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = ""  # (the owner's default store, as owner_managed selects it)
+     folder = str(os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+     if folder:
+         env["CLAUDE_CONFIG_DIR"] = folder
+@@ -17491,6 +17501,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             runtime_name=self.runtime_name,
+         )
+         owner_sign_in = MARKER in worker  # (this Mac's owner's own sign-in: _owner_setup_allowed)
++        auth_source = ""
+         if MARKER in worker:
+             # Its lease already projected and checked the exact current OS identity.
+             command.extend(["--setting-sources", ""])
+@@ -17594,7 +17605,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             custom_route=custom_route, api_key=bool(use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip()),
+         ):
+             command = _with_owner_setup(command)
+-            _owner_setup_environment(env)
++            _owner_setup_environment(env, keychain_token=auth_source == "keychain_access_token")
+         return command, env
+ 
+     def _owner_setup_allowed(self, worker: dict, *, restricted: bool, read_only: bool, native_web_locked: bool,
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 9537c5b..e8923f9 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -13523,6 +13523,8 @@ def _owner_setup_build(tmp_path, monkeypatch, source, bundle, *, conversation=Fa
+             env.update(HOME=str(owner), CLAUDE_SECURESTORAGE_CONFIG_DIR="")
+         elif source in {"keychain_access_token", "explicit_access_token", "projected_access_token"}:
+             env["CLAUDE_CODE_OAUTH_TOKEN"] = "synthetic-access"
++            if source == "keychain_access_token":
++                env.update(CLAUDE_CODE_OAUTH_SCOPES="user:inference", CLAUDE_SECURESTORAGE_CONFIG_DIR="/private-store")
+         return source
+ 
+     monkeypatch.setattr(runtime, "_inject_private_subscription_auth", selected)
+@@ -13558,7 +13560,12 @@ def test_owner_setup_starts_a_task_worker_as_claude_code_starts_by_itself(tmp_pa
+     assert command[command.index("--permission-mode") + 1] == "bypassPermissions"
+     assert env["HOME"] == str(tmp_path / "owner-home")
+     assert env.get("CLAUDE_CONFIG_DIR") == (str(tmp_path / "owner-claude") if owner_folder else None)
+-    assert (env.get("CLAUDE_CODE_OAUTH_TOKEN") == "synthetic-access") is (source != "owner_managed")
++    assert env["USER"] and env["LOGNAME"]  # (as the owner's own login is reached)
++    # A token read from the owner's keychain is not handed over (a bare token leaves the account's own skills out):
++    # Claude Code reaches that sign-in itself in the owner's default store. An explicit token is the operator's.
++    assert (env.get("CLAUDE_CODE_OAUTH_TOKEN") == "synthetic-access") is (source == "explicit_access_token")
++    if source == "keychain_access_token":
++        assert "CLAUDE_CODE_OAUTH_SCOPES" not in env and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+ 
+ 
+ @pytest.mark.parametrize("source,case", [

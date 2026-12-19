@@ -1,0 +1,813 @@
+"""Her quick helpers: the small questions asked beside the conversation (a one-word check, Deep Memory's judgement,
+Feelings' appraisal, a summary of your Life). Not the one you talk to: these never speak.
+
+Where they are asked is the profile's HELPERS, first to last, for every question, a quick check during a call too; the
+first that answers is used, and a helper that fails is passed over for a while (a missing deployment or key for ten
+minutes, a timeout for one). The requirement for Hybrid, which had kept them on this Mac: every model that is not the
+one you talk to runs online, Claude first with OpenAI as its fallback (without that, Hybrid could not go live):
+
+    HELPERS=claude:claude-opus-5-5,openai:gpt-6.1-sol,mac       Hybrid and Cloud: Claude, then OpenAI, then this Mac
+    (unset)                                                      Local: this Mac (MEMORY_URL, MEMORY_MODEL)
+
+A question's time (`wait`) is shared in that order: each helper gets what is left, less a moment kept for this Mac when
+it is the backup still to come, so a slow online helper never leaves the last backup no time at all. Nothing is moved
+ahead of his order to be faster: a quick check put this Mac before OpenAI (HELPERS_FAST);
+that setting is no longer read. Each answer says which one gave it (`Answer.route`), what failed before it and why
+(`tried`), how long each one took (`took`) and the time it had (`budget`).
+
+claude: your Claude sign-ins first, then your Anthropic key, or the model on your Microsoft Foundry resource where there
+    is no key. Each Claude sign-in of yours is asked in turn: this Mac's own, then each Claude account you added on the
+    Accounts page that is ready and on, in the page's order (none when your Claude plan is off there). One found at its
+    limit or needing a log-in rests (core/accounts, across her processes, a Worker's finding of it too): passed over at
+    no cost until its rest is over, then asked again. Your key only after them (no paid key while a plan has room), and
+    only when you chose it for her mind (chosen), with part of the wait kept for it (KEY_RESERVE) so a sign-in that
+    hangs never leaves it no time.
+openai: the OpenAI mind's Responses endpoint and key, when you chose that key for her mind or its backup, or your
+    explicit helper endpoint; a key saved and chosen for nothing is never asked ("not_chosen").
+chatgpt_plan: Light's selected ChatGPT grant, inside an attended turn.
+mac: this Mac's helper server.
+"""
+import asyncio
+import subprocess
+import json
+import logging
+import os
+import re
+import tempfile
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+log = logging.getLogger("helpers")
+
+SLOW, DOWN = 60.0, 600.0  # seconds a helper is passed over: after a timeout or outage; after a missing key or model
+# What is kept for this Mac when it is the backup still to come: warm, it answers a quick check in 0.05 to 0.2 s.
+MAC_RESERVE = 0.5
+# This Mac's model when it thinks: its maker's card says thinking at temperature 0.6 and top_p 0.95, never greedy, which
+# can repeat without end (recorded: Deep Memory's judge at 0 reworded its answer to the end of its room in 4 of 17
+# thoughts; at these, 16 of 16 right, none cut, as recorded). Without thinking it stays at 0.
+MAC_THINKING = {"temperature": 0.6, "top_p": 0.95}
+# Their Anthropic key, asked as its own step after each of their Claude sign-ins (no paid key while a plan has room),
+# and the part of a question's wait kept for it while it is still to come: a sign-in that hangs (it starts the Claude
+# CLI) never leaves it no time, so a question the key answered before still gets an answer.
+KEY = ":key"
+KEY_RESERVE = 3.0
+_down: dict[str, float] = {}
+UNSET = ("no_key", "not_here", "not_chosen")  # nothing to ask there yet: never passed over, only skipped
+# This request's own setting or content refused (a 400, or the model's refusal): about the request, never the helper's health
+REQUEST_REFUSED = ("status_400", "status_422", "refused")
+_said_fast = False  # (HELPERS_FAST set somewhere: said once in the log that it is not read)
+# A helper is passed over only for a real failure: unreachable, a 5xx, a limit, a sign-in or deployment missing, or a
+# timeout at its own full time (FULL). A timeout inside any shorter time a caller gave is that caller's, never the helper's.
+FULL = 20.0
+CLAUDE_OPUS = "claude-opus-5-5"
+OPENAI_SOL = "gpt-6.1-sol"
+# Thinking effort, low to high, and the levels each helper takes (a card may ask for one its model has not: it gets the
+# nearest, as a Worker does, brain/rounds._effort_on)
+LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "openai": ("none", "low", "medium", "high", "xhigh"),
+           "mac": ("none", "low", "medium", "high")}
+
+
+def nearest(kind: str, effort: str, *, model: str = "") -> str:
+    """The level of `effort` this helper takes, or the nearest it has (the lower one on a tie)."""
+    have = ("low", "medium", "high") if kind in ("openai", "chatgpt_plan") and model == OPENAI_SOL else EFFORTS.get(kind) or LEVELS
+    if effort in have or effort not in LEVELS:
+        return effort
+    at = LEVELS.index(effort)
+    return min(have, key=lambda level: (abs(LEVELS.index(level) - at), LEVELS.index(level)))
+
+
+@dataclass
+class Answer:
+    text: str = ""
+    route: str = ""  # claude | openai | mac, "" when none answered
+    model: str = ""
+    account: str = ""  # the Claude account you added that answered (its id); "" for this Mac's own sign-in or a key
+    # (route, why it was passed over), in order; a Claude account you added is "claude@<its id>"
+    tried: list[tuple[str, str]] = field(default_factory=list)
+    took: list[tuple[str, float]] = field(default_factory=list)  # (route, seconds), each one asked, in order
+    budget: float = 0.0  # the time the question had, in seconds
+    cut: bool = False  # it stopped at its token limit, by the model's own finish reason (its text may end mid-way)
+    told: bool = False  # the route that answered gave a finish reason (cut is its word); False: none came
+
+
+class Said(str):
+    """A helper's text with the model's own finish reason: cut, it stopped at its token limit; told, its route gave a
+    finish reason at all (a route without one: told False, and its text is the only sign)."""
+    cut: bool = False
+    told: bool = False
+
+
+def _said(text: str, cut: bool | None) -> str:
+    """cut None: the route gave no finish reason."""
+    said = Said(text or "")
+    said.cut, said.told = bool(cut), cut is not None
+    return said
+
+
+def _openai_cut(reply) -> bool:
+    details = getattr(reply, "incomplete_details", None)
+    return getattr(reply, "status", "") == "incomplete" and getattr(details, "reason", "") == "max_output_tokens"
+
+
+def routes(fast: bool = False) -> list[tuple[str, str]]:
+    """The helpers to ask, in his order (HELPERS): [(kind, model)]. The same for a quick check (fast)."""
+    global _said_fast
+    if os.environ.get("HELPERS_FAST") and os.environ.get("HELPERS_FAST") != os.environ.get("HELPERS") and not _said_fast:
+        _said_fast = True
+        log.info("HELPERS_FAST is not read: a quick check follows HELPERS, his order")
+    from core import chatgpt_authorization as auth
+
+    approval = auth.current.get()
+    attended = approval is not None and approval.purpose == auth.Purpose.TURN and not approval.denied
+    spec = os.environ.get("HELPERS") or "mac"
+    out = []
+    for part in (p.strip() for p in spec.split(",")):
+        if not part:
+            continue
+        kind, _, model = part.partition(":")
+        kind = kind.strip()
+        if kind == "chatgpt_plan" and not attended:
+            continue
+        default = os.environ.get("MEMORY_MODEL", "qwen3.6:latest") if kind == "mac" else OPENAI_SOL if kind == "chatgpt_plan" else ""
+        out.append((kind, model.strip() or default))
+    if attended and os.environ.get("QUEEN") == "chatgpt_plan" and all(kind != "chatgpt_plan" for kind, _ in out):
+        out.insert(0, ("chatgpt_plan", OPENAI_SOL))
+    return out
+
+
+def available() -> bool:
+    """Whether any helper can be asked here (an online one, or this Mac's helper server)."""
+    return any(kind != "mac" or os.environ.get("MEMORY_URL") for kind, _ in routes())
+
+
+def online() -> bool:
+    """Whether the first helper is online (the settings page and the docs say where they run)."""
+    first = routes()[0][0] if routes() else "mac"
+    return first != "mac"
+
+
+QUICK = ("", "none", "minimal")  # efforts at which a helper answers without thinking first
+
+
+def _online_wait(kind: str, left: float, later: list[tuple]) -> float:
+    if kind in ("claude", "xai_plan", "chatgpt_plan") and _openai_access()[1] and chosen("OPENAI_API_KEY") and any(
+            name == "openai" and _down.get(f"{name}:{model}", 0) <= time.monotonic() for name, model, *_ in later):
+        return left / 2
+    return left
+
+
+PLAN = "claude-code"  # (their Claude plan on the Accounts page: the route its switch turns off, settings/service.py)
+
+
+def _turned_off() -> set[str]:
+    """The routes he turned off on the Accounts page (accounts_off: "claude-code", "claude-code@<id>"), read at each
+    question, as each Worker job reads them (brain/xperfect.turned_off)."""
+    from core.state import setting
+    off = setting("accounts_off", []) or []
+    return {str(t) for t in off} if isinstance(off, list) else set()
+
+
+def _sign_ins() -> list[str]:
+    """His Claude sign-ins a helper asks, in his order: this Mac's own ("") and each account he added (its id), none he
+    turned off or removed. With none on, this Mac's own step stays, and says no_key, as before."""
+    from core import accounts
+    off = _turned_off()
+    routes = [t for t in accounts.ordered([PLAN, *(f"{PLAN}@{a['id']}" for a in accounts.added("claude"))]) if t not in off]
+    return [t.partition("@")[2] for t in routes] or [""]
+
+
+def first_sign_in() -> tuple[str, str]:
+    """The Claude sign-in her chat mind on the Claude subscription starts on (brain/fastmind): the first in his order
+    that is on (_sign_ins), one resting (core/accounts.resting) only after the others; (id, home) of an account he added,
+    ("", "") for this Mac's own."""
+    from core import accounts
+    sign_ins = _sign_ins()
+    awake = [a for a in sign_ins if not accounts.resting(f"{PLAN}@{a}" if a else PLAN)]
+    first = (awake or sign_ins)[0]
+    home = next((a["home"] for a in accounts.added("claude") if a["id"] == first), "") if first else ""
+    return (first, home) if home else ("", "")
+
+
+def _uses_sign_ins(kind: str) -> bool:
+    return kind == "claude"
+
+
+def _plan_step(kind: str, account: str | None) -> bool:
+    """A step on one of his Claude sign-ins: this Mac's own ("") or an added account (its id); not his key, not Foundry."""
+    return _uses_sign_ins(kind) and account is not None and account != KEY
+
+
+def _steps(order: list[tuple[str, str]], sign_ins: list[str]) -> list[tuple[str, str, str | None]]:
+    """Each helper of his order as the steps asked: Claude as his sign-ins first (in his order: _sign_ins), his key after
+    them, and Foundry, which has no sign-in of its own, only where there is no key (as before)."""
+    steps = []
+    for kind, model in order:
+        if not _uses_sign_ins(kind):
+            steps.append((kind, model, ""))
+            continue
+        steps.extend((kind, model, account) for account in sign_ins)
+        if os.environ.get("ANTHROPIC_API_KEY") and chosen("ANTHROPIC_API_KEY"):
+            steps.append((kind, model, KEY))
+        elif _foundry_resource() and os.environ.get("OPENAI_API_KEY"):
+            steps.append((kind, model, None))
+    return steps
+
+
+def _timed_steps(order, deadline, reserve_mac=False):
+    for at, (kind, model, account) in enumerate(order):
+        if at == 0 or order[at - 1][:2] != (kind, model):  # (a helper's first step: its own sign-in may not be first)
+            now = time.monotonic()
+            left = deadline - now
+            later = order[at + 1:]
+            keep = MAC_RESERVE if reserve_mac and kind != "mac" and os.environ.get("MEMORY_URL") and any(
+                name == "mac" and _down.get(f"{name}:{m}", 0) <= now for name, m, _ in later) else 0
+            end = now + _online_wait(kind, max(left - keep, min(left, 0.2)), later)
+            key = next((f"{n}:{m}{KEY}" for n, m, a in later if n == kind and a == KEY), "")
+            signed_end = end - min(KEY_RESERVE, (end - now) / 2) if key and _down.get(key, 0) <= now else end
+        yield kind, model, account, signed_end if _plan_step(kind, account) else end
+
+
+def _step_names(kind, model, account):
+    if account is None:
+        return f"foundry:{model}", "foundry"
+    if account == KEY:
+        return f"{kind}:{model}{KEY}", f"{kind}_key"
+    if account:
+        return f"{kind}:{model}@{account}", f"{kind}@{account}"
+    return f"{kind}:{model}", kind
+
+
+def account_label(account: str) -> str:
+    """A Claude account he added, as the Accounts page names it ("Claude 2"), for the record of what answered."""
+    from core import accounts
+    return next((a.get("label") or "" for a in accounts.added("claude") if a["id"] == account), "") or "an added account"
+
+
+def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = False, fast: bool = False,
+        think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None) -> Answer:
+    """One answer from the first helper that gives one, asked in his order. messages: OpenAI-style [{role, content}],
+    system first. think: it thinks before it answers (a summary of your Life must be true; a one-word check must be
+    quick). fast: a quick check during a call (this Mac's helper is then kept loaded for the next one).
+    effort: the exact thinking effort a card chose (low … max, or none), given to every helper as its own setting
+    (Claude's effort, OpenAI's reasoning effort, this Mac's reasoning effort); unset, each helper's usual level.
+    only: these of his helpers, in his order (unset: all of them). The Subconscious asks the online ones here and this
+    Mac's itself, where its part waits for her and stops when she speaks (brain/rounds.py)."""
+    if effort:
+        think = effort not in QUICK
+    answer = Answer(budget=wait)
+    deadline = time.monotonic() + wait
+    from core import accounts
+    chain = routes(fast) if only is None else [route for route in routes(fast) if route in only]
+    sign_ins = accounts.during_question(_sign_ins, default=[""]) if any(_uses_sign_ins(k) for k, _ in chain) else [""]
+    order = _steps(chain, sign_ins)
+    for kind, model, account, end in _timed_steps(order, deadline, reserve_mac=True):
+        name, said = _step_names(kind, model, account)
+        left = deadline - time.monotonic()
+        if left <= 0.05:
+            answer.tried.append((said, "out_of_time"))
+            break
+        if time.monotonic() >= end:
+            answer.tried.append((said, "out_of_time"))
+            continue
+        if _down.get(name, 0) > time.monotonic() or (_plan_step(kind, account) and accounts.during_question(
+                accounts.resting, f"{PLAN}@{account}" if account else PLAN, default=False)):
+            answer.tried.append((said, "passed_over"))
+            continue
+        given = end - time.monotonic()
+        if given <= 0:
+            answer.tried.append((said, "out_of_time"))
+            continue
+        began = time.monotonic()
+        try:
+            ask_one = {"claude": _claude, "openai": _openai, "mac": _mac, "xai_plan": _grok_sync,
+                       "chatgpt_plan": _chatgpt_sync}[kind]
+            text = ask_one(model, messages, max_tokens, given, json_out, think, fast,
+                           **({"effort": nearest(kind, effort)} if effort else {}),
+                           **({"account": account} if account != "" else {}))
+        except KeyError:
+            answer.tried.append((said, "unknown_helper"))
+            continue
+        except Unavailable as e:
+            # Passed over for a while only for what is the helper's: never a setting not there yet (a key added is
+            # used at once), a caller's time too short to answer in, or a refusal of the request's own setting (400).
+            short = e.why == "timeout" and given < FULL
+            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in REQUEST_REFUSED:
+                _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
+            if e.why not in UNSET:
+                answer.took.append((said, round(time.monotonic() - began, 3)))
+            if short:
+                e.why = "timeout_short_budget"
+            answer.tried.append((said, e.why))
+            log.debug("helper %s passed over: %s", name, e.why)
+            continue
+        answer.took.append((said, round(time.monotonic() - began, 3)))
+        if text.strip():
+            answer.text, answer.route, answer.model, answer.account = text.strip(), kind, model, (account if account != KEY else "") or ""
+            answer.cut, answer.told = bool(getattr(text, "cut", False)), bool(getattr(text, "told", False))
+            return answer
+        answer.tried.append((said, "empty"))
+    return answer
+
+
+def json_object(text: str):
+    """The first JSON object in a helper's answer (a model may wrap it in a code fence), or None."""
+    found = re.search(r"\{.*\}", text or "", re.S)
+    if not found:
+        return None
+    try:
+        return json.loads(found.group(0))
+    except ValueError:
+        return None
+
+
+async def ask_async(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = False,
+                    think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None) -> Answer:
+    """Cancellable online helpers for background parts. The same order, health and receipts as ask()."""
+    answer = Answer(budget=wait)
+    deadline = time.monotonic() + wait
+    if effort:
+        think = effort not in QUICK
+    from core import accounts
+    chain = [r for r in routes() if r[0] != "mac" and (only is None or r in only)]
+    sign_ins = (await accounts.during_question_async(_sign_ins, default=[""])
+                if any(_uses_sign_ins(k) for k, _ in chain) else [""])
+    order = _steps(chain, sign_ins)
+    for kind, model, account, end in _timed_steps(order, deadline):
+        name, said = _step_names(kind, model, account)
+        left = deadline - time.monotonic()
+        if left <= 0.05:
+            answer.tried.append((said, "out_of_time"))
+            break
+        if time.monotonic() >= end:
+            answer.tried.append((said, "out_of_time"))
+            continue
+        if _down.get(name, 0) > time.monotonic() or (_plan_step(kind, account) and await accounts.during_question_async(
+                accounts.resting, f"{PLAN}@{account}" if account else PLAN, default=False)):
+            answer.tried.append((said, "passed_over"))
+            continue
+        began = time.monotonic()
+        given = end - began
+        if given <= 0:
+            answer.tried.append((said, "out_of_time"))
+            continue
+        try:
+            found_effort = nearest(kind, effort) if effort else ""
+            if kind == "chatgpt_plan":
+                text = await _chatgpt(model, messages, max_tokens, given, json_out, think, found_effort)
+            else:
+                text = await _online_async(kind, model, messages, max_tokens, given, json_out, think, found_effort,
+                                           **({"account": account} if account != "" else {}))
+        except Unavailable as e:
+            short = e.why == "timeout" and given < FULL
+            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in REQUEST_REFUSED:
+                _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
+            if e.why not in UNSET:
+                answer.took.append((said, round(time.monotonic() - began, 3)))
+            answer.tried.append((said, "timeout_short_budget" if short else e.why))
+            continue
+        answer.took.append((said, round(time.monotonic() - began, 3)))
+        if text.strip():
+            answer.text, answer.route, answer.model, answer.account = text.strip(), kind, model, (account if account != KEY else "") or ""
+            answer.cut, answer.told = bool(getattr(text, "cut", False)), bool(getattr(text, "told", False))
+            return answer
+        answer.tried.append((said, "empty"))
+    return answer
+
+
+async def _online_async(kind, model, messages, max_tokens, wait, json_out, think, effort, account=""):
+    """Native SDK async clients: cancellation closes the in-flight request and its client."""
+    if kind == "xai_plan":
+        return await _grok(model, messages, max_tokens, wait, json_out, think, effort)
+    if kind == "claude":
+        import anthropic
+        if account is None:
+            resource, wait = await _foundry_without_login(wait)
+            client = anthropic.AsyncAnthropicFoundry(resource=resource, api_key=os.environ["OPENAI_API_KEY"],
+                                                     max_retries=0, timeout=wait)
+        elif account == KEY:
+            if not os.environ.get("ANTHROPIC_API_KEY"):
+                raise Unavailable("no_key")
+            client = anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=0, timeout=wait)
+        else:
+            return await _claude_plan(model, messages, max_tokens, wait, json_out, think, effort, account)
+        try:
+            async with client:
+                reply = await client.messages.create(**_claude_request(model, messages, max_tokens, json_out, think, effort))
+        except anthropic.APIError as e:
+            raise _unavailable(e) from None
+        if reply.stop_reason == "refusal":
+            raise Unavailable("refused")
+        return _said("".join(block.text for block in reply.content if block.type == "text"), reply.stop_reason == "max_tokens")
+    if kind != "openai":
+        raise Unavailable("unknown_helper")
+    import openai
+    url, key = _openai_access()
+    if not key:
+        raise Unavailable("no_key", lasting=True)
+    if not chosen("OPENAI_API_KEY"):
+        raise Unavailable("not_chosen")
+    if os.environ.get("SMALL_MAC_TIER"):
+        from brain.queen import _off_now
+        if await _off_now("OPENAI_API_KEY"):
+            raise Unavailable("no_key")
+    try:
+        async with openai.AsyncOpenAI(base_url=url, api_key=key, max_retries=0, timeout=wait) as client:
+            reply = await client.responses.create(**_openai_request(model, messages, max_tokens, json_out, think, effort))
+    except openai.APIError as e:
+        raise _unavailable(e) from None
+    return _said(reply.output_text, _openai_cut(reply))
+
+
+def _chatgpt_sync(model, messages, max_tokens, wait, json_out, think, _fast, effort=""):
+    return asyncio.run(_chatgpt(model, messages, max_tokens, wait, json_out, think, effort))
+
+
+async def _chatgpt(model, messages, max_tokens, wait, json_out, think, effort):
+    from core import chatgpt_authorization as auth, chatgpt_responses
+    from livekit.agents import APIError
+
+    values = _openai_request(model, messages, max_tokens, json_out, think, effort)
+    try:
+        async with asyncio.timeout(wait), chatgpt_responses.client(purpose=auth.Purpose.HELPERS) as client:
+            stream = await client.responses.create(**values, timeout=wait)
+            async with stream:
+                parts = [event.delta async for event in stream if event.type == "response.output_text.delta"]
+        text = "".join(parts)
+        if json_out:
+            try:
+                valid = isinstance(json.loads(text), dict)
+            except ValueError:
+                valid = False
+            if not valid:
+                raise Unavailable("invalid_json")
+        return text
+    except (APIError, TimeoutError) as error:
+        if state := getattr(error, "plan_state", None):
+            raise Unavailable("rate_limited" if state == "limited" else state) from None
+        raise _unavailable(error) from None
+
+
+def _grok_sync(model, messages, max_tokens, wait, json_out, think, _fast, effort="") -> str:
+    return asyncio.run(_grok(model, messages, max_tokens, wait, json_out, think, effort))
+
+
+async def _grok(model, messages, max_tokens, wait, json_out, think, effort="") -> str:
+    from brain.queen import _mind
+    from livekit.agents import APIConnectOptions, APIError
+    from livekit.agents.llm import ChatContext
+
+    chat = ChatContext()
+    for message in messages:
+        chat.add_message(role=message["role"], content=message["content"])
+    if json_out:
+        chat.add_message(role="system", content="Reply with one JSON object and nothing else.")
+    mind = _mind("xai_plan", model, "low" if effort in QUICK else effort or "low", None)
+    try:
+        async with asyncio.timeout(wait):
+            async with mind.chat(chat_ctx=chat, conn_options=APIConnectOptions(max_retry=0, timeout=wait),
+                                 extra_kwargs={"max_output_tokens": max_tokens + (8000 if think else 1000)}) as stream:
+                return "".join([chunk.delta.content async for chunk in stream if chunk.delta and chunk.delta.content])
+    except (APIError, TimeoutError) as error:
+        raise _unavailable(error) from None
+    finally:
+        await mind.aclose()
+
+
+def _unavailable(error=None, *, status_code=None) -> "Unavailable":
+    status, name = status_code or getattr(error, "status_code", None), type(error).__name__
+    why = ("not_deployed" if status == 404 else "auth" if status in (401, 403) else "rate_limited" if status == 429 else
+           "timeout" if "Timeout" in name else "unreachable" if "Connection" in name else f"status_{status}")
+    return Unavailable(why, lasting=status in (400, 401, 403, 404))
+
+
+class Unavailable(Exception):
+    def __init__(self, why: str, lasting: bool = False):
+        super().__init__(why)
+        self.why, self.lasting = why, lasting
+        self.shared_rest = False
+
+
+def _split(messages: list[dict], json_out: bool) -> tuple[str, list[dict]]:
+    system = "\n\n".join(m["content"] for m in messages if m["role"] == "system")
+    if json_out:
+        system += "\n\nReply with one JSON object and nothing else."
+    rest = [{"role": m["role"], "content": m["content"]} for m in messages if m["role"] in ("user", "assistant")]
+    if not rest or rest[0]["role"] != "user":
+        rest.insert(0, {"role": "user", "content": "(begin)"})
+    return system, rest
+
+
+def claude_effort(think: bool, effort: str) -> str:
+    return (effort or "medium") if think else "low"
+
+
+def _claude_budget(model, max_tokens, think) -> int:
+    return max(8, max_tokens) + (16000 if think else 400 if model == CLAUDE_OPUS else 0)
+
+
+def _claude_request(model, messages, max_tokens, json_out, think, effort) -> dict:
+    system, rest = _split(messages, json_out)
+    request = {"model": model, "max_tokens": _claude_budget(model, max_tokens, think), "system": system, "messages": rest}
+    if model == CLAUDE_OPUS:  # Opus 5.5 always reasons. Use low effort and leave room for its reply.
+        request["output_config"] = {"effort": claude_effort(think, effort)}
+    elif not think:
+        request["thinking"] = {"type": "disabled"}
+    elif effort not in QUICK:
+        request["output_config"] = {"effort": effort}
+    return request
+
+
+async def _claude_process(args: list[str], env: dict, folder: str, prompt: str = "") -> tuple[int, dict]:
+    """The Claude CLI started and read in a thread: asyncio's own subprocess transport starts a process on the event
+    loop, and on a busy Mac one start of this CLI held a call's loop for 166 ms. Cancelled (its wait ran out), it is
+    killed and reaped, as before."""
+    proc = await asyncio.to_thread(subprocess.Popen, args, env=env, cwd=folder, stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        raw, _ = await asyncio.to_thread(proc.communicate, prompt.encode())
+    finally:
+        if proc.poll() is None:
+            with suppress(ProcessLookupError):
+                proc.kill()
+            await asyncio.to_thread(proc.wait)
+    try:
+        result = json.loads(raw)
+    except ValueError:
+        result = None
+    return proc.returncode, result if isinstance(result, dict) else {}
+
+
+SIGNED_IN_FOR, SIGNED_OUT_FOR = 600.0, 60.0  # (how long a Claude Code sign-in check holds: found in; found out)
+_signed_in: dict = {"tool": "", "ok": False, "at": -1e9}  # (this Mac's own sign-in)
+_signed_in_added: dict[str, dict] = {}  # (each added Claude account, by its id: the same check, its own)
+
+
+async def _claude_signed_in(tool: str, env: dict, folder: str, account: str = "") -> bool:
+    """Whether the Claude Code sign-in is there, checked once for a while in this process (SIGNED_IN_FOR), never before
+    each question: each check was a cold process of its own beside the question's. Found signed out, it is checked
+    again sooner (SIGNED_OUT_FOR), so a sign-in made meanwhile is used within a minute; a question it refuses for its
+    sign-in (401, 403) checks again at the next."""
+    now = time.monotonic()
+    known = _signed_in_added.setdefault(account, {"tool": "", "ok": False, "at": -1e9}) if account else _signed_in
+    fresh_for = SIGNED_IN_FOR if known["ok"] else 0 if account else SIGNED_OUT_FOR
+    if known["tool"] == tool and now - known["at"] < fresh_for:
+        return known["ok"]
+    code, auth = await _claude_process([tool, "auth", "status", "--json"], env, folder)
+    if account and (code or type(auth.get("loggedIn")) is not bool
+                    or (auth["loggedIn"] and auth.get("authMethod") != "claude.ai")):
+        raise Unavailable("no_key")
+    ok = bool(auth.get("loggedIn")) and auth.get("authMethod") == "claude.ai"
+    known.update(tool=tool, ok=ok, at=now)
+    return ok
+
+
+# A Claude sign-in that cannot answer, as core/accounts keeps it for a Worker's route (its rest: accounts.RESTS)
+FOUND = {"rate_limited": "provider_rate_limited", "unauthorized": "provider_unauthorized", "forbidden": "provider_forbidden"}
+
+
+def account_env(home: str) -> dict:
+    """What a fresh terminal would have (this Mac's own HOME, so macOS finds his login keychain), with the Claude account
+    he added selected as xPerfect selects it for a Worker on this host: its config folder and its own Keychain item's
+    folder (provider_accounts.runtime_environment; a host Worker's binding, mission_provider_accounts)."""
+    from settings.store import clean_env
+    folder = str(Path(home) / "claude")
+    return {**clean_env(), "CLAUDE_CONFIG_DIR": folder, "CLAUDE_SECURESTORAGE_CONFIG_DIR": folder}
+
+
+async def _claude_plan(model, messages, max_tokens, wait, json_out, think, effort, account: str = "") -> str:
+    """One of his Claude Code sign-ins through its own CLI, with no tools or saved session: this Mac's own (account ""),
+    or a Claude account he added. What it was found (at its limit, needing a log-in, answering) is kept as a Worker's
+    route is (core/accounts), so her next process passes it over, or takes it back, without asking it."""
+    from core import accounts
+    route = f"{PLAN}@{account}" if account else PLAN
+    started = time.time()
+    try:
+        text = await _claude_signed(model, messages, max_tokens, wait, json_out, think, effort, account)
+    except Unavailable as error:
+        if failure := FOUND.get(error.why) or ("provider_auth_missing" if error.why == "signed_out" else ""):
+            await accounts.during_question_async(accounts.down, route, failure, seen=started)
+            error.shared_rest = True
+        if error.why == "signed_out":
+            error.why = "no_key"
+        elif error.why in ("unauthorized", "forbidden"):
+            error.why = "auth"
+        raise
+    if text.strip():
+        await accounts.during_question_async(accounts.up, route, seen=time.time())
+    return text
+
+
+async def _claude_signed(model, messages, max_tokens, wait, json_out, think, effort, account) -> str:
+    from settings.install import tool_path
+    from settings.store import clean_env
+    from core import accounts
+
+    if not (tool := tool_path("claude")):
+        raise Unavailable("no_key")
+    end = asyncio.get_running_loop().time() + wait
+    try:
+        off = await asyncio.wait_for(asyncio.to_thread(_turned_off), wait)
+    except TimeoutError:
+        raise Unavailable("timeout") from None
+    if (f"{PLAN}@{account}" if account else PLAN) in off:  # (each sign-in its own: this Mac's own off or removed,
+        raise Unavailable("no_key")  # an added account is still checked, as on the Worker routes)
+    if account:
+        added = await accounts.during_question_async(accounts.added, "claude", default=[])
+        home = next((a["home"] for a in added if a["id"] == account), "")
+        if not home:
+            raise Unavailable("no_key")
+        env = account_env(home)
+    else:
+        env = clean_env()
+    env.update(DISABLE_NONESSENTIAL_MODEL_CALLS="1", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
+               CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(_claude_budget(model, max_tokens, think)))
+    if not think and model != CLAUDE_OPUS:
+        env["MAX_THINKING_TOKENS"] = "0"
+    system, rest = _split(messages, json_out)
+    prompt = rest[0]["content"] if len(rest) == 1 else json.dumps(rest, ensure_ascii=False)
+    checking_status = True
+    try:
+        async with asyncio.timeout_at(end):
+            with tempfile.TemporaryDirectory(prefix="vx-claude-") as folder:
+                if not await _claude_signed_in(tool, env, folder, account):
+                    # (an added account that is signed out rests; this Mac's own, as before, is looked at again soon)
+                    raise Unavailable("signed_out" if account else "no_key")
+                checking_status = False
+                args = [tool, "--print", "--model", model, "--effort", claude_effort(think, effort),
+                        "--output-format", "json", "--max-turns", "1", "--no-session-persistence", "--safe-mode",
+                        "--tools", "", "--strict-mcp-config", "--no-chrome", "--permission-mode", "dontAsk"]
+                if system:
+                    path = Path(folder) / "system.txt"
+                    path.write_text(system)
+                    args.extend(["--system-prompt-file", str(path)])
+                code, result = await _claude_process(args, env, folder, prompt)
+    except TimeoutError:
+        raise Unavailable("no_key" if account and checking_status else "timeout") from None
+    except OSError:
+        raise Unavailable("no_key" if account and checking_status else "unreachable") from None
+    if code or result.get("is_error"):
+        status = result.get("api_error_status")
+        if status in (401, 403):  # (refused for its sign-in: checked again at the next question)
+            (_signed_in_added.get(account, {}) if account else _signed_in)["at"] = -1e9
+        if status == 401:
+            raise Unavailable("unauthorized", lasting=True)
+        if status == 403:  # (its provider refused this account, typed: marked refused as a Worker's 403 is)
+            raise Unavailable("forbidden", lasting=True)
+        if status is not None:
+            raise _unavailable(status_code=status)
+        raise Unavailable("unreachable")
+    if result.get("stop_reason") == "refusal":
+        raise Unavailable("refused")
+    if set(result.get("modelUsage") or {}) != {model}:
+        raise Unavailable("not_deployed", lasting=True)
+    text = result.get("result")
+    return _said(text if isinstance(text, str) else "", result.get("stop_reason") == "max_tokens")
+
+
+def _claude(model: str, messages: list[dict], max_tokens: int, wait: float, json_out: bool, think: bool,
+            fast: bool = False, effort: str = "", account: str | None = "") -> str:
+    """Claude through one of your Claude Code sign-ins (account "": this Mac's own; an id: one you added), your own key
+    (account KEY), or your Microsoft Foundry resource (account None)."""
+    import anthropic
+    if account is None:
+        resource, wait = asyncio.run(_foundry_without_login(wait))
+        client = anthropic.AnthropicFoundry(resource=resource, api_key=os.environ["OPENAI_API_KEY"], max_retries=0,
+                                            timeout=wait)
+    elif account == KEY:
+        if not os.environ.get("ANTHROPIC_API_KEY"):
+            raise Unavailable("no_key")
+        client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=0, timeout=wait)
+    else:
+        return asyncio.run(_claude_plan(model, messages, max_tokens, wait, json_out, think, effort, account))
+    try:
+        reply = client.messages.create(**_claude_request(model, messages, max_tokens, json_out, think, effort))
+    except anthropic.NotFoundError:
+        raise Unavailable("not_deployed", lasting=True) from None
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+        raise Unavailable("auth", lasting=True) from None
+    except anthropic.RateLimitError:
+        raise Unavailable("rate_limited") from None
+    except anthropic.APITimeoutError:
+        raise Unavailable("timeout") from None
+    except anthropic.APIConnectionError:
+        raise Unavailable("unreachable") from None
+    except anthropic.APIStatusError as e:
+        raise Unavailable(f"status_{e.status_code}", lasting=e.status_code == 400) from None
+    if reply.stop_reason == "refusal":
+        raise Unavailable("refused")
+    return _said("".join(block.text for block in reply.content if block.type == "text"), reply.stop_reason == "max_tokens")
+
+
+async def _foundry_without_login(wait: float) -> tuple[str, float]:
+    from settings.install import tool_path
+    from settings.store import clean_env
+
+    end = time.monotonic() + wait
+    if tool := tool_path("claude"):
+        try:
+            async with asyncio.timeout(wait):
+                with tempfile.TemporaryDirectory(prefix="vx-claude-") as folder:
+                    if await _claude_signed_in(tool, clean_env(), folder):
+                        raise Unavailable("no_key")
+        except TimeoutError:
+            raise Unavailable("timeout") from None
+        except OSError:
+            raise Unavailable("unreachable") from None
+    left = end - time.monotonic()
+    if left <= 0:
+        raise Unavailable("timeout")
+    return _foundry_resource(), left
+
+
+def _foundry_resource() -> str:
+    """The Microsoft Foundry resource her online mind uses (QUEEN_URL on an Azure host), "" when there is none."""
+    host = urlsplit(os.environ.get("QUEEN_URL", "")).hostname or ""
+    if os.environ.get("QUEEN") == "openai" and host.endswith((".azure.com", ".azure.us")):
+        return host.split(".")[0]
+    return ""
+
+
+CHOSEN = {"ANTHROPIC_API_KEY": "anthropic", "OPENAI_API_KEY": "openai"}  # (a key, and her mind that runs on it)
+
+
+def chosen(key: str) -> bool:
+    """Whether he chose this paid key for her, so a helper may ask it: her mind runs on it (QUEEN), or, for OpenAI, her
+    mind's declared backup does (QUEEN_FALLBACK=openai) or her helpers' own endpoint or key item names it. A key saved
+    and chosen for nothing is never asked by a helper: his plans' quota first, then this Mac, and no call he did not
+    choose is paid for ("not_chosen", never passed over)."""
+    own = os.environ.get("HELPERS_OPENAI_URL") or os.environ.get("HELPERS_OPENAI_API_KEY_ITEM")
+    if key == "OPENAI_API_KEY" and (own or os.environ.get("QUEEN_FALLBACK") == "openai"):
+        return True
+    return bool(CHOSEN.get(key)) and os.environ.get("QUEEN") == CHOSEN[key]
+
+
+def _openai_access() -> tuple[str | None, str]:
+    url = os.environ.get("HELPERS_OPENAI_URL")
+    if not url and os.environ.get("QUEEN") == "openai":
+        url = os.environ.get("QUEEN_URL")
+    elif not url and os.environ.get("QUEEN_FALLBACK") == "openai":
+        url = os.environ.get("QUEEN_FALLBACK_URL")
+    key_name = "HELPERS_OPENAI_API_KEY" if os.environ.get("HELPERS_OPENAI_API_KEY_ITEM") else "OPENAI_API_KEY"
+    return url or None, os.environ.get(key_name, "")
+
+
+def openai_effort(model: str, think: bool, effort: str) -> str:
+    requested = effort or ("medium" if think else os.environ.get("HELPERS_OPENAI_EFFORT", "low"))
+    return nearest("openai", requested, model=model)
+
+
+def _openai_request(model, messages, max_tokens, json_out, think, effort) -> dict:
+    return {"model": model, "input": messages, "store": False,
+            "max_output_tokens": max_tokens + (8000 if think else 400),
+            "reasoning": {"effort": openai_effort(model, think, effort)},
+            **({"text": {"format": {"type": "json_object"}}} if json_out else {})}
+
+
+def _openai(model: str, messages: list[dict], max_tokens: int, wait: float, json_out: bool, think: bool,
+            fast: bool = False, effort: str = "") -> str:
+    """The OpenAI mind's Responses route, with the card's reasoning effort."""
+    import openai
+    url, key = _openai_access()
+    if not key:
+        raise Unavailable("no_key", lasting=True)
+    if not chosen("OPENAI_API_KEY"):
+        raise Unavailable("not_chosen")
+    if os.environ.get("SMALL_MAC_TIER"):
+        from brain.queen import _turned_off
+        if _turned_off("OPENAI_API_KEY"):
+            raise Unavailable("no_key")
+    try:
+        with openai.OpenAI(base_url=url, api_key=key, max_retries=0, timeout=wait) as client:
+            reply = client.responses.create(**_openai_request(model, messages, max_tokens, json_out, think, effort))
+    except openai.APIError as e:
+        raise _unavailable(e) from None
+    return _said(reply.output_text, _openai_cut(reply))
+
+
+def _mac(model: str, messages: list[dict], max_tokens: int, wait: float, json_out: bool, think: bool,
+         fast: bool = False, effort: str = "") -> str:
+    """This Mac's helper server (MEMORY_URL), as before: no thinking, the same model the questions were measured on.
+    Asked during a call it is kept loaded (Ollama's keep_alive), so the next quick check finds it warm."""
+    import openai
+    if not os.environ.get("MEMORY_URL"):
+        raise Unavailable("not_here", lasting=True)
+    try:
+        with openai.OpenAI(base_url=os.environ["MEMORY_URL"], api_key="local", max_retries=0, timeout=wait) as client:
+            thinking = think or (effort or "none") != "none"
+            reply = client.chat.completions.create(
+                model=model, messages=messages, max_tokens=max_tokens + (8000 if think else 0),
+                **(MAC_THINKING if thinking else {"temperature": 0}),
+                extra_body={"reasoning_effort": effort or ("high" if think else "none"), **({"keep_alive": -1} if fast else {})},
+                **({"response_format": {"type": "json_object"}} if json_out else {}))
+    except openai.APITimeoutError:
+        raise Unavailable("timeout") from None
+    except openai.APIConnectionError:
+        raise Unavailable("unreachable") from None
+    except openai.APIStatusError as e:
+        raise Unavailable(f"status_{e.status_code}") from None
+    finish = reply.choices[0].finish_reason if reply.choices else None
+    return _said(reply.choices[0].message.content or "", None if finish is None else finish == "length") if reply.choices else ""

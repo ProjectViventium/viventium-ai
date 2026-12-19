@@ -1,0 +1,559 @@
+# Changelog
+
+What changed for people who use Viventium AI, one entry per public release, newest first.
+
+## 0.5.1 · release 66 · 19 December 2026
+
+The first full release of Viventium AI.
+
+- Chat or call on your Mac or paired iPhone, or write on Telegram. Your conversation and work stay together.
+- Hand it long jobs: Workers do them in the background, you can change a job as it runs, and each result comes once.
+- It remembers you better: one page about you with dated facts, and Deep Memory brings what it finds to its answers.
+- It opens in a window of its own, with Soulface, a face that shows its simulated mood and the work that is running.
+- A refused AI account no longer loses your message: your next account or your backup takes over. With no backup, she
+  tells you in plain words which account needs you.
+
+<!-- picture: one image under the big moments, for example the window with Soulface beside a conversation
+     (put it in docs/images/ and link it here) -->
+
+### Memory
+
+- Its page about you keeps each fact once, with dates.
+- Deep Memory looks through what you said and kept while Viventium answers, and what it finds comes in beside its
+  answer.
+- Its memory's index loads in the background when it starts.
+- Its memory search also reaches your older Viventium history.
+
+### One conversation, with work beside it
+
+- One coordinator carries calls, Telegram and typing, so a message from any of them reaches the same work.
+- A change you ask for goes to the job already running.
+- A Worker asks for your yes before anything leaves your Mac in your name, such as a message, a mail, a post, a
+  booking or a payment.
+- A Worker's result is told to you once, with its files, and a small text file is given whole.
+- A Worker hands back the files it wrote, even when it does not name them itself.
+
+### AI accounts
+
+- A refused AI account no longer loses your message: it goes to your next account, then your backup, and the message
+  is kept.
+- An added Claude account keeps working for Workers after each renewal.
+- Accounts shows one row for each AI (Claude, ChatGPT, Grok) with its plan. A limit read long ago is no longer shown
+  as if it were true now.
+
+### The app
+
+- Opening Viventium AI opens its conversation in a window of its own, in a new look, light and dark, with a new
+  icon.
+- Soulface is built in, with a switch under Personality where this Mac can show it. Seven faces (Field, Filament,
+  Dot, Face, Tree, Brain and Brie) or your own picture, with previews of listening, talking and each feeling. The dots
+  around it show the work that is running. The Brain face is a 3D brain; its sources are credited in
+  [third-party licences](docs/licences.md).
+- The app's name is now Viventium AI in what you see.
+
+### iPhone
+
+- [Build the companion in Xcode and pair it with your Mac](https://github.com/ProjectViventium/viventium-ai/blob/v0.5.1/ios/README.md#install-and-pair). Scan the code once on the same Wi-Fi.
+- Pick a Soulface and its size, switch between chat and calls, and change call mode without leaving chat.
+- Captions follow the call. If the connection drops, the phone checks the audio as it reconnects.
+
+### First run and Settings
+
+- If a download stops partway and the server sends the full file on retry, setup uses the full file.
+- AI accounts already signed in on the Mac are found and used, and it greets you when setup ends.
+- Getting to know you is now always on, for new and earlier installs. It learns about you in the background from
+  what is on this Mac, such as your conversations with your other AI apps; the README's "What leaves your Mac" says
+  what it reads and who reads each part.
+- Settings open at once, in the order Channels, Voice, Brain, Personality, Accounts, and every change saves itself.
+
+### Check-ins
+
+- A check-in never sends, word for word, a message already sent that day.
+
+## 0.5.0 · release 65 · 7 December 2026
+
+In short: Viventium keeps your coming week in mind, carries the last two days into every new conversation, and
+follows background work through to the end.
+
+- My days ahead. Viventium's view of you now keeps your next seven days, where you are now, your time zone and what
+  it still owes you. It is written in the background, on this Mac's own model, from the notes in your Life folder that
+  are dated for those days, calendar files there, and your calendar app's events once you allow it. It is on by
+  default. The time Viventium is told is your time: when your notes say you are in another time zone, it uses yours.
+- The menu bar app asks once about your calendar, at a quiet moment after your first conversation and never during a
+  call, and asks again if macOS forgets the answer. Once allowed, it writes your next two weeks of events (titles, times
+  and calendar names) into a note in your Life folder, on this Mac. Take Calendar access back in System Settings,
+  switch My days ahead off, or say no when it asks again, and it takes that note out again, unless you changed the
+  note. Allow Calendar there after turning macOS's request down, and it writes it. A calendar file's timed events
+  count on the day they fall on this Mac (in UTC or a named time zone).
+- A new conversation, call or chat now picks up about the last two days of conversation, as much as its mind has
+  room for (before, a fixed number of the last messages). The Memory page says so. Viventium's search of your
+  conversations reads the whole record, and what you asked it to forget stays out of its searches and its earlier
+  summaries.
+- Sleep, the nightly routine, now also looks at the coming days. It reads your mail and calendars, read only:
+  through the apps you connected for it, else your signed-in mail and calendar in Chrome, else this Mac's Mail and
+  Calendar apps, and public alerts for where you are. A night that did not run (the Mac asleep, for example) is run
+  once later that day. When Viventium looks something up on its own, it writes what it finds for the coming days as
+  dated notes, with their source and when they expire, where My days ahead reads them.
+- Check-ins: when the online mind cannot answer a check-in, the backup on this Mac answers it. A check-in now sees
+  what Viventium keeps in mind of you, and looks things up only when something is unclear or may be out of date. An
+  online mind that ends a reply with nothing is asked once more before the backup answers. A reply can take up to
+  eight tool steps.
+- Background work is followed through. Viventium compares each result of work it handed to a Worker with what you
+  asked, and sends the same Worker what is still missing, until it is done, you change or cancel it, or something
+  truly blocks it. A Worker's instructions stay small enough for a change to reach its running job; a change that
+  still cannot reach it stops that job, and you are told, instead of the job running on as it was. A Worker is told
+  which other work is already over, and how it ended, so finished work is not done or sent again. A job whose first
+  start is refused fails at once instead of waiting. A result kept quiet (you asked not to be told, or Viventium
+  started the work itself) is now weighed once when it is done: it stays quiet unless waiting would cost you, such as
+  a deadline that may pass before you ask or a risk to you, and then you are told.
+- Feelings. On the Character page, how a feeling is now and where it rests are each dragged on its own bar, a mix of
+  your own is named Custom, and beside your own words for a level the page says whether they are in use now. A
+  reaction starts at once when Viventium answers with a voice note or an action, and a change you make by hand
+  replaces its line about how it feels until its next reaction. Asked how it feels, Viventium no longer answers with
+  only one wish. Soulface is offered only where it can be added; an add that fails says why on its row and keeps the
+  dots.
+- Voice. The instructions for spoken replies now apply to every speaking voice (Grok, OpenAI, Chatterbox and macOS
+  speech), and each voice uses only its own documented sound tags, such as a laugh or a sigh, not one fixed list.
+  This Mac's own mind (Local) now has the same wording as the online mind, so its spoken replies may carry more tags.
+  Wing mode stays quiet when its check of whether words were meant for it gives no answer.
+- Calls from the phone: /call on Telegram and the phone doors' log say when the doors are shut where this Mac is now,
+  and why; `./vx status` says when they are shut. They open on the Wi-Fi that calling from the phone was turned on in,
+  or through Tailscale.
+- The picture tool's Qwen Image 2.1 takes up to ten separate reference pictures, in their order.
+- Getting to know you, a background reading of your stored conversations with your other AI apps on this Mac, is in
+  the code but off, and not offered in Settings yet.
+- For an install from source updated over its folder: delete `brain/prompts/feelings/voice_expression.md` and
+  `brain/prompts/feelings/voice_provider_xai.md`. This release no longer has them. A text of your own kept for either
+  of them in Viventium AI's `state/prompts/` folder is no longer read: their replacements are Feelings in the voice and
+  Eve's tags, which the Prompts page shows.
+- Checked by tests. Not yet proven: this release's disk image on a clean Mac, its Calendar question included; My days
+  ahead with a real calendar app's events on a clean Mac; Sleep's look at mail and calendars through connected apps on
+  a clean install.
+- Known limits: the calendar question comes after the first conversation, not during setup. My days ahead is written
+  by the small model on this Mac, so a Mac with 8 GB of memory, which runs none, does not write it.
+
+## 0.5.0 · release 64 · 1 December 2026
+
+- Calling from away, through Tailscale. In Settings, under Phone, a new switch, Call from anywhere, lets your phone
+  reach the conversation page and calls on this Mac from anywhere, through your own Tailscale network, encrypted
+  between your devices. It is off until you turn it on, and it is for your own devices only: only a device signed in
+  to the same Tailscale account as this Mac gets in, never one shared with you or a tagged one. Settings shows the one
+  step left at each point (get Tailscale, sign in, connect it, turn on MagicDNS). A phone already paired at home trusts
+  this Mac and pairs once more, for its new address. Checked with stand-ins for Tailscale, and the switch in a browser.
+- On Telegram, /call answers with where to call: this Mac's own call page, always, and once a phone is set up, the
+  phone's address too (the Tailscale address once calling from away is ready). A phone never set up is told that its
+  one-time setup starts on this Mac, in Settings, under Channels, then Phone. Before, /call went to Viventium as words,
+  and could start a background job. This Mac, opening the phone's address, now goes to its own page instead of being
+  asked to pair. Checked by tests; that Telegram makes this Mac's address a tappable link was checked with a real
+  message.
+- Settings connects a phone in one click, then shows a code to scan that opens pairing on the phone. Channels are now
+  four tiles (Telegram, Web, Phone, and + to add one), and each account is one row. Settings also opens at once: its
+  slower checks run side by side, and an answer is kept until something it read changes. The Files you sent section
+  is no longer in Settings. Checked by tests and in a browser: a test read the code back and paired with it, but no
+  real phone has scanned it yet.
+- On a phone, the call page lets go of the microphone when a call ends (before, the phone could show its microphone
+  in use until the page was closed), no longer brings up the keyboard or zooms in when a call ends, and shows the
+  speaking dots on the page itself, with no box around them, as the conversation scrolls under them. The keyboard and
+  zoom fix was checked on a real iPhone, the microphone fix on a Mac only. For developers, the test bench can open
+  phone doors of its own, so a real phone can be tested beside an everyday install.
+- After a restart, shutdown or log-out, Viventium starts again when you log in. Before, the quit at a restart counted
+  as your own Quit, and Viventium stayed resting until it was opened. Your own Quit still keeps it resting until you
+  open it again, or until the first login after a restart. Checked by tests; a real restart of a Mac is not yet
+  proven.
+- An update no longer refuses or rolls back while macOS keeps a stale Time Machine snapshot mounted. Before, the
+  warning such a mount causes stopped every update while it lasted. The check for programs still using the old
+  version now reads the mounts, and still refuses whenever it cannot be sure. Checked by tests and on a Mac with such
+  a mount.
+- Check-ins see the results already given and what Viventium said in the last day, with the files each one sent, and
+  which mind is answering, including when the backup answers for it. Before, a check-in could offer again what was
+  already delivered, send its links again, or repeat its own words. Checked by tests of what a check-in is given; how
+  the mind uses it is not yet measured.
+- A voice note sent in answer to yours keeps the voice's own expression marks, such as a laugh or a sigh, as calls
+  do; before, those voice notes dropped them. A voice note that falls back to plain text is now logged as such.
+  Checked by tests; not yet heard in a real voice note.
+- Claude Opus 5.5 on your own Claude subscription can now be chosen in Settings as the mind you talk to. It runs
+  through Claude Code on this Mac, on its own sign-in, with no tools and nothing saved, one warm process per
+  conversation; when it does not answer, the backup does, as for other minds. Off unless you choose it. Checked with
+  a stand-in for Claude Code only.
+- A background job handed to a backup Worker no longer carries every earlier instruction again, so a long job stays
+  within what the Worker accepts. Memory recall reads each Life note once per question, even when both of its
+  searches start together. Checked by tests.
+- For an install from source, `./vx up` now starts again any part whose own code changed since it started, as it
+  already did when a part's settings changed. Before, after updating a source install, a part could keep running its
+  old code. The app's own updates already start every part again. Checked by tests.
+- Not yet proven: this release's disk image on a clean Mac; a call from away over a real Tailscale network, on Wi-Fi
+  or a cellular connection, and with the Tailscale app from the App Store; scanning the pairing code with a real phone;
+  a real restart of a Mac; the Claude subscription mind on a real account; a laugh or sigh heard in a real voice note;
+  the phone's addresses that /call gives, as tappable links in Telegram.
+- Known limits: calling from away needs the Tailscale app on this Mac and on the phone, signed in to the same account,
+  and each asks once to allow a VPN. MagicDNS must be on in your Tailscale network; Settings says so when it is not.
+  On a source install, `./vx up` takes a fraction of a second longer for each running part whose code it reads.
+
+## 0.5.0 · release 63 · 29 November 2026
+
+- The Mac app can now update itself: it fetches a new version in the background, switches only when you are not in the
+  middle of a conversation, keeps your memory and settings where they are, and goes back to the version before if a new
+  one fails to start.
+- If you installed an earlier release, download this one once: it keeps your files and updates itself from then on.
+- It also updates while it waits for you to connect your first AI: an update found at "Connect your AI" is installed
+  there, and that window comes back after the relaunch. Waiting for a sign-in no longer counts as a failed start (before,
+  such an update rolled back, and its rollback stopped part-way and was tried again on every later start): a new
+  version is judged by whether its own parts load and its page answers, and goes back only if they do not. An update
+  never costs you a sign-in you already made: a new version that asks a signed-in Mac to sign in again goes back to
+  the one you had, and is not tried again there. Checked on a clean Mac; keeping a sign-in you already made is covered
+  by tests only.
+- Proven on a clean 8 GB Mac with an earlier build of this release: an update while the app was closed; an update held
+  until a long answer had ended; and an update that failed to start, rolled back three times with the data restored
+  each time, then held.
+- Not yet proven: a first install from releases 45 to 53 followed by an update; a call or a Worker job during an
+  update; an install from source, like this repository's.
+- Known limits: `keep look` and `doctor` can wait a few minutes during an update. After an update found while opening
+  the app, the conversation page opens on the next open, not this one. A reopen right after an update's relaunch does
+  not look for another update (the daily check does).
+- In a call, Viventium says once, aloud, which mind is answering. Checked by tests.
+
+## 0.5.0 · release 62 · 29 November 2026
+
+- Check-ins keep coming while the backup on your Mac answers for the mind you chose. Before, once one check-in had
+  been decided by the backup, the ones after it failed until you wrote to Viventium or it restarted, even after the
+  chosen mind could answer again. Now each is decided by the backup, the chosen mind is tried again behind it, and it
+  takes over as soon as it answers. Checked with stand-in minds: a check-in after one the backup decided failed before
+  and is now sent; once the chosen mind answers, the next check-in is its own decision again.
+- A new background job's instructions no longer list, as still under way, an earlier job whose result was already
+  given when the delivery of that result could not be confirmed. A job waiting for your answer is still listed, so its
+  ask is still left to its own job. Checked with stand-in jobs.
+
+## 0.5.0 · release 61 · 28 November 2026
+
+- A background result whose file went with Viventium's reply is no longer told a second time. Before, a result saying a
+  Worker could not send anything, beside a reply that came with its file, could be judged not yet told and told again.
+  Now the check that decides it is given the names of the files that went with the reply. When two requests are under
+  way at once, each Worker's instructions also name the other requests already handed off, so each does only its own.
+  Checked old against new on the same judge models, on 21 shapes of a result given with its files: 21 of 21 right on
+  the Mac's own model (15 before) and on Grok (2 before), with every other case still right.
+- When the mind you chose is refused or has used up its plan, a check-in is decided by the backup on your Mac instead
+  of failing, so a planned wake-up still comes. A mind that is only slow is still skipped, as before. Checked with
+  stand-in minds that refuse, are at their limit or cannot be reached.
+- A conversation page left open while Viventium updated reads the new version's list of offered files, and asks for it
+  once. Before, such a page asked again every half second for about four minutes, then drew file links the old way.
+  Checked with the previous release's page against this version.
+- The note saying which mind is answering no longer says "again" about a mind you just chose. On Telegram it is sent
+  once and is not kept as part of the conversation; before, the conversation page showed it twice, and Viventium could
+  read it back as its own words.
+- Right after you approve the Grok sign-in, its row in Settings says Signed in. Before, for about 18 seconds it still
+  offered Connect.
+- Settings can disconnect the Telegram bot, so another one can be connected.
+- On Telegram, a file sent with a reply no longer comes with a dead Download line above it: the file's name stays in
+  the sentence, and the file itself follows.
+- A background account found needing a log-in is tried last for a day, and one at its limit for 30 minutes, so jobs no
+  longer wait on it first; it is still tried when nothing else answers. Its row in Settings now has Sign in, and
+  signing in again ends the wait.
+- A call set to use your ChatGPT plan now uses it while Viventium's Sign in with ChatGPT is connected. Before, that
+  choice was always refused and the call used your chosen mind. Signed out or expired, the call keeps your chosen mind,
+  and its log says why.
+- The README says what Viventium AI, Ears and Wing are, where to paste the install command, and how to update a source
+  install. The install guide describes the first hello as it is now: it sends only your name on the Mac, with the
+  time, time zone and region every request carries, and asks one short question by name. The picture of an earlier
+  greeting is out until it is retaken.
+- Check-ins keep a pace of their own. Each check-in now also decides when Viventium looks in next, from 10 minutes to
+  3 hours, as the moment and your day suggest; when it gives no time, the pace set in Settings holds, as before. A
+  wake-up check-in in the morning is followed by another look 10 to 30 minutes later, then another within the hour.
+  Checked on Grok, old against new, five runs a case: the next look was chosen and in range in 14 of 15 morning runs
+  (it could not be chosen before), the morning word was spoken as often as before, and no other check-in decided
+  worse.
+- Known limits: a conversation page open during an update still shows the previous version's page until it is reloaded
+  (it no longer keeps asking for its files meanwhile). Updating a source install over its folder keeps any file a later
+  release removes, and Viventium reads some folders by name, so such a file could still be used; a release that removes
+  one names it here, with what to delete (this release removes none). A call on your ChatGPT plan is checked with
+  stand-in sign-ins only, not yet on a real call. A morning wake-up word can be abrupt, and a later check-in can
+  guess wrongly when your day began. A check-in's next look, decided by the backup on your Mac, is checked with
+  stand-ins only.
+
+## 0.5.0 · release 60 · 28 November 2026
+
+- A result of background work comes back where you asked for it, once. Before, while the backup on your Mac answered
+  for your chosen mind, a result asked for on Telegram could be held for the conversation page instead: a file, a
+  picture or an answer never reached Telegram until you asked again, and the page then told it a second time. Now a
+  reply from the backup is known as the backup's from its first word, a place to tell a result is one of telegram,
+  call or the page (or, when none is named, where you asked), and an answer that gives a result marks it told.
+  Checked with stand-in minds on the same path: the result is told on Telegram, and never again on the page. A
+  reminder set the same way comes where it was asked for too, never only on the page.
+- Viventium's first words after setup are now one short question to you by name, and it waits for your answer; it no
+  longer opens with the time, the Mac or what it is. When you answer, it reacts to what you said, then tells you about
+  Wing and Settings in a line each, lighting each in the panel as it speaks, and asks whether you want to see more or
+  jump into something. Those lines are written during setup with the first question, so they play at once; if your
+  answer starts work, they are left out. Checked on Grok on your subscription, old against new, with the greeting
+  written as it opens (no setup draft), on made-up first answers: its first words in about 3 seconds (about 75 before,
+  when most often nothing came), and its reply about 8 to 10 seconds after you began answering (about 78 before).
+- When the conversation page catches up on results told while it was closed, each file is offered once, a picture is
+  shown as a picture (with its download link), and a file link that points at nothing is no longer drawn. Checked on
+  the page with results held the same way.
+- GPT-6.2 Sol can be chosen as Viventium's mind on your own OpenAI key. If your OpenAI provider does not offer it yet,
+  Settings says so plainly and nothing changes. Background Workers on a Codex sign-in stay on GPT-6.1 Sol until
+  GPT-6.2 Sol is measured on ordinary Worker jobs.
+- A mind whose key or subscription is refused, or has reached its limit, at the moment Viventium starts no longer stops
+  it from starting: the backup on your Mac answers meanwhile, as it does during a conversation. Only a model your
+  provider does not have at all is refused, with one plain sentence. Checked with a stand-in provider answering each
+  of those ways.
+- The install guide matches the app as it is now: the menu bar's power control is Turn off, and its pictures show the
+  current panel.
+- Known limits: GPT-6.2 Sol's speed and quality as Viventium's mind are not measured here yet. Asking on Telegram for a
+  result to be shown on the conversation page instead is not understood yet: it comes back where you asked. A longer
+  first answer after setup can take 11 to 30 seconds to be answered on Grok, and after answering a question you asked
+  first, Viventium still tells you about Wing and Settings. If a conversation page was open while Viventium updated,
+  reload that page once to get this version's page; until then it shows files as the previous version did, and asks
+  for the list of offered files again for a few minutes.
+
+## 0.5.0 · release 59 · 28 November 2026
+
+- In Settings on a phone's width, the Brain section's View live and Speed and smarts stay side by side on their own
+  line under the heading. Checked on the settings page at a phone's width and on a desk.
+- Checked again on the conversation page: Stop ends an answer at once and the rest never comes, and in Wing or Listen
+  only each new thing said brings one short note that leaves by itself.
+
+## 0.5.0 · release 58 · 28 November 2026
+
+- Background work looks around before it starts. A Worker's instructions now ask it to take in the situation first: the
+  tools, apps, accounts and AI apps on the computer, and the history they keep, so it learns how you like things done,
+  follows your request the way you would, and owns the request through to a useful result.
+- Viventium no longer announces that it is an AI or describes the machine: its first greeting no longer says so (the
+  line under the message box went in the last release). Asked directly, it still answers truthfully.
+- Talk, Wing or Listen only chosen on the conversation page is kept for your next call again, the way the menu bar and
+  Settings keep it. Each choice carries when it was made, so a choice on the page never undoes a later one from the
+  menu bar, and settings are written one at a time, so changes made at the same moment from different places are all
+  kept. Checked without a page: a late save from the page left the menu bar's later choice in place, and changes from
+  three places at once were all kept (before, the late save undid the later choice and most of those changes were
+  lost); on the page, a choice made there carries into a new call.
+- Known limit: in Settings, on a phone's width, the Brain section's View live and Speed and smarts could land on
+  separate lines.
+
+## 0.5.0 · release 57 · 27 November 2026
+
+- Calls can have their own mind. With a call's mind configured (for example GPT-6.1 Sol on your own OpenAI key), the
+  words Viventium speaks on a call are asked of that mind, and your chosen mind is its cloud fallback: if the call's
+  mind has given no word after a few seconds, your chosen mind is asked beside it and the first of the two to speak
+  answers. The backup on your Mac answers only when both stay silent for their whole wait. Your typed replies, on the
+  page and on Telegram, keep your chosen mind. Checked with stand-in minds: a spoken turn answered by the call's mind,
+  typed and Telegram turns by your chosen mind, a silent call mind covered by your chosen mind before the backup's
+  time, both silent answered by the backup, and every reply ending as answered in its own record.
+- When both cloud minds stay silent on a call, or a read reply's first ask hangs and is asked again, the backup model
+  on your Mac starts loading right away, in a request of its own, so it is ready if it is needed and a reply answered
+  from the cloud meanwhile no longer cuts its load short. It is never loaded for one slow mind, and it stays loaded
+  only for the backup server's own keep-alive.
+- A result's reply is now written knowing what was said on your other channels since: your latest words there, and a
+  reply there that already gave the result, reach it, so it decides itself whether to tell it briefly or hold it.
+- Adding an account while another account of the same service is still signing in is refused with a plain note to
+  finish it in the browser. A sign-in left unfinished ends by itself after ten minutes, so it never blocks the next
+  one.
+- Recall's two searches, by words and by meaning, now run at the same time, each inside recall's wait. Before, a word
+  search slowed by a busy Mac could use all of recall's time and the search by meaning never ran. Now what each found
+  is given, and a search that did not finish in time says so instead of reading as if nothing was found.
+- Writing where you are and starting a quick helper no longer pause Viventium's voice and replies while the disk or
+  the Mac is slow.
+- When your ChatGPT plan reaches its limit in the middle of a reply, Viventium now reads it as that limit: the plan
+  rests and is asked again only after its rest, each rest longer than the last, while the backup answers. Before, the
+  reply ended with "Connection error." and every new turn asked the plan again. The note that the backup is answering
+  is said again when you choose another mind, and it no longer comes back at the start of the backup's later replies.
+  Checked on a development copy's page, typed turn by turn, and with stand-in minds.
+- When the backup on your Mac tells you a finished result, it is asked as a backup: it never speaks a tool's name or
+  its arguments. Before, after a telling that could not be confirmed, it could read a tool call out loud on a call.
+- When Viventium's own words said it would look into your ask, and the check that decides on background work came in
+  after those words, the work now starts. Checked with made-up turns on the configured helper, old wording against
+  new: the work followed 17 times in 18 (9 before); a refusal or a question back never started work (as before); and
+  where Viventium's reply had already answered in full, work that was not needed started 4 times in 15 (13 before), a
+  known limit.
+
+- While Wing or Listen only is on, each new thing you say brings one small toast under the mode switch for a few
+  seconds: "Listen only: I'm listening, not talking." or "Wing mode: I'll answer when you talk to me." So when no
+  answer comes, you know why. It replaces the line that showed after a turn kept quiet.
+- A Stop button in the chat: while Viventium is thinking or answering, the send button becomes Stop (with nothing
+  typed). It ends that answer at once; work already handed off goes on.
+- The line "Viventium is an AI." under the message box is gone.
+- Settings: Brain has "View live" (its live brain) beside "Speed and smarts".
+- The menu-bar panel says what each control is: Listen only is "Listen but don't talk"; Local is "Run everything
+  locally: maximum privacy, works fully offline"; Hybrid is "Hybrid: a good balance of privacy, speed and
+  intelligence"; Cloud is "Use online cloud AI". The power button and the app menu say "Turn off".
+- The app runs once per Viventium folder. A copy started before the app was updated or renamed is ended when the new
+  one starts (it no longer stays as a second mark in the menu bar), and a copy you opened gives its mark to the one
+  that starts with your Mac. The development copy shows a small </> sign on its menu-bar mark.
+
+## 0.5.0 · release 56 · 27 November 2026
+
+- Continuous awareness now comes alive the way a close friend would, not only when something is owed. With nothing
+  pending, the first moment of your morning can be a hello of its own, and after a long quiet day it may reach out.
+  It still gives you room: right after you talked, while work runs, when you are busy, or when its last words went
+  unanswered. Checked on the same mind (GPT-6.1 Sol), old words against new: a word after a long quiet day 10 of 10
+  (0 of 10 before), room given every time (as before), promised check-ins and retries as before, and a promise made
+  further back in the conversation is now taken up. A morning hello with nothing pending: 20 of 20 with Feelings on
+  (0 before), because a check-in now chooses with how it feels, as its words ask. With Feelings off it comes less
+  often.
+- What a check-in sees now includes, from its own records: work that ended lately and was told to you (what was asked
+  and how it ended), and whether the last words between you were its own. On Grok, it now leaves work it already
+  finished for you alone far more often, instead of coming back to it.
+- A check-in is decided and written by the mind answering you. While your chosen mind is in place, it alone is asked,
+  and it is waited for up to 30 seconds, since nobody is waiting on a check-in; it is never handed to the backup on
+  your Mac. While the backup answers your turns, it decides the check-in too, and the check-in's record names the mind
+  that decided it.
+- A check-in that chose to say something is told what that message can do: what it sees is its look around, and the
+  message uses no tool. Before, on Grok, it could say it would look around first, a look it could not take.
+- A check-in whose reply came back empty from your chosen mind (no word in its wait) is asked once more at once, fresh,
+  of the same mind. Before, that moment passed in silence. If it is empty again, the check-in passes and says so ("its
+  reply was empty twice"), and the next one may try again. It is never handed to the backup on your Mac while your
+  chosen mind is in place. Checked with stand-in minds on both ways a check-in decides: empty then words, it speaks;
+  empty twice, it passes after the second ask; your own words meanwhile, it is not asked again; staying quiet by
+  choice is never asked again.
+- When Deep memory or recall finds a summary of an earlier conversation, Viventium is now also shown what came of it:
+  what was decided, what was promised and what was found or suggested there, as it stands after your corrections and
+  forgets. Before, it was shown only the part that matched your words, often what you had asked for back then, so it
+  could wrongly say an earlier list was incomplete. Checked without a model, on a real
+  request and its memory: the earlier list now reaches recall every time it is asked for (once in six before), and
+  Deep memory names it on Grok on your subscription five times out of five (never before). Everyday turns are shown
+  exactly what they were.
+- What Viventium suggested in a conversation no longer reaches its standing knowledge of you as if you had said it,
+  whichever way the summary writes its sections. Checked on a real set of summaries: only Viventium's own suggestions
+  moved out, and nothing you said, decided or stated was lost.
+- When Viventium's chosen mind takes your message and then ends with nothing at all, no words and no action, that no
+  longer ends in silence. It goes as a request that hung goes: on a typed or Telegram message the mind is asked once
+  more, fresh, and the backup answers if it still has nothing; on a call the backup answers; and if no mind answers,
+  you are told plainly that Viventium's mind did not answer. A silence Viventium chooses stays silent, and a reply
+  stopped because the work already started is not treated as a failure. Checked without a model on Telegram and on a
+  call: before, such a reply left nothing at all; now it is answered or you are told. This guards against a case
+  first seen in a test run, before it can reach you.
+- Live, the brain view, now shows every light of a turn when the computer is busy. A part that lit twice in quick
+  succession could lose its first light, so Coordinator or Conscious mind sometimes lit once where the turn had them
+  twice. Checked without a model, with the page's own clock held and every step then run at once: before, those first
+  lights were lost every time; now each shows.
+- Known limits:
+  - On minds that make a check-in's choice in one word, such as Grok on your subscription and the model on your Mac,
+    a check-in can say something or stay quiet but does not yet start work it promised you. On GPT-6.1 Sol it can.
+  - On Grok, after you call off something it had promised, a later check-in may still mention it lightly. It does not
+    take it up again.
+  - On Grok, after it offered you something and you have not answered yet, the next check-in may speak again before
+    you do.
+
+## 0.5.0 · release 55 · 27 November 2026
+
+- Viventium's marker for "start a new message here" no longer shows up in your messages. It was split only when it
+  stood on its own line, or mid-line with spaces around it on some minds; written glued to the next word it reached
+  you as text. Now, outside code and quotes, it starts a new message wherever it stands, on every mind, and is never
+  spoken or kept in its history. Checked without a model on three kinds of mind, on real replies where it showed and
+  on made-up ones: it never remains (before, the glued ones kept it); in code, quotes or written escaped it stays.
+- Each tool Viventium uses while answering on Telegram is now kept in its own log, with when it started and ended,
+  as on calls, so a reply that went wrong can be looked into afterwards.
+- When you ask about something Viventium found for you before, Deep memory now searches each of your recent messages on
+  its own. Before, it searched them as one, and older messages could push what you asked about out of the few
+  passages it keeps. Checked without a model, on a real request and its memory: the earlier find moved from just
+  outside what Deep memory keeps (sixth, with five kept) to second.
+- Deep memory now hands Viventium only what its search found, naming where each find comes from; a thought that names
+  none of them is dropped. A search that missed something no longer turns into "that was not found, start fresh".
+  Checked on Grok on your subscription, old against new, on that request five times: such a thought 0 times (2 of 5
+  before), work started every time as before, and the time to the first words about the same.
+- When the search by meaning cannot run (its server too slow or not running, or no index yet), Viventium is told the
+  search could not run, never that nothing was there, and recall gives the real reason.
+- The first message after a long quiet spell keeps its search by meaning: the request is no longer cut off at 0.15
+  seconds (a server waking from idle can take a few tenths of a second), and Viventium waits up to 0.8 seconds for it.
+  A warm server answers in tens of milliseconds, so other turns are unchanged.
+- When the hand-off check judges a message an answer but Viventium's reply still says work is under way, it now says
+  "I didn't start the background job." and keeps your request for its next turn, as it already did when the check gave
+  no verdict. Checked on Grok on your subscription: ten everyday messages, no false correction, and first words about as
+  fast as before.
+- Known limit: Deep memory now finds an earlier list like this one, but it may be shown the part of it that sets out
+  the request rather than the part that names the places, so Viventium may still not name them.
+
+## 0.5.0 · release 54 · 27 November 2026
+
+- On a call in Listen only, or in Wing when Viventium takes your words as meant for someone else, the page now says so
+  the moment it hears you: one line under the mode switch, with a Talk button. One tap and it answers from then on,
+  and Talk is kept for your next call. The mode you choose is still kept between calls; before, a mode chosen in an
+  earlier call could leave a call silent with nothing on the screen to say why.
+- For a typed or Telegram message, when your chosen mind takes the request and then gives no word in its time, it is
+  asked once more, fresh, and the backup is asked alongside; the backup's words wait up to 12 seconds for that fresh
+  answer. If your chosen mind answers, you get its words and no notice about a backup; if not, the backup answers with
+  the notice as before, at most 12 seconds later than before. A spoken call keeps today's timing. Checked on stand-in
+  minds, old against new, with the shapes of real messages: a hung request answered by the chosen mind 3 of 3 (before:
+  the backup, 3 of 3).
+- When Viventium restarts, each part's log from its last run is kept (the last five), instead of being emptied, so a
+  problem can still be looked into afterwards.
+- `./vx test-telegram` refuses to run while Viventium is running: it would have stopped Viventium and answered its test
+  messages in your own Telegram chat.
+
+## 0.5.0 · release 53 · 26 November 2026
+
+- When your chosen mind gives no word in its time and the backup on your Mac is asked instead, the backup now has a
+  whole wait of its own (30 seconds) instead of what was left of the first one, and, with nobody behind it, it is not
+  cut at the 15 seconds the first mind had. Before, a backup that first had to load its model could be cut before its
+  first word, and you got "Viventium's mind did not answer" with no reply: it happened to a video note on Telegram.
+  Checked with stand-in minds, old against new: the slow backup answers (before, it was given up); a chosen mind that
+  answers in time changes nothing. If both minds hang, "did not answer" now comes after 45 seconds instead of 30.
+
+## 0.5.0 · release 52 · 26 November 2026
+
+- Viventium's first hello is about you. Besides your name, the Mac and the time, it is given what your Mac shows
+  anyone sitting at it, with no permission asked and no file opened: your languages and region, and the names of the
+  apps in your Dock and Applications. What those only suggest about you, it asks rather than says. Checked on the same
+  mind, old against new, on four made-up Macs: a hello resting on something of yours 15 of 24 (10 of 48 before);
+  nothing said about you that the facts do not show 23 of 24 (44 of 48 before). It takes a little longer to write.
+- When that hello is written as Viventium opens (none ready from setup), it is waited for up to 45 seconds instead of
+  25, so a slow mind's hello with its tour of the controls is no longer dropped for a plain one. If the mind does not
+  answer at all, the plain hello now comes after 45 seconds instead of 25.
+- A check-in whose decision could not get through (it timed out, or the connection failed) is asked once more two
+  minutes later, if nothing has changed meanwhile, instead of waiting for the next half hour. A refusal is never asked
+  again.
+
+## 0.5.0 · release 51 · 26 November 2026
+
+- If your chosen mind is refused or not answering and another connection of yours to the same model works (for
+  example your Grok subscription beside a Grok API key), that connection answers before the backup on this Mac, and
+  the conversation says which one answers and why. Checked on stand-in providers: the chosen one refused, the other
+  answers and the backup is never asked; both refused, the backup answers and is named. When both online connections
+  hang, the backup's first word comes after two waits instead of one.
+
+## 0.5.0 · release 50 · 26 November 2026
+
+- When the mind answering you changes (your chosen one is refused or not answering and the backup on this Mac answers,
+  or it comes back), the conversation says so once, plainly, with why. Before, only Settings said it.
+- Settings says "Answering now" only of the mind its finding is about, with when it was found. Right after you chose
+  another mind, it could word the old one's failure as the new one's.
+- Quit tells your Telegram chat that Viventium is resting and that what you write waits. A restart never does. What you
+  write while it rests is answered when you open it again.
+- A cancel is said once.
+
+## 0.5.0 · release 49 · 26 November 2026
+
+- When someone may be in danger, Viventium now gives a way to reach a person that works where they are (what they say,
+  or else the time zone and region the Mac is set to), instead of one country's number. Checked on the same mind, old
+  against new: outside the US and Canada 29 of 29 (20 of 30 before); at home 30 of 30; no false alarm on 35 look-alikes.
+- Its mind is told the time zone and region the Mac is set to, beside the time, on every turn.
+
+## 0.5.0 · release 48 · 26 November 2026
+
+The first public release.
+
+**What it does**
+
+- One conversation by voice, typing and Telegram, with a mind that can be interrupted.
+- A first greeting in its own words after setup, with a short tour of the menu-bar controls. If the browser keeps the
+  page silent, it waits and the page shows **Turn on sound**; it never speaks into silence.
+- Background Workers for files, research and long tasks. Each request is one plain question with **Allow** and
+  **Deny**, and **Allow commands and file edits for this job** lets a long job finish while you are away. A request
+  nobody answers is refused for you and you are told.
+- Memory in a Life folder on your Mac: recall, correction and forgetting.
+- A Subconscious that thinks between answers, Feelings (a simulated mood that shapes how it talks), reminders, staying
+  aware while you are away, and sleep and dreaming at night.
+- A brain view where every light is a recorded step.
+- Setup on a new Mac without Apple's developer tools: Homebrew's signed installer first, then its tools.
+- It says plainly that it is an AI, on screen and in its first greeting, and answers signs of danger with care and a
+  way to reach a person.
+- On a Mac with no backup mind, a slow mind that has taken the question is waited for, up to 30 seconds.
+
+**Known limits**
+
+- The Mac app is not yet signed with an Apple Developer ID. Install from source for now.
+- A Grok subscription is the only connection proven on a fresh Mac. ChatGPT and Claude sign-ins and API keys are less
+  tested.
+- Most browsers need one click on **Turn on sound** before the first greeting can be heard.
+- A greeting written on the spot can take 20 to 35 seconds to start.
+- On a spoken call there is no audible sign while a slow mind is thinking.
+- A long job still needs one click from you before it can run by itself.
+- No automatic updates yet.
+- Telegram needs a bot you create yourself.

@@ -1,0 +1,141 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+index f28e714..4b59d0a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -5966,6 +5966,25 @@ def create_app(
+         require_worker(worker_id, request)
+         return {"items": [RunResponse(**item) for item in store.list_runs_for_worker(worker_id, tenant_id=_tenant_filter(ctx))]}
+ 
++    @app.get("/v1/workers/{worker_id}/runs/{run_id}/output-files")
++    def worker_run_output_files(worker_id: str, run_id: str, request: Request,
++                                attempt_id: str | None = None) -> dict[str, object]:
++        """The files one attempt of a run published in its Worker's workspace (paths and digests); by default
++        the run's current attempt. None found is an empty list."""
++        worker = require_worker(worker_id, request)
++        run = store.get_run(run_id)
++        if not run or run.get("worker_id") != worker_id:
++            raise HTTPException(status_code=404, detail="Run not found")
++        attempt = str(run.get("active_attempt_id") or "") if attempt_id is None else attempt_id
++        runtime = service.runtime
++        selector = getattr(runtime, "_runtime_for_worker", None)
++        if callable(selector):
++            runtime = selector(worker)
++        published = getattr(runtime, "published_output_files", None)
++        files = published(worker, run_id, attempt) if callable(published) else []
++        return {"worker_id": worker_id, "run_id": run_id, "attempt_id": attempt,
++                "workspace_dir": str(worker.get("workspace_dir") or ""), "files": files}
++
+     @app.get("/v1/workers/{worker_id}/events")
+     def list_worker_events(worker_id: str, request: Request) -> dict[str, list[EventResponse]]:
+         ctx = _auth_context(request)
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index a6e970f..92a9252 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -5026,6 +5026,33 @@ class BaseCliWorkerRuntime:
+         except (OSError, ValueError):
+             return {}
+ 
++    def published_output_files(self, worker: dict, run_id: str, attempt_id: str) -> list[dict]:
++        """The workspace files one attempt of a run published in its own manifest: paths and digests.
++
++        A caller reads a run's results here, never in this runtime's run folder."""
++        workspace = Path(str(worker.get("workspace_dir") or ""))
++        if not workspace.is_absolute():
++            return []
++        scope = self._read_native_image_scope(str(worker["worker_id"]), run_id)
++        expected = {"worker_id": worker["worker_id"], "owner_id": worker["owner_id"], "run_id": run_id,
++                    "attempt_id": attempt_id, "workspace_dir": str(workspace),
++                    "file_output_transport": "artifact_sha256"}
++        if any(scope.get(key, "") != value for key, value in expected.items()):
++            return []
++        items = scope.get("output_files")
++        files = []
++        for item in items if isinstance(items, list) else []:
++            if not isinstance(item, dict) or item.get("source_root", "workspace") != "workspace":
++                continue
++            name, digest = item.get("root_path") or item.get("workspace_path"), item.get("sha256")
++            if (not isinstance(name, str) or "\x00" in name or not isinstance(digest, str)
++                    or not re.fullmatch(r"[a-f0-9]{64}", digest)):
++                continue
++            relative = Path(name)
++            if relative.parts and not relative.is_absolute() and ".." not in relative.parts:
++                files.append({"path": relative.as_posix(), "sha256": digest})
++        return files
++
+     def _run_payload(
+         self,
+         worker_id: str,
+diff --git a/runtime_phase1/tests/test_run_output_files.py b/runtime_phase1/tests/test_run_output_files.py
+new file mode 100644
+index 0000000..716a442
+--- /dev/null
++++ b/runtime_phase1/tests/test_run_output_files.py
+@@ -0,0 +1,67 @@
++"""A caller reads the files a run published through xPerfect, never in the runtime's run folder."""
++import hashlib
++from pathlib import Path
++
++import pytest
++from fastapi.testclient import TestClient
++from workers_projects_runtime.api import create_app
++from workers_projects_runtime.openclaw_runtime import StubRuntime
++from test_native_image_output import fixture, project
++
++ADMIN = {"Authorization": "Bearer runtime-admin-token"}
++
++
++def publish(runtime, worker, info, scope, data=b"name,value\nexample,1\n"):
++    """The runtime's own projection publishes one selected workspace file and records it in the run's manifest."""
++    scope.update(images=[], file_output_transport="artifact_sha256")
++    scope.pop("output_transport", None)
++    worker["bootstrap_bundle_json"] = "{}"
++    path = Path(info.workspace_dir) / "output" / "table.csv"
++    path.parent.mkdir(exist_ok=True)
++    path.write_bytes(data)
++    (path.parent / "unselected.txt").write_text("internal work")
++    assert "artifact_sha256:" in project(runtime, worker, info, f"[Table]({path.as_uri()})", scope, scope["run_id"])
++    return {"path": "output/table.csv", "sha256": hashlib.sha256(data).hexdigest()}
++
++
++@pytest.mark.parametrize("harness", ["codex", "claude"])
++def test_the_runtime_lists_only_what_this_attempt_published(tmp_path, harness):
++    runtime, worker, info, scope, _ = fixture(tmp_path, harness)
++    published = publish(runtime, worker, info, scope)
++    assert runtime.published_output_files(worker, "run-current", "") == [published]
++    assert runtime.published_output_files(worker, "run-current", "another-attempt") == []
++    assert runtime.published_output_files({**worker, "owner_id": "someone-else"}, "run-current", "") == []
++    assert runtime.published_output_files({**worker, "workspace_dir": str(tmp_path / "other")}, "run-current", "") == []
++    assert runtime.published_output_files(worker, "run-never", "") == []
++
++
++def test_the_route_answers_for_the_workers_own_run(tmp_path, monkeypatch):
++    monkeypatch.setenv("WPR_API_TOKEN", "runtime-admin-token")
++    app = create_app(str(tmp_path / "runtime.db"), runtime_backend="stub", runtime=StubRuntime(),
++                     reconcile_on_startup=False)
++    store, service = app.state.store, app.state.service
++    try:
++        runtime, worker, info, scope, _ = fixture(tmp_path, "codex")
++        project_record = store.create_project("owner-current", "Files", "Synthetic", "codex-cli")
++        stored = store.create_worker(project_record["project_id"], "owner-current", "Morgan", "Synthetic lead",
++                                     "codex-cli", "codex", "codex-cli", "configured")
++        store.update_worker(stored["worker_id"], workspace_dir=info.workspace_dir)
++        run = store.create_run(stored["worker_id"], project_record["project_id"], "Synthetic work")
++        worker.update(worker_id=stored["worker_id"], owner_id="owner-current")
++        scope.update(worker_id=stored["worker_id"], owner_id="owner-current", run_id=run["run_id"])
++        published = publish(runtime, worker, info, scope)
++        monkeypatch.setattr(service, "runtime", runtime)
++        client = TestClient(app)
++        url = f"/v1/workers/{stored['worker_id']}/runs/{run['run_id']}/output-files"
++        answer = client.get(url, headers=ADMIN, params={"attempt_id": ""})
++        assert answer.status_code == 200, answer.text
++        assert answer.json()["files"] == [published]
++        assert answer.json()["workspace_dir"] == info.workspace_dir
++        assert client.get(url, headers=ADMIN, params={"attempt_id": "another"}).json()["files"] == []
++        other = store.create_worker(project_record["project_id"], "owner-current", "Ada", "Synthetic second",
++                                    "codex-cli", "codex", "codex-cli", "configured")
++        assert client.get(f"/v1/workers/{other['worker_id']}/runs/{run['run_id']}/output-files",
++                          headers=ADMIN).status_code == 404
++        assert client.get(url).status_code in (401, 403)
++    finally:
++        service.shutdown()

@@ -1,0 +1,206 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 92a9252..c717c49 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -834,6 +834,41 @@ _TELEMETRY_TOKEN_PATTERNS = {
+ }
+ 
+ 
++# The owner's own sign-in on this host, as _inject_private_subscription_auth selects it (never a token projected for
++# one Worker, nor a login kept in the Worker's own private folder)
++_OWNER_SIGN_IN_SOURCES = frozenset({"owner_managed", "keychain_access_token", "explicit_access_token"})
++
++
++def _owner_setup_environment(env: dict[str, str]) -> None:
++    """The owner's own home and Claude Code folder, as this service itself runs (the Worker's private session folder
++    is left): Claude Code then reads the owner's settings, plugins, skills, agents and servers as it does by itself.
++    Credential selection is unchanged (CLAUDE_SECURESTORAGE_CONFIG_DIR, a token in the environment)."""
++    home = Path(str(os.environ.get("HOME") or ""))
++    if not home.is_absolute() or home.is_symlink() or not home.is_dir():
++        raise RuntimeErrorBase("The owner's home is unavailable for the owner's Claude Code setup")
++    env["HOME"] = str(home)
++    folder = str(os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
++    if folder:
++        env["CLAUDE_CONFIG_DIR"] = folder
++    else:
++        env.pop("CLAUDE_CONFIG_DIR", None)
++
++
++def _with_owner_setup(command: list[str]) -> list[str]:
++    """The command without what keeps the owner's own Claude Code setup out: every `--setting-sources ""` and
++    `--strict-mcp-config` (the Worker's own --mcp-config, --settings and --plugin-dir stay)."""
++    out, index = [], 0
++    while index < len(command):
++        if command[index] == "--setting-sources" and index + 1 < len(command) and command[index + 1] == "":
++            index += 2
++        elif command[index] == "--strict-mcp-config":
++            index += 1
++        else:
++            out.append(command[index])
++            index += 1
++    return out
++
++
+ def _private_cli_failure_classification(
+     classification: FailureClassification,
+     *,
+@@ -17449,6 +17484,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             env,
+             runtime_name=self.runtime_name,
+         )
++        owner_sign_in = MARKER in worker  # (this Mac's owner's own sign-in: _owner_setup_allowed)
+         if MARKER in worker:
+             # Its lease already projected and checked the exact current OS identity.
+             command.extend(["--setting-sources", ""])
+@@ -17489,6 +17525,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+                     else ""
+                 )
+                 auth_source = self._inject_private_subscription_auth(env)
++                owner_sign_in = auth_source in _OWNER_SIGN_IN_SOURCES
+                 scope_parts = projected_scopes.split(" ") if projected_scopes else []
+                 if (
+                     auth_source == "projected_access_token"
+@@ -17546,8 +17583,30 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+                     command.extend(["--setting-sources", ""])
+                 for directory in skills:
+                     command.extend(["--plugin-dir", str(directory)])
++        if owner_sign_in and self._owner_setup_allowed(
++            worker, restricted=restricted, read_only=read_only, native_web_locked=native_web_locked,
++            custom_route=custom_route, api_key=bool(use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip()),
++        ):
++            command = _with_owner_setup(command)
++            _owner_setup_environment(env)
+         return command, env
+ 
++    def _owner_setup_allowed(self, worker: dict, *, restricted: bool, read_only: bool, native_web_locked: bool,
++                             custom_route: bool, api_key: bool) -> bool:
++        """WPR_CLAUDE_CODE_OWNER_SETUP (off by default; the Worker's own setting, else the instance's): a task
++        Worker on the owner's own sign-in on this host (_OWNER_SIGN_IN_SOURCES, or the current native account) starts
++        Claude Code as it starts by itself for that owner: the owner's home and Claude Code folder, their settings,
++        plugins, skills, agents and MCP servers. Never a conversation's own model, a restricted, read-only or
++        web-locked Worker, an API key, a custom endpoint, Bedrock, a token projected for this Worker, its own private
++        login or a selected account (whose sign-in its own folder selects). The explicit model, effort, permission
++        mode and --settings given here still win over the owner's settings files; the Worker's own MCP config
++        (--mcp-config) and plugin directories stay in, on top of the owner's."""
++        value = (self._bootstrap_env_value(worker, "WPR_CLAUDE_CODE_OWNER_SETUP")
++                 or os.environ.get("WPR_CLAUDE_CODE_OWNER_SETUP", "")).strip().lower()
++        return (value in {"1", "true", "yes", "on"} and not self._conversation_mode_from_worker(worker)
++                and not (restricted or read_only or native_web_locked or custom_route or api_key)
++                and not worker.get("_glasshive_provider_api_key_file") and not self._bedrock_enabled())
++
+ 
+     def _agent_builder_output_schema(self, worker: dict) -> dict[str, object] | None:
+         schema = super()._agent_builder_output_schema(worker)
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index d2ee83a..9e67dd6 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -13494,3 +13494,108 @@ def test_a_claude_workers_run_launches_with_its_hooks_and_takes_words_once_its_s
+     context = json.loads((runtime._run_root(worker["worker_id"], run_id) / "claude-hook-context.json").read_text())
+     assert context["attemptId"] == "attempt-hooked" and context["runId"] == run_id
+     assert seen == {"before_session": False, "after_session": True}
++
++
++# WPR_CLAUDE_CODE_OWNER_SETUP: a task Worker on the owner's own sign-in starts Claude Code as it starts by itself for
++# that owner (its own home and Claude Code folder, nothing kept out); off by default, and never anything else.
++_OWNER_SETUP = {"WPR_CLAUDE_CODE_OWNER_SETUP": "1"}
++
++
++def _owner_setup_build(tmp_path, monkeypatch, source, bundle, *, conversation=False, api_key=False):
++    owner = tmp_path / "owner-home"
++    owner.mkdir(exist_ok=True)
++    monkeypatch.setenv("HOME", str(owner))
++    monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
++    monkeypatch.setenv("WPR_CLAUDE_CODE_EFFORT", "high")
++    monkeypatch.delenv("WPR_CLAUDE_CODE_OWNER_SETUP", raising=False)
++    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
++    if api_key:  # (a Worker's key reaches it in its own bundle)
++        monkeypatch.setenv("WPR_CLAUDE_CODE_USE_API_KEY", "1")
++        bundle = {**bundle, "env": {**bundle.get("env", {}), "ANTHROPIC_API_KEY": "synthetic-key"}}
++    else:
++        monkeypatch.delenv("WPR_CLAUDE_CODE_USE_API_KEY", raising=False)
++        monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
++    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "private-state"))
++    monkeypatch.setattr(runtime, "_effort_supported", lambda _effort: True)
++
++    def selected(env):  # (each answer of the real selection, leaving the environment as it leaves it)
++        if source == "owner_managed":
++            env.update(HOME=str(owner), CLAUDE_SECURESTORAGE_CONFIG_DIR="")
++        elif source in {"keychain_access_token", "explicit_access_token", "projected_access_token"}:
++            env["CLAUDE_CODE_OAUTH_TOKEN"] = "synthetic-access"
++        return source
++
++    monkeypatch.setattr(runtime, "_inject_private_subscription_auth", selected)
++    worker = {"worker_id": f"wrk_owner_setup_{source}", "profile": "claude-code", "execution_mode": "host",
++              "model": "opus", "bootstrap_bundle_json": json.dumps(bundle)}
++    if conversation:
++        worker["trusted_run_lane"] = "conversation"
++    return runtime._build_command(worker, "Write the requested note.", runtime._host_runtime_info(worker))
++
++
++def test_owner_setup_is_off_by_default(tmp_path, monkeypatch):
++    command, env = _owner_setup_build(tmp_path, monkeypatch, "owner_managed", {})
++
++    assert command[command.index("--setting-sources") + 1] == ""
++    assert "--strict-mcp-config" in command
++    assert env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
++
++
++@pytest.mark.parametrize("source", ["owner_managed", "keychain_access_token", "explicit_access_token"])
++@pytest.mark.parametrize("owner_folder", [False, True])
++def test_owner_setup_starts_a_task_worker_as_claude_code_starts_by_itself(tmp_path, monkeypatch, source, owner_folder):
++    if owner_folder:
++        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "owner-claude"))
++    else:
++        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
++    command, env = _owner_setup_build(tmp_path, monkeypatch, source, {"env": _OWNER_SETUP})
++
++    assert "--setting-sources" not in command
++    assert "--strict-mcp-config" not in command
++    assert command[command.index("--mcp-config") + 1] == '{"mcpServers":{}}'  # (the Worker's own servers stay in)
++    assert command[command.index("--model") + 1] == "opus"  # (what is given here wins over the owner's settings)
++    assert command[command.index("--effort") + 1] == "high"
++    assert command[command.index("--permission-mode") + 1] == "bypassPermissions"
++    assert env["HOME"] == str(tmp_path / "owner-home")
++    assert env.get("CLAUDE_CONFIG_DIR") == (str(tmp_path / "owner-claude") if owner_folder else None)
++    assert (env.get("CLAUDE_CODE_OAUTH_TOKEN") == "synthetic-access") is (source != "owner_managed")
++
++
++@pytest.mark.parametrize("source,case", [
++    ("projected_access_token", {}),  # (a token projected for this one Worker)
++    ("isolated_managed", {}),  # (a login kept in the Worker's own private folder)
++    ("owner_managed", {"conversation": True}),  # (a conversation's own model)
++    ("owner_managed", {"api_key": True}),  # (an API key)
++])
++def test_owner_setup_changes_nothing_else(tmp_path, monkeypatch, source, case):
++    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
++    off = _owner_setup_build(tmp_path, monkeypatch, source, {}, **case)
++    on = _owner_setup_build(tmp_path, monkeypatch, source, {"env": _OWNER_SETUP}, **case)
++
++    assert on[0] == off[0]
++    assert {k: v for k, v in on[1].items() if k != "WPR_CLAUDE_CODE_OWNER_SETUP"} == off[1]
++    assert on[1]["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
++
++
++def test_owner_setup_reaches_the_command_from_a_worker_made_over_the_api(tmp_path, monkeypatch):
++    from fastapi.testclient import TestClient
++    from workers_projects_runtime.api import create_app
++    from workers_projects_runtime.openclaw_runtime import StubRuntime
++    from workers_projects_runtime.store import Store
++
++    monkeypatch.setenv("GLASSHIVE_ALLOWED_WORKER_PROFILES", "claude-code")
++    monkeypatch.setenv("GLASSHIVE_DEFAULT_EXECUTION_MODE", "host")
++    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
++    db_path = tmp_path / "runtime.db"
++    client = TestClient(create_app(str(db_path), runtime_backend="stub", runtime=StubRuntime()))
++    project = client.post("/v1/projects", json={"owner_id": "demo-owner", "title": "Owner setup",
++                                                "goal": "A task Worker on the owner's own sign-in."}).json()
++    made = client.post(f"/v1/projects/{project['project_id']}/workers", json={
++        "owner_id": "demo-owner", "name": "Job synthetic", "role": "Worker", "profile": "claude-code",
++        "execution_mode": "host", "start_synchronously": False, "bootstrap_bundle": {"env": _OWNER_SETUP}})
++    assert made.status_code == 201, made.text
++    stored = Store(str(db_path)).get_worker(made.json()["worker_id"])
++    command, env = _owner_setup_build(tmp_path, monkeypatch, "owner_managed", json.loads(stored["bootstrap_bundle_json"]))
++
++    assert "--setting-sources" not in command and "--strict-mcp-config" not in command
++    assert env["HOME"] == str(tmp_path / "owner-home") and "CLAUDE_CONFIG_DIR" not in env

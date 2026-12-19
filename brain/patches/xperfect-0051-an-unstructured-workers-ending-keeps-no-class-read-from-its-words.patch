@@ -1,0 +1,69 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -298,11 +298,17 @@
+         if classification.provider_event_source:
+             error.provider_failure_attestation = attestation
+     else:
+-        # An unstructured ending keeps what the program's own output says (its class and the provider's own sentence,
+-        # bounded), as a conversation turn already does; nothing typed (an account, a route, a retry) is read from it.
+-        error.failure_classification = _private_cli_failure_classification(
++        # An unstructured ending keeps the provider's own sentence (bounded) and its typed status. Its class stands only
++        # where that status does (a 403 or 400 in its own records); else it is the class any unstructured ending gets
++        # (classify_runtime_error's own), never one read from its words: provider_response_failed for a full context
++        # names the provider, and is taken as a typed cause wherever a class decides a retry or another account.
++        said = _private_cli_failure_classification(
+             classification, exit_code=exit_code, stdout=stdout, stderr=stderr,
+         )
++        if said.failure_status_code is None:
++            said = replace(classify_runtime_error(error, runtime_name=runtime_name),
++                           user_message=said.user_message, diagnostic_summary=said.diagnostic_summary)
++        error.failure_classification = said
+     return error
+ 
+ def _codex_preauthoring_failed_thread_id(stdout: str) -> str:
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -3120,10 +3120,10 @@
+                                            (cid, turn)).fetchone()[0])
+     item = next(item for item in evidence['items'] if item.get('run_id') == work['run_id'])
+     said = "Codex ran out of room in the model's context window."
+-    assert item['result']['failure_class'] == 'provider_response_failed'
++    assert item['result']['failure_class'] == 'runtime_error'  # (its class never read from its words)
+     assert said in item['result']['failure_user_message']
+     page = core.read_result('local', 'owner', cid, 'child')
+-    assert page['failure_class'] == 'provider_response_failed' and said in page['failure_user_message']
++    assert page['failure_class'] == 'runtime_error' and said in page['failure_user_message']
+     assert said in core.read_result('local', 'owner', cid, 'child', run_id=work['run_id'])['failure_user_message']
+     summary = next(g for g in core.snapshot('local', 'owner', cid)['goals'] if g['goal_id'] == 'child')
+     assert said in summary['failure_user_message']
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -13670,9 +13670,11 @@
+     assert env["HOME"] == str(tmp_path / "owner-home") and "CLAUDE_CONFIG_DIR" not in env
+ 
+ 
+-def test_an_unstructured_worker_ending_keeps_its_own_class_and_the_providers_sentence():
+-    """The Worker's path kept only a structured classification, so the class became runtime_error and the
+-    provider's sentence was lost; the conversation path kept both. Nothing typed comes of it."""
++def test_an_unstructured_worker_ending_keeps_the_providers_sentence_and_no_class_read_from_its_words():
++    """The Worker's path kept only a structured classification, so the provider's sentence was lost. It is kept;
++    the class stays the one any unstructured ending gets, never one read from its words (a full context read as
++    provider_response_failed names the provider, and is taken as a typed cause where a class decides another
++    account). Nothing typed comes of it."""
+     from workers_projects_runtime.failure_classification import classify_runtime_error
+     stdout = "\n".join([
+         '{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"}',
+@@ -13684,8 +13686,8 @@
+         runtime_name="codex-cli", exit_code=1, stdout=stdout, stderr="", message="codex-cli exited with code 1",
+     )
+     fields = classify_runtime_error(error, runtime_name="codex-cli").as_store_fields()
+-    assert fields["failure_class"] == "provider_response_failed"
+-    assert not fields["failure_structured"]
++    assert fields["failure_class"] == "runtime_error"
++    assert not fields["failure_structured"] and not fields["failure_retryable"]
+     assert "Codex ran out of room in the model's context window." in fields["failure_user_message"]
+     assert "thread_id" not in fields["failure_diagnostic_summary"]
+     assert not getattr(error, "failure_class", "")  # (no typed field: no account, route or automatic retry reads it)

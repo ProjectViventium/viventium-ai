@@ -1,0 +1,366 @@
+.vs-foot.vs-soulface {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 8px;
+}
+
+.vs-soul-choice {
+  container-type: inline-size;
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: 34% minmax(0, 1fr);
+  align-items: center;
+  gap: 3%;
+  padding-right: 4%;
+}
+
+.vs-soul-stage {
+  display: grid;
+  place-items: center;
+  justify-self: center;
+  width: min(100%, 325px);
+  aspect-ratio: 1;
+  color: var(--soft);
+  font-size: 14px;
+  text-align: center;
+  background: radial-gradient(closest-side, var(--inner-2), transparent);
+}
+
+.vs-soul-stage canvas {
+  grid-area: 1 / 1;
+  min-width: 0;
+  min-height: 0;
+  mask-image: radial-gradient(closest-side, black 82%, transparent);
+}
+
+.vs-soul-controls {
+  display: grid;
+  gap: 24px;
+  min-width: 0;
+}
+
+.vs-soul-forms {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(66px, 1fr));
+  gap: clamp(4px, 0.8vw, 12px);
+}
+
+.vs-soul-forms :is(label, .vs-soul-add) {
+  position: relative;
+  display: grid;
+  place-items: center;
+  align-content: center;
+  gap: 8px;
+  min-height: 102px;
+  border-radius: 21px;
+  background: var(--inner);
+  color: var(--soft);
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: 550;
+  transition:
+    color 140ms,
+    background 140ms,
+    box-shadow 140ms;
+}
+
+.vs-soul-forms label > svg:first-of-type {
+  width: min(60%, 46px);
+  transition: transform 230ms ease-out;
+}
+.vs-soul-forms .lucide-check {
+  position: absolute;
+  right: 6px;
+  top: 6px;
+}
+
+.vs-soul-forms input {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+  inset: 0;
+  opacity: 0;
+  margin: 0;
+  cursor: inherit;
+}
+
+.vs-soul-forms label:has(:checked) {
+  background: var(--thumb);
+  color: var(--text);
+  box-shadow:
+    inset 0 0 0 1px var(--line-3),
+    inset 0 1px var(--shine);
+}
+
+.vs-soul-forms label:has(:focus-visible),
+.vs-soul-add:focus-visible,
+.vs-soul-manage button:focus-visible,
+.vs-soul-rehearsal button:focus-visible {
+  outline: 2px solid var(--text);
+  outline-offset: 3px;
+}
+
+.vs-soul-rehearsal {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px 6px;
+}
+.vs-soul-rehearsal button[data-voice] {
+  grid-column: span 2;
+  flex-direction: row;
+  gap: 7px;
+  background: var(--inner);
+  margin-bottom: 4px;
+}
+.vs-soul-preview-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  grid-column: 1/-1;
+  height: 36px;
+}
+.vs-soul-rehearsal .vs-soul-preview-row button {
+  flex-direction: row;
+  min-height: 36px;
+  padding: 0 9px;
+  font-size: 13px;
+}
+.vs-soul-rehearsal button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 510;
+  padding: 0 10px;
+  min-height: 44px;
+  color: var(--soft);
+  cursor: pointer;
+  border-radius: 22px;
+  transition:
+    color 140ms,
+    background 140ms;
+}
+
+.vs-soul-forms :is(label, .vs-soul-add):hover,
+.vs-soul-rehearsal button:hover,
+.vs-soul-rehearsal button[aria-pressed='true'] {
+  color: var(--text);
+  background-color: var(--inner-2);
+}
+.vs-soul-rehearsal button[aria-pressed='true'] svg {
+  color: var(--accent);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vs-soul-forms label:hover > svg:first-of-type {
+    transform: translateY(-2px) scale(1.08);
+  }
+  .vs-soul-forms label:active > svg:first-of-type {
+    transform: scale(0.94);
+  }
+}
+@media (max-width: 1040px) {
+  .vs-soul-choice {
+    padding-right: 0;
+    gap: 10px;
+  }
+  .vs-soul-rehearsal button {
+    padding: 0;
+    font-size: 13px;
+  }
+}
+@media (max-width: 780px) {
+  .vs-soul-choice {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+  .vs-soul-stage {
+    width: min(80%, 264px);
+  }
+  .vs-soul-controls {
+    gap: 18px;
+  }
+  .vs-soul-forms :is(label, .vs-soul-add) {
+    min-height: 88px;
+    font-size: clamp(12px, 3.4vw, 15px);
+    border-radius: 15px;
+  }
+  .vs-soul-forms .lucide-check {
+    top: 5px;
+    right: 5px;
+    width: 11px;
+  }
+  .vs-soul-rehearsal button {
+    flex-direction: column;
+    min-height: 48px;
+    gap: 3px;
+    font-size: 12px;
+  }
+}
+
+@container (max-width: 1180px) {
+  .vs-soul-forms :is(label, .vs-soul-add) {
+    min-height: 92px;
+    font-size: 13px;
+    border-radius: 15px;
+  }
+  .vs-soul-forms .lucide-check {
+    top: 5px;
+    right: 5px;
+    width: 11px;
+  }
+}
+@container (min-width: 1001px) {
+  .vs-soul-forms:has(label:nth-child(8)) {
+    grid-template-columns: repeat(9, minmax(0, 1fr));
+    gap: 6px;
+  }
+}
+@container (max-width: 1000px) {
+  .vs-soul-forms {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+  .vs-soul-forms :is(label, .vs-soul-add) {
+    gap: 3px;
+    min-height: 70px;
+  }
+  .vs-soul-forms label > svg:first-of-type {
+    width: 36px;
+  }
+  .vs-soul-controls {
+    gap: 8px;
+  }
+}
+
+.vs-soul-forms [role='radiogroup'] {
+  display: contents;
+}
+.vs-soul-forms .vs-soul-add {
+  border: 1px dashed var(--line-3);
+  background: transparent;
+  padding: 0;
+}
+.vs-soul-add > svg {
+  width: 28px;
+  height: 36px;
+}
+.vs-soul-art {
+  width: 36px;
+  height: 36px;
+  background: center / contain no-repeat;
+  border-radius: 9px;
+}
+.vs-soul-manage {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  font-size: 13px;
+  color: var(--soft);
+  margin-block: -10px;
+}
+.vs-soul-manage span {
+  margin-right: auto;
+}
+.vs-soul-manage button {
+  color: var(--text);
+  min-height: 38px;
+  padding: 0;
+  font: inherit;
+  cursor: pointer;
+}
+.vs-soul-manage button:hover {
+  text-decoration: underline;
+}
+.vs-soul-error {
+  color: var(--text);
+  font-size: 14px;
+}
+@container (max-width: 1000px) {
+  .vs-soul-manage {
+    margin: 0;
+    font-size: 12px;
+    gap: 7px;
+  }
+}
+@container (max-width: 370px) {
+  .vs-soul-forms :is(label, .vs-soul-add) {
+    font-size: 12px;
+  }
+  .vs-soul-manage span {
+    display: none;
+  }
+  .vs-soul-manage {
+    justify-content: space-between;
+  }
+}
+
+.vs-soul-art[data-sheet='true'] {
+  background-size: 300%;
+  background-position: top left;
+}
+@container (max-width: 1000px) {
+  .vs-soul-forms:has(label:nth-child(8):last-child) .vs-soul-add,
+  .vs-soul-forms label:last-child:nth-child(9):has(.vs-soul-art) {
+    grid-column: 1 / -1;
+    display: flex;
+    justify-content: center;
+    min-height: 44px;
+    gap: 6px;
+  }
+  .vs-soul-forms:has(label:nth-child(6):last-child) .vs-soul-add,
+  .vs-soul-forms label:last-child:nth-child(7):has(.vs-soul-art) {
+    grid-column: span 2;
+  }
+}
+
+.vs-soul-preview-row button[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.vs-soul-guide {
+  grid-column: 1/-1;
+  background: var(--inner);
+  border-radius: 16px;
+  padding: 14px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text);
+  display: grid;
+  gap: 8px;
+  margin-bottom: 8px;
+  overflow-wrap: anywhere;
+}
+.vs-soul-guide ol {
+  padding: 0;
+  margin: 0;
+  display: grid;
+  list-style: none;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+.vs-soul-guide li {
+  text-align: center;
+  border-radius: 6px;
+  background: var(--inner-2);
+  padding: 6px 0;
+}
+.vs-soul-guide span {
+  color: var(--soft);
+}
+
+/* Keep the face in view above the last preview row on short phones. */
+@media (max-width: 780px) and (max-height: 660px) {
+  .vs-soul-stage {
+    width: min(80%, 148px);
+  }
+  .vs-soul-choice .vs-soul-forms label {
+    min-height: 46px;
+    gap: 0;
+  }
+  .vs-soul-forms label > svg:first-of-type {
+    width: 24px;
+  }
+  .vs-soul-rehearsal button {
+    min-height: 44px;
+  }
+}

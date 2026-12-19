@@ -1,0 +1,86 @@
+# Licences
+
+Viventium AI by xPerfect.ai uses [FSL-1.1-ALv2](../LICENSE), copyright 2026 xPerfect.ai.
+Each release becomes Apache 2.0 two years after that release.
+
+The Mac app is not signed with a Developer ID or notarized yet; see [Build, sign and package](distribution.md).
+
+The Mac disk image includes the native launcher, Viventium AI source, dependency lockfiles, LiveKit starter code,
+fonts and provider marks. Both the disk image and the public source include two voice samples for the settings
+screen. Both exclude the research audio clips. Dependencies and model weights download from their upstream distributors.
+The package excludes the GPL sound-check tool, its test classifier, tests, the unused Aura visualizer and
+unused fonts. See [dependencies.csv](dependencies.csv) for the dependency inventory.
+
+## Included notices
+
+| Part | Licence and notice |
+| --- | --- |
+| LiveKit starter code | MIT. See [LiveKit's licence](../call/ui/LICENSE). Viventium AI removes the Polyform Non-Resale Aura visualizer. |
+| Inter Tight, Public Sans and Commit Mono | SIL OFL 1.1. The full notices are [beside the fonts](../call/ui/fonts/), including the [Commit Mono font licence](../call/ui/fonts/CommitMono-OFL.txt). |
+| Brain surface | [Colin 27, 2008](https://www.bic.mni.mcgill.ca/ServicesAtlases/Colin27Highres). Copyright (C) 1993–2009 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University. The licence permits modification and redistribution with the copyright notice. The authors provide no warranty. We extracted the grey and white matter surface, simplified it and added lighting data and illustrative paths. The [model](../call/ui/lib/soul/bodies/colin27.glb) embeds the notice. |
+| Brain regions | [CerebrA](https://doi.gin.g-node.org/10.12751/g-node.be5e62/), Manera, Dadar, Fonov and Collins (2020), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), accessed through [TemplateFlow](https://github.com/templateflow/tpl-MNI152NLin2009cSym). The simplified overlay uses the thalamus, caudate, putamen, hippocampus, amygdala and brainstem. The surface groups the four outer lobes, cerebellum, brainstem, cingulate and insula using atlas labels and [FreeSurfer lobe conventions](https://surfer.nmr.mgh.harvard.edu/fswiki/CorticalParcellation). The two reference brains differ. This is an illustration. |
+| Provider marks | See [mark provenance](../call/ui/public/marks/PROVENANCE.md) and the [LobeHub MIT notice](notices/LobeHub-MIT.txt). Brand rights remain with the mark holders. |
+| Media package (`tools/media/viventium_media`) | Copied from Project Viventium (`viventium_v0_4/MCPs/local-media`). FSL-1.1-ALv2, Copyright 2026 Project Viventium Contributors. Notice kept: [Project-Viventium-FSL.txt](notices/Project-Viventium-FSL.txt). |
+| Feelings kernel (`brain/feelings_kernel.py`) | Ported from the Viventium LibreChat fork (`packages/api/src/feelings`). MIT, as that repository's LICENSE file reads. Notice kept: [Viventium-LibreChat-fork-MIT.txt](notices/Viventium-LibreChat-fork-MIT.txt). |
+| Character prompts and Feelings prompts | Copied from the same fork (`viventium/source_of_truth/prompts`). MIT, same notice file. |
+| Feelings plugin values (the Nature profiles and the capsule size limit) | From viventium-feelings. Apache-2.0, as its manifest says. Notice kept: [Viventium-Feelings-Apache-2.0.txt](notices/Viventium-Feelings-Apache-2.0.txt). |
+| Life template (`life-template/`) | Copied from Project Viventium (`templates/life-v0.01`). FSL-1.1-ALv2, same notice file as the media package. |
+| Brie's coat | Made for Viventium AI with an AI image generator. |
+| Simplex noise 3D (the noise routine in `call/ui/lib/soul/bodies/common.js`) | Ian McEwan and Stefan Gustavson, Ashima Arts. MIT, as the credit beside the code says. Notice kept: [Ashima-Arts-simplex-noise-MIT.txt](notices/Ashima-Arts-simplex-noise-MIT.txt). |
+
+The pinned [xPerfect source](https://github.com/xPerfectAI/xPerfect) downloads with its Apache-2.0 licence
+and NOTICE. When changing the xPerfect pin, update `brain/xperfect.archive.sha256.txt` with the SHA-256
+of GitHub's archive for that commit. Viventium AI's patches to it are in `brain/patches/`; the xPerfect lines they
+carry stay under xPerfect's Apache-2.0 licence. Homebrew tools, Ollama and the Python and JavaScript
+packages keep their upstream distribution terms. [Ollama 0.40.15](https://github.com/ollama/ollama/blob/v0.40.15/LICENSE)
+uses MIT. Its release also carries licences for bundled parts. LiveKit's optional Krisp package has its own
+terms and the call page does not import it.
+
+## System tools
+
+Viventium AI downloads and verifies the pinned [official Homebrew installer](https://github.com/Homebrew/brew/releases/tag/7.0.15).
+macOS Installer handles approval. The Mac’s Homebrew owner installs and upgrades formulae in the normal Homebrew prefix.
+Viventium AI’s maintainers update the installer pin and checksum. Apple owns updates to any Command Line Tools the Mac needs.
+The apps and formulae carry notices for their bundled dependencies.
+
+On an Apple silicon Mac without Homebrew, the same tools come from conda-forge through
+[pixi](https://pixi.sh) (BSD-3-Clause), as `tools/system/pixi.lock` pins them, and LiveKit server
+from Homebrew's bottle. They go into Viventium AI's own data folder, with each package's own licence; conda-forge's
+FFmpeg is its GPL build. There, the upgrade owner in the table below is Viventium AI's maintainers, through that lock.
+
+| Tool | Licence | Upgrade owner |
+| --- | --- | --- |
+| Homebrew | BSD-2-Clause | Homebrew owner |
+| uv | Apache-2.0 or MIT | Homebrew owner |
+| pnpm | MIT | Homebrew owner |
+| Node.js / npm | MIT / Artistic-2.0 | Homebrew owner |
+| Python | Python-2.0 | Homebrew owner |
+| LiveKit server | Apache-2.0 | Homebrew owner |
+| whisper.cpp | MIT | Homebrew owner |
+| FFmpeg Homebrew formula | GPL-3.0-or-later | Homebrew owner |
+| ripgrep | MIT or Unlicense | Homebrew owner |
+| Git Homebrew formula | GPL-2.0, LGPL-2.1, BSD-3-Clause and MIT across its parts | Homebrew owner |
+| Xcode Command Line Tools and macOS speech | Apple software terms | Apple and the Mac’s administrator |
+| stable-diffusion.cpp, optional | MIT | Viventium AI’s maintainers, through the pinned revision |
+
+stable-diffusion.cpp is built on the Mac from its public source at the
+pinned revision (`f5df5f8`) when the optional video model is added. It is not shipped in the package. Its LICENSE file
+at that revision reads MIT, Copyright (c) 2023 leejet; the projects it builds in keep their own terms.
+
+## Downloaded models
+
+| Model | Terms checked |
+| --- | --- |
+| Qwen 3.6 and Qwen3 1.7B | Apache-2.0 in the [Qwen 3.6](https://ollama.com/library/qwen3.6) and [Qwen3 1.7B](https://ollama.com/library/qwen3:1.7b) Ollama entries. |
+| Qwen3 Embedding 0.6B | Apache-2.0 from [Qwen](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B). |
+| Whisper large-v3-turbo and Silero VAD 5.1.2 | MIT from [OpenAI](https://huggingface.co/openai/whisper-large-v3-turbo), [whisper.cpp's Whisper conversion](https://huggingface.co/ggerganov/whisper.cpp), and [whisper.cpp's VAD conversion](https://huggingface.co/ggml-org/whisper-vad). |
+| LiveKit turn detector | [LiveKit Model License](https://huggingface.co/livekit/turn-detector). Viventium AI uses it only through LiveKit Agents. |
+| Chatterbox Turbo MLX 8-bit | Apache-2.0 in the [conversion card](https://huggingface.co/mlx-community/chatterbox-turbo-8bit). |
+| S3TokenizerV2 MLX | The [conversion card](https://huggingface.co/mlx-community/S3TokenizerV2) identifies [CosyVoice2-0.5B](https://huggingface.co/FunAudioLLM/CosyVoice2-0.5B), which declares Apache-2.0. The conversion publishes no licence of its own. |
+| Z-Image Turbo MLX Q8 | Apache-2.0 in the [pinned model card](https://huggingface.co/mflux-community/z-image-turbo-mflux-q8/tree/4ccff28917346aa9daae49cd3c477cf5260a242c). |
+| Qwen Image 2.1, optional | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE) allows research and evaluation. Commercial use requires a separate licence. |
+| MiniMax H3, optional | [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) sets territorial, attribution and commercial terms. |
+| AST AudioSet, test only | BSD-3-Clause in the [model card](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593). Excluded with the sound check. |
+
+Known limits: the optional restricted models (Qwen Image 2.1, MiniMax H3) stay under their own terms, and the
+S3TokenizerV2 conversion publishes no licence of its own, so its terms are not confirmed.

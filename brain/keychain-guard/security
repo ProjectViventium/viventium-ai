@@ -1,0 +1,77 @@
+#!/bin/sh
+# Light's `security`, first in the PATH of the xPerfect place that runs Workers on this Mac's own model (./vx writes it
+# into that place's config), and so of every Claude Code that place starts, xPerfect's own checks included. That place
+# never uses a Claude sign-in: its Workers have their own endpoint and token. A command is answered as macOS answers for
+# an item that is not there (exit 44), and reaches no keychain, when any of its words names a Claude Code item ("Claude
+# Code" and whatever follows, however its flag is joined, quoted or escaped, in any case), when it dumps a keychain, or
+# when it is a generic item's command that names no item by service or label. With -i or -p, `security` reads commands
+# on its standard input (Claude Code writes an item so): that input is read whole first, each line is held to the same
+# rule, input over 64 KiB or not plain ASCII text is refused whole, and only the input read goes on. Standard input is
+# never read for any other call. Every other call goes on to macOS's own, by its full path, unchanged.
+# This guards Claude Code's own handling of its sign-in. It is not a wall against a Worker that sets out to read a
+# keychain: that is the access any program the user runs has (macOS's own `security`, by its full path, for one). A Claude
+# Code that called macOS's own by its full path would leave the place's own credential folder as the only lock: Light's
+# count before the first Worker of each Claude Code (brain/keychain_count.py) then sees no call, and starts none.
+# Known limits, kept as they are (the count holds only on Claude Code's measured calls: none of these starts a Worker):
+# (F1) -p joined behind another option (-qp, -vp) is not taken as interactive: its standard input goes on unread.
+# (F2) an option's value that starts with -s or -l (find-generic-password -a -s ...) is taken as naming an item.
+# (F3) a shortened command name (find-generic, dump) is not recognised, though macOS's own may accept one.
+PATH=/usr/bin:/bin
+CAP=65536
+refuse() {
+  echo "security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain." >&2
+  exit 44
+}
+# refused WORD...: whether one command (its words as given, or a line of the input split at its spaces) may not go on
+refused() {
+  case $(printf '%s ' "$@" | LC_ALL=C tr -d '\\"'"'" | LC_ALL=C tr 'A-Z' 'a-z') in *"claude code"*) return 0 ;; esac
+  while [ $# -gt 0 ]; do  # (past its own options; -p takes the word after it)
+    case "$1" in
+      -p) shift; [ $# -gt 0 ] && shift ;;
+      -*) shift ;;
+      *) break ;;
+    esac
+  done
+  [ $# -gt 0 ] || return 1
+  verb=$1; shift
+  case "$verb" in
+    dump-keychain) return 0 ;;
+    *generic-password*)
+      while [ $# -gt 0 ]; do
+        case "$1" in
+          -s|-l) [ $# -gt 1 ] && [ -n "$2" ] && return 1 ;;
+          -s?*|-l?*) return 1 ;;
+        esac
+        shift
+      done
+      return 0 ;;
+  esac
+  return 1
+}
+line_refused() {
+  set -f; set -- $1; set +f
+  refused "$@"
+}
+interactive=; skip=
+for word in "$@"; do  # (its own options, before the command)
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case "$word" in
+    -p) interactive=1; skip=1 ;;
+    -p*|-*i*) interactive=1 ;;
+    -*) ;;
+    *) break ;;
+  esac
+done
+if refused "$@"; then refuse; fi
+if [ -n "$interactive" ]; then
+  # (a NUL, or a failed read, becomes a byte past ASCII: refused below)
+  input=$( { head -c $((CAP + 1)) || printf '\377'; } | LC_ALL=C tr '\000' '\377'; printf x)
+  [ $(($(printf '%s' "$input" | wc -c))) -le $((CAP + 1)) ] || refuse
+  [ -z "$(printf '%s' "$input" | LC_ALL=C tr -d '\011\012\015\040-\176')" ] || refuse
+  input=${input%x}
+  bad=$(printf '%s\n' "$input" | while IFS= read -r line; do if line_refused "$line"; then echo 1; fi; done)
+  [ -z "$bad" ] || refuse
+  printf '%s' "$input" | /usr/bin/security "$@"
+  exit $?
+fi
+exec /usr/bin/security "$@"

@@ -1,0 +1,13 @@
+/* In recovery the Brain link takes the second row normally used by the title.
+   Keep the controls and the full transcript height when the notice clears. */
+@media (max-width: 910px) {
+  :root:has(.vx-room:not([hidden]) [data-mind-down]) {
+    --vx-bar: 48px;
+  }
+  .vx-toolbar:has(+ .vx-room:not([hidden]) [data-mind-down]) {
+    grid-template-rows: 48px;
+  }
+  .vx-toolbar:has(+ .vx-room:not([hidden]) [data-mind-down]) .crumb {
+    display: none;
+  }
+}

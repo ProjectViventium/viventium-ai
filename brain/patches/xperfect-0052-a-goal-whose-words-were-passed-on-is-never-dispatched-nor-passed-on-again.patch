@@ -1,0 +1,73 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -126,6 +126,16 @@
+     def request_payload(self) -> dict:
+         # Old route receipts and reservation digests must stay byte-exact.
+         return self.model_dump(exclude_defaults=True)
++
++
++def _passed_on(conn, conversation_id: str, goal_id: str, *, but: tuple[str, str] = ("", "")) -> bool:
++    """Whether this goal's words were taken by a control that passed them on to other work (its receipt kept), other
++    than the control `but` names (goal, idempotency key: that same control again replays its receipt). Its words then
++    belong to that work: the goal is never dispatched, nor passed on again."""
++    return conn.execute(
++        "SELECT 1 FROM coordinator_actions WHERE conversation_id=? AND COALESCE(response_json,'')!='' "
++        "AND json_valid(payload_json) AND json_extract(payload_json,'$.from_goal_id')=? "
++        "AND NOT (goal_id=? AND idempotency_key=?) LIMIT 1", (conversation_id, goal_id, *but)).fetchone() is not None
+ 
+ 
+ class Control(StrictModel):
+@@ -978,6 +988,8 @@
+             ).fetchone()
+             if current["intent_state"] == "cancelled":
+                 raise CoordinatorConflict("Goal was stopped before dispatch")
++            if _passed_on(conn, conversation_id, dispatch.goal_id):
++                raise CoordinatorConflict("The goal's words were passed on to other work; it is not dispatched")
+             if current["restore_hold"] or current["conversation_restore_hold"]:
+                 raise CoordinatorConflict("Goal is held for exact continuity resume")
+             if current["dispatch_json"] and current["dispatch_json"] != serialized:
+@@ -1074,6 +1086,8 @@
+             ).fetchone()
+             if current["intent_state"] == "cancelled":
+                 raise CoordinatorConflict("Goal was stopped before dispatch")
++            if _passed_on(conn, conversation_id, dispatch.goal_id):
++                raise CoordinatorConflict("The goal's words were passed on to other work; it is not dispatched")
+             if current["restore_hold"] or current["conversation_restore_hold"]:
+                 raise CoordinatorConflict("Goal is held for exact continuity resume")
+             if current["dispatch_json"] and current["dispatch_json"] != serialized:
+@@ -1295,6 +1309,8 @@
+                                       "WHERE conversation_id=? AND goal_id=?", (conversation_id, control.from_goal_id)).fetchone()
+                 if not source or source["intent_state"] == "cancelled" or source["dispatch_json"] or source["run_id"]:
+                     raise CoordinatorConflict("The goal whose words this passes on is unavailable")
++                if _passed_on(conn, conversation_id, control.from_goal_id, but=(goal_id, control.idempotency_key)):
++                    raise CoordinatorConflict("The goal's words were already passed on to other work")
+             held = conn.execute(
+                 "SELECT c.restore_hold,g.restore_hold,g.run_id,g.intent_state FROM coordinator_conversations c "
+                 "JOIN coordinator_goals g ON g.conversation_id=c.conversation_id "
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -3080,6 +3080,22 @@
+             coordinator.control('local', 'owner', cid, 'a', Control(
+                 action=action, run_id=initial['run_id'], idempotency_key=f'x-{source}-{action}',
+                 message='w' if action == 'steer' else '', from_goal_id=source))
++
++
++def test_a_goal_whose_words_were_passed_on_is_never_dispatched_nor_passed_on_again(coordinator, tmp_path):
++    cid, initial, _, _, calls, _ = _running_child(coordinator, tmp_path, offers=True)
++    coordinator.accept_goals('local', 'owner', cid, 'turn', [Goal(id='b', text='a new message for that work')])
++    passed = Control(action='steer', run_id=initial['run_id'], idempotency_key='pass-b', message='See above.',
++                     from_goal_id='b')
++    receipt = coordinator.control('local', 'owner', cid, 'a', passed)
++    assert coordinator.control('local', 'owner', cid, 'a', passed) == receipt  # (the same control: its receipt)
++    with pytest.raises(CoordinatorConflict, match='already passed on'):
++        coordinator.control('local', 'owner', cid, 'a', Control(
++            action='steer', run_id=initial['run_id'], idempotency_key='pass-b-again', message='Again.',
++            from_goal_id='b'))
++    with pytest.raises(CoordinatorConflict, match='passed on to other work'):
++        coordinator.dispatch('local', 'owner', cid, Dispatch(goal_id='b', route_id='route', instruction='b'))
++    assert len(calls['interject']) == 1 and len(coordinator.goal_snapshot('local', 'owner', cid, 'b')['joined']) == 1
+ 
+ 
+ def test_a_control_that_names_no_goal_keeps_its_earlier_receipt_bytes():

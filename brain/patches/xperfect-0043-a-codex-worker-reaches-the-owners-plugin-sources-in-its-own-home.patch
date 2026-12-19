@@ -1,0 +1,187 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 01ecfa2..dced247 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -1750,6 +1750,25 @@ def _render_toml_table(path: list[str], table: dict[str, object]) -> list[str]:
+     return blocks
+ 
+ 
++def _codex_marketplaces_in_worker_home(payload: dict, source_codex_home: Path, codex_home: Path) -> None:
++    """A local plugin source of the owner's ([marketplaces.*] source_type "local") that lies in the owner's CODEX_HOME
++    or HOME names the same place in the Worker's own CODEX_HOME or HOME (its parent): Codex accepts a local source only
++    inside its own two, so the owner's path left most of the owner's skills and the Messages tools out of a Worker with a
++    home of its own. The places themselves are linked by _project_host_codex_capability_roots. Any other source stays."""
++    marketplaces = payload.get("marketplaces")
++    if not isinstance(marketplaces, dict):
++        return
++    owners = ((source_codex_home, codex_home), (Path.home(), codex_home.parent))  # (CODEX_HOME first: it lies in HOME)
++    for entry in marketplaces.values():
++        if not isinstance(entry, dict) or entry.get("source_type") != "local" or not isinstance(entry.get("source"), str):
++            continue
++        source = Path(entry["source"]).expanduser()
++        for owner, worker in owners:
++            if source.is_relative_to(owner):
++                entry["source"] = str(worker / source.relative_to(owner))
++                break
++
++
+ def _sanitize_codex_source_config(config_text: str, preserve_names: set[str], append_names: set[str]) -> str:
+     if not config_text.strip():
+         return ""
+@@ -12409,6 +12428,26 @@ raise SystemExit(exit_code)
+             source_home / "plugins" / "cache",
+             target_codex_home / "plugins" / "cache",
+         )
++        # Codex's own fixed places for the owner's plugin sources and runtime skills, each only if the owner has it: the
++        # bundled marketplaces in CODEX_HOME, the runtimes in HOME (named there by the Worker's config:
++        # _codex_marketplaces_in_worker_home), and each entry of HOME/.agents/skills beside native-codex. Not the Computer
++        # Use app the Messages tools start from: they can send a text in the owner's name, and a Worker is not yet shown
++        # to ask before it sends.
++        owner_home, worker_home = Path.home(), target_codex_home.parent
++        self._project_private_capability_directory(
++            source_home / ".tmp" / "bundled-marketplaces",
++            target_codex_home / ".tmp" / "bundled-marketplaces",
++        )
++        self._project_private_capability_directory(
++            owner_home / ".cache" / "codex-runtimes",
++            worker_home / ".cache" / "codex-runtimes",
++        )
++        agent_skills = owner_home / ".agents" / "skills"
++        if agent_skills.is_dir() and agent_skills.resolve() != (worker_home / ".agents" / "skills").resolve():
++            alias = self._host_codex_skill_alias(target_codex_home, create=True)
++            for entry in sorted(agent_skills.iterdir(), key=lambda item: item.name):
++                if entry.name != alias.name:
++                    self._project_private_capability_directory(entry, alias.parent / entry.name)
+ 
+     def _host_codex_skill_alias(self, target_codex_home: Path, *, create=False) -> Path | None:
+         home = target_codex_home.parent
+@@ -12430,6 +12469,14 @@ raise SystemExit(exit_code)
+         # Preserve real local data and every unrelated link.
+         if alias is not None and alias.is_symlink() and alias.readlink() == target_codex_home / "skills":
+             alias.unlink()
++        # And the owner's HOME/.agents/skills entries linked beside it (native Codex reads that folder whatever its
++        # settings say); a link to anything else stays.
++        owner_skills = Path.home() / ".agents" / "skills"
++        if alias is not None and owner_skills.is_dir() and alias.parent.is_dir():
++            owned = {entry.resolve() for entry in owner_skills.iterdir()}
++            for entry in alias.parent.iterdir():
++                if entry.is_symlink() and entry.name != alias.name and entry.resolve() in owned:
++                    entry.unlink()
+ 
+     def _source_host_claude_home(self) -> Path:
+         raw = os.environ.get("GLASSHIVE_HOST_CLAUDE_CONFIG", "").strip()
+@@ -12561,6 +12608,7 @@ raise SystemExit(exit_code)
+         *,
+         developer_instructions: str | None = None,
+         capability_bundle: dict[str, object] | None = None,
++        codex_home: Path | None = None,
+     ) -> str:
+         if _native_tools_disabled(capability_bundle or {}):
+             broker = capability_bundle.get("glasshive_capability_broker")
+@@ -12623,6 +12671,8 @@ raise SystemExit(exit_code)
+             if not isinstance(server, dict) or not server.get("command") or server.get("enabled") is False:
+                 continue
+             server.setdefault("env", {}).setdefault("HOME", str(Path.home()))
++        if codex_home is not None:  # (the Worker's own CODEX_HOME, where its config is written)
++            _codex_marketplaces_in_worker_home(native_payload, self._source_host_codex_home(), codex_home)
+         native = _render_toml_document(native_payload) if native_payload else ""
+         personality = self._host_codex_personality()
+         native = _apply_codex_personality(native, personality)
+@@ -12841,14 +12891,15 @@ raise SystemExit(exit_code)
+             or self._host_codex_personality() != "inherit"
+             or developer_instructions is not None
+         ):
++            codex_home = self._host_codex_home(worker)
+             codex_config = self._host_codex_worker_config(
+                 codex_config_append,
+                 capability_bundle=bundle,
+                 developer_instructions=developer_instructions,
++                codex_home=codex_home,
+             )
+             target = workspace / ".codex" / "config.toml"
+             target.parent.mkdir(parents=True, exist_ok=True)
+-            codex_home = self._host_codex_home(worker)
+             codex_home.mkdir(parents=True, exist_ok=True)
+             codex_home.chmod(0o700)
+             codex_target = codex_home / "config.toml"
+@@ -12882,6 +12933,7 @@ raise SystemExit(exit_code)
+                     if "developer_instructions" in bundle
+                     else None
+                 ),
++                codex_home=codex_home,
+             )
+             config_path = codex_home / "config.toml"
+             from .native_warm_pool import _native_state_lock
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index e8923f9..5191621 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -11443,6 +11443,68 @@ def test_host_capability_projection_adds_missing_entries_to_existing_worker_cata
+     ).resolve() == source_plugin.resolve()
+ 
+ 
++def test_host_codex_worker_reaches_the_owners_plugin_sources_and_runtime_skills(tmp_path, monkeypatch):
++    """Codex accepts a local plugin source only inside its own CODEX_HOME or HOME. A Worker with a home of its own was
++    given the owner's paths: most of the owner's skills were missing. Its config now names the same
++    places in its own home, and those places reach the owner's. The Computer Use app the Messages tools start from stays
++    out: they can send a text in the owner's name, and a Worker is not yet shown to ask before it sends."""
++    owner_home = tmp_path / "owner"
++    source_codex_home = owner_home / ".codex"
++    bundled = source_codex_home / ".tmp" / "bundled-marketplaces" / "synthetic-bundled"
++    bundled.mkdir(parents=True)
++    runtime_source = owner_home / ".cache" / "codex-runtimes" / "synthetic-runtime" / "plugins" / "synthetic-primary"
++    runtime_source.mkdir(parents=True)
++    agent_skill = owner_home / ".agents" / "skills" / "synthetic-agent-skill"
++    agent_skill.mkdir(parents=True)
++    (agent_skill / "SKILL.md").write_text("# Synthetic agent skill\n")
++    app = source_codex_home / "computer-use" / "Codex Computer Use.app"
++    (app / "Contents").mkdir(parents=True)
++    (source_codex_home / "computer-use" / "sessions").mkdir()
++    elsewhere = tmp_path / "elsewhere-marketplace"
++    elsewhere.mkdir()
++    (source_codex_home / "config.toml").write_text(
++        f'[marketplaces.synthetic-bundled]\nsource_type = "local"\nsource = "{bundled}"\n\n'
++        f'[marketplaces.synthetic-primary]\nsource_type = "local"\nsource = "{runtime_source}"\n\n'
++        f'[marketplaces.synthetic-elsewhere]\nsource_type = "local"\nsource = "{elsewhere}"\n'
++    )
++    monkeypatch.setenv("HOME", str(owner_home))
++    monkeypatch.setenv("CODEX_HOME", str(source_codex_home))
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "private-state"))
++    worker = {
++        "worker_id": "wrk_owner_sources",
++        "name": "Owner Sources",
++        "profile": "codex-cli",
++        "execution_mode": "host",
++    }
++    target_home = runtime._host_codex_home(worker)
++    worker_home = target_home.parent
++
++    config = tomllib.loads(runtime._host_codex_worker_config("", codex_home=target_home))
++    sources = {name: entry["source"] for name, entry in config["marketplaces"].items()}
++    assert sources == {
++        "synthetic-bundled": str(target_home / ".tmp" / "bundled-marketplaces" / "synthetic-bundled"),
++        "synthetic-primary": str(
++            worker_home / ".cache" / "codex-runtimes" / "synthetic-runtime" / "plugins" / "synthetic-primary"
++        ),
++        "synthetic-elsewhere": str(elsewhere),
++    }
++    unplaced = tomllib.loads(runtime._host_codex_worker_config(""))
++    assert unplaced["marketplaces"]["synthetic-bundled"]["source"] == str(bundled)
++
++    target_home.mkdir(parents=True, mode=0o700)
++    runtime._project_host_codex_capability_roots(target_home)
++
++    assert Path(sources["synthetic-bundled"]).resolve() == bundled.resolve()
++    assert Path(sources["synthetic-primary"]).resolve() == runtime_source.resolve()
++    projected_skill = worker_home / ".agents" / "skills" / "synthetic-agent-skill"
++    assert projected_skill.is_symlink() and projected_skill.resolve() == agent_skill.resolve()
++    assert not (target_home / "computer-use").exists()
++
++    runtime._remove_host_codex_skill_alias(target_home)
++    assert not projected_skill.exists() and not projected_skill.is_symlink()
++    assert agent_skill.is_dir()
++
++
+ def test_claude_capability_projection_merges_registries_without_replacing_worker_choices(
+     tmp_path,
+     monkeypatch,

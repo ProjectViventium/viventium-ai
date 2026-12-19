@@ -1,0 +1,287 @@
+/* Accounts: one row per company, its round logo, its name,
+   one state and an arrow, a hairline between rows. A row opens in place, one at a time, to its lines (Plan, any other
+   account, API key) in one soft box, each with its own switch. Then Add account, then This Mac. */
+#accounts .vs-accounts {
+  gap: 0;
+  margin-top: 10px;
+}
+.vs-co + .vs-co {
+  box-shadow: 0 -1px var(--line-2);
+}
+.vs-co-head {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto 34px;
+  align-items: center;
+}
+.vs-co-open {
+  grid-column: 1 / -1;
+  grid-row: 1;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 72px;
+  padding: 0 10px 0 4px;
+  border-radius: 16px;
+  text-align: left;
+  transition: background-color var(--respond) ease;
+}
+.vs-co-open:hover,
+.vs-co[data-called] > .vs-co-head > .vs-co-open {
+  background-color: var(--inner);
+}
+.vs-co-open:focus-visible,
+.vs-co-pick:focus-visible {
+  outline: 2px solid var(--select);
+  outline-offset: 2px;
+}
+.vs-co-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 17px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.vs-co-state {
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--quiet);
+  white-space: nowrap;
+}
+.vs-co-state[data-warn='true'] {
+  color: var(--accent);
+  font-weight: 590;
+}
+.vs-co-arrow {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  color: var(--quiet);
+  transition: transform var(--respond) var(--ease);
+}
+.vs-co-open[aria-expanded='true'] .vs-co-arrow {
+  transform: rotate(90deg);
+}
+/* (the one button a closed row needs sits where its state would, beside the arrow, never inside the row's button) */
+.vs-co-go {
+  grid-column: 2;
+  grid-row: 1;
+  position: relative;
+  z-index: 1;
+  padding: 9px 18px;
+  font-size: 14px;
+}
+.vs-co-more {
+  margin: 0 0 14px 58px;
+  padding: 4px 20px;
+  border-radius: 18px;
+  background: var(--inner);
+}
+.vs-co-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  min-height: 62px;
+  padding: 10px 0;
+  border-radius: 12px;
+}
+.vs-co-more > * + .vs-co-line,
+.vs-co-more > * + .vs-more > .vs-keyform {
+  box-shadow: 0 -1px var(--line-2);
+}
+/* A subscription's sign-ins: one list, the top one used first; plain rows of the card, as its API key below them, every
+   text on one left edge. Each row moves by its handle (dragged, or the up and down keys), kept in a gutter of the card;
+   a tint only on the row being dragged or moved with the keys. */
+.vs-co-more:has(.vs-co-handle) {
+  padding-left: 48px;
+  isolation: isolate;
+}
+.vs-co-subs {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.vs-co-sub {
+  position: relative;
+}
+.vs-co-sub::before {
+  content: '';
+  position: absolute;
+  inset: 0 -12px 0 -40px;
+  z-index: -1;
+  border-radius: 14px;
+  background: var(--inner-2);
+  opacity: 0;
+  transition: opacity var(--respond) var(--ease);
+}
+.vs-co-sub[data-dragged]::before,
+.vs-co-sub:has(.vs-co-handle:focus-visible)::before {
+  opacity: 1;
+}
+.vs-co-sub + .vs-co-sub,
+.vs-co-more > * + .vs-co-subs,
+.vs-co-subs + .vs-co-line {
+  box-shadow: 0 -1px var(--line-2);
+}
+/* (a hairline is straight to its ends: a line under another has square top corners) */
+.vs-co-more > * + .vs-co-line {
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+.vs-co-sub-body {
+  min-width: 0;
+}
+.vs-co-handle {
+  position: absolute;
+  top: 13px;
+  left: -38px;
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 36px;
+  border-radius: 8px;
+  color: var(--quiet);
+  cursor: grab;
+  touch-action: none;
+}
+.vs-co-handle:active {
+  cursor: grabbing;
+}
+.vs-co-handle:hover {
+  color: var(--text);
+}
+.vs-co-handle:focus-visible {
+  outline: none;
+  color: var(--text);
+}
+.vs-co-handle svg {
+  width: 16px;
+  height: 16px;
+}
+.vs-co-more .vs-confirm .vs-act[data-quiet='true'] {
+  background: var(--inner-2);
+  color: var(--text);
+}
+.vs-co-back {
+  display: flex;
+  flex-direction: column;
+}
+.vs-co-line[data-called] {
+  background-color: var(--inner-2);
+}
+.vs-co-what {
+  flex: 1 1 160px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.vs-co-what .vs-name {
+  font-size: 15px;
+  font-weight: 590;
+}
+.vs-co-what small {
+  font-size: 13.5px;
+  overflow-wrap: anywhere;
+}
+.vs-co-acts {
+  margin-left: auto;
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.vs-co-acts:empty {
+  display: none;
+}
+/* Change, Replace, Disconnect: words to press, as in the picture, not more filled buttons */
+.vs-co-link {
+  padding: 6px 4px;
+  font-size: 14px;
+  font-weight: 560;
+  color: var(--text);
+  white-space: nowrap;
+  border-radius: 8px;
+}
+.vs-co-link:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.vs-co-more .vs-keyform {
+  padding: 12px 0;
+}
+.vs-co-more .vs-confirm {
+  margin: 8px 0 12px;
+}
+.vs-co-more .vs-account-form {
+  padding: 4px 0 14px;
+}
+.vs-co-add {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding: 11px 18px;
+  border-radius: 999px;
+  background: var(--inner-2);
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 560;
+}
+.vs-co-add:hover {
+  transform: translateY(-1px);
+}
+.vs-co-adding {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 10px;
+}
+.vs-co-adding > .vs-hint {
+  padding: 10px 4px 4px;
+}
+.vs-co-pick {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 56px;
+  padding: 6px 4px;
+  border-radius: 14px;
+  text-align: left;
+}
+.vs-co-pick:hover {
+  background-color: var(--inner);
+}
+/* This Mac: its name, then each switch at the end of its own line, as in the picture */
+#accounts .vs-system {
+  margin-top: 26px;
+}
+#accounts .vs-toggles {
+  flex-direction: column;
+  gap: 0;
+  margin-top: 8px;
+}
+#accounts .vs-toggle {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  min-height: 46px;
+}
+@media (max-width: 520px) {
+  .vs-co-open {
+    gap: 12px;
+  }
+  .vs-co-more {
+    margin-left: 0;
+    padding: 4px 14px;
+  }
+  .vs-co-more:has(.vs-co-handle) {
+    padding-left: 44px;
+  }
+  .vs-co-state {
+    font-size: 14px;
+  }
+}

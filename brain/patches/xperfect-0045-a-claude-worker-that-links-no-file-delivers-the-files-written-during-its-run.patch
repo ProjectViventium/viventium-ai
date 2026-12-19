@@ -1,0 +1,187 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 532ff4f..ed7f71d 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -9966,9 +9966,21 @@ class ClaudeCodeRuntime(BaseCliWorkerRuntime):
+             return info.session_key, ""
+         session_key = str(payload.get("session_id") or info.session_key or "").strip() or None
+         result = str(payload.get("result") or "")
+-        worker = {**worker, "_native_edits": _claude_native_edits(raw, str(info.workspace_dir or ""))}
++        worker = {**worker, "_native_edits": _claude_native_edits(raw, str(info.workspace_dir or ""),
++                                                                  since_ns=self._run_started_ns(worker))}
+         return session_key, self._select_native_agent_output(worker, info, [result])
+ 
++    def _run_started_ns(self, worker: dict) -> int | None:
++        """When this attempt of the run began: its own scope manifest, written at its launch (native-image-scope.json)."""
++        run_id = str(worker.get("_active_run_id") or "")
++        if not run_id:
++            return None
++        try:
++            return (self._run_root(str(worker.get("worker_id") or ""), run_id)
++                    / "native-image-scope.json").stat().st_mtime_ns
++        except OSError:
++            return None
++
+     @staticmethod
+     def _terminal_result_payload(stdout: str, *, exact_decimal: bool = False) -> dict:
+         for line in reversed(stdout.splitlines()):
+@@ -10360,10 +10372,37 @@ class ClaudeCodeRuntime(BaseCliWorkerRuntime):
+ _CLAUDE_FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+ 
+ 
+-def _claude_native_edits(stdout: str, workspace_dir: str) -> tuple[tuple[str, str], ...]:
+-    """The workspace files this run's own Claude Code tools wrote or edited, from its stream-json transcript: each file
+-    tool use whose result came back without an error, as (path in the workspace, its digest now). Reading or naming a
+-    file is no edit. Paths outside the workspace are left out here, so an operational write never becomes a rejection."""
++_CHANGED_FILES_MAX = 64  # (a run's own files, at most; a walk of the workspace looks at no more than _CHANGED_WALK_MAX)
++_CHANGED_WALK_MAX = 20_000
++
++
++def _workspace_changed_since(root: Path, since_ns: int) -> list[str]:
++    """Workspace files written at or after `since_ns` (this run's start), whatever wrote them: a Worker that writes
++    through its shell (a loop, a script) uses no file tool. Hidden and operational folders are never walked (the
++    deliverable filter's own), links never followed."""
++    found: list[str] = []
++    looked = 0
++    for folder, dirs, names in os.walk(root, followlinks=False):
++        here = Path(folder).relative_to(root)
++        dirs[:] = sorted(d for d in dirs if is_user_deliverable_relative_path(here / d, is_directory=True))
++        for name in sorted(names):
++            looked += 1
++            if looked > _CHANGED_WALK_MAX or len(found) >= _CHANGED_FILES_MAX:
++                return found
++            try:
++                metadata = (Path(folder) / name).lstat()
++            except OSError:
++                continue
++            if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime_ns >= since_ns:
++                found.append(str(Path(folder) / name))
++    return found
++
++
++def _claude_native_edits(stdout: str, workspace_dir: str, since_ns: int | None = None) -> tuple[tuple[str, str], ...]:
++    """The workspace files this run wrote or edited: each Claude Code file tool use in its stream-json transcript whose
++    result came back without an error, then (with since_ns, the run's start) every other workspace file written during
++    the run, as its shell writes them; each as (path in the workspace, its digest now). Reading or naming a file is no
++    edit. Paths outside the workspace are left out here, so an operational write never becomes a rejection."""
+     workspace = Path(workspace_dir or "")
+     if not workspace.is_absolute():
+         return ()
+@@ -10391,14 +10430,17 @@ def _claude_native_edits(stdout: str, workspace_dir: str) -> tuple[tuple[str, st
+             elif (block.get("type") == "tool_result" and block.get("tool_use_id") in asked
+                   and block.get("is_error") is not True):
+                 done.append(asked[block["tool_use_id"]])
++    tools = len(done)
++    if since_ns is not None:
++        done.extend(_workspace_changed_since(root, since_ns))
+     edits: dict[str, str] = {}
+-    for path in done:
++    for at, path in enumerate(done):
+         candidate = Path(path) if Path(path).is_absolute() else workspace / path
+         try:
+             real = candidate.resolve(strict=True)
+             relative = real.relative_to(root)
+-            if not real.is_file() or not relative.parts:
+-                continue
++            if not real.is_file() or not relative.parts or (at >= tools and relative.as_posix() in edits):
++                continue  # (a file its tools wrote keeps its place)
+             digest = hashlib.sha256()
+             with real.open("rb") as handle:
+                 for chunk in iter(lambda: handle.read(1 << 20), b""):
+diff --git a/runtime_phase1/tests/test_native_edit_output_files.py b/runtime_phase1/tests/test_native_edit_output_files.py
+index f809a4c..2b52f98 100644
+--- a/runtime_phase1/tests/test_native_edit_output_files.py
++++ b/runtime_phase1/tests/test_native_edit_output_files.py
+@@ -1,8 +1,11 @@
+ """A Claude Code Worker whose final answer names its files in code, never linking them, still delivers the files its
+-own tools wrote in that run (its stream-json transcript), as a Worker that links them does. A link still decides where
+-there is one; reading or naming a file, a failed edit and a write outside the workspace deliver nothing."""
++own tools wrote in that run (its stream-json transcript), and the other workspace files written during the run (its
++shell's), as a Worker that links them does. A link still decides where there is one; reading or naming a file, a
++failed edit, a write outside the workspace and hidden or operational files deliver nothing."""
+ import hashlib
+ import json
++import os
++import time
+ 
+ from workers_projects_runtime import profile_runtime
+ from test_native_image_output import fixture
+@@ -38,6 +41,13 @@ def listed(runtime, worker):
+     return runtime.published_output_files(worker, RUN, ATTEMPT)
+ 
+ 
++def before_the_run(*paths):
++    """Files that were there before this run began (its inputs): written an hour earlier."""
++    for path in paths:
++        then = time.time() - 3600
++        os.utime(path, (then, then))
++
++
+ def test_files_its_own_tools_wrote_are_its_files_when_it_links_none(tmp_path):
+     runtime, worker, info = mission(tmp_path)
+     workspace = tmp_path / "workspace"
+@@ -48,6 +58,7 @@ def test_files_its_own_tools_wrote_are_its_files_when_it_links_none(tmp_path):
+     edited.write_text("# Plan\nstep two\n")
+     read_only = workspace / "input.csv"
+     read_only.write_text("a,b\n")
++    before_the_run(read_only)
+     stdout = transcript(("Write", {"file_path": str(made), "content": "1\n2\n3\n"}, True),
+                         ("Edit", {"file_path": "notes/plan.md", "old_string": "one", "new_string": "two"}, True),
+                         ("Read", {"file_path": str(read_only)}, True))
+@@ -79,6 +90,7 @@ def test_a_failed_edit_a_write_elsewhere_or_nothing_written_delivers_nothing(tmp
+     workspace = tmp_path / "workspace"
+     failed = workspace / "failed.txt"
+     failed.write_text("old\n")
++    before_the_run(failed)
+     elsewhere = tmp_path / "outside" / "private.txt"
+     elsewhere.parent.mkdir()
+     elsewhere.write_text("not the workspace\n")
+@@ -104,3 +116,48 @@ def test_the_workers_words_are_still_kept_free_of_local_paths(tmp_path):
+     assert [item["path"] for item in listed(runtime, worker)] == ["counted.txt"]
+     assert "/Users/" not in profile_runtime._redact_text(answer)
+     assert "[REDACTED_LOCAL_PATH]" in profile_runtime._redact_text(answer)
++
++
++def test_files_its_shell_wrote_during_the_run_are_its_files_when_it_links_none(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    workspace = tmp_path / "workspace"
++    made = workspace / "counted.txt"  # (written by a shell loop: no file tool)
++    made.write_text("".join(f"{n}\n" for n in range(1, 41)))
++    chart = workspace / "out" / "chart.csv"
++    chart.parent.mkdir()
++    chart.write_text("n,square\n2,4\n")
++    older = workspace / "earlier.txt"
++    older.write_text("from an earlier run\n")
++    before_the_run(older)
++    for operational in (workspace / ".cache" / "state.json", workspace / "node_modules" / "x.js",
++                        workspace / "tmp" / "scratch.txt", workspace / "work-log.md"):
++        operational.parent.mkdir(exist_ok=True)
++        operational.write_text("operational\n")
++    stdout = transcript(("Bash", {"command": "for n in $(seq 1 40); do echo $n; done > counted.txt"}, True),
++                        ("Read", {"file_path": str(older)}, True))
++    _session, answer = runtime._parse_output(worker, stdout, "", info)
++    assert answer == "Created `counted.txt` in the workspace."
++    assert listed(runtime, worker) == [
++        {"path": "counted.txt", "sha256": hashlib.sha256(made.read_bytes()).hexdigest()},
++        {"path": "out/chart.csv", "sha256": hashlib.sha256(chart.read_bytes()).hexdigest()},
++    ]
++    assert runtime.provider_native_output_file_rejections(worker, {"run_id": RUN, "worker_id": worker["worker_id"],
++                                                                   "active_attempt_id": ATTEMPT}) == []
++
++
++def test_a_file_its_tools_wrote_keeps_its_place_and_a_link_still_decides(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    workspace = tmp_path / "workspace"
++    shell, tool = workspace / "a-shell.txt", workspace / "z-tool.txt"
++    shell.write_text("by the shell\n")
++    tool.write_text("by its tool\n")
++    runtime._parse_output(worker, transcript(("Write", {"file_path": str(tool), "content": "by its tool\n"}, True)),
++                          "", info)
++    assert [item["path"] for item in listed(runtime, worker)] == ["z-tool.txt", "a-shell.txt"]
++    runtime, worker, info = mission(tmp_path / "linked")
++    workspace = tmp_path / "linked" / "workspace"
++    chosen = workspace / "report.txt"
++    chosen.write_text("the report\n")
++    (workspace / "scratch.txt").write_text("working notes\n")
++    runtime._parse_output(worker, transcript(result=f"Done: [the report]({chosen.as_uri()})."), "", info)
++    assert [item["path"] for item in listed(runtime, worker)] == ["report.txt"]

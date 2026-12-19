@@ -1,0 +1,166 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -10377,30 +10377,41 @@
+ _CLAUDE_FILE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+ 
+ 
+-_CHANGED_FILES_MAX = 64  # (a run's own files, at most; a walk of the workspace looks at no more than _CHANGED_WALK_MAX)
+-_CHANGED_WALK_MAX = 20_000
++_CHANGED_FILES_MAX = 64  # (a run's own files, at most: the nearest the workspace's top first, then the newest)
++_CHANGED_WALK_MAX = 20_000  # (files a walk of the workspace looks at, at most)
+ 
+ 
+ def _workspace_changed_since(root: Path, since_ns: int) -> list[str]:
+     """Workspace files written at or after `since_ns` (this run's start), whatever wrote them: a Worker that writes
+-    through its shell (a loop, a script) uses no file tool. Hidden and operational folders are never walked (the
+-    deliverable filter's own), links never followed."""
+-    found: list[str] = []
++    through its shell (a loop, a script) uses no file tool. Written means its content or its inode changed then, so a
++    copy that keeps an older modification time (cp -p, an archive's own times) still counts. Hidden and operational
++    folders are never walked (the deliverable filter's own), links never followed. Past _CHANGED_FILES_MAX, those
++    nearest the workspace's top come first, then the newest (a deliverable before an install's many files); files left
++    out, or a walk cut at _CHANGED_WALK_MAX, are logged, never dropped silently."""
++    found: list[tuple[int, int, str]] = []
+     looked = 0
+     for folder, dirs, names in os.walk(root, followlinks=False):
+         here = Path(folder).relative_to(root)
+         dirs[:] = sorted(d for d in dirs if is_user_deliverable_relative_path(here / d, is_directory=True))
+         for name in sorted(names):
+             looked += 1
+-            if looked > _CHANGED_WALK_MAX or len(found) >= _CHANGED_FILES_MAX:
+-                return found
++            if looked > _CHANGED_WALK_MAX:
++                break
+             try:
+                 metadata = (Path(folder) / name).lstat()
+             except OSError:
+                 continue
+-            if stat.S_ISREG(metadata.st_mode) and metadata.st_mtime_ns >= since_ns:
+-                found.append(str(Path(folder) / name))
+-    return found
++            changed = max(metadata.st_mtime_ns, metadata.st_ctime_ns)
++            if stat.S_ISREG(metadata.st_mode) and changed >= since_ns:
++                found.append((len(here.parts), -changed, str(Path(folder) / name)))
++        if looked > _CHANGED_WALK_MAX:
++            logger.warning("workspace walk for a run's files stopped after %d files", _CHANGED_WALK_MAX)
++            break
++    found.sort()
++    if len(found) > _CHANGED_FILES_MAX:
++        logger.warning("%d workspace files changed during the run; the %d nearest its top are its files",
++                       len(found), _CHANGED_FILES_MAX)
++    return [path for _depth, _newest, path in found[:_CHANGED_FILES_MAX]]
+ 
+ 
+ def _claude_native_edits(stdout: str, workspace_dir: str, since_ns: int | None = None) -> tuple[tuple[str, str], ...]:
+diff --git a/runtime_phase1/tests/test_native_edit_output_files.py b/runtime_phase1/tests/test_native_edit_output_files.py
+--- a/runtime_phase1/tests/test_native_edit_output_files.py
++++ b/runtime_phase1/tests/test_native_edit_output_files.py
+@@ -5,6 +5,7 @@
+ import hashlib
+ import json
+ import os
++import shutil
+ import time
+ 
+ from workers_projects_runtime import profile_runtime
+@@ -41,24 +42,25 @@
+     return runtime.published_output_files(worker, RUN, ATTEMPT)
+ 
+ 
+-def before_the_run(*paths):
+-    """Files that were there before this run began (its inputs): written an hour earlier."""
+-    for path in paths:
+-        then = time.time() - 3600
+-        os.utime(path, (then, then))
++def the_run_begins(runtime, worker):
++    """Every file written so far was there before this run began (its inputs): its attempt begins now, as its scope
++    manifest is written at its launch."""
++    time.sleep(0.02)
++    scope = runtime._run_root(worker["worker_id"], RUN) / "native-image-scope.json"
++    profile_runtime._atomic_write_private_text(scope, scope.read_text())
+ 
+ 
+ def test_files_its_own_tools_wrote_are_its_files_when_it_links_none(tmp_path):
+     runtime, worker, info = mission(tmp_path)
+     workspace = tmp_path / "workspace"
++    read_only = workspace / "input.csv"
++    read_only.write_text("a,b\n")
++    the_run_begins(runtime, worker)
+     made = workspace / "counted.txt"
+     made.write_text("1\n2\n3\n")
+     edited = workspace / "notes" / "plan.md"
+     edited.parent.mkdir()
+     edited.write_text("# Plan\nstep two\n")
+-    read_only = workspace / "input.csv"
+-    read_only.write_text("a,b\n")
+-    before_the_run(read_only)
+     stdout = transcript(("Write", {"file_path": str(made), "content": "1\n2\n3\n"}, True),
+                         ("Edit", {"file_path": "notes/plan.md", "old_string": "one", "new_string": "two"}, True),
+                         ("Read", {"file_path": str(read_only)}, True))
+@@ -90,7 +92,7 @@
+     workspace = tmp_path / "workspace"
+     failed = workspace / "failed.txt"
+     failed.write_text("old\n")
+-    before_the_run(failed)
++    the_run_begins(runtime, worker)
+     elsewhere = tmp_path / "outside" / "private.txt"
+     elsewhere.parent.mkdir()
+     elsewhere.write_text("not the workspace\n")
+@@ -121,14 +123,14 @@
+ def test_files_its_shell_wrote_during_the_run_are_its_files_when_it_links_none(tmp_path):
+     runtime, worker, info = mission(tmp_path)
+     workspace = tmp_path / "workspace"
++    older = workspace / "earlier.txt"
++    older.write_text("from an earlier run\n")
++    the_run_begins(runtime, worker)
+     made = workspace / "counted.txt"  # (written by a shell loop: no file tool)
+     made.write_text("".join(f"{n}\n" for n in range(1, 41)))
+     chart = workspace / "out" / "chart.csv"
+     chart.parent.mkdir()
+     chart.write_text("n,square\n2,4\n")
+-    older = workspace / "earlier.txt"
+-    older.write_text("from an earlier run\n")
+-    before_the_run(older)
+     for operational in (workspace / ".cache" / "state.json", workspace / "node_modules" / "x.js",
+                         workspace / "tmp" / "scratch.txt", workspace / "work-log.md"):
+         operational.parent.mkdir(exist_ok=True)
+@@ -161,3 +163,38 @@
+     (workspace / "scratch.txt").write_text("working notes\n")
+     runtime._parse_output(worker, transcript(result=f"Done: [the report]({chosen.as_uri()})."), "", info)
+     assert [item["path"] for item in listed(runtime, worker)] == ["report.txt"]
++
++
++def test_a_copy_that_keeps_an_older_time_still_counts(tmp_path):
++    runtime, worker, info = mission(tmp_path)
++    source = tmp_path / "elsewhere.csv"
++    source.write_text("kept,times\n")
++    then = time.time() - 3600
++    os.utime(source, (then, then))
++    the_run_begins(runtime, worker)
++    copied = tmp_path / "workspace" / "copied.csv"  # (cp -p, an archive's own times: an hour old by its modification)
++    shutil.copy2(source, copied)
++    assert copied.stat().st_mtime < time.time() - 1800
++    runtime._parse_output(worker, transcript(("Bash", {"command": "cp -p ../elsewhere.csv copied.csv"}, True)), "", info)
++    assert [item["path"] for item in listed(runtime, worker)] == ["copied.csv"]
++
++
++def test_many_files_written_keep_those_nearest_the_top_and_say_so(tmp_path, caplog, monkeypatch):
++    root = tmp_path / "many"
++    deep = root / "venv" / "lib" / "site"
++    deep.mkdir(parents=True)
++    since = time.time_ns()
++    time.sleep(0.02)
++    for n in range(profile_runtime._CHANGED_FILES_MAX + 6):
++        (deep / f"m{n:03}.py").write_text("x\n")
++    (root / "report.txt").write_text("the report\n")
++    with caplog.at_level("WARNING"):
++        found = profile_runtime._workspace_changed_since(root, since)
++    assert len(found) == profile_runtime._CHANGED_FILES_MAX and found[0] == str(root / "report.txt"), found[:3]
++    assert "nearest its top" in caplog.text
++    caplog.clear()
++    monkeypatch.setattr(profile_runtime, "_CHANGED_WALK_MAX", 5)
++    with caplog.at_level("WARNING"):
++        cut = profile_runtime._workspace_changed_since(root, since)
++    assert cut[0] == str(root / "report.txt") and sorted(cut[1:]) == [str(deep / f"m{n:03}.py") for n in range(4)], cut
++    assert "stopped after 5 files" in caplog.text

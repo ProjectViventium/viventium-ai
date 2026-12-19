@@ -1,0 +1,68 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 218bee7..d85a7fb 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1249,7 +1249,8 @@ class CoordinatorService:
+         with self.store._connect() as conn:
+             goals = conn.execute("SELECT goal_id FROM coordinator_goals WHERE conversation_id=? ORDER BY created_at,goal_id", (conversation_id,)).fetchall()
+             turns = [dict(r) for r in conn.execute(
+-                "SELECT conversation_id,turn_id,message,origin,request_id,blocker,response_json,created_at,restore_hold,retry_after_at,retry_attempts "
++                "SELECT conversation_id,turn_id,message,origin,request_id,blocker,response_json,created_at,restore_hold,retry_after_at,retry_attempts,"
++                "COALESCE((SELECT p.run_id FROM provider_requests p WHERE p.request_id=coordinator_turns.request_id),'') AS run_id "
+                 "FROM coordinator_turns WHERE conversation_id=? ORDER BY created_at,turn_id", (conversation_id,))]
+             prepared_library = conn.execute(
+                 "SELECT json_extract(payload_json,'$.metadata.bootstrap_bundle.library_selection.refs') AS refs, "
+diff --git a/runtime_phase1/tests/test_coordinator_turn_run.py b/runtime_phase1/tests/test_coordinator_turn_run.py
+new file mode 100644
+index 0000000..935264d
+--- /dev/null
++++ b/runtime_phase1/tests/test_coordinator_turn_run.py
+@@ -0,0 +1,48 @@
++"""Each turn of a conversation's snapshot serves the native run its request has, beside the goals' own run ids: a goal the
++coordinator did in its own turn (coordinator_handle) carries that same id, a goal given to a Worker another. A client can
++then tell a result that needs no results turn from one whose report is still to come."""
++from test_coordinator_ended_turns import native
++from test_coordinator_existing_worker import dispatch, existing  # noqa: F401
++from workers_projects_runtime.coordinator import Goal
++
++
++def in_its_own_turn(core, cid, worker_id, turn_id):
++    """The turn's request and its running native run, as start_turn and its dispatch leave them."""
++    request_id = native(core, cid, turn_id, worker_id)
++    run = core.store.create_run(worker_id, core.store.get_worker(worker_id)['project_id'], 'the turn itself')
++    with core.store._connect() as conn:
++        conn.execute("UPDATE runs SET state='running' WHERE run_id=?", (run['run_id'],))
++    core.store.update_provider_request(request_id, run_id=run['run_id'], state='running')
++    return run['run_id']
++
++
++def served(core, cid, turn_id):
++    return next(t for t in core.snapshot('local', 'owner', cid)['turns'] if t['turn_id'] == turn_id)['run_id']
++
++
++def test_a_goal_done_in_its_own_turn_carries_that_turns_run(existing):  # noqa: F811
++    core, cid, _, _ = existing
++    project_id = core.snapshot('local', 'owner', cid)['scope']['project_id']
++    own = core.store.create_worker(project_id, 'owner', 'Coordinator', 'Coordinator', 'openclaw-general', 'openclaw',
++                                   'openclaw-stub', 'stub-model')['worker_id']
++    core.accept_turn('local', 'owner', cid, 'mine', 'Do this one yourself.', [Goal(id='mine', text='A short job')])
++    run_id = in_its_own_turn(core, cid, own, 'mine')
++    core.handle_goals('local', 'owner', cid, ['mine'], own, run_id)
++    goals = {g['goal_id']: g['run_id'] for g in core.snapshot('local', 'owner', cid)['goals']}
++    assert served(core, cid, 'mine') == goals['mine'] == run_id
++
++
++def test_a_goal_given_to_a_worker_carries_another_run(existing):  # noqa: F811
++    core, cid, worker_id, _ = existing
++    given = dispatch(existing)['run_id']
++    own = core.store.create_worker(core.store.get_worker(worker_id)['project_id'], 'owner', 'Coordinator', 'Coordinator',
++                                   'openclaw-general', 'openclaw', 'openclaw-stub', 'stub-model')['worker_id']
++    run_id = in_its_own_turn(core, cid, own, 'turn')
++    assert given and served(core, cid, 'turn') == run_id != given
++
++
++def test_a_turn_with_no_run_yet_serves_an_empty_one(existing):  # noqa: F811
++    core, cid, worker_id, _ = existing
++    assert served(core, cid, 'turn') == ''  # (no request yet)
++    native(core, cid, 'turn', worker_id)
++    assert served(core, cid, 'turn') == ''  # (its request waits, no run admitted yet)

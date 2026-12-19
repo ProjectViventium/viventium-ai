@@ -1,0 +1,151 @@
+diff --git a/scripts/host.py b/scripts/host.py
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -411,7 +411,7 @@
+         ensure_assertion_keys(state)
+         for name, command in commands(state, config).items():
+             with (state / "logs" / f"{name}.log").open("a") as log:
+-                children[name] = subprocess.Popen(command, cwd=ROOT, env=role_environment(state, config, env, name),
++                children[name] = subprocess.Popen([*config.get("service_launcher", []), *command], cwd=ROOT, env=role_environment(state, config, env, name),
+                                                   stdout=log, stderr=log, start_new_session=True)
+         deadline = time.monotonic() + 60
+         ready = {}
+@@ -491,7 +491,7 @@
+     private_dir(state / "logs")
+     (state / "startup.json").unlink(missing_ok=True)
+     with (state / "logs/supervisor.log").open("a") as log:
+-        child = subprocess.Popen([sys.executable, str(ROOT / "xperfect"), "_serve", "--state-dir", str(state)], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
++        child = subprocess.Popen([*config.get("service_launcher", []), sys.executable, str(ROOT / "xperfect"), "_serve", "--state-dir", str(state)], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+     deadline = time.monotonic() + 75
+     while time.monotonic() < deadline:
+         if control(state, "status"):
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -813,7 +813,8 @@
+                 raise ValueError("stdout and stderr may not be used with capture_output")
+             options["stdout"] = subprocess.PIPE
+             options["stderr"] = subprocess.PIPE
+-        options["start_new_session"] = True
++        options.pop("start_new_session", None)
++        options.update({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True})
+         process = subprocess.Popen(command, **options)
+         with self._process_lock:
+             self._process = process
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+--- a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+@@ -643,7 +643,7 @@
+                                     "--guarded-exec", str(record_path), "--", *argv],
+                                    cwd=str(cwd), env=environment, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+-                                   start_new_session=True)
++                                   **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}))
+     except OSError:
+         record_path.unlink(missing_ok=True)
+         raise
+diff --git a/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py b/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
+--- a/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
++++ b/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
+@@ -56,7 +56,7 @@
+         stdin=slave_fd,
+         stdout=slave_fd,
+         stderr=slave_fd,
+-        start_new_session=True,
++        **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+         text=False,
+     )
+     os.close(slave_fd)
+diff --git a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+--- a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
++++ b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+@@ -994,7 +994,7 @@
+                     stderr=slave_fd,
+                     cwd=str(account_home),
+                     env=environment,
+-                    start_new_session=True,
++                    **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+                     close_fds=True,
+                     # Direct local children retain the flock. Packaged launchers
+                     # instead persist exact container generation before launch and
+diff --git a/runtime_phase1/src/workers_projects_runtime/docker_sandbox.py b/runtime_phase1/src/workers_projects_runtime/docker_sandbox.py
+--- a/runtime_phase1/src/workers_projects_runtime/docker_sandbox.py
++++ b/runtime_phase1/src/workers_projects_runtime/docker_sandbox.py
+@@ -4034,7 +4034,7 @@
+             stdin=subprocess.PIPE if input_text is not None else None,
+             stdout=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+             stderr=subprocess.PIPE if capture_output else subprocess.DEVNULL,
+-            start_new_session=True,
++            **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+         )
+ 
+         def stop_command() -> None:
+@@ -4240,7 +4240,7 @@
+                 launch,
+                 stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL,
+-                start_new_session=True,
++                **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+             )
+         except OSError:
+             return False
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -609,7 +609,7 @@
+         stdin=subprocess.PIPE,
+         stdout=subprocess.PIPE,
+         stderr=subprocess.DEVNULL,
+-        start_new_session=True,
++        **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+     )
+     reader = threading.Thread(target=read_messages, daemon=True)
+     reader.start()
+@@ -5153,7 +5153,7 @@
+         try:
+             return os.getpgid(pid)
+         except (OSError, ProcessLookupError):
+-            # Host subprocesses are always launched with start_new_session=True,
++            # Host subprocesses have an independent process group,
+             # so their initial PGID is their PID. A missing start identity keeps
+             # this fallback from ever authorizing a later kill of a reused PID.
+             return pid
+@@ -14746,7 +14746,7 @@
+                     stdin=subprocess.DEVNULL,
+                     stdout=stdout_handle,
+                     stderr=stderr_handle,
+-                    start_new_session=True,
++                    **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+                 )
+                 self._register_process(str(worker["worker_id"]), process)
+                 self._wait_for_durable_host_supervisor(process, run_root=run_root)
+@@ -15054,7 +15054,7 @@
+                     stdin=subprocess.DEVNULL,
+                     stdout=stdout_handle,
+                     stderr=stderr_handle,
+-                    start_new_session=True,
++                    **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+                 )
+                 self._register_process(worker["worker_id"], process)
+                 process_pid = process.pid
+@@ -16218,7 +16218,7 @@
+                 stdout=subprocess.PIPE,
+                 stderr=subprocess.DEVNULL,
+                 bufsize=1,
+-                start_new_session=True,
++                **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+             )
+             reader = Thread(
+                 target=read_messages,
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_mcp_tool_filter.py b/runtime_phase1/src/workers_projects_runtime/native_mcp_tool_filter.py
+--- a/runtime_phase1/src/workers_projects_runtime/native_mcp_tool_filter.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_mcp_tool_filter.py
+@@ -246,7 +246,7 @@
+     projection = ToolFilter(policy['filter'], native_context=bool(
+         os.environ.get("GLASSHIVE_NATIVE_INPUT_CONTEXT") or os.environ.get("GLASSHIVE_NATIVE_INPUT_TOKEN")))
+     child = subprocess.Popen([policy['command'], *policy['args']], stdin=subprocess.PIPE,
+-        stdout=subprocess.PIPE, stderr=None, start_new_session=True)
++        stdout=subprocess.PIPE, stderr=None, **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}))
+     assert child.stdin is not None and child.stdout is not None
+     output_lock = threading.Lock()
+     input_closed = threading.Event()

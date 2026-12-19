@@ -1,0 +1,537 @@
+"""Her voice in this Mac's menu bar: her page without a screen.
+
+The menu bar app starts it (`./vx voice`, as its own child, so macOS asks for the microphone once, for the app by name)
+when a voice mode is chosen there, and ends it when chat only is chosen. It joins the conversation his page on this Mac
+has open, as that page's call leg (her ears follow it, and the page plays nothing of hers while it is in:
+call/ui/lib/native-call.ts legIn), or, with no page of this Mac open, opens a conversation of its own as the page does
+(app/api/token: PUT, then POST). Her agent is unchanged: it follows this microphone as it follows the page's
+(call/agent.py His, set_voice); the mode is her settings', saved by the app before it starts this.
+
+One voice at a time, his latest choice winning:
+- it ends when her agent asks its ears off (her room's "viv.live": the menu bar's chat only, or Settings), when another
+  conversation starts talking or his microphone comes on in one (core/live.py: a room status with a call's place, or
+  its ears on; that call waits for this one to let go, take_call), when the page it is a leg of turns its own
+  microphone on (his latest choice), when her agent leaves, or when its room ends; once in its room, one that has not
+  gone a moment after his newer choice in another conversation is stuck, and the app ends it whole (SIGKILL: a program
+  whose loop hung runs none of its own ends; tools/menubar/main.swift lookAtVoice), before that call starts;
+- at its start, his page in a call on this Mac is asked to turn its own microphone off first (core/live.ask_ears for that
+  room; asked after joining, the same words would reach this program too): his tap wins; still on after a few seconds,
+  it does not start (two microphones would hear him), and says why; a conversation talking that is not this Mac's (his
+  phone's call): it does not start, and says why;
+- a restart is not a hand-over: what ends it is said in its exit status, so the app knows whether her voice here comes
+  back by itself once Viventium is up (EXIT_BACK: her agent left, the room ended, not reachable or not answering yet)
+  or stays off (EXIT_OFF: a take-over, a refusal; 0: ended as asked). Coming back by itself (VX_MAC_VOICE_BACK=1) it
+  never takes a call over: any call, or a microphone of this Mac on, and it stays off. Its own voice before, stopped
+  without ending (a crash: a status whose ears still follow her voice here, core/live.py `whose`), is no call: LiveKit
+  lets it go within seconds, and it comes back then (EXIT_BACK). At his tap the app names the rooms it may take over
+  (VX_MAC_VOICE_OVER: his page's calls here with his microphone on when he tapped, and since): his page's microphone
+  on here in any other (a call begun since, or on again once taken) is his newer choice, and it stays off (EXIT_OFF).
+  It looks again once in the room, before it makes its microphone's audio source or publishes it (PageLook): what it
+  read before joining is older than what his page did meanwhile.
+
+Its devices: the Mac's microphone and speakers through LiveKit's own WebRTC audio module (rtc.PlatformAudio: echo
+cancelling, noise suppression and gain; her track played by the module), only as the app asks once macOS allows its
+microphone (VX_MAC_VOICE=platform); two files for tests and the bench (VX_MAC_VOICE=files:IN.wav:OUT.wav: IN as his
+voice once she listens, her track written to OUT); anything else refused. Never a device from a terminal: macOS would
+ask for the terminal's program instead of the app.
+
+What it says, for the app: one JSON line per change on its output ({"state": "joining" | "took" | "joined" | "live" |
+"ended", "why"}: why is one plain sentence, empty when it ended as asked; took, with its room, once his page's
+microphone there went off at its ask (on again, the page's newer choice); joined, with its room and whether as a leg,
+once in it, before it makes its microphone (the app's look starts then); live once her agent's ears are on its
+microphone, never at a publish alone), and its exit status (above): the app decides by the status, never by the words.
+Its input, when it is the app's pipe: closed (the app gone), it ends.
+"""
+import asyncio
+import contextlib
+import fcntl
+import json
+import os
+import signal
+import stat
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from core import live, state  # noqa: E402
+
+LOOK = 0.25  # s: how often it looks whether another conversation started talking (one voice at a time)
+OFF_WAIT = 4.0  # s: given to the page asked to turn its own microphone off; still on then, this does not start
+AGENT_WAIT = 25.0  # s: her agent joining a room of its own (LiveKit gives a new room her agent at once)
+QUIET = 1.5  # s: files only: she has listened this long (her greeting said) before IN is played as the user's voice
+LEG_OF = "viv.leg_of"  # (call/agent.py LEG_OF; app/api/token/route.ts)
+LOCK = state.STATE_ROOT / "core" / "mac-voice.lock"
+
+EXIT_OFF, EXIT_BACK = 3, 4  # (its exit status: stays off, or back by itself once Viventium is up; 0: ended as asked)
+
+TALKING = "Viventium is talking in another conversation. End it there first."
+PHONE = "Her voice is on your phone call."  # (the menu bar app's own line for it: tools/menubar/main.swift onPhoneLine)
+FULL = "Viventium has every conversation she takes at once open."
+STARTING = "Viventium is still starting. Try again in a moment."
+UNREACHABLE = "Viventium could not be reached. Try again in a moment."
+NO_ANSWER = "Viventium did not answer. Try again in a moment."
+ONLY_APP = "Her voice in the menu bar starts from the menu bar."
+ALREADY = "Her voice is on already."
+ENDING = "Her voice here before this one has not ended yet."
+PAGE_TOOK = "Your page took the call."
+PAGE_ON = "Your page's microphone is still on. Turn it off there, then try again."
+MOVED = "Her voice moved to another conversation."
+GONE = "Viventium restarted."
+ENDED = "The conversation ended."
+
+
+class Refused(Exception):
+    """Why it does not start: one plain sentence for the menu bar's line, and whether her voice here comes back by itself
+    once Viventium is up (back) or stays off."""
+
+    def __init__(self, why: str, back: bool = False):
+        super().__init__(why)
+        self.back = back
+
+
+def tell(said: str, **more) -> None:
+    print(json.dumps({"state": said, **more}), flush=True)
+
+
+def devices(said: str | None = None) -> tuple:
+    """Where his voice comes from and hers goes: ("platform",) this Mac's own, only as the app asks; ("files", IN, OUT)."""
+    said = os.environ.get("VX_MAC_VOICE", "") if said is None else said
+    if said == "platform":
+        return ("platform",)
+    if said.startswith("files:"):
+        named = said[len("files:"):].split(":")
+        if len(named) == 2 and all(named):
+            return ("files", Path(named[0]), Path(named[1]))
+    raise Refused(ONLY_APP)
+
+
+def coming_back() -> bool:
+    """Started by the app by itself (a restart is not a hand-over), not by his tap: it never takes a call over."""
+    return os.environ.get("VX_MAC_VOICE_BACK") == "1"
+
+
+def tap_over() -> set[str] | None:
+    """The rooms his tap may take over, as the app noted them (VX_MAC_VOICE_OVER: his page's calls here with his
+    microphone on when he tapped, and since). None: no word (started from a shell): any page call here, as before."""
+    said = os.environ.get("VX_MAC_VOICE_OVER")
+    return None if said is None else {room for room in said.split(",") if room}
+
+
+def rooms_to_join(talks: list[dict]) -> list[str]:
+    """The open conversations it may join as a page's leg, in order: the one whose microphone of this Mac is on (his page
+    in a call: this takes it over), then the latest first (core/live.conversations)."""
+    calling = [c["room"] for c in talks if c.get("ears") and live.this_mac(c)]
+    return calling + [c["room"] for c in talks if c["room"] not in calling]
+
+
+def following(talks: list[dict], room: str) -> bool:
+    """Whether her agent in `room` has her ears on this program's microphone (core/live.py `whose`: "voice"); a status
+    written before `whose` existed: its ears on. Only then is it live: joined and published is not yet a call."""
+    said = next((c for c in talks if c.get("room") == room), None)
+    return bool(said and said.get("ears")) and said.get("whose", "voice") == "voice"
+
+
+class PageLook:
+    """A leg's look at his page's own microphone in the room it joined: whether his page took the call. It joins one
+    only with that microphone read off (quiet, or seen off at its ask), so on at the first look (his page found in the
+    room, the room's name as LiveKit gives it) it came on since: his page's newer choice. On again after a look saw it
+    off, too."""
+
+    def __init__(self):
+        self.looked = self.seen_off = False
+
+    def took_it(self, room: str, microphone_on: bool | None) -> bool:
+        """One look at his page's microphone, on or off; None (his page not in the room yet): no look, so the first
+        is still to come."""
+        if microphone_on is None:
+            return False
+        first, self.looked = not self.looked, True
+        if not microphone_on:
+            self.seen_off = True
+            return False
+        return self.seen_off or first
+
+
+def talking_elsewhere(talks: list[dict], mine: str | None) -> bool:
+    """Another conversation where she talks now (it holds a call's place: core/live.take_call)."""
+    return any(c.get("call") and c.get("room") != mine for c in talks)
+
+
+def newer_elsewhere(talks: list[dict], mine: str) -> bool:
+    """Another conversation where she talks now, or where his microphone is on: his newer choice, whose call waits for
+    this one to let go (core/live.take_call)."""
+    return any((c.get("call") or c.get("ears")) and c.get("room") != mine for c in talks)
+
+
+def page() -> str:
+    """His page on this Mac (the app says which: the dev copy's has its own port)."""
+    return (os.environ.get("VX_PAGE") or f"http://127.0.0.1:{os.environ.get('UI_PORT', '3400')}").rstrip("/")
+
+
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # (this Mac's own page: never through a proxy)
+
+
+def route(method: str, body: dict | None = None, timeout: float = 55.0) -> tuple[int, object]:
+    """The token route, asked as his page on this Mac asks it (its own origin; JSON for a POST): (status, answer), the
+    answer a dict when it is JSON; (0, "") when it cannot be reached."""
+    where = urllib.parse.urlsplit(page())
+    origin = f"{where.scheme}://{where.netloc}"
+    data = None if body is None else json.dumps(body).encode()
+    headers = {"Origin": origin, **({"Content-Type": "application/json"} if data is not None else {})}
+    request = urllib.request.Request(f"{origin}/api/token", data=data, method=method, headers=headers)
+    try:
+        with _DIRECT.open(request, timeout=timeout) as reply:
+            text = reply.read().decode(errors="replace")
+            return reply.status, (json.loads(text) if text.lstrip().startswith("{") else text)
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(errors="replace")
+    except (OSError, ValueError):
+        return 0, ""
+
+
+async def asked_aside(ask, *args):
+    """A call to the token route, made on a thread of its own that never holds this program open: ended while it waits
+    (his PUT waits up to 45 s for her to be ready), the program goes at once."""
+    loop = asyncio.get_running_loop()
+    answered = loop.create_future()
+
+    def work() -> None:
+        try:
+            result, failed = ask(*args), None
+        except Exception as error:  # noqa: BLE001 (handed to the waiting side as it is)
+            result, failed = None, error
+
+        def done() -> None:
+            if answered.done():
+                return
+            if failed is not None:
+                answered.set_exception(failed)
+            else:
+                answered.set_result(result)
+        with contextlib.suppress(RuntimeError):  # (the program ended meanwhile: nobody waits for it)
+            loop.call_soon_threadsafe(done)
+    threading.Thread(target=work, daemon=True).start()
+    return await answered
+
+
+def hold() -> int:
+    """One at a time on this Mac: its lock, held while it runs (a second start is told it is on already)."""
+    state.closed_dir(LOCK.parent)
+    lock = os.open(LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        os.close(lock)
+        raise Refused(ALREADY, back=True) from None
+    return lock
+
+
+async def page_microphone_off(room: str) -> bool:
+    """His page's own microphone in that room asked off first, and given a few seconds to go. The ask, if her agent has
+    not taken it by then, is taken back: claimed once this program is in that room, its words would end this too.
+    Whether his page's microphone there was seen off (its ears off, before this program is in it)."""
+    asked = await asyncio.to_thread(live.ask_ears, False, room)
+    if not asked:
+        return False
+    quiet = False
+    try:
+        until = time.monotonic() + OFF_WAIT
+        while time.monotonic() < until:
+            said = next((c for c in await asyncio.to_thread(live.conversations) if c.get("room") == room), None)
+            quiet = quiet or (said is not None and not said.get("ears"))
+            if said is None or not (said.get("ears") or said.get("call")):
+                return quiet
+            await asyncio.sleep(LOOK)
+        return quiet
+    finally:
+        await asyncio.to_thread(live.withdraw, asked)
+
+
+async def where_to_join(ask=route, back: bool = False, over: set[str] | None = None) -> tuple[dict, bool]:
+    """The connection details to join with ({serverUrl, roomName, participantToken}), and whether as a page's leg. back:
+    coming back by itself, never over a call (any call, or a microphone of this Mac on: it stays off); its own voice
+    before, not let go yet, is no call (later), at a tap as at a come-back. over: at his tap, the rooms of his page's
+    calls it may take over (tap_over); his page's microphone on here in any other is his newer choice: it stays off.
+    His page's microphone asked off and still on there after OFF_WAIT: it stays off too, never a second microphone
+    beside it."""
+    talks = await asyncio.to_thread(live.conversations)
+    if any(c.get("whose") == "voice" and (c.get("call") or c.get("ears")) for c in talks):
+        raise Refused(ENDING, back=True)  # (it holds the lock, one copy at a time: a voice status still on is its own
+        # copy before, stopped without ending, a crash; LiveKit lets it go within seconds: back then)
+    if back and any(c.get("call") or (c.get("ears") and live.this_mac(c)) for c in talks):
+        raise Refused(TALKING)
+    if any(c.get("call") and not live.this_mac(c) for c in talks):  # (the phone's call: before the page is asked)
+        raise Refused(PHONE)
+    if not back and over is not None and any(c.get("ears") and live.this_mac(c) and c.get("room") not in over
+                                             for c in talks):  # (the page's microphone on here since the tap, or on
+        raise Refused(PAGE_TOOK)  # again once taken: the newer choice wins without asking the page)
+    for room in rooms_to_join(talks):
+        said = next(c for c in talks if c.get("room") == room)
+        if said.get("ears") and live.this_mac(said):
+            if await page_microphone_off(room):
+                tell("took", room=room)  # (the page's microphone there went off at this ask: on again, the page's
+                # newer choice; the app no longer names this room for that tap)
+            elif any(c.get("room") == room and c.get("ears") for c in await asyncio.to_thread(live.conversations)):
+                raise Refused(PAGE_ON)  # (never seen off: joined now, the page and this would both hear the user)
+        code, answer = await asked_aside(ask, "POST", {"leg": {"room": room}})
+        if code == 0:
+            raise Refused(UNREACHABLE, back=True)
+        if code == 200 and isinstance(answer, dict):
+            if talking_elsewhere(await asyncio.to_thread(live.conversations), room):
+                raise Refused(TALKING)
+            return answer, True
+        # (404: no page of this Mac in it; 409: a voice of the menu bar in it already: the next one, or a room of its own)
+    if talking_elsewhere(await asyncio.to_thread(live.conversations), None):
+        raise Refused(TALKING)
+    code, answer = await asked_aside(ask, "PUT")  # (she can answer now: the page's own claim, app/api/token)
+    if code == 429:
+        raise Refused(FULL)
+    if code == 503:
+        raise Refused(STARTING, back=True)
+    if code not in (200, 204):
+        raise Refused(UNREACHABLE if code == 0 else NO_ANSWER, back=True)
+    code, answer = await asked_aside(ask, "POST", {"voice": True})
+    if code != 200 or not isinstance(answer, dict):
+        raise Refused(UNREACHABLE if code == 0 else NO_ANSWER, back=True)
+    return answer, False
+
+
+def _agent(person) -> bool:
+    from livekit import rtc
+    return person.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+
+
+def _microphone_on(person) -> bool:  # (a published microphone, not muted)
+    from livekit import rtc
+    return any(pub.source == rtc.TrackSource.SOURCE_MICROPHONE and not pub.muted
+               for pub in person.track_publications.values())
+
+
+def follow_her(room, seen) -> None:
+    """Her agent's state, wherever LiveKit gives it: as she joins (her first state can come with her, and then nothing
+    changes until she speaks; her page reads it there too) and at each change: read only on a change, her "ready" would
+    wait out her agent's 6 s, and her greeting with it. One in the room before this joined is read once joined."""
+    def one(*said) -> None:  # (participant_connected: the person; participant_attributes_changed: what, the person)
+        if _agent(said[-1]):
+            seen(said[-1])
+    room.on("participant_connected", one)
+    room.on("participant_attributes_changed", one)
+
+
+async def _his_voice(source, path: Path, rate: int, channels: int, listening: asyncio.Event) -> None:
+    """Files only: silence, then IN as his voice once she listens, then silence again (a microphone that stays on)."""
+    from livekit import rtc
+    with wave.open(str(path)) as heard:
+        said = heard.readframes(heard.getnframes())
+    per = rate // 100  # (10 ms a frame)
+    step = per * channels * 2
+    silence, at = bytes(step), 0
+    while True:
+        chunk = silence
+        if listening.is_set() and at < len(said):
+            chunk = said[at:at + step].ljust(step, b"\0")
+            at += step
+        await source.capture_frame(rtc.AudioFrame(chunk, rate, channels, per))
+
+
+async def _her_voice(track, out: Path, written: list) -> None:
+    """Files only: her track, as it comes, into OUT (48 kHz, one channel, 16 bit)."""
+    from livekit import rtc
+    stream = rtc.AudioStream(track, sample_rate=48000, num_channels=1)
+    with wave.open(str(out), "wb") as kept:
+        kept.setnchannels(1)
+        kept.setsampwidth(2)
+        kept.setframerate(48000)
+        written.append(kept)
+        try:
+            async for event in stream:
+                kept.writeframes(bytes(event.frame.data))
+        finally:
+            await stream.aclose()
+
+
+async def run() -> tuple[str, int]:
+    """Joins, listens and speaks until it ends; why it ended ("" when as asked), and its exit status."""
+    kind = devices()
+    lock = hold()
+    try:
+        return await _run(kind)
+    finally:
+        os.close(lock)
+
+
+async def _run(kind: tuple) -> tuple[str, int]:
+    from livekit import rtc
+
+    began = time.monotonic()
+    loop = asyncio.get_running_loop()
+    ended: asyncio.Future = loop.create_future()
+
+    def end(why: str = "", status: int = 0) -> None:
+        if not ended.done():
+            ended.set_result((why, status))
+
+    for name in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        loop.add_signal_handler(name, end)
+    with contextlib.suppress(OSError):  # (the app's pipe on its input: closed, the app is gone, and so is this)
+        if stat.S_ISFIFO(os.fstat(0).st_mode):
+            def heard_from_app() -> None:
+                if not os.read(0, 4096):
+                    loop.remove_reader(0)
+                    end("")
+            loop.add_reader(0, heard_from_app)
+
+    back, over = coming_back(), tap_over()
+    tell("joining")
+    joining = asyncio.ensure_future(where_to_join(back=back, over=over))
+    await asyncio.wait({joining, ended}, return_when=asyncio.FIRST_COMPLETED)
+    if not joining.done():  # (ended while it was still asking where: nothing joined, nothing to close)
+        joining.cancel()
+        with contextlib.suppress(BaseException):
+            await joining
+        return ended.result()
+    details, leg = joining.result()  # (Refused, raised there, says why)
+    if ended.done():
+        return ended.result()
+
+    audio = rtc.PlatformAudio() if kind[0] == "platform" else None  # (the module first: before the room's connection)
+    room = rtc.Room(loop=loop)
+    tasks: set[asyncio.Task] = set()
+    written: list = []
+    listening = asyncio.Event()  # (files: she has been listening QUIET seconds)
+    heard_state = {"state": "", "since": 0.0, "ready_sent": False}
+    page_look = PageLook()
+
+    def later(coro) -> None:
+        task = asyncio.ensure_future(coro)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    def hers(publication, person) -> None:  # (only her voice is played: never another microphone in the room)
+        if _agent(person) and publication.kind == rtc.TrackKind.KIND_AUDIO and not publication.subscribed:
+            publication.set_subscribed(True)
+
+    def agent_now(person) -> None:
+        said = (person.attributes or {}).get("lk.agent.state", "")
+        if said and not heard_state["ready_sent"]:  # (her session is up: the page's own signal, as the page sends it)
+            heard_state["ready_sent"] = True
+            later(room.local_participant.send_text("ready", topic="viv.transcript-ready",
+                                                   destination_identities=[person.identity]))
+        if said != heard_state["state"]:
+            heard_state.update(state=said, since=time.monotonic())
+
+    def page_moved(*_args) -> None:  # (a leg: the page's own microphone on, the latest user choice: the page took the call)
+        mine = room.local_participant.attributes.get(LEG_OF) if leg else None
+        person = room.remote_participants.get(mine) if mine else None
+        if page_look.took_it(room.name, None if person is None else _microphone_on(person)):
+            end(PAGE_TOOK, EXIT_OFF)
+
+    @room.on("track_published")
+    def _published(publication, person) -> None:
+        hers(publication, person)
+        page_moved()
+
+    @room.on("track_subscribed")
+    def _subscribed(track, publication, person) -> None:
+        if kind[0] == "files" and _agent(person) and publication.kind == rtc.TrackKind.KIND_AUDIO:
+            later(_her_voice(track, kind[2], written))
+
+    follow_her(room, agent_now)
+
+    @room.on("participant_disconnected")
+    def _left(person) -> None:
+        if _agent(person):
+            end(GONE, EXIT_BACK)
+        page_moved()
+
+    for event in ("track_unpublished", "track_muted", "track_unmuted"):
+        room.on(event, page_moved)
+    room.on("disconnected", lambda *_: end(ENDED, EXIT_BACK))
+
+    def live_told(reader, _who) -> None:  # (her agent: the menu bar's chat only, or Settings, asked her ears off)
+        async def read() -> None:
+            with contextlib.suppress(Exception):
+                if json.loads(await reader.read_all()).get("ears") is False:
+                    end("")
+        later(read())
+    room.register_text_stream_handler("viv.live", live_told)
+
+    publication = source = None
+    try:
+        await room.connect(details["serverUrl"], details["participantToken"], rtc.RoomOptions(auto_subscribe=False))
+        page_moved()  # (the page as it is now, before this makes its microphone's audio source or publishes it: the user's
+        if ended.done():  # newer choice ends this here, and her ears never move to this)
+            return await ended
+        tell("joined", room=room.name, leg=leg)  # (the latest user choice elsewhere ends this from here: the app looks too)
+        room.local_participant.register_rpc_method("viv.sound", lambda _data: "on")  # (her voice can be heard here)
+        if kind[0] == "platform":
+            source = audio.create_audio_source()
+        else:
+            with wave.open(str(kind[1])) as heard:
+                rate, channels = heard.getframerate(), heard.getnchannels()
+            source = rtc.AudioSource(rate, channels)
+            later(_his_voice(source, kind[1], rate, channels, listening))
+        track = rtc.LocalAudioTrack.create_audio_track("microphone", source)
+        publication = await room.local_participant.publish_track(
+            track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
+        for person in list(room.remote_participants.values()):
+            for pub in list(person.track_publications.values()):
+                hers(pub, person)
+            if _agent(person):
+                agent_now(person)
+        page_moved()
+        joined, followed = time.monotonic(), {"yet": False}
+
+        async def watch() -> None:  # (one voice at a time; and her agent there, or this ends)
+            while not ended.done():
+                talks = await asyncio.to_thread(live.conversations)
+                if newer_elsewhere(talks, room.name):
+                    return end(MOVED, EXIT_OFF)
+                if not followed["yet"] and following(talks, room.name):  # (live: her ears on it, as her agent says;
+                    followed["yet"] = True  # the app counts its tries by this, so never at a publish alone)
+                    tell("live", room=room.name, leg=leg, seconds=round(time.monotonic() - began, 2))
+                here = any(_agent(p) for p in room.remote_participants.values())  # (her session's own start, slow
+                if not here and time.monotonic() - joined > AGENT_WAIT:  # after a restart, is waited for: not a try)
+                    return end(NO_ANSWER, EXIT_BACK)
+                if (heard_state["state"] == "listening" and time.monotonic() - heard_state["since"] >= QUIET):
+                    listening.set()
+                await asyncio.sleep(LOOK)
+        later(watch())
+        return await ended
+    finally:
+        for task in list(tasks):
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if publication is not None:
+            with contextlib.suppress(Exception):
+                await room.local_participant.unpublish_track(publication.sid)
+        with contextlib.suppress(Exception):
+            await room.disconnect()
+        for closing in (source, audio):
+            with contextlib.suppress(Exception):
+                if closing is not None and hasattr(closing, "close"):
+                    closing.close()
+        for kept in written:
+            with contextlib.suppress(Exception):
+                kept.close()
+
+
+def main() -> int:
+    try:
+        why, status = asyncio.run(run())
+    except Refused as refused:
+        why, status = str(refused), EXIT_BACK if refused.back else EXIT_OFF
+    tell("ended", why=why)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

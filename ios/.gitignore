@@ -1,0 +1,7 @@
+# Made by Xcode or SwiftPM on this Mac: never in git (they can name the person who built it).
+xcuserdata/
+*.xcuserstate
+.build/
+.swiftpm/
+build/
+DerivedData/

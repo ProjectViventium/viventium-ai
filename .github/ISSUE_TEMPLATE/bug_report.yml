@@ -1,0 +1,39 @@
+name: Something broke
+description: Viventium did something wrong or unclear.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Use made-up data. Remove keys, tokens, personal information and conversation text before you send.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The release (for example 0.5.1) or, from source, the revision `./vx status` shows.
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and Mac
+      placeholder: macOS 26.1, MacBook Air M2, 16 GB
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where Viventium runs
+      options: [Local, Hybrid, Cloud, Not sure]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to see it again
+      placeholder: "1. Open Settings\n2. ..."

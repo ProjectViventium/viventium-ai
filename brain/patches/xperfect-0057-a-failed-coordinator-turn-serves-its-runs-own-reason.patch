@@ -1,0 +1,74 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 2cd63a0..218bee7 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1276,6 +1276,7 @@ class CoordinatorService:
+         if prepared_library and json.loads(prepared_library["refs"] or "[]") == selected_library["refs"]:
+             selected_library["context"] = json.loads(prepared_library["context"] or "[]")
+         for turn in turns:
++            turn["failure_user_message"] = self._turn_reason(turn)
+             if turn["response_json"]:
+                 try:
+                     response = json.loads(turn["response_json"])
+@@ -1300,6 +1301,16 @@ class CoordinatorService:
+                 "foreground_native_runs": foreground_native_runs,
+                 "goals": [self._goal_summary(self.goal_snapshot(tenant, owner, conversation_id, r["goal_id"])) for r in goals]}
+ 
++    def _turn_reason(self, turn: dict) -> str:
++        """A turn that ended failed keeps its run's reason in a person's words beside its blocker, as a Worker's
++        result does (failure_reason): read from its run as it is served, never stored, never read for a class. A
++        turn that did not end failed, or was stopped, has none."""
++        if not turn["blocker"] or turn["blocker"] == "cancelled" or not turn["request_id"]:
++            return ""
++        record = self.store.get_provider_request(turn["request_id"])
++        run = self.store.get_run(record["run_id"]) if record and record.get("run_id") else None
++        return failure_reason(run) if run else ""
++
+     def control(self, tenant: str, owner: str, conversation_id: str, goal_id: str, control: Control,
+                 turn: str = "") -> dict:
+         control = control.in_turn(turn)  # (turn: the native run of the coordinator turn that sends it)
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+index 1bca026..ba775a0 100644
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -537,6 +537,40 @@ def test_foreground_request_rejected_with_its_providers_403_is_a_refused_account
+     assert refreshed['turns'][0]['blocker'] == expected
+ 
+ 
++@pytest.mark.parametrize('state,structured,klass,said,blocker,served', [
++    # (a full context: unstructured, so its blocker is "failed", and its own sentence is served beside it)
++    ('failed', 0, 'runtime_error', 'Codex ran out of room in the model\'s context window.', 'failed',
++     'Codex ran out of room in the model\'s context window.'),
++    # (a typed limit keeps its blocker, and its sentence beside it)
++    ('failed', 1, 'provider_rate_limited', 'The account reached its limit.', 'provider_rate_limited',
++     'The account reached its limit.'),
++    ('failed', 0, 'runtime_error', '', 'failed', ''),  # (a run that gave no sentence: none)
++    ('cancelled', 0, '', 'Stopped by the person.', 'cancelled', ''),  # (a stopped turn: none)
++])
++def test_a_failed_turn_serves_its_runs_own_reason_beside_its_blocker(coordinator, state, structured, klass, said,
++                                                                     blocker, served):
++    cid = create(coordinator)
++    coordinator.accept_turn('local', 'owner', cid, 'turn', 'synthetic request')
++    with coordinator.store._connect() as conn:
++        conn.execute("UPDATE coordinator_turns SET request_id='request' WHERE conversation_id=? AND turn_id='turn'",
++                     (cid,))
++    coordinator.store.get_provider_request = lambda _request_id: {'request_id': 'request', 'run_id': 'run',
++                                                                  'state': state}
++    coordinator.store.get_run = lambda _run_id: {'state': state, 'failure_structured': structured,
++                                                 'failure_class': klass, 'failure_user_message': said}
++    coordinator.provider._sync = lambda record: record
++    refreshed = coordinator.refresh('local', 'owner', cid)
++    assert refreshed['turns'][0]['blocker'] == blocker
++    assert refreshed['turns'][0]['failure_user_message'] == served
++    assert coordinator.snapshot('local', 'owner', cid)['turns'][0]['failure_user_message'] == served
++
++
++def test_a_turn_still_working_serves_no_reason(coordinator):
++    cid = create(coordinator)
++    coordinator.accept_turn('local', 'owner', cid, 'turn', 'synthetic request')
++    assert coordinator.snapshot('local', 'owner', cid)['turns'][0]['failure_user_message'] == ''
++
++
+ @pytest.mark.parametrize(
+     "blocker_code",
+     ["provider_account_busy", "provider_unavailable", "provider_auth_missing"],
