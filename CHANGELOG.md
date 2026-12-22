@@ -44,6 +44,7 @@ Setup retries interrupted downloads and resumes when your Mac is back online.
 - If your Mac loses power while an update is being prepared, the update goes on the next time Viventium opens.
 - From this version on, Viventium opens again after an update, also when a restart had opened two copies of it. If you
   turned it off while an update was ready, the update goes in and it stays off.
+- If Viventium is closed after an update, open it once.
 - If 0.5.1 opens at login on your Mac and its setup window is still open, Viventium stays closed after this one update.
   It opens by itself at the next login: the updater that runs is still the one in 0.5.1.
 - The window opens with its own menus and its own picture in the Dock.
