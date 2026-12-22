@@ -315,11 +315,7 @@ struct Reaching: View {
         paired.away == nil && paired.address?.host?.lowercased().hasSuffix(".local") == true && Nearby.shared.refused
     }
     private var miss: String {  // (the phone's own error, for a Debug build's UI test only)
-        #if DEBUG
-        paired.lastMiss
-        #else
         ""
-        #endif
     }
 
     @State private var status = false

@@ -600,7 +600,7 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
         </span>
       }
     >
-      {c.on && c.bands.length > 0 && (
+      {!settings.companion && c.on && c.bands.length > 0 && (
         <p className="vs-inner" data-empty={!c.inner}>
           {c.inner ? (
             <>
@@ -658,85 +658,95 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
               <BandTube key={band.id} band={band} save={save} alive={c.on} />
             ))}
           </div>
-          <button
-            type="button"
-            className="vs-more-btn"
-            aria-expanded={fine}
-            onClick={() => setFine(!fine)}
-          >
-            Fine-tune
-            <ChevronDown />
-          </button>
-          <Expand open={fine}>
-            <div className="vs-fine">
-              <div className="vs-fine-top">
-                <div
-                  className="vs-chips"
-                  role="radiogroup"
-                  aria-label="Feeling to fine-tune"
-                  data-dim={all}
-                  ref={chipKeys.ref}
-                  onKeyDown={chipKeys.onKeyDown}
-                >
-                  {c.bands.map((band) => (
-                    <button
-                      key={band.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={!all && band.id === one.id}
-                      className="vs-chip"
-                      style={{ '--c': band.color } as React.CSSProperties}
-                      onClick={() => {
-                        setAll(false);
-                        setPicked(band.id);
-                      }}
+          {settings.companion ? (
+            <p className="vs-hint">Fine-tune the words and timing for each feeling on your Mac.</p>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="vs-more-btn"
+                aria-expanded={fine}
+                onClick={() => setFine(!fine)}
+              >
+                Fine-tune
+                <ChevronDown />
+              </button>
+              <Expand open={fine}>
+                <div className="vs-fine">
+                  <div className="vs-fine-top">
+                    <div
+                      className="vs-chips"
+                      role="radiogroup"
+                      aria-label="Feeling to fine-tune"
+                      data-dim={all}
+                      ref={chipKeys.ref}
+                      onKeyDown={chipKeys.onKeyDown}
                     >
-                      <span className="vs-band-light" />
-                      {band.name}
-                    </button>
-                  ))}
+                      {c.bands.map((band) => (
+                        <button
+                          key={band.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={!all && band.id === one.id}
+                          className="vs-chip"
+                          style={{ '--c': band.color } as React.CSSProperties}
+                          onClick={() => {
+                            setAll(false);
+                            setPicked(band.id);
+                          }}
+                        >
+                          <span className="vs-band-light" />
+                          {band.name}
+                        </button>
+                      ))}
+                    </div>
+                    <span className="vs-aside">
+                      <span className="vs-sub">All feelings</span>
+                      <Switch label="Show all feelings" on={all} onChange={setAll} />
+                      <button
+                        type="button"
+                        className="vs-quiet-btn"
+                        onClick={() => save({ reset_feelings: true })}
+                      >
+                        Back to rest
+                      </button>
+                    </span>
+                  </div>
+                  <div className="vs-editors" data-all={all}>
+                    {(all ? c.bands : [one]).map((band) => (
+                      <Editor key={band.id} band={band} save={save} tune={c.tune} />
+                    ))}
+                  </div>
                 </div>
-                <span className="vs-aside">
-                  <span className="vs-sub">All feelings</span>
-                  <Switch label="Show all feelings" on={all} onChange={setAll} />
-                  <button
-                    type="button"
-                    className="vs-quiet-btn"
-                    onClick={() => save({ reset_feelings: true })}
-                  >
-                    Back to rest
-                  </button>
-                </span>
-              </div>
-              <div className="vs-editors" data-all={all}>
-                {(all ? c.bands : [one]).map((band) => (
-                  <Editor key={band.id} band={band} save={save} tune={c.tune} />
-                ))}
-              </div>
-            </div>
-          </Expand>
+              </Expand>
+            </>
+          )}
         </>
       )}
 
       {settings.presence.soulface.can !== false && (
         <div className="vs-foot vs-soulface" id="soulface">
           <span className="vs-kv">
-            <span className="vs-h3">Soulface</span>
+            <span className="vs-h3">{settings.companion ? 'Soulface on Mac' : 'Soulface'}</span>
             <span className="vs-hint">
-              {settings.presence.chosen === 'soulface'
-                ? 'Choose a face for your conversation.'
-                : 'Show feelings and activity in motion.'}
+              {settings.companion
+                ? 'Choose your iPhone face below.'
+                : settings.presence.chosen === 'soulface'
+                  ? 'Choose a face for your conversation.'
+                  : 'Show feelings and activity in motion.'}
             </span>
           </span>
           <Switch
-            label="Soulface"
+            label={settings.companion ? 'Soulface on Mac' : 'Soulface'}
             on={settings.presence.chosen === 'soulface'}
             onChange={(on) => {
               const id = on ? 'soulface' : 'dots';
               save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
             }}
           />
-          {settings.presence.chosen === 'soulface' && <SoulChoice settings={settings} />}
+          {(settings.companion || settings.presence.chosen === 'soulface') && (
+            <SoulChoice settings={settings} />
+          )}
         </div>
       )}
     </Pane>

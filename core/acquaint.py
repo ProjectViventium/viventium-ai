@@ -3,6 +3,9 @@ their other AI apps, and where their browser history and file names are, as type
 and a kind for each item, never a byte of what it says. Code makes the list; the Worker that a pass is routed to reads
 what is listed, and its model decides what matters (code lists, the model judges: brain/acquaint.py runs the pass).
 
+For a first local look, first_use() separately lists recent documents in granted folders. Only a Mac reader with a
+current first_use_text() ticket can read a bounded excerpt. These documents never enter the regular inventory.
+
 What may be listed is an allow-list: known places, known kinds (SOURCES). Every candidate then passes the hard deny list
 (DENY): conversation content only, never an auth or credential file, a token, a keychain, a cookie,
 saved passwords, autofill, a session store or payment data, in any app or browser, whatever folder it sits in. Links
@@ -154,6 +157,417 @@ def permissions() -> dict:
     """What the menu bar app keeps: {"calendar": "granted" | "denied" | "not now" | ""}, macOS's Calendar answer, and
     what an earlier build asked ({"asked_at", "browser": True | False, "safari": ...}); {} when nothing is kept."""
     return _read(STATE_ROOT / "core" / "acquaint" / "permissions.json")
+
+
+# First-use excerpts are *not* ordinary Acquaint sources. A short-lived opaque ticket, usable in
+# this process only, keeps names and paths out of inventory, worker batches, cursors and diagnostics.
+_FIRST_ROOTS = ("Documents", "Desktop", "Downloads")
+_FIRST_TEXT = {".md", ".markdown", ".txt", ".text"}
+_FIRST_FORMATS = _FIRST_TEXT | {".docx", ".odt", ".rtf"}
+_FIRST_LIMIT = 64 * 1024
+_FIRST_PRIVATE = {
+    "life", "viventium", "viventium ai", "library", "application support", "group containers", "containers",
+    "mobile documents", "icloud drive", "onedrive", "dropbox", "google drive", "private", "vault", "logins",
+    "ssh", "keys", "keychains", "secrets", "profiles", "profiles.noindex", "session", "private data", "support",
+    "backups", "caches", "logs", "node_modules", "site-packages", "vendor", "__pycache__",
+    "deriveddata", "dist", "build", "src", "generated", "output", "target", "venv", "archives",
+}
+_FIRST_CODE = (".git", ".hg", ".svn", "AGENTS.md", "package.json", "pyproject.toml", "Cargo.toml", "go.mod",
+               "Package.swift", "CMakeLists.txt")
+_FIRST_SKIP = {"_chat", "agents", "claude", "readme", "license", "changelog", "contributing", "security", "build", "config"}
+_FIRST_TICKETS: dict[str, tuple] = {}
+
+
+def _first_grants(given) -> set[str]:
+    if given is None:
+        given = permissions().get("folders")
+    if isinstance(given, dict):
+        return {name for name in _FIRST_ROOTS if given.get(name) is True or given.get(name) == "granted"}
+    if isinstance(given, (tuple, list, set, frozenset)):
+        return {name for name in _FIRST_ROOTS if name in given}
+    return set()
+
+
+def _first_name(name: str) -> bool:
+    import unicodedata
+
+    low = unicodedata.normalize("NFKC", name).casefold()
+    if (not low or low.startswith((".", "~")) or not low.isprintable() or low.strip() != low
+            or any(c in low for c in "/\\:") or low in _FIRST_PRIVATE or denied(low)):
+        return False
+    stem = low.rsplit(".", 1)[0]
+    simple = "".join(c for c in stem if c.isalnum())
+    return not (stem in _FIRST_SKIP or denied(stem) or denied(simple)
+                or any(p in simple for p in ("passphrase", "recoverycode", "recoverykey", "seedphrase", "privatekey",
+                                             "recoveryphrase", "seedwords", "recoveryword", "2facode", "logindetail",
+                                             "accesskey", "apikey", "1password", "password", "mnemonic", "backupcode"))
+                or simple in ("env", "key", "keys", "login", "session", "vault", "idrsa", "ided25519", "2fa", "seed")
+                or ".env" in low or low.startswith(("env.", "login.", "private.", "vault."))
+                or low.endswith((".icloud", ".app", ".bundle", ".framework", ".pkg", ".photoslibrary", ".rtfd",
+                                 ".xcworkspace", ".xcodeproj", ".pages", ".numbers", ".key", ".mbox", ".db")))
+
+
+def _first_kind(parts: tuple[str, ...]) -> str:
+    name = parts[-1].casefold()
+    if (name in ("messages.json", "conversations.json") or
+            (name == "result.json" and parts[-2].casefold().startswith("chatexport_"))):
+        return "message-export"
+    return "document" if Path(name).suffix in _FIRST_FORMATS else ""
+
+
+def _first_format(kind: str, name: str) -> str:
+    """Group permitted sources without exposing a name or path in the status record."""
+    if kind == "message-export":
+        return kind
+    suffix = Path(name).suffix.casefold()
+    if suffix in (".md", ".markdown"):
+        return "markdown"
+    return "text" if suffix in _FIRST_TEXT else "rich-text"
+
+
+def _first_local(info, device, directory=False) -> bool:
+    import stat
+
+    # SF_DATALESS is in Darwin's sys/stat.h but not exposed by every Python. Never materialize a placeholder.
+    if (info.st_dev != device or info.st_uid != os.getuid()
+            or getattr(info, "st_flags", 0) & (0x40000000 | getattr(stat, "UF_HIDDEN", 0))):
+        return False
+    if directory:
+        return stat.S_ISDIR(info.st_mode)
+    return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0
+            and getattr(info, "st_blocks", 1) > 0)
+
+
+def _first_identity(info) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            getattr(info, "st_birthtime_ns", None))
+
+
+def _first_directory(base, parts):
+    """Walk one component per openat. Return an owned directory descriptor and its complete identity chain."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if len(base.parts) < 2 or not base.is_absolute() or ".." in base.parts or parts[0] not in _FIRST_ROOTS:
+        raise PermissionError
+    # Darwin can reject links anywhere in the full path without opening home ancestors. On
+    # other platforms walk those one by one, checking each component in the same way.
+    if hasattr(os, "O_NOFOLLOW_ANY"):
+        fd, parents = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW_ANY), ()
+    else:
+        fd, parents = os.open("/", flags), base.parts[1:]
+    try:
+        for name in parents:
+            parent, fd = fd, os.open(name, flags, dir_fd=fd)
+            os.close(parent)
+        now = os.fstat(fd)
+        if not _first_local(now, now.st_dev, True):
+            raise PermissionError
+        device = now.st_dev
+        chain = [(device, now.st_ino)]
+        for name in parts:
+            if not _first_name(name):
+                raise PermissionError
+            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if not _first_local(before, device, True):
+                raise PermissionError
+            parent, fd = fd, os.open(name, flags, dir_fd=fd)
+            os.close(parent)
+            now = os.fstat(fd)
+            if (before.st_dev, before.st_ino) != (now.st_dev, now.st_ino) or not _first_local(now, device, True):
+                raise PermissionError
+            chain.append((now.st_dev, now.st_ino))
+            for marker in _FIRST_CODE:
+                try:
+                    os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise PermissionError
+        return fd, tuple(chain)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _first_excluded(base, parts):
+    # Life can be moved or renamed. The app's own sources and runtime are never personal documents.
+    location = str(base.joinpath(*parts)).casefold()
+    for root in (ROOT, STATE_ROOT, os.environ.get("LIFE"), os.environ.get("VX_HOME")):
+        if root:
+            prefix = os.path.abspath(root).casefold().rstrip("/")
+            if location == prefix or location.startswith(prefix + "/"):
+                return True
+    return False
+
+
+def _first_candidates(base, root, until):
+    from collections import deque
+
+    todo = deque([(root,)])
+    folders, remaining = 1, 1400
+    while todo and remaining and time.monotonic() < until:
+        parts = todo.popleft()
+        if _first_excluded(base, parts):
+            continue
+        try:
+            fd, chain = _first_directory(base, parts)
+        except OSError:
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                for index, entry in enumerate(entries):
+                    if not remaining or index == 600 or time.monotonic() >= until:
+                        break
+                    remaining -= 1
+                    if not _first_name(entry.name):
+                        continue
+                    names = (*parts, entry.name)
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if _first_local(info, chain[-1][0], True):
+                        if len(parts) < 4 and folders < 40 and "." not in entry.name:
+                            folders += 1
+                            todo.append(names)
+                    elif (kind := _first_kind(names)) and _first_local(info, chain[-1][0]):
+                        if info.st_size <= _FIRST_LIMIT or Path(entry.name).suffix.casefold() in _FIRST_TEXT:
+                            yield info.st_mtime, kind, names, chain, _first_identity(info)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def first_use(*, route: str, granted=None, limit: int = 12, seconds: float = .25,
+              report: dict | None = None) -> list[dict]:
+    """Only the local first-use reader. List metadata in already granted folders. Never open file contents."""
+    if report is not None:
+        report["expired"] = False
+    if (route != MAC or not on() or not isinstance(limit, int) or limit <= 0
+            or not isinstance(seconds, (float, int)) or not seconds > 0):
+        return []
+    import heapq
+    import secrets
+
+    started = time.monotonic()
+    until = started + min(.25, seconds)
+    allowed = _first_grants(granted)
+    if not allowed:
+        return []
+    base = home()
+    roots = [n for n in _FIRST_ROOTS if n in allowed]
+    found = []
+    limit = min(16, limit)
+    for index, root in enumerate(roots):
+        now = time.monotonic()
+        deadline = now + (until - now) / (len(roots) - index)
+        # Interleave by folder and format. A busy downloads folder must not
+        # evict every older note or message export from the first pass.
+        groups = {}
+        for candidate in _first_candidates(base, root, deadline):
+            groups.setdefault(_first_format(candidate[1], candidate[2][-1]), []).append(candidate)
+        # Opening a folder can wait on macOS consent. An incomplete pass is
+        # different from finding no sources, even if another folder succeeded.
+        if report is not None and time.monotonic() >= deadline:
+            report["expired"] = True
+        for group in groups.values():
+            for rank, entry in enumerate(heapq.nlargest(limit, group, key=lambda x: x[0])):
+                found.append((rank, entry))
+    for key, ref in list(_FIRST_TICKETS.items()):
+        if started >= ref[0]:
+            _FIRST_TICKETS.pop(key, None)
+    rows = []
+    for _, (stamp, kind, names, chain, identity) in sorted(found, key=lambda x: (x[0], -x[1][0]))[:limit]:
+        key = "first-" + secrets.token_hex(10)
+        row = dict(id=key, source=names[0].lower(), kind=kind, format=_first_format(kind, names[-1]),
+                   route=MAC, size=identity[2], mtime=stamp)
+        while len(_FIRST_TICKETS) >= 64:
+            _FIRST_TICKETS.pop(next(iter(_FIRST_TICKETS)), None)
+        _FIRST_TICKETS[key] = (started + 60, row.copy(), base, names, chain, identity, granted, os.getpid())
+        rows.append(row)
+    return rows
+
+
+def _first_messages(raw: bytes, name: str) -> str:
+    """Read only the text this person typed, never another sender's, an address book, attachments, or an entire account export."""
+    data = json.loads(raw)
+    lines = []
+    if name in ("result.json", "messages.json") and isinstance(data, dict) and isinstance(data.get("messages"), list):
+        # Telegram's export of one chat names no owner. In a chat of two its id is the other person's, so the rest is
+        # this person's; in a group nobody can tell whose words are whose, so none are read.
+        other = f"user{data['id']}" if data.get("type") == "personal_chat" and type(data.get("id")) is int else ""
+        for row in data["messages"]:
+            if not isinstance(row, dict):
+                continue
+            sender = row.get("from_id")
+            typed = (name == "result.json" and other and row.get("type") == "message" and "forwarded_from" not in row
+                     and isinstance(sender, str) and sender.startswith("user") and sender != other)
+            if row.get("is_from_me") is True or typed:
+                text = row.get("text")
+                if isinstance(text, str):
+                    lines.append(text)
+                elif isinstance(text, list):
+                    lines.extend(part for part in text if isinstance(part, str))
+    elif name == "conversations.json" and isinstance(data, list):
+        for chat in data:
+            if not isinstance(chat, dict):
+                continue
+            mapping = chat.get("mapping")
+            for node in mapping.values() if isinstance(mapping, dict) else ():
+                message = node.get("message") if isinstance(node, dict) else None
+                if not isinstance(message, dict):
+                    continue
+                author, body = message.get("author"), message.get("content")
+                if (isinstance(author, dict) and author.get("role") == "user"
+                        and isinstance(body, dict) and body.get("content_type") == "text"
+                        and isinstance(body.get("parts"), list)):
+                    lines.extend(text for text in body["parts"] if isinstance(text, str))
+            messages = chat.get("chat_messages")
+            for message in messages if isinstance(messages, list) else ():
+                if isinstance(message, dict) and message.get("sender") == "human" and isinstance(message.get("text"), str):
+                    lines.append(message["text"])
+    return "\n".join(lines)
+
+
+def _first_office(raw: bytes, suffix: str) -> str:
+    """Small local Word or OpenDocument text only. No extraction, relationships, embedded files or external tools."""
+    import io
+    import xml.etree.ElementTree as xml
+    import zipfile
+    import zlib
+
+    name, tag = (("word/document.xml", "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t")
+                 if suffix == ".docx" else ("content.xml", "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p"))
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as doc:
+            if len(doc.filelist) > 128 or doc.namelist().count(name) != 1:
+                return ""
+            part = doc.getinfo(name)
+            if (part.file_size > 2 * _FIRST_LIMIT or part.flag_bits & 1
+                    or part.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED)):
+                return ""
+            with doc.open(part) as stream:
+                body = stream.read(2 * _FIRST_LIMIT + 1).decode("utf-8")
+        if "<!" in body or "\0" in body:
+            return ""
+
+        # Count a text node at most once, even with malformed nested paragraphs.
+        def words(element):
+            if element.tag == tag:
+                yield "".join(element.itertext())
+            else:
+                for part in element:
+                    yield from words(part)
+
+        return "\n".join(words(xml.fromstring(body)))
+    except (zipfile.BadZipFile, xml.ParseError, NotImplementedError, LookupError, zlib.error, EOFError):
+        return ""
+
+
+def _first_rtf(text: str) -> str:
+    """Plain TextEdit body. Ignore nested groups such as the font table, metadata, links and objects."""
+    import re
+
+    if not text.startswith(r"{\rtf1") or not text.rstrip().endswith("}"):
+        return ""
+    out, depth = [], 0
+    for token in re.finditer(r"\\(?:[a-zA-Z]+-?\d* ?|'[0-9a-fA-F]{2}|.)|[{}]|[^{}\\]+", text):
+        part = token.group()
+        if part in ("{", "}"):
+            depth += 1 if part == "{" else -1
+            if depth < 0:
+                return ""
+        elif part.startswith((r"\bin", r"\object", r"\pict", r"\field")) or part.strip() in (r"\v", r"\v1"):
+            return ""
+        elif depth == 1:
+            if part.startswith(("\\par", "\\line", "\\tab")):
+                out.append("\n")
+            elif part.startswith("\\'"):
+                out.append(bytes.fromhex(part[2:]).decode("cp1252"))
+            elif part in ("\\\\", "\\{", "\\}"):
+                out.append(part[1:])
+            elif not part.startswith("\\"):
+                out.append(part)
+    return "" if depth else "".join(out)
+
+
+def _first_decode(raw: bytes, name: str, limit: int) -> str:
+    import codecs
+    import re
+
+    suffix = Path(name).suffix.casefold()
+    if suffix == ".json":
+        text = _first_messages(raw, name.casefold())
+    elif suffix in (".docx", ".odt"):
+        text = _first_office(raw, suffix)
+    else:
+        text = codecs.getincrementaldecoder("utf-8-sig")().decode(raw, final=suffix == ".rtf")
+        if suffix == ".rtf":
+            text = _first_rtf(text)
+    if (any(ord(c) < 32 and c not in "\n\r\t" for c in text)
+            or re.search(r"(?i)-----BEGIN [^-\n]*PRIVATE KEY|(?:password|passphrase|api[_ -]?key|"
+                         r"(?:access|refresh)[_ -]?token|authorization|client[_ -]?secret)[\"']?\s*[:=]|"
+                         r"\bbearer\s+\S+|://[^/\s:@]+:[^/\s@]+@", text)):
+        return ""
+    # A chat saved as text, under any name: a line opens with a date, a time and who wrote it, or holds only a date and
+    # a time to the second, with the sender on the next. It holds both sides.
+    if re.search(r"(?m)^\W{0,2}\d{1,4}[./-]\d{1,2}[./-]\d{1,4},?\s+\d{1,2}[:.]\d{2}[^\n\]]{0,12}(?:\]|\s-)\s[^\n:]{1,80}:\s"
+                 r"|^\w{3,9} \d{1,2}, \d{4}\s+\d{1,2}:\d{2}:\d{2}\s?[AP]M(?: \([^\n]*\))?$", text):
+        return ""
+    return text.encode("utf-8")[:limit].decode("utf-8", "ignore").strip()
+
+
+def first_use_text(item: dict, *, route: str, max_bytes: int = 8192) -> str:
+    """Redeem a local inventory ticket. Recheck the grants, entire parent chain and unchanged regular file."""
+    if (route != MAC or not on() or not isinstance(item, dict) or not isinstance(item.get("id"), str)
+            or not isinstance(max_bytes, int) or max_bytes <= 0):
+        return ""
+    ref = _FIRST_TICKETS.get(item["id"])
+    if not ref:
+        return ""
+    expires, row, base, names, chain, identity, granted, owner = ref
+    if owner != os.getpid() or item != row or time.monotonic() >= expires:
+        return ""
+    try:
+        if (home() != base or names[0] not in _first_grants(granted) or _first_excluded(base, names)
+                or not _first_name(names[-1])):
+            return ""
+        limit = min(max_bytes, 16384)
+        until = min(expires, time.monotonic() + .25)
+        suffix = Path(names[-1]).suffix.casefold()
+
+        def valid(info):
+            return _first_local(info, chain[-1][0]) and _first_identity(info) == identity
+
+        directory, current = _first_directory(base, names[:-1])
+        try:
+            if (current != chain or time.monotonic() >= until
+                    or not valid(os.stat(names[-1], dir_fd=directory, follow_symlinks=False))):
+                return ""
+            fd = os.open(names[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                if time.monotonic() >= until or not valid(os.fstat(fd)):
+                    return ""
+                raw = os.read(fd, limit if suffix in _FIRST_TEXT else _FIRST_LIMIT)
+                if not valid(os.fstat(fd)):
+                    return ""
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+        if time.monotonic() >= until:
+            return ""
+        text = _first_decode(raw, names[-1], limit)
+        directory, after = _first_directory(base, names[:-1])
+        try:
+            if (after == chain and valid(os.stat(names[-1], dir_fd=directory, follow_symlinks=False))
+                    and time.monotonic() < until and names[0] in _first_grants(granted) and on()
+                    and home() == base and not _first_excluded(base, names)):
+                return text
+        finally:
+            os.close(directory)
+    except (OSError, ValueError, RecursionError, OverflowError):
+        pass
+    return ""
 
 
 def _allowed(source: dict, given: dict) -> str:

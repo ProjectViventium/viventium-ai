@@ -100,6 +100,7 @@ GROK_START_STOPS = {
     "provider_auth_disabled": "Grok is off in Viventium AI.",
 }
 GROK_STOPS = {"native_input_expired": GROK_APPROVAL_EXPIRED, **GROK_START_STOPS}
+DECLINED = "native_input_declined"  # a Grok Worker that stopped because its request was refused (by whom, xPerfect cannot say)
 
 
 class PlaceBusy(RuntimeError):
@@ -195,6 +196,8 @@ EFFORT_ENV = {"claude-code": "WPR_CLAUDE_CODE_EFFORT", "codex-cli": "WPR_CODEX_C
 # no limitation on the Workers' tools and skills). Never her coordinator, an added account (its own folder selects
 # its sign-in), a key, nor Light's own runs (cortices, routines): xPerfect keeps those as they are.
 OWNER_SETUP = {"WPR_CLAUDE_CODE_OWNER_SETUP": "1"}
+# The other Workers' search of a whole home folder stays out of other apps' data, where macOS would stop the job to ask.
+SEARCH = {"RIPGREP_CONFIG_PATH": str(Path(__file__).resolve().parent / "worker-search.txt")}
 THINK_GOAL = "think"  # an owned run's one goal (think(owned=True))
 # The held Grok grant path remains available to stand-in tests. The proof
 # binds the Worker, expiry and deny list to xPerfect's private grant key.
@@ -687,6 +690,66 @@ def turned_off() -> set[str]:
     return {str(t) for t in off} if isinstance(off, list) else set()
 
 
+def sits_out(profile: str, blocker) -> bool:
+    """A backup run's Worker on an AI that cannot manage: its conversation is on the configured manager, which sits
+    out, so that account's own typed refusal says nothing about this Worker, and its goal is dispatched all the
+    same (xPerfect keeps the turn and its goal, and a dispatch needs no manager)."""
+    return bool(profile) and profile not in COORDINATING and str(blocker or "") in ROUTE_DOWN
+
+
+CHATS_OWN = "grok_mind"  # (the chat's own Grok sign-in, as core/accounts names it)
+
+
+def _on_chats(token: str) -> bool:
+    """Whether a job the person asks for runs on the chat's own sign-in on this route (WORKER_GROK_SIGN_IN)."""
+    return token == "grok-build" and os.environ.get("WORKER_GROK_SIGN_IN") == "1"
+
+
+def _chats_out(token: str) -> bool:
+    """Whether that sign-in, which such a job would run on, was last found missing, and not made again since."""
+    from core import accounts as found
+    return (_on_chats(token) and found.resting(CHATS_OWN)
+            and (found.states().get(found.route(CHATS_OWN)) or {}).get("state") == "sign_in")
+
+
+def found_down(token: str, failure_class: str, until=None) -> None:
+    """A job the person asked for found this route down (core/accounts.down). Refused for its sign-in on the chat's own,
+    it is that one that is marked: signing in again on its row ends it at once (before, the whole of Grok was marked, so
+    after they had signed in again it still went last for a day). A limit or a refusal is the plan's, as before."""
+    from core import accounts as found
+    if _on_chats(token) and found.kind(failure_class) == "sign_in":
+        found.down(CHATS_OWN, failure_class, by="job")
+    else:
+        found.down(token, failure_class, until=until)
+
+
+def found_up(token: str) -> None:
+    """Such a job was done on this route: that account answers. On the chat's own sign-in it ends a miss that a job
+    found, never one her own mind found (her next turn on it says that)."""
+    from core import accounts as found
+    found.up(token)
+    if _on_chats(token) and (found.states().get(found.route(CHATS_OWN)) or {}).get("by") == "job":
+        found.up(CHATS_OWN)
+
+
+def ready(token: str) -> bool:
+    """Whether a job the person asks for may be tried on this route now, as it was last found (core/accounts). A
+    Worker given the chat's own sign-in (WORKER_GROK_SIGN_IN) runs such a job on that one: a "sign_in" mark left on it
+    by a routine, which runs with nobody there and never has the chat's, says nothing about this job; the chat's own
+    mark does."""
+    from core import accounts as found
+    access = os.environ.get("WORKER_GROK_SIGN_IN")
+    if token == "grok-build" and access == "0":  # (turned off for Workers: _worker refuses it)
+        return False
+    if _chats_out(token):
+        return False
+    if token == LOCAL or not found.resting(token):
+        return True
+    return (token == "grok-build" and access == "1"
+            and (found.states().get(found.route(token)) or {}).get("state") == "sign_in"
+            and not found.resting("grok_mind"))
+
+
 def backups(first: str) -> list[str]:
     """Where a job runs again when its route is down: the other online Workers you chose, in order, and last the
     Worker on this Mac when it is ticked beside them. It stands by like the others: better done here than not at
@@ -1051,10 +1114,11 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     # (with no report of the coordinator's, the Workers' own results stand: a job none of whose goals completed, one of
     # them failed, ended failed, never "completed" with no result)
     failed = [g for g in goals if g.get("state") in ("failed", "blocked")]
+    declined = {"failure_class": DECLINED} if failed and failed[-1].get("failure_class") == DECLINED else {}
     if goals and failed and not any(g.get("state") == "completed" for g in goals):
         # (its reason in a person's words when its Worker's run gave one, xPerfect's failure_user_message; else its class)
         why = failed[-1].get("failure_user_message") or failed[-1].get("failure_class") or "failed"
-        stands = {"state": "failed", "error_text": f"its background work ended: {why}"}
+        stands = {"state": "failed", "error_text": f"its background work ended: {why}", **declined}
     else:
         stands = {"state": "completed", "goals": goals, "output_text": ""}
     # (a goal the coordinator did in its own turn, coordinator_handle, carries that turn's run: the turn's answer is its
@@ -1078,10 +1142,13 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
         return stands
     if last.get("response_json"):
         reply = json.loads(last["response_json"])["choices"][0]["message"].get("content") or ""
+        if snap.get("shared_report") and last.get("origin") == "worker_results" and stands["state"] == "failed":
+            # The shared reply also names other jobs. Keep only this job's failure and check its run before telling.
+            return {**stands, "result_version": result_version(snap)}
         # (its report of Workers none of which completed and one failed: completed, its report its words, and marked,
         # so her telling may give that it failed: told_what)
         return {"state": "completed", "output_text": reply,
-                **({"workers_failed": True} if stands["state"] == "failed" else {})}
+                **({"workers_failed": True, **declined} if stands["state"] == "failed" else {})}
     # (a turn that ended failed: its reason in a person's words when its run gave one, xPerfect's failure_user_message
     # beside its blocker, else the blocker; the class is the blocker's alone, never read from those words)
     stopped = last.get("blocker") == "cancelled"
@@ -1185,7 +1252,10 @@ class XPerfect:
                         if item["status"].lower() == "ready":  # (its own check, begun then, found it signed in)
                             await found_verified(found, account_id, began)
             except (httpx.HTTPError, RuntimeError):
-                self._accounts = (now, None)
+                # A read that failed or ran out of time says nothing about the accounts: the ones last read keep their
+                # place in the user's order (never a job moved off them for it), and the next call asks again.
+                known = self._accounts[1] if self._accounts else None
+                self._accounts = (now - 31, known) if known is not None else (now, None)
             else:
                 ready = [a for a in items if str(a.get("status") or "").lower() == "ready"]
                 self._accounts = (now, sorted(ready, key=lambda a: str(a.get("created_at") or "")))
@@ -1208,7 +1278,7 @@ class XPerfect:
                 continue
             mine = [route(harness, str(a["account_id"])) for a in accounts if a.get("provider") == PROVIDER[harness]]
             out += [t for t in found.ordered([harness, *mine]) if t not in off]
-        resting = {t for t in out if t != LOCAL and found.resting(t)}
+        resting = {t for t in out if t != LOCAL and (found.resting(t) or _chats_out(t))}
         return [t for t in out if t not in resting] + [t for t in out if t in resting]
 
     async def submit(self, job: str, request: str, brief: str, profile: str = "", again: bool = False,
@@ -1243,7 +1313,8 @@ class XPerfect:
         admitted = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns", {
             "idempotency_key": turn, "goals": [{"id": GOAL, "text": exact(request, GOAL_LIMIT, job, "request")}],
             "message": turn_message(worker, brief, job)})
-        if admitted.get("state") == "blocked" and not await self.held(conversation, turn, admitted.get("blocker")):
+        if (admitted.get("state") == "blocked" and not (again and sits_out(profile, admitted.get("blocker")))
+                and not await self.held(conversation, turn, admitted.get("blocker"))):
             refused = RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")  # (its typed class with
             refused.failure_class = str(admitted.get("blocker") or "")  # it: a refused account moves on)
             raise refused
@@ -1575,6 +1646,8 @@ class XPerfect:
         project = await self._project()
         if attended and harness == "claude-code" and not account:
             env = {**(env or {}), **OWNER_SETUP}
+        if harness != "claude-code":
+            env = {**(env or {}), **SEARCH}
         bundle = {**({"provider_account": {"policy": "personal_required", "account_id": account}} if account else {}),
                   **({"env": dict(env)} if env else {}),
                   **({"attended_external_auth": True}

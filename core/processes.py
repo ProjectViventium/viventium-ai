@@ -1,4 +1,5 @@
 """Recorded sessions. Helpers keep the session; its leader stays until its children end."""
+import calendar
 import ctypes
 import json
 import os
@@ -126,6 +127,33 @@ def table():
     return rows
 
 
+def began(pid):
+    """When a process started, in seconds since 1970, the same in every time zone; None when it is not there."""
+    info = _BSDInfo()
+    size = ctypes.sizeof(info)
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    return info.start_sec if libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size else None
+
+
+def same(item, pid, born, file):
+    """Whether a session record names this very process (`born`: its start as table() prints it here). A record keeps
+    that start twice: as the zone of its day printed it ('born', what an older release reads) and in seconds ('start').
+    One without 'start' must have been written once the process had started, and read the same here or, kept in another
+    zone (quarter hours apart), have been written within seconds of that start. Before, a Mac taken to another time zone
+    lost every record: Turn off's sweep dropped them and left her parts running."""
+    if item.get('start'):
+        return began(pid) == item['start']
+    here = item.get('born') == born
+    try:
+        said = None if here else calendar.timegm(time.strptime(item['born'], '%a %b %d %H:%M:%S %Y'))
+        start, written = began(pid), file.stat().st_mtime
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
+    if start is None:  # (nothing there to compare the record's own time with)
+        return here
+    return written >= start and (here or (written - start <= 10 and (said - start) % 900 == 0))
+
+
 def members(session, rows=None):
     found = []
     for pid, (_, state, _) in (rows or table()).items():
@@ -151,7 +179,7 @@ def groups(logs, exclude=()):
         row = rows.get(pid)
         if item['name'] in exclude:
             continue
-        if row and row[2] != item['born']:
+        if row and not same(item, pid, row[2], file):
             file.unlink(missing_ok=True)
             continue
         if row and row[0] == pid and not row[1].startswith('Z'):
@@ -195,7 +223,7 @@ def launch(logs, name, command):
     file = directory / f'{pid}.json'
     if not inherited:
         pending = file.with_suffix('.pending')
-        pending.write_text(json.dumps({'pid': pid, 'born': table()[pid][2], 'name': name}))
+        pending.write_text(json.dumps({'pid': pid, 'born': table()[pid][2], 'start': began(pid), 'name': name}))
         pending.chmod(0o600)
         pending.replace(file)
         os.environ['VX_PROCESS_SESSION'] = str(pid)
@@ -203,7 +231,9 @@ def launch(logs, name, command):
         ready = Path(logs) / 'process-ready'
         ready.mkdir(mode=0o700, parents=True, exist_ok=True)
         (ready / str(pid)).touch(mode=0o600)
-    if inherited:
+    # Keep each private Ollama listener in its recorded PID. A dead wrapper
+    # could otherwise leave its socket behind, blocking the keeper's next retry.
+    if inherited or name in ('embed-model', 'model', 'worker-model'):
         os.execvp(command[0], command)
     child = subprocess.Popen(command)
     stopping = False

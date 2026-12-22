@@ -27,6 +27,8 @@ final class Paired {
     private(set) var awaySaid = ""
     /// This iPhone's network now, for the (i).
     private(set) var network = ""
+    /// The live conversation owns the current WebKit store and trust decisions.
+    @ObservationIgnored weak var page: ShellCoordinator?
     /// Asks the page shown now whether the Mac still answers (Shell sets it): after this iPhone's network moved.
     @ObservationIgnored var recheck: (() -> Void)?
     @ObservationIgnored private let path = NWPathMonitor()
@@ -59,11 +61,7 @@ final class Paired {
     // Only names covered by the same certificate may be remembered together or share a pairing.
     @ObservationIgnored private var checkingNames = false
     @ObservationIgnored private var openedAt: ContinuousClock.Instant?
-    #if DEBUG
-    @ObservationIgnored private let kept = PhoneTrial.preferences
-    #else
     @ObservationIgnored private let kept = UserDefaults.standard
-    #endif
 
     var appearance: PhoneAppearance? {
         kept.string(forKey: "phoneAppearance").flatMap(PhoneAppearance.init(rawValue:))
@@ -80,6 +78,45 @@ final class Paired {
     private var samePair: Bool {
         address == kept.url(forKey: "address") && scanned == kept.data(forKey: "scanned")
     }
+    // Two verified addresses for one Mac have separate WebKit local storage.
+    // Carry only the built-in appearance choices between them. A replacement Mac
+    // must join successfully before it can replace the previous preference.
+    enum Face: String { case field, filament, dot, face, tree, brain, brie }
+    enum Scale: String, CaseIterable { case auto, small, large }
+    var face: Face? { samePair ? kept.string(forKey: "soulBody").flatMap(Face.init) : nil }
+    var scale: Scale? {
+        access(keyPath: \.scale)
+        return samePair ? kept.string(forKey: "soulScale").flatMap(Scale.init) : nil
+    }
+
+    private func saveScale(_ value: Scale?) {
+        withMutation(keyPath: \.scale) { kept.set(value?.rawValue, forKey: "soulScale") }
+    }
+
+    func chooseSoulScale(_ choice: Scale) {
+        guard address != nil, !pendingScan, samePair else { return }
+        saveScale(choice)
+        page?.applySoulScale(choice)
+    }
+
+    func remember(face: Face?, scale: Scale?) -> Bool {
+        guard !pendingScan, samePair else { return false }
+        // An untouched route has no preference. It must not erase a choice on the
+        // other route during an upgrade, even when only one menu has been used.
+        var changed = false
+        if let face, face != self.face {
+            kept.set(face.rawValue, forKey: "soulBody")
+            changed = true
+        }
+        // Import a pre-upgrade choice once. A late pagehide or face change
+        // from another route must not undo a size selected on the phone.
+        if let scale, self.scale == nil {
+            saveScale(scale)
+            changed = true
+        }
+        return changed
+    }
+
     var canReturn: Bool { pendingScan && kept.url(forKey: "address") != nil }
 
     func returnToSaved() {
@@ -144,12 +181,6 @@ final class Paired {
         viaAway = firstAway
         path.pathUpdateHandler = { [weak self] now in Task { @MainActor in self?.moved(now) } }
         path.start(queue: .main)
-        #if DEBUG && !targetEnvironment(simulator)
-        if let address, let scanned { WiFiReceipt.check(address, scanned: scanned) }
-        if let text = PhoneTrial.injectedScan() {
-            PhoneTrial.note(take(text) ? "accepted image" : "invalid image")
-        }
-        #endif
     }
 
     /// The page's origin this try goes to: home, or the Mac's tailnet origin.
@@ -198,7 +229,13 @@ final class Paired {
         let mark = "\(now.status) \(now.availableInterfaces.map(\.name)) \(now.gateways.map { "\($0)" })"
         defer { routers = mark }
         guard !routers.isEmpty, mark != routers, now.status == .satisfied, address != nil else { return }
-        wake()
+        // Abandon an unresolved socket on the old path immediately. Preserve
+        // active calls, the mounted composer, and uncommitted QR redemptions.
+        if !calling, !pendingScan, !answered, problem == nil, reaching {
+            retry()
+        } else {
+            wake()
+        }
     }
 
     /// Back in front, or this iPhone's network moved: a Mac out of reach is tried again (home first), and a page shown
@@ -359,6 +396,10 @@ final class Paired {
         guard problem == nil, let address, root != nil || scanned != nil, !checkingNames else { return }
         if pendingScan {
             let muted = chatMuted
+            if !samePair {
+                kept.removeObject(forKey: "soulBody")
+                saveScale(nil)
+            }
             kept.set(address, forKey: "address")
             kept.set(away, forKey: "away")
             kept.set(root, forKey: "root")

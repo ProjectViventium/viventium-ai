@@ -63,7 +63,8 @@ const OUT = new Set([
 ]);
 const NOT_ANSWERING = new Set(['down', 'unavailable', 'refresh_unavailable']);
 // A sign-in that is gone (expired, logged out, revoked, rejected): its row says so on its one line and offers its one
-// Sign in where its switch was. A refused plan or missing access keeps its switch beside Sign in.
+// Sign in where its switch was. A refused plan or missing access keeps its switch beside Sign in, and so does a plan
+// whose chat works while only its Workers' sign-in is gone.
 const GONE = new Set(['sign_in', 'session_expired', 'unauthorized', 'revoked']);
 
 // An API's own name, where it is not its maker's (xAI's is Grok's).
@@ -74,7 +75,8 @@ type Sub = 'mind' | 'plan';
 const WHICH: Record<Sub, string> = { mind: 'chat', plan: 'Workers' };
 
 // A subscription's sign-ins still to make, chat's first: the Workers' own (Claude Code, Codex, Grok Build) is missing
-// until its tool is installed and signed in. Never one while the Keychain has not said yet (mind.checking).
+// until its tool is installed and signed in, or, where its tool cannot say (Grok), while they are known to need it (plan.needed).
+// Never one while the Keychain has not said yet (mind.checking).
 function toSignIn(a: Account): Sub[] {
   const out: Sub[] = [];
   const { mind, plan } = a;
@@ -84,8 +86,11 @@ function toSignIn(a: Account): Sub[] {
     (!mind.on || OUT.has(mind.state) || mind.last === 'keychain_locked')
   )
     out.push('mind');
-  if (plan && !plan.removed && (!plan.on || (OUT.has(plan.state) && plan.state !== 'refused')))
-    out.push('plan');
+  const own =
+    plan?.needed === undefined
+      ? !plan?.on || (OUT.has(plan.state) && plan.state !== 'refused')
+      : plan.needed || !plan.installed;
+  if (plan && !plan.removed && own) out.push('plan');
   return out;
 }
 
@@ -117,6 +122,7 @@ function keyFaultUsed(a: Account, roles: Uses, parts: VoiceParts) {
 function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false): Closed {
   if (waiting || a.mind?.setup?.url || a.mind?.pending || a.plan?.signing_in)
     return { word: 'Signing in' };
+  if (a.mind?.id === 'chatgpt_mind' && a.mind.checking) return { word: 'Checking' };
   const used = (line: Connection) => roles[line].length > 0;
   const fault = keyFaultUsed(a, roles, parts);
   const need = nextSignIn(a, roles);
@@ -131,7 +137,11 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
   const live = lines
     .filter((line) => used(line) && a[line]!.use && (line !== 'key' || fault))
     .map((line) => (line === 'plan' && planWorks ? '' : a[line]!.state));
-  if (live.includes('limited')) return { word: 'Limit reached', warn: true };
+  if (
+    live.includes('limited') ||
+    (a.mind?.transport === 'codex' && a.mind.use && a.mind.state === 'limited')
+  )
+    return { word: 'Limit reached', warn: true };
   if (live.includes('refused')) return { word: 'Refused', warn: true };
   if (live.some((state) => NOT_ANSWERING.has(state))) return { word: 'Not answering', warn: true };
   const added = a.plan?.accounts.filter((x) => x.status === 'ready') ?? [];
@@ -521,10 +531,22 @@ function Company({
   const said = chatgptSaid
     ? (LAST[chatgpt!.last!] ?? LAST.failed)
     : mind && !mind.setup && mind.last && (!mind.on || locked) && (LAST[mind.last] ?? LAST.failed);
+  const linked = chatgpt?.transport === 'codex' && chatgpt.on;
+  const reset =
+    linked && chatgpt.state === 'limited' && chatgpt.reset && chatgpt.reset * 1000 > Date.now()
+      ? new Date(chatgpt.reset * 1000).toLocaleString(undefined, {
+          month: 'short',
+          day: 'numeric',
+          hour: 'numeric',
+          minute: '2-digit',
+        })
+      : '';
   const problem = failed
     ? 'Could not connect'
     : chatgpt
-      ? CHATGPT_STATE[chatgpt.state]
+      ? reset
+        ? 'Limit reached · resets ' + reset
+        : CHATGPT_STATE[chatgpt.state]
       : (mind?.on && mind.state && (FOUND[mind.state] ?? 'Not answering')) ||
         (plan?.on &&
           plan.state &&
@@ -534,14 +556,17 @@ function Company({
     (plan?.on && plan.plan_name ? `${plan.plan_name} plan` : '') ||
     (subOn ? 'Subscription' : 'Not signed in');
   const both = !!(mind && plan);
+  // (its tool to install is not a sign-in to ask for: that button says so itself)
+  const asks = plan?.needed === false ? missing.filter((which) => which !== 'plan') : missing;
   const ask =
     next &&
+    asks.includes(next) &&
     (both
-      ? missing.length === 2
+      ? asks.length === 2
         ? next === 'mind'
           ? 'Sign in for chat, then for Workers'
           : 'Sign in for Workers, then for chat'
-        : `Sign in for ${WHICH[next]} too`
+        : `Sign in for ${WHICH[next]}${subOn ? ' too' : ''}`
       : subOn
         ? 'Sign in again'
         : '');
@@ -626,11 +651,15 @@ function Company({
     chatgpt?.email && plan?.email && chatgpt.email !== plan.email ? chatgpt.email : ownLabel;
   // Its second line, as every sign-in's: its plan if known, then how much is left; nothing known, "Signed in" (a problem
   // is said on its own line instead). A ChatGPT sign-in named by its company says its address here.
-  const second = plan?.on
-    ? planLine(plan.plan_name || plan.job_plan_name, plan.line) ||
-      (chatgpt?.email && chatgpt.email !== chatLabel ? chatgpt.email : '') ||
-      (problem ? '' : 'Signed in')
-    : address;
+  const second = chatgpt?.checking
+    ? 'Checking chat plan…'
+    : linked
+      ? [chatgpt.plan, 'via Codex', plan?.line].filter(Boolean).join(' · ')
+      : plan?.on
+        ? planLine(plan.plan_name || plan.job_plan_name, plan.line) ||
+          (chatgpt?.email && chatgpt.email !== chatLabel ? chatgpt.email : '') ||
+          (problem ? '' : 'Signed in')
+        : address;
   const present = [...(ownListed ? [''] : []), ...(plan?.accounts ?? []).map((x) => x.id)];
   const given = (plan?.order ?? []).filter((id) => present.includes(id));
   const serverIds = [...given, ...present.filter((id) => !given.includes(id))];
@@ -673,6 +702,8 @@ function Company({
   const signing =
     !!next && GONE.has(account[next]?.state ?? '') && !mind?.setup?.url && !chatgpt?.pending;
   const lineOf = signing ? problem || said || ask || second : '';
+  // (its chat's sign-in works: its one switch is there, though its Workers' own is still to make)
+  const chatReady = !!mind?.on && !missing.includes('mind');
   // Remove takes it out of her list, and ends the ChatGPT sign-in Viventium made for her chat; the sign-in of the app on
   // this Mac is never touched, only no longer used. It says what stops using it.
   const chatgptKept = !!chatgpt && (chatgpt.on || chatgpt.state === 'scope_missing');
@@ -712,7 +743,7 @@ function Company({
           {!signing && plan?.on && usageNote && <small className="vs-hint">{usageNote}</small>}
         </span>
         <span className="vs-co-acts">{planActs}</span>
-        {subOn && !signing && (
+        {subOn && (!signing || chatReady) && (
           <Switch
             label={`Use your ${name} subscription`}
             on={subUse}

@@ -394,7 +394,7 @@ function Line({
               ))}
             </div>
           </Expand>
-          {role === 'hands' && (
+          {!settings.companion && role === 'hands' && (
             <Expand open={settings.choices.hands.use.length > 1}>
               <div className="vs-ask">
                 <label className="vs-h3" htmlFor="vs-ask">
@@ -474,10 +474,12 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
       aside={
         // (her live brain, the Subconscious page's own button, here too: easy to find where the brain is set)
         <span className="vsx-aside vs-brain-aside">
-          <Link href="/settings/subconscious/live" className="vsx-live">
-            <BrainCircuit />
-            View live
-          </Link>
+          {!settings.companion && (
+            <Link href="/settings/subconscious/live" className="vsx-live">
+              <BrainCircuit />
+              View live
+            </Link>
+          )}
           <button
             type="button"
             className="vs-bench"
@@ -495,48 +497,54 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
     >
       {/* One step further in, each a page of its own: what it thinks about unasked, what it does at a set time, what
           it remembers, and every text it is given */}
-      <div className="vsx-doors">
-        <Link href="/settings/subconscious" className="vsx-door">
-          <span className="vsx-sign" aria-hidden="true">
-            <BrainIcon strokeWidth={1.7} />
-          </span>
-          <span>
-            <span className="vs-h3">Subconscious</span>
-            <span className="vs-hint">What it thinks about on its own.</span>
-          </span>
-          <ChevronRight />
-        </Link>
-        <Link href="/settings/scheduling" className="vsx-door">
-          <span className="vsx-sign" aria-hidden="true">
-            <Clock strokeWidth={1.7} />
-          </span>
-          <span>
-            <span className="vs-h3">Scheduling</span>
-            <span className="vs-hint">Reminders, continuous awareness, sleep, dreaming.</span>
-          </span>
-          <ChevronRight />
-        </Link>
-        <Link href="/settings/memory" className="vsx-door">
-          <span className="vsx-sign" aria-hidden="true">
-            <BookOpen strokeWidth={1.7} />
-          </span>
-          <span>
-            <span className="vs-h3">Memory</span>
-            <span className="vs-hint">What it remembers, and putting it right.</span>
-          </span>
-          <ChevronRight />
-        </Link>
-        <Link href="/settings/prompts" className="vsx-door">
-          <span className="vsx-sign" aria-hidden="true">
-            <FileText strokeWidth={1.7} />
-          </span>
-          <span>
-            <span className="vs-h3">Prompts</span>
-            <span className="vs-hint">Every text it is given.</span>
-          </span>
-          <ChevronRight />
-        </Link>
-      </div>
+      {settings.companion ? (
+        <p className="vs-hint">
+          On your Mac, open Brain for Live view, Subconscious, Scheduling, Memory and Prompts.
+        </p>
+      ) : (
+        <div className="vsx-doors">
+          <Link href="/settings/subconscious" className="vsx-door">
+            <span className="vsx-sign" aria-hidden="true">
+              <BrainIcon strokeWidth={1.7} />
+            </span>
+            <span>
+              <span className="vs-h3">Subconscious</span>
+              <span className="vs-hint">What it thinks about on its own.</span>
+            </span>
+            <ChevronRight />
+          </Link>
+          <Link href="/settings/scheduling" className="vsx-door">
+            <span className="vsx-sign" aria-hidden="true">
+              <Clock strokeWidth={1.7} />
+            </span>
+            <span>
+              <span className="vs-h3">Scheduling</span>
+              <span className="vs-hint">Reminders, continuous awareness, sleep, dreaming.</span>
+            </span>
+            <ChevronRight />
+          </Link>
+          <Link href="/settings/memory" className="vsx-door">
+            <span className="vsx-sign" aria-hidden="true">
+              <BookOpen strokeWidth={1.7} />
+            </span>
+            <span>
+              <span className="vs-h3">Memory</span>
+              <span className="vs-hint">What it remembers, and putting it right.</span>
+            </span>
+            <ChevronRight />
+          </Link>
+          <Link href="/settings/prompts" className="vsx-door">
+            <span className="vsx-sign" aria-hidden="true">
+              <FileText strokeWidth={1.7} />
+            </span>
+            <span>
+              <span className="vs-h3">Prompts</span>
+              <span className="vs-hint">Every text it is given.</span>
+            </span>
+            <ChevronRight />
+          </Link>
+        </div>
+      )}
       <div className="vs-ais">
         {ROLES.map((role) => (
           <Line

@@ -576,7 +576,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                   <span className="vs-hint" role="status">
                     {moved && !phone.elsewhere
                       ? 'Calls from your phone are now on for this Wi-Fi.'
-                      : 'On the same Wi-Fi as this Mac. Your phone opens Viventium AI and pairs at once.'}
+                      : 'On the same Wi-Fi as this Mac. Your phone opens Viventium AI and pairs at once: calls, chat and Settings.'}
                   </span>
                   <Row name="Calls from your phone">
                     <Switch

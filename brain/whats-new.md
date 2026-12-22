@@ -1,11 +1,11 @@
 # What is new
 
-The first full release of Viventium AI.
-Chat or call on your Mac or paired iPhone, or write on Telegram. Your conversation and work stay together.
-Hand it long jobs: Workers do them in the background, you can change a job as it runs, and each result comes once.
-It remembers you better: one page about you with dated facts, and Deep Memory brings what it finds to its answers.
-It opens in a window of its own, with Soulface, a face that shows its simulated mood and the work that is running.
-A refused AI account no longer loses your message: your next account or your backup takes over. With no backup, she
-tells you in plain words which account needs you.
+Setup retries interrupted downloads and resumes when your Mac is back online.
+Mode, at the top: tap Talk, Wing or Listen only to turn Viventium's voice on; tap the lit one to turn it off.
+The installer shows you how to drag Viventium AI into Applications.
+Viventium AI now opens by itself when you log in, unless you had switched that off: Settings, Open at login.
+After this update macOS asks about microphone, calendar and folders. Later updates keep your answers.
+On supported Macs, the first question can draw on a recent note or message export in a folder you allow.
+Existing connections stay visible. If a check times out, use Check again to retry without signing in.
 The whole list is in the changelog.
 Settings → System shows the installed version and any reason an update is waiting.

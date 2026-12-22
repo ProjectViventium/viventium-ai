@@ -80,7 +80,10 @@ class Upkeep:
             if self.core_job is None or self.core_job.poll() is not None:
                 days = life.days_ahead_is_stale()
                 held = days and _held_back()
-                if job := "days" if held else "" if call_live() else "core" if life.core_is_stale() else "days" if days else "":
+                from brain import first_context
+                # Late grants and an interrupted local pass reuse this one low-priority slot.
+                if job := ("days" if held else "" if call_live() else
+                           "core" if life.core_is_stale() or first_context.due() else "days" if days else ""):
                     self.core_job = subprocess.Popen([sys.executable, "-m", "core.life", job], cwd=ROOT,
                                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             from brain import acquaint  # (Getting to know you: on unless switched off; a pass in its own process,

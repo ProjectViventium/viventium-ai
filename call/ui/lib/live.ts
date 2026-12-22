@@ -4,7 +4,7 @@
 // mode to show, or a look again at how she is shown (Soulface or the dots). Typed state only; no imports, so it runs as
 // it is in Node too (tests/live_ask.mjs).
 
-export type Live = { ears?: boolean; mode?: string; presence?: string };
+export type Live = { ears?: boolean; mode?: string; mode_at?: number; presence?: string };
 
 export const LOOK_AGAIN = 'viv:look'; // (presence.tsx looks again at once)
 export const MICROPHONE_FAILED = 'viv:microphone-failed'; // (said where the microphone button's own failures are)
@@ -12,9 +12,13 @@ export const MICROPHONE_FAILED = 'viv:microphone-failed'; // (said where the mic
 /** What one message from her agent asks of the page: each part done by the page's own controls. */
 export function liveAsk(
   said: Live,
-  page: { microphone: (on: boolean) => unknown; mode: (id: string) => void; look: () => void }
+  page: {
+    microphone: (on: boolean) => unknown;
+    mode: (id: string, at?: number) => void;
+    look: () => void;
+  }
 ): void {
   if (typeof said.ears === 'boolean') page.microphone(said.ears);
-  if (typeof said.mode === 'string' && said.mode) page.mode(said.mode);
+  if (typeof said.mode === 'string' && said.mode) page.mode(said.mode, said.mode_at); // (when it was chosen: lib/mode-choice.ts)
   if (typeof said.presence === 'string') page.look();
 }

@@ -14,6 +14,8 @@ import json
 import os
 import re
 import secrets
+import subprocess
+import threading
 import time
 import uuid
 import webbrowser
@@ -39,6 +41,8 @@ NAME = "Viventium AI"
 ITEM = "viventium-light/chatgpt_sign_in"
 NEEDS = "chatgpt_mind"
 MODEL = "gpt-6.1-sol"
+CODEX_PRIVACY = ("ChatGPT runs through Codex on this Mac. OpenAI receives your conversation and relevant context. "
+                 "Disconnect here to stop using it for chat. Codex stays signed in.")
 ISSUER = "https://auth.openai.com"
 API = "https://api.openai.com/v1"
 AUTHORIZE = ISSUER + "/api/accounts/authorize"
@@ -56,6 +60,7 @@ WAIT = 8.0
 PAUSE_FIRST, PAUSE_MOST = 60, 1800  # (seconds the plan rests after its limit, with no retry time of its own: Connection.pause)
 USAGE_CODE = "subscription_sharing_usage_limit_exceeded"  # (the provider's documented usage-limit code)
 USAGE_LONG = 900  # s: a retry time this long or longer is a usage limit too, not a brief rate limit
+AGAIN = 180  # s between two readings of her chat's kept plan beside her turns (Connection.codex_again)
 USAGE_REST = 1800  # s an account at its usage limit, with no retry time of its own, is passed over (accounts.RESTS)
 STOP_WORDS = {
     "limited": "The ChatGPT plan limit was reached.",
@@ -137,6 +142,14 @@ class SignInError(Exception):
     """A safe, local description. Provider-supplied text stays out of this exception."""
 
 
+class BrowserError(SignInError):
+    """The native sign-in window needs the outcome without parsing the message."""
+
+    def __init__(self, reason: str, message: str):
+        self.reason = reason
+        super().__init__(message)
+
+
 class NotSignedIn(SignInError):
     """The selected grant cannot authorize this use."""
 
@@ -203,7 +216,8 @@ def _identity(token, audience, nonce):
         keys = jwt.PyJWKSet.from_dict(reply.json())
         header = jwt.get_unverified_header(token)
         key = keys[header["kid"]]
-        identity = jwt.decode(token, key.key, algorithms=["RS256"], issuer=ISSUER, audience=audience,
+        # leeway: with none, a Mac whose clock is two seconds slow reads a new identity as "not yet valid"
+        identity = jwt.decode(token, key.key, algorithms=["RS256"], issuer=ISSUER, audience=audience, leeway=120,
                               options={"require": ["exp", "iss", "aud", "sub", "nonce"]})
         if identity["nonce"] == nonce and identity["sub"] and (
             isinstance(identity["aud"], str) or identity["aud"] == [audience] or identity.get("azp") == audience
@@ -306,6 +320,7 @@ class Connection:
         self.folder = folder
         self.file = folder / "connection.json"
         self.keys = Keychain() if keys is None else keys
+        self.reading, self.rested, self.sign_in_file = None, 0, None  # (codex_again's)
 
     @contextmanager
     def _locked(self):
@@ -335,6 +350,25 @@ class Connection:
         except FileNotFoundError:
             return {}
 
+    def pending(self, data=None, *, opened=False):
+        """A new callback holds the browser lock until it exits, even if the browser is still opening."""
+        if data is None:
+            data = self._read()
+        if not data.get("pending") or data.get("pending_until", 0) <= time.time():
+            return False
+        if "pending_launch" not in data:
+            return True  # An earlier app did not hold a lock. Honor its deadline.
+        if opened and data["pending_launch"] != "open":
+            return False
+        try:
+            with (self.folder / "browser.lock").open("rb") as probe:
+                fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except FileNotFoundError:
+            pass
+        return False  # The helper exited without clearing the record. A retry can replace it.
+
     def _get(self, account):
         kept = self.keys.get(account) if account else {}
         _redact(kept.get("access"), kept.get("refresh"), kept.get("id"))
@@ -346,17 +380,19 @@ class Connection:
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
-        with _QuietHTTPServer(("127.0.0.1", 0), _Callback) as server:
+        with (_QuietHTTPServer(("127.0.0.1", 0), _Callback) as server,
+              closed_file(self.folder / "browser.lock", "a") as owner):
             server.timeout = 0.25
             redirect = f"http://127.0.0.1:{server.server_port}{CALLBACK}"
             with self._locked() as data:
-                if exclusive and data.get("pending") and data.get("pending_until", 0) > time.time():
-                    raise SignInError("ChatGPT sign-in is already open")
+                if exclusive and self.pending(data):
+                    raise BrowserError("busy", "ChatGPT sign-in is already open")
                 if account is not None and account not in data.get("accounts", []):
                     raise SignInError("This ChatGPT registration is unknown")
                 known = self._get(account)
                 host = data.setdefault("host", f"urn:uuid:{uuid.uuid4()}")
-                data.update(pending=state, pending_until=time.time() + wait)
+                fcntl.flock(owner, fcntl.LOCK_SH)
+                data.update(pending=state, pending_until=time.time() + wait, pending_launch="starting")
                 data.pop("last", None)
             query = dict(client_id=known.get("client", DYNAMIC), ext_agent_host_id=host, response_type="code",
                          redirect_uri=redirect, scope=SCOPE, resource=API, state=state, nonce=nonce,
@@ -380,26 +416,189 @@ class Connection:
             if state is None or data.get("pending") == state:
                 data.pop("pending", None)
                 data.pop("pending_until", None)
+                data.pop("pending_launch", None)
 
     def login(self, account=None, *, show=webbrowser.open, wait=300, consent=False,
               callback_allowed=None, exclusive=False):
         with self.begin(account, wait=wait, consent=consent,
                         callback_allowed=callback_allowed, exclusive=exclusive) as attempt:
-            show(attempt.url)
+            try:
+                opened = show(attempt.url)
+            except (OSError, webbrowser.Error, subprocess.SubprocessError):
+                opened = False
+            if opened is False:  # A handoff that supplies its own page can return None.
+                attempt.done = True
+                attempt.error = BrowserError("browser_failed", "Could not open the browser for ChatGPT sign-in")
+            elif not attempt.done:
+                with self._locked() as data:
+                    if data.get("pending") == attempt.state:
+                        data["pending_launch"] = "open"
             while not attempt.done and time.monotonic() < attempt.until:
                 if self._read().get("pending") != attempt.state:
-                    raise SignInError("ChatGPT sign-in was cancelled")
+                    raise BrowserError("cancelled", "ChatGPT sign-in was cancelled")
                 attempt.server.handle_request()
             if attempt.result is None:
                 with self._locked() as data:
                     if data.get("pending") == attempt.state:
-                        data["last"] = ("denied" if attempt.error == "ChatGPT consent was denied" else
-                                        "failed" if attempt.error else "expired")
-                raise SignInError(attempt.error or "ChatGPT sign-in expired")
+                        refused = isinstance(attempt.error, BrowserError) and attempt.error.reason == "denied"
+                        data["last"] = "denied" if refused else "failed" if attempt.error else "expired"
+                raise attempt.error or BrowserError("expired", "ChatGPT sign-in expired")
             return attempt.result
+
+    @staticmethod
+    def _codex_status(selected):
+        # An exhausted allowance is still signed in. Resume on the provider's reset, or after a short rest
+        # if the provider did not supply one. Do not transfer a failure to a different selection.
+        if selected.get("state") == "limited" and selected.get("until", 0) <= time.time():
+            return {key: value for key, value in selected.items() if key not in ("state", "until", "reset")}
+        return selected
+
+    @staticmethod
+    def _codex_disabled():
+        from core.provider_switch import turned_off
+        from core.state import logs
+        from settings import store
+        return (turned_off("codex", marker=logs() / "codex.off")
+                or "codex-cli" in (store.remembered().get("accounts_off") or []))
+
+    def codex(self, *, off_too=False):
+        """The local chat choice. Codex owns the actual session and checks its identity before every turn."""
+        data = self._read()
+        selected = data.get("codex")
+        if not selected or data.get("active"):
+            return None
+        from core.provider_switch import turned_off
+        from core.state import logs
+        if not off_too and (turned_off(NEEDS, marker=logs() / f"{NEEDS}.off") or self._codex_disabled()):
+            raise NotSignedIn("off")
+        if not (isinstance(selected, dict) and selected.get("session") and selected.get("identity")):
+            raise NotSignedIn("stale_session")
+        return self._codex_status(selected)
+
+    def codex_failed(self, approval, state, reset=0):
+        with self._locked() as data:
+            selected = data.get("codex") or {}
+            if selected.get("session") != approval.session:
+                return
+            if state == "limited":
+                selected.update(state=state, reset=reset, until=reset or time.time() + USAGE_REST)
+            elif state in ("signed_out", "account_changed"):
+                selected.update(state=state, session=uuid.uuid4().hex)
+
+    def codex_kept(self):
+        return self._read().get("codex")
+
+    @staticmethod
+    def _same(found, selected):
+        """What the program found is the person and workspace kept, also on another plan (codex_plan._account)."""
+        return selected.get("identity") in (found.get("identity"), found.get("was", ""))
+
+    def has_chat_choice(self):
+        """A registration still belongs to its owner even when the Keychain cannot show its details."""
+        data = self._read()
+        return bool(data.get("active") or data.get("accounts") or data.get("codex") or data.get("codex_off"))
+
+    def use_codex(self, found, *, returning=False):
+        """Keep only an opaque owner binding. A browser choice or disconnect made during discovery wins."""
+        reset = found.get("reset", 0)
+        limited = (returning and found.get("state") == "limited" and found.get("carriesMind") is False
+                   and type(reset) is int and (reset == 0 or time.time() < reset < 253402300800))
+        ready = found.get("carriesMind") is True and found.get("state") == "connected"
+        if not (found.get("on") is True and (ready or limited)
+                and not found.get("checking") and MODEL in (found.get("models") or [])
+                and re.fullmatch("[a-f0-9]{64}", found.get("identity") or "")):
+            return False
+        with self._locked() as data:
+            if (data.get("active") or data.get("accounts") or data.get("codex_off")
+                    or self.pending(data) or data.get("last") == "denied" or (returning and data.get("last"))):
+                return False
+            if selected := data.get("codex"):
+                return (self._same(found, selected)
+                        and self._codex_status(selected).get("state", "connected") == "connected")
+            data["codex"] = dict(identity=found["identity"], session=uuid.uuid4().hex, plan=found.get("plan", ""))
+            if limited:
+                data["codex"].update(state="limited", reset=reset, until=reset or time.time() + USAGE_REST)
+        return True
+
+    def codex_checked(self, found, session=None):
+        """Her chat's kept plan as its own program answers again (the first look of Settings after a start): signed out
+        of it (or signed in there without a plan) is signed out, another account in it is the one in use (the latest
+        account the user signed in with), a limit keeps its reset, the same answer changes nothing. Any other answer (an older
+        or missing program, a model it lacks) changes nothing, as at a turn (codex_failed). A browser sign-in made since
+        wins. session, from a reading beside a turn (codex_again): it writes only over the choice it started from, and a
+        limit stays on the same plan, since one that could not be read looks like none. Returns whether anything changed."""
+        if found.get("checking") or (found.get("on") is not True
+                                     and found.get("state") not in ("signed_out", "not_subscription")):
+            return False
+        reset = found.get("reset", 0)
+        with self._locked() as data:
+            selected = data.get("codex")
+            if (not selected or data.get("active") or data.get("codex_off") or self.pending(data)
+                    or (session and selected.get("session") != session)):
+                return False
+            if found.get("on") is not True:
+                if selected.get("state") == "signed_out":
+                    return False
+                for key in ("until", "reset"):
+                    selected.pop(key, None)
+                selected.update(state="signed_out", session=uuid.uuid4().hex)
+                return True
+            identity = found.get("identity") or ""
+            if self._same(found, selected):
+                if (session and found.get("plan") == selected.get("plan")
+                        and self._codex_status(selected).get("state") == "limited"):
+                    return False
+                selected.update(identity=identity, plan=found.get("plan") or selected.get("plan", ""))
+            else:
+                if not re.fullmatch("[a-f0-9]{64}", identity) or MODEL not in (found.get("models") or []):
+                    selected.update(state="account_changed", session=uuid.uuid4().hex)
+                    return True
+                selected = data["codex"] = dict(identity=identity, session=uuid.uuid4().hex, plan=found.get("plan", ""))
+            if (found.get("state") == "limited" and type(reset) is int
+                    and (reset == 0 or time.time() < reset < 253402300800)):
+                selected.update(state="limited", reset=reset, until=reset or time.time() + USAGE_REST)
+            elif found.get("state") == "connected" and found.get("carriesMind") is True:
+                for key in ("state", "until", "reset"):
+                    selected.pop(key, None)
+        if found.get("carriesMind") is True:
+            from core import accounts
+            with suppress(OSError):
+                accounts.up(NEEDS, seen=time.time())  # (she asks for no sign-in that is there)
+        return True
+
+    def codex_again(self):
+        """Her chat's kept plan, found signed out, limited or on another account by a turn: its program is read again by
+        itself (codex_checked), beside that turn, so the next turn has the answer with no look of Settings and no restart.
+        No turn waits for it, and none is ever sent to an account it was not admitted under. One reading at a time, and
+        AGAIN apart (a sign-in the provider refuses still looks signed in here) unless the person signed in or out."""
+        try:
+            signed = (codex_home() / "auth.json").stat().st_mtime_ns
+        except OSError:
+            signed = None
+        if (self.reading and self.reading.is_alive()
+                or signed == self.sign_in_file and time.monotonic() < self.rested):
+            return
+        self.sign_in_file, self.rested = signed, time.monotonic() + AGAIN
+
+        def read():
+            from core import codex_plan
+            from settings.install import tool_path
+            with suppress(OSError, ValueError, SignInError):
+                kept = self.codex_kept() or {}
+                found = codex_plan.discover(tool_path("codex", for_chat=True), MODEL, kept=kept)
+                self.codex_checked(found, kept.get("session"))
+        self.reading = threading.Thread(target=read, name="codex-again", daemon=True)
+        self.reading.start()
 
     def status(self):
         data = self._read()
+        if not data.get("active") and (selected := data.get("codex")):
+            selected = self._codex_status(selected)
+            state = "off" if self._codex_disabled() else selected.get("state", "connected")
+            return dict(transport="codex", plan=selected.get("plan", ""), state=state,
+                        reset=selected.get("reset", 0),
+                        account=None, email=None, name=None, models=[MODEL], usage=USAGE,
+                        last=data.get("last"), pending=self.pending(data))
         account, kept = self._choice(data)
         state = kept.get("state", "signed_out")
         if state == "connected" and kept.get("expires", 0) <= time.time() and not kept.get("refresh"):
@@ -414,8 +613,8 @@ class Connection:
         return {"account": account, "state": state,
                 "email": kept.get("email"), "name": kept.get("name"),
                 "models": catalog.get("models") if catalog.get("session") == kept.get("session") else None,
-                "usage": USAGE, "last": data.get("last"),
-                "pending": bool(data.get("pending")) and data.get("pending_until", 0) > time.time()}
+                "usage": USAGE, "last": data.get("last"), **({"codex_off": True} if data.get("codex_off") else {}),
+                "pending": self.pending(data)}
 
     def registrations(self):
         return [{"account": account, "email": kept.get("email"),
@@ -430,6 +629,9 @@ class Connection:
 
     def refresh_catalog(self):
         """Get account metadata without submitting an inference request."""
+        if self.codex():
+            self.check()
+            return [MODEL]
         import httpx
         grant = self.authorization()
         try:
@@ -495,7 +697,7 @@ class Connection:
         """Whether an admission is on an account her chat moved to because his choice is at its usage limit, and that
         account has met no limit itself since: her online mind, set aside for that limit, may be asked again."""
         data = self._read()
-        if not approval or approval.account == data.get("active"):
+        if not approval or data.get("codex") or approval.account == data.get("active"):
             return False
         kept = self._get(approval.account)
         if not kept.get("subject"):
@@ -553,6 +755,30 @@ class Connection:
         sign-in already revoked), also while its use is turned off and about to be turned on (off_too). Raises as
         authorization() does: NotSignedIn with its state (revoked, scope_missing, session_expired, off), Unavailable when
         OpenAI was not reached."""
+        if selected := self.codex(off_too=off_too):
+            from core import codex_plan
+            from settings.install import tool_path
+            result = codex_plan.discover(tool_path("codex", for_chat=True), MODEL, kept=selected)
+            if not result["on"]:
+                if result["state"] == "signed_out":
+                    raise NotSignedIn("signed_out")
+                raise Unavailable("Codex could not confirm the ChatGPT plan")
+            if not self._same(result, selected) or self.codex(off_too=off_too) != selected:
+                raise NotSignedIn("account_changed")
+            limited = result["state"] == "limited"
+            with self._locked() as data:
+                current = data.get("codex") or {}
+                if self._codex_status(current) != selected:
+                    raise NotSignedIn("account_changed")
+                current.update(identity=result["identity"], plan=result.get("plan") or selected.get("plan", ""))
+                for field in ("state", "until", "reset"):
+                    current.pop(field, None)
+                if limited:
+                    reset = result.get("reset") or 0
+                    current.update(state="limited", reset=reset, until=reset or time.time() + USAGE_REST)
+            if limited:
+                raise Limited("ChatGPT plan use is temporarily limited")
+            return
         with self._locked() as data:
             account, kept = self._selected(data, off_too=off_too)
             if not kept.get("refresh"):
@@ -623,7 +849,11 @@ class Connection:
         with self._locked() as data:
             data.pop("pending", None)
             data.pop("pending_until", None)
+            data.pop("pending_launch", None)
             data.pop("last", None)
+            if data.pop("codex", None):
+                data["codex_off"] = True
+                return True
             account = data.get("active")
             kept = self._get(account)
             if not kept:
@@ -707,7 +937,9 @@ class _Attempt:
             self._current(data)
         self.done = True
         if params.get("error"):
-            raise SignInError("ChatGPT consent was denied" if params["error"] == "access_denied" else "ChatGPT sign-in failed")
+            if params["error"] == "access_denied":
+                raise BrowserError("denied", "ChatGPT consent was denied")
+            raise SignInError("ChatGPT sign-in failed")
         client = params.get("client_id", self.known.get("client", ""))
         code = params.get("code")
         if not code or client == DYNAMIC or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", client) or (
@@ -743,13 +975,15 @@ class _Attempt:
             if account not in entries:
                 entries.append(account)
             data["active"] = account
+            data.pop("codex", None)
             data.pop("pending", None)
             data.pop("pending_until", None)
+            data.pop("pending_launch", None)
         return account
 
     def _current(self, data, *, exchanged=False):
         if time.monotonic() >= self.until or data.get("pending") != self.state or (self.done and not exchanged):
-            raise SignInError("ChatGPT sign-in expired")
+            raise BrowserError("expired", "ChatGPT sign-in expired")
 
 
 class _Callback(BaseHTTPRequestHandler):
@@ -767,10 +1001,11 @@ class _Callback(BaseHTTPRequestHandler):
                 status, message = 200, "Sign-in finished. Return to Viventium AI."
             except SignInError as error:
                 if attempt.done:
-                    attempt.error = str(error)
-                    message = attempt.error
+                    attempt.error = error
+                    message = str(error)
             except (ValueError, OSError):
-                attempt.error = "ChatGPT sign-in could not be saved"
+                if attempt.done:
+                    attempt.error = SignInError("ChatGPT sign-in could not be saved")
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -840,7 +1075,12 @@ def main():
         if args.action == "login":
             account = browser_login(args.account, wait=args.wait, consent=args.consent,
                                     consent_file=args.consent_file)
-            print(json.dumps({"account": account, "state": connection.status()["state"]}))
+            state = connection.status()["state"]
+            if state == "connected":
+                from core import accounts
+
+                accounts.up(NEEDS)
+            print(json.dumps({"account": account, "state": state}))
         elif args.action == "status":
             print(json.dumps(connection.status()))
         elif args.action == "accounts":
@@ -850,7 +1090,10 @@ def main():
         else:
             print(json.dumps({"revocation_confirmed": connection.disconnect()}))
     except SignInError as error:
-        print(str(error))
+        if args.action == "login" and os.environ.get("VX_FROM_APP") == "1":
+            print(json.dumps({"state": error.reason if isinstance(error, BrowserError) else "failed"}))
+        else:
+            print(str(error))
         raise SystemExit(1) from None
     except OSError:
         print("ChatGPT sign-in action could not finish on this Mac.")

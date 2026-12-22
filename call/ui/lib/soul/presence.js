@@ -290,6 +290,7 @@ export async function mount(element, initial = {}) {
     if (heart) heart.update(f, env, shape.meta.heart === 'layer', shape.meta);
     renderer.clear();
     renderer.render(world.scene, world.camera);
+    canvas.drawn?.(); // (this frame can be copied only now: lib/phone-glass.ts)
     if (canvas.dataset.activity !== state.activity) canvas.dataset.activity = state.activity;
     if (canvas.dataset.mode !== state.participation) canvas.dataset.mode = state.participation;
     if (canvas.dataset.workers !== String(state.workload))
@@ -361,6 +362,7 @@ export async function mount(element, initial = {}) {
     viewport.observe(canvas);
     listen(document, 'visibilitychange', visibility);
     listen(canvas, 'webglcontextlost', fail);
+    listen(canvas, 'redraw', touch);
     listen(query, 'change', (event) => {
       prefersReduced = event.matches;
       expr.setReduced(reduced());

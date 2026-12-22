@@ -2,6 +2,95 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 150 · 22 December 2026
+
+Setup retries interrupted downloads and resumes when your Mac is back online.
+
+- Mode, at the top: tap Talk, Wing or Listen only to turn Viventium's voice on; tap the lit one to turn it off.
+- The installer shows you how to drag Viventium AI into Applications.
+- Viventium AI now opens by itself when you log in, unless you had switched that off: Settings, Open at login.
+- After this update macOS asks about microphone, calendar and folders. Later updates keep your answers.
+- On supported Macs, the first question can draw on a recent note or message export in a folder you allow.
+- Existing connections stay visible. If a check times out, use Check again to retry without signing in.
+
+### Setup
+
+- The app has a new icon, the V in coloured glass, and the installer window has a new look to match.
+- Setup installs its own copy of the tools it needs when a shared Homebrew installation is read-only.
+- On an 8, 16 or 24 GB Mac, Terminal can reuse a connected Claude, ChatGPT or Grok plan.
+- Setup shows when a ChatGPT plan has reached its limit.
+- If the connection drops, setup keeps received data and checks completed files before downloading again.
+- Setup uses another ready plan or waits if a subscription check or approval is still in progress.
+- Setup can retry stalled model downloads and repair missing tools.
+- If a download keeps failing, setup stops after a few tries, names the part and offers Try again.
+- The setup window and the menu bar panel use the website's type and colours.
+- Setup asks for every permission in one pass, one after the other, while its window is still up.
+- On a new Mac, or where Viventium has not got to know you yet, the Worker that gets to know you takes one first look
+  through what macOS lets it read: the folders you allowed at setup, what your other apps keep in Application Support
+  (macOS does not ask you about most of it), and messages and mail if you gave Viventium AI Full Disk Access yourself.
+  What it reads goes to the AI it runs on. It happens once, and needs 30 GB of free space and a Claude or ChatGPT plan,
+  or the Local setup, where it reads your browser history too and all of it stays on this Mac. Where Viventium has
+  already got to know you, nothing changes.
+- On Macs with a local memory model (16 GB of memory or more), that model reads parts of a few recent notes, documents
+  and message exports in the Documents, Desktop and Downloads folders you allowed, until it has found something once.
+  This also happens after an update. Up to three short phrases copied from them can reach the AI you connected, never
+  the files or their names.
+- An update that goes in while you open Viventium brings the window back by itself, on a Mac where she has answered you
+  before.
+- An update on a busy or smaller Mac gives the new version time to start before it goes back to the last one.
+- An update also goes in while your plan is at its limit. Viventium answers again once the limit is lifted.
+- From this version on, every version is signed with one certificate of ours, so macOS keeps the answers you gave it
+  over an update.
+- If your Mac loses power while an update is being prepared, the update goes on the next time Viventium opens.
+- From this version on, Viventium opens again after an update, also when a restart had opened two copies of it. If you
+  turned it off while an update was ready, the update goes in and it stays off.
+- If 0.5.1 opens at login on your Mac and its setup window is still open, Viventium stays closed after this one update.
+  It opens by itself at the next login: the updater that runs is still the one in 0.5.1.
+- The window opens with its own menus and its own picture in the Dock.
+- After your Mac changes time zone, Turn off, a restart and the window's microphone keep working.
+- A plan you signed out of shows as signed out the next time Viventium opens, never as ready.
+- You can turn a connected plan off while only its Workers still need a sign-in.
+- Every sign-in at setup has a Cancel. One you leave open does not hold up the start once another account is connected.
+- When you type a key at setup, setup uses that one, never another one saved earlier.
+- A sign-in check that cannot start, cannot be read or takes too long shows as its own state and no longer holds
+  the start.
+- If a first install stopped before Python was ready, Viventium can verify and keep its files before starting again.
+
+### Calls and background work
+
+- Above the message box you see your model and plan, or Local when her mind runs on this Mac.
+- That line no longer says Needs setup while she answers. It looks again when you come back to the window and after each
+  reply.
+- Press the microphone to talk or stop. The speaker mutes this page. Replies stay visible.
+- Once you turn the microphone or Mode off, it stays off: one that still opens late is closed again
+  at once.
+- Voice turned on in the menu bar starts in the conversation you last used.
+- The microphone you picked is the one voice starts with after every launch.
+- On a smaller Mac, a closed window frees its place sooner, so the conversation is back faster when you open it again.
+- If you turn on the microphone in chat while a menu bar call is connecting, chat takes over.
+- Chat requests echo cancellation where supported. If a microphone switch fails, try your previous input again.
+- When you switch to voice, Viventium checks for waiting results and remembers where it delivered each one.
+- When one finished job is waiting, she tells it in one step instead of two.
+- A finished job is told before a thought of her own that she has not begun to say.
+- If a Worker's request gets no answer in time, she says so. She no longer says that you declined it.
+- A Worker's search of your home folder skips other apps' data, so macOS has less reason to stop a job and ask you.
+- When two jobs finish together, a failed job keeps its own reason and the other job keeps its file.
+- When the account that hands out work is at its limit, the job goes straight to a Worker that can do it.
+- Background checks wait until your last call ends.
+- If her mind cannot answer in a call and nobody speaks, she says so once.
+
+### iPhone
+
+- The iPhone app has the same Mode as your Mac, and one Settings. ios/README.md says how to build and pair it.
+- Scanning your Mac's code opens Settings on the iPhone too. A phone you paired before asks once.
+- Forget paired phones now ends the chat or call a phone has open. A forgotten phone stays out until you pair it again.
+- If Viventium stops during a call, the iPhone ends the call and says why, so its microphone does not stay open.
+- Away from home, the paired iPhone app reaches your Mac through Viventium's relay, with nothing to set up. Your Mac
+  keeps a connection to it open once any phone is paired, in the app or in its browser. What passes is encrypted
+  between the two, and one monthly limit is shared by everyone, a twentieth of it at most for one Mac. At home it
+  reaches your Mac directly.
+- In the iPhone app's source, raised messages lie on Apple's own glass on iOS 26 or later. Older versions keep the blur.
+
 ## 0.5.1 · release 66 · 19 December 2026
 
 The first full release of Viventium AI.
@@ -12,9 +101,6 @@ The first full release of Viventium AI.
 - It opens in a window of its own, with Soulface, a face that shows its simulated mood and the work that is running.
 - A refused AI account no longer loses your message: your next account or your backup takes over. With no backup, she
   tells you in plain words which account needs you.
-
-<!-- picture: one image under the big moments, for example the window with Soulface beside a conversation
-     (put it in docs/images/ and link it here) -->
 
 ### Memory
 

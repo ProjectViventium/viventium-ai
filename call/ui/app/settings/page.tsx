@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState } from 'react';
+import { usePathname } from 'next/navigation';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Filaments } from '@/components/app/filaments';
@@ -12,6 +13,12 @@ import { Character } from './components/character';
 import { goToAccount, restsAt } from './components/choices';
 import { Field } from './components/field';
 import { Segmented } from './components/glass';
+import {
+  PhoneAccess,
+  PhoneAccessManager,
+  PhoneChannels,
+  PhoneSystem,
+} from './components/phone-access';
 import { System } from './components/system';
 import { Media, Voice } from './components/voice';
 import { chatStatus, selectedMind } from './lib/connection';
@@ -27,7 +34,18 @@ const WAITING: Record<string, string> = {
 };
 
 export default function SettingsPage() {
-  const { settings, save, notice, saved, saving } = useSettings();
+  const phone = usePathname() === '/settings/phone';
+  return phone ? (
+    <PhoneAccess>
+      <Settings phone />
+    </PhoneAccess>
+  ) : (
+    <Settings />
+  );
+}
+
+function Settings({ phone = false }: { phone?: boolean }) {
+  const { settings, save, notice, saved, saving } = useSettings(phone);
   const [media, setMedia] = useState(false);
   const [flash, setFlash] = useState(false);
   useEffect(() => {
@@ -91,18 +109,37 @@ export default function SettingsPage() {
           </motion.div>
         )}
       </AnimatePresence>
-      <main className="vs-col vs-desktop">
+      <main className={phone ? 'vs-col vs-desktop vs-companion' : 'vs-col vs-desktop'}>
+        {phone && settings && (
+          <nav className="vs-phone-jump" aria-label="Settings sections">
+            {['Voice', 'Brain', 'Soulface', 'Accounts'].map((name) => (
+              <button
+                type="button"
+                key={name}
+                onClick={() =>
+                  document.getElementById(name.toLowerCase())?.scrollIntoView({ block: 'start' })
+                }
+              >
+                {name}
+              </button>
+            ))}
+          </nav>
+        )}
         <header className="vs-top" id="channels">
           <Filaments />
-          <a
-            className="vs-brand-link"
-            href="https://viventium.ai"
-            target="_blank"
-            rel="noreferrer"
-            aria-label="Visit Viventium AI"
-          >
-            <Mark featured size={92} busy={applying?.state === 'restarting'} />
-          </a>
+          {phone ? (
+            <Mark featured size={60} busy={applying?.state === 'restarting'} />
+          ) : (
+            <a
+              className="vs-brand-link"
+              href="https://viventium.ai"
+              target="_blank"
+              rel="noreferrer"
+              aria-label="Visit Viventium AI"
+            >
+              <Mark featured size={92} busy={applying?.state === 'restarting'} />
+            </a>
+          )}
           <span className="vs-word">Viventium AI</span>
           {settings && (
             <>
@@ -142,7 +179,15 @@ export default function SettingsPage() {
         </header>
         {settings && (
           <>
-            <Channels settings={settings} save={save} />
+            {phone ? (
+              <PhoneChannels settings={settings} />
+            ) : (
+              <>
+                <Channels settings={settings} save={save} />
+                {/* A saved grant must remain removable when the Phone channel is off. */}
+                <PhoneAccessManager />
+              </>
+            )}
             <Voice settings={settings} save={save} />
             <div className="vs-media" id="media">
               <button
@@ -160,7 +205,11 @@ export default function SettingsPage() {
             </div>
             <Brain settings={settings} save={save} />
             <Character settings={settings} save={save} />
-            <System settings={settings} save={save} saving={saving} />
+            {phone ? (
+              <PhoneSystem settings={settings} />
+            ) : (
+              <System settings={settings} save={save} saving={saving} />
+            )}
           </>
         )}
       </main>

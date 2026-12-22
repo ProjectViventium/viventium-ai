@@ -7,9 +7,14 @@ import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
 import type { Settings } from '@/app/settings/lib/api';
 import { LOOK_AGAIN } from '@/lib/live';
+import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
-import { type ConversationMind, conversationMind } from './conversation-state';
+import {
+  type ConversationMind,
+  conversationMind,
+  conversationSettings,
+} from './conversation-state';
 
 // How she is with you on this call: Talk, Wing (quiet beside you, speaks when spoken to) or Listen only
 // (hears and remembers, never speaks). A call starts the way the settings page says; this switches it live by
@@ -30,56 +35,79 @@ export function useCallMode() {
   const [modes, setModes] = useState(MODES);
   const [mind, setMind] = useState<ConversationMind>();
   const [hasSettings, setHasSettings] = useState(false);
+  const { room } = useSessionContext();
   const here = usePathname() === '/';
   useEffect(() => {
     if (!here || nativePair()) return;
-    // A return from Settings keeps the room. Recheck only while a switch is pending.
+    // A return from Settings keeps the room. A pending plan check needs a fresh answer. The line looks again by itself
+    // each minute, as presence.tsx does; and while it says Needs setup, once when the person comes back to this window (a
+    // sign-in made outside the app) and once when a reply of hers ends: never on a clock of its own, since such a state can
+    // stay for days. Such a look sets the line alone: the mode it carries can be older than the one lit now.
     let current: AbortController | undefined;
     let retry: number | undefined;
     let pending = false;
-    const refresh = () => {
+    let setup = false;
+    let delay = 1000;
+    let started = 0;
+    const look = (lineOnly: boolean) => {
       window.clearTimeout(retry);
       current?.abort();
       if (document.hidden) return;
       const request = new AbortController();
+      const began = (started = Date.now());
       current = request;
-      fetch('/api/settings', { cache: 'no-store', signal: request.signal })
-        .then((r) => (r.ok ? r.json() : null))
+      fetch(pending || setup ? '/api/settings?fresh=1' : '/api/settings', {
+        cache: 'no-store',
+        signal: request.signal,
+      })
+        .then(conversationSettings)
         .then((s: Settings | null) => {
           if (request.signal.aborted) return;
-          if (!s && pending) {
-            retry = window.setTimeout(refresh, 4000);
-            return;
-          }
+          delay = 1000;
           const choice = s ? conversationMind(s) : undefined;
           pending = choice?.state === 'pending';
+          setup = choice?.state === 'setup';
           setHasSettings(!!s?.parts?.mind);
-          setMind(choice);
-          if (pending) retry = window.setTimeout(refresh, 4000);
-          if (s?.call_mode) setMode(s.call_mode);
+          setMind((was) => (JSON.stringify(was) === JSON.stringify(choice) ? was : choice));
+          if (s) retry = window.setTimeout(() => look(true), pending ? 4000 : 60_000);
+          if (lineOnly) return;
+          if (s?.call_mode && !pageModes.choseSince(began)) setMode(s.call_mode); // (read before the page's own choice)
           if (s?.call_modes?.length) setModes(s.call_modes);
         })
         .catch(() => {
-          if (!request.signal.aborted) {
-            if (pending) {
-              retry = window.setTimeout(refresh, 4000);
-              return;
-            }
+          if (request.signal.aborted) return;
+          if (!pending && !lineOnly) {
             setHasSettings(false);
             setMind(undefined);
           }
+          retry = window.setTimeout(() => look(lineOnly), delay);
+          delay = Math.min(30000, delay * 2);
         });
     };
+    const refresh = () => look(false);
+    const again = () => {
+      if (!setup) return;
+      window.clearTimeout(retry); // (never two looks within 4 s: the later one waits)
+      retry = window.setTimeout(() => look(true), Math.max(0, started + 4000 - Date.now()));
+    };
+    // (her agent's own state, as LiveKit tells it: listening again once a reply has ended, typed or spoken)
+    const answered = (now: Record<string, string>) => {
+      if (now['lk.agent.state'] === 'listening') again();
+    };
     refresh();
+    room?.on(RoomEvent.ParticipantAttributesChanged, answered);
+    window.addEventListener('focus', again);
     window.addEventListener(LOOK_AGAIN, refresh);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       window.clearTimeout(retry);
       current?.abort();
+      room?.off(RoomEvent.ParticipantAttributesChanged, answered);
+      window.removeEventListener('focus', again);
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener(LOOK_AGAIN, refresh);
     };
-  }, [here]);
+  }, [here, room]);
   return { mode, setMode, modes, mind, hasSettings };
 }
 
@@ -113,7 +141,7 @@ export function useModeToast(
       try {
         const told = JSON.parse(await reader.readAll()) as { mode?: string };
         if (told.mode === 'listen' || told.mode === 'wing') {
-          setMode(told.mode);
+          if (pageModes.shows()) setMode(told.mode); // (it can cross the page's own newer choice: lib/mode-choice.ts)
           show(told.mode);
         }
       } catch {
@@ -201,7 +229,7 @@ export function useSeen() {
   }, [room, isConnected]);
 }
 
-// A choice made on the switch is saved as how the next call starts too, the way the menu bar's and the settings page's
+// A choice made on the top bar's Mode is saved as how the next call starts too, the way the menu bar's and the settings page's
 // are: one mode everywhere. It carries when it was made, so a save that arrives after a later choice from the menu bar's
 // panel is not kept and never undoes it (settings/service.py set_call_mode).
 export function saveMode(id: string, at: number) {
@@ -212,54 +240,16 @@ export function saveMode(id: string, at: number) {
   }).catch(() => undefined);
 }
 
-export function CallMode({
-  mode,
-  modes,
-  onChange,
-}: {
-  mode: string;
-  modes: Mode[];
-  onChange: (id: string) => void;
-}) {
+// A choice made on the top bar's Mode (lib/mode-tap.ts): shown at once, told to her agent on this call, and saved for
+// the next one.
+export function useChooseMode(onChange: (id: string) => void) {
   const { room, isConnected } = useSessionContext();
-  const choose = (id: string) => {
+  return (id: string) => {
     const at = Date.now() / 1000;
+    pageModes.chose(at); // (a mode her agent tells back late, chosen before this, is not shown: lib/mode-choice.ts)
     onChange(id);
     if (isConnected && room)
       room.localParticipant.sendText(id, { topic: 'viv.mode' }).catch(() => undefined);
     saveMode(id, at);
   };
-  return (
-    <div
-      role="radiogroup"
-      aria-label="How Viventium is on this call"
-      className="bg-muted/70 border-border relative z-10 mx-auto mt-2 flex w-max rounded-full border p-1 backdrop-blur-md"
-    >
-      {modes.map((m) => (
-        <button
-          key={m.id}
-          type="button"
-          role="radio"
-          aria-checked={m.id === mode}
-          title={m.hint}
-          onClick={() => m.id !== mode && choose(m.id)}
-          className={cn(
-            'relative rounded-full px-3.5 py-1.5 text-xs font-medium transition-colors',
-            m.id === mode
-              ? 'text-primary-foreground'
-              : 'text-muted-foreground hover:text-foreground'
-          )}
-        >
-          {m.id === mode && (
-            <motion.span
-              layoutId="call-mode"
-              className="bg-primary absolute inset-0 rounded-full"
-              transition={{ type: 'spring', visualDuration: 0.22, bounce: 0.22 }}
-            />
-          )}
-          <span className="relative">{m.name}</span>
-        </button>
-      ))}
-    </div>
-  );
 }

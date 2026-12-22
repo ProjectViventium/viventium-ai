@@ -1,25 +1,32 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import Link from 'next/link';
 import { type Room, RpcError } from 'livekit-client';
 import { type ReceivedMessage, useAgent, useSessionContext } from '@livekit/components-react';
 import { AgentChatTranscript } from '@/components/agents-ui/agent-chat-transcript';
 import {
   AgentControlBar,
   type AgentControlBarControls,
+  type AgentControlBarProps,
 } from '@/components/agents-ui/agent-control-bar';
 import { ConversationStarter, useConversationDraft } from '@/components/app/conversation-draft';
 import { ConversationOrbit } from '@/components/app/conversation-orbit';
 import {
   type ConversationMind,
+  type FaceSize,
   preferThread,
   readFaceSize,
   saveFaceSize,
 } from '@/components/app/conversation-state';
+import { ConversationToolbar } from '@/components/app/conversation-toolbar';
+import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
 import { offeredOnce } from '@/lib/offered-once';
+import { phoneGlass } from '@/lib/phone-glass';
+import { watchPhoneThread } from '@/lib/phone-thread';
 import { cn } from '@/lib/shadcn/utils';
 import { speechStatus } from '@/lib/speech-status';
 import { SAY, microphoneSentence } from '@/lib/start-call';
@@ -119,9 +126,13 @@ export interface AgentSessionView_01Props {
    * @default false
    */
   talking?: boolean;
+  /** Their phone's app has the call: its microphone is the app's, so `talking` stays off here. */
+  onCall?: boolean;
   /** How she handles a voice call (Talk, Wing, Listen only). */
   mode?: string;
-  modeName?: string;
+  /** Her voice modes as her settings name them (their hints), and a tap on one in the top bar (lib/mode-tap.ts). */
+  modes?: ReadonlyArray<{ id: string; hint: string }>;
+  onMode?: (id: string) => void;
   mind?: ConversationMind;
   hasSettings?: boolean;
   /** Messages from before this session (the one conversation, from any channel), shown above its own. */
@@ -158,8 +169,10 @@ export function AgentSessionView_01({
   supportsVideoInput = true,
   supportsScreenShare = true,
   talking = false,
+  onCall = false,
   mode = 'talk',
-  modeName,
+  modes,
+  onMode,
   mind,
   hasSettings = false,
   earlier,
@@ -221,8 +234,25 @@ export function AgentSessionView_01({
   // changes the stream. Only Auto lets a new turn bring the words back into focus.
   const turns = useMemo(() => messages.filter((line) => speechStatus(line) !== 'live'), [messages]);
   const [size, setSize] = useState(readFaceSize);
+  const desktopToolbar = React.useContext(ConversationToolbar);
+  const chooseSize = useCallback((next: FaceSize) => {
+    setSize(next);
+    saveFaceSize(next);
+  }, []);
+  const inline = paired && document.documentElement.hasAttribute('data-viv-inline');
+  const thread = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const phone = inline && nativePair();
+    if (!phone || !thread.current) return;
+    return watchPhoneThread(
+      thread.current,
+      (message) => phone.postMessage(message),
+      chooseSize,
+      phoneGlass
+    );
+  }, [inline, chooseSize]);
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
-  const compact = preferThread(turns, talking, agentState === 'thinking', size);
+  const compact = preferThread(turns, talking || onCall, agentState === 'thinking', size);
   const localSendId = turns.findLast(
     (m) => m.type === 'chatMessage' && m.from?.isLocal && !m.attributes?.['viv.approval.choice']
   )?.id;
@@ -231,6 +261,15 @@ export function AgentSessionView_01({
   // Why the microphone could not be turned on (blocked for this page, none found, held by another app), in one plain
   // sentence above the bar until it works; typing goes on meanwhile.
   const [micProblem, setMicProblem] = useState('');
+  const hearing = useHearing();
+  const notice = micProblem || (supportsAudioInput && ready ? hearing : '');
+  // LiveKit recreates its device observer whenever its error handler changes.
+  const onDeviceError = React.useCallback<NonNullable<AgentControlBarProps['onDeviceError']>>(
+    ({ source, error }) => {
+      if (source === 'microphone') setMicProblem(microphoneSentence(error));
+    },
+    []
+  );
   useEffect(() => {
     if (talking) setMicProblem('');
     if (!paired) return;
@@ -268,13 +307,11 @@ export function AgentSessionView_01({
       <header ref={setToolbar} className="vx-phone-tools" aria-label="Conversation controls" />
       <ConversationOrbit
         toolbar={paired ? toolbar : null}
+        inline={inline}
         compact={compact}
         size={size}
         hasSettings={hasSettings}
-        onSize={(next) => {
-          setSize(next);
-          saveFaceSize(next);
-        }}
+        onSize={chooseSize}
       >
         <TileLayout
           presence={presence}
@@ -293,7 +330,7 @@ export function AgentSessionView_01({
           audioVisualizerWaveLineWidth={audioVisualizerWaveLineWidth}
         />
       </ConversationOrbit>
-      <div className="vx-thread">
+      <div className="vx-thread" ref={thread}>
         <AgentChatTranscript
           agentState={agentState}
           messages={shown}
@@ -327,16 +364,27 @@ export function AgentSessionView_01({
           <ConversationStarter recentPending={presence.recentPending} />
         )}
         <div>
-          {micProblem && (
+          {notice && (
             <p
-              role="alert"
+              role={micProblem ? 'alert' : 'status'}
               className="text-muted-foreground px-4 pb-2 text-center text-sm leading-5"
             >
-              {micProblem}
+              {notice}
             </p>
           )}
+          {hasSettings && (
+            <Link
+              className="vx-mind"
+              href="/settings#brain"
+              prefetch={false}
+              data-state={mind?.state}
+              title={mind?.detail ?? 'Choose a mind in Brain'}
+            >
+              <span>{mind?.label ?? 'Choose a mind'}</span>
+            </Link>
+          )}
           <AgentControlBar
-            toolbar={paired ? toolbar : null}
+            toolbar={paired ? toolbar : desktopToolbar}
             variant="livekit"
             controls={controls}
             isChatOpen={isChatOpen}
@@ -344,12 +392,9 @@ export function AgentSessionView_01({
             waiting={!ready}
             busy={agentState === 'thinking' || agentState === 'speaking'}
             callMode={mode}
-            modeName={modeName}
-            mind={mind}
-            hasSettings={hasSettings}
-            onDeviceError={({ source, error }) => {
-              if (source === 'microphone') setMicProblem(microphoneSentence(error));
-            }}
+            modes={modes}
+            onMode={onMode}
+            onDeviceError={onDeviceError}
             onDisconnect={session.end}
           />
         </div>

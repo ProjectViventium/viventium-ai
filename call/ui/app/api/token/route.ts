@@ -7,11 +7,11 @@ import {
   TrackSource,
   type VideoGrant,
 } from 'livekit-server-sdk';
-import { NATIVE_AUDIO } from '@/lib/native-call';
+import { type InlineMode, NATIVE_AUDIO } from '@/lib/native-call';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
 import { mindDown } from './mind';
-import { paired, phoneTag, renewed } from './pairing';
-import { claim, full, ready } from './ready';
+import { paired, phoneTag, renewed, roundMark } from './pairing';
+import { claim, full, hearing, ready } from './ready';
 import { currentReplies } from './replies';
 
 type ConnectionDetails = {
@@ -76,6 +76,7 @@ export async function GET(req: Request) {
     {
       ready: up,
       here: who,
+      hearing: await hearing(),
       ...(up && (await full()) ? { full: true } : {}), // (every conversation she takes at once is open: ready.ts)
       ...((await mindDown()) ? { mind: 'down' } : {}),
       ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
@@ -153,7 +154,7 @@ export async function POST(req: Request) {
     const participantToken = await createParticipantToken(
       {
         identity: participantIdentity,
-        ...(owner ? { attributes: { 'viv.phone_page': owner } } : {}),
+        ...(owner ? { attributes: { 'viv.phone_page': owner, 'viv.round': roundMark() } } : {}),
         name: participantName,
       },
       roomName,
@@ -182,7 +183,7 @@ export async function POST(req: Request) {
 
 // A call leg (the same conversation): a second connection of theirs into the room their page is already in, so her ears can
 // follow it (call/agent.py His) while the page keeps the typed chat, files, Stop and sound. Two kinds, each typed here:
-// - their phone's native call: asked as {leg: {room, identity}} by their page, for itself, and only by a phone they paired:
+// - their phone's native call: asked as {leg: {room, identity, mode?}} for itself, and only by a phone they paired:
 //   LiveKit's own server API must show that identity in that room, as a person (not her agent, not another leg).
 // - her voice in this Mac's menu bar (call/mac_voice.py, no screen): asked as {leg: {room}} from this Mac only; it names
 //   no identity: the route finds the one page of this Mac in that room itself (voice_assistant_user_mac_*, a person, not
@@ -196,10 +197,17 @@ const MAC_PAGE = 'voice_assistant_user_mac_'; // (call/agent.py mac_participant)
 const MAC_VOICE = 'voice_assistant_user_voice_'; // (call/agent.py on_this_mac)
 
 async function leg(req: Request, who: 'mac' | 'phone', asked: unknown, serverUrl: string) {
-  const { room, identity } = (asked ?? {}) as { room?: unknown; identity?: unknown };
+  const { room, identity, mode } = (asked ?? {}) as {
+    room?: unknown;
+    identity?: unknown;
+    mode?: unknown;
+  };
   if (typeof room !== 'string' || !room || room.length > 128)
     return new NextResponse('That is not a conversation of yours.', { status: 400 });
-  if (who === 'mac') return await macLeg(room, identity, serverUrl);
+  if (who === 'mac')
+    return mode === undefined ? await macLeg(room, identity, serverUrl) : refused();
+  if (mode !== undefined && mode !== 'talk' && mode !== 'wing' && mode !== 'listen')
+    return refused();
   if (typeof identity !== 'string' || !identity || identity.length > 128)
     return new NextResponse('That is not a conversation of yours.', { status: 400 });
   let page;
@@ -218,7 +226,7 @@ async function leg(req: Request, who: 'mac' | 'phone', asked: unknown, serverUrl
   const activeLeg = `voice_assistant_leg_${crypto.randomUUID()}`;
   const tag = phoneTag(req, 'replies', activeLeg);
   if (!tag) return refused();
-  return await legToken(room, identity, activeLeg, serverUrl, tag);
+  return await legToken(room, identity, activeLeg, serverUrl, { tag, mode });
 }
 
 // Her voice in the menu bar, joining the conversation their page on this Mac has open (see leg above).
@@ -253,12 +261,16 @@ async function legToken(
   page: string,
   identity: string,
   serverUrl: string,
-  tag?: string
+  phone?: { tag: string; mode?: InlineMode }
 ) {
   const at = new AccessToken(API_KEY, API_SECRET, {
     identity,
     name: 'user',
-    attributes: { [LEG_OF]: page, ...(tag ? { 'viv.replies_for': tag } : {}) },
+    attributes: {
+      [LEG_OF]: page,
+      ...(phone ? { 'viv.replies_for': phone.tag, 'viv.round': roundMark() } : {}),
+      ...(phone?.mode ? { 'viv.initial_mode': phone.mode } : {}),
+    },
     ttl: '15m',
   });
   at.addGrant({

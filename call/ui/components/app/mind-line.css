@@ -1,13 +1,57 @@
-/* In recovery the Brain link takes the second row normally used by the title.
-   Keep the controls and the full transcript height when the notice clears. */
+/* Keep the live controls centered between Settings and Find, even on one narrow row. */
+@media (max-width: 1050px) {
+  .vx-toolbar[data-chat] {
+    grid-template-columns: 1fr auto 1fr;
+    grid-template-rows: var(--vx-bar);
+    gap: 5px;
+  }
+  .vx-toolbar[data-chat] .endcap {
+    grid-column: 3;
+  }
+}
 @media (max-width: 910px) {
-  :root:has(.vx-room:not([hidden]) [data-mind-down]) {
-    --vx-bar: 48px;
+  :root:has(.vx-toolbar[data-chat]) {
+    --vx-bar: 52px;
   }
-  .vx-toolbar:has(+ .vx-room:not([hidden]) [data-mind-down]) {
-    grid-template-rows: 48px;
+}
+@media (max-width: 600px) {
+  .vx-toolbar[data-chat] .startcap .vx-action span {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
   }
-  .vx-toolbar:has(+ .vx-room:not([hidden]) [data-mind-down]) .crumb {
+  .vx-toolbar[data-chat] :is(.endcap, .vx-call-controls) {
+    gap: 1px;
+  }
+  .vx-toolbar[data-chat] :is(.vx-action, .vx-call-controls button, .vx-call-controls a) {
+    min-height: 40px;
+    padding-inline: 6px;
+  }
+  .vx-toolbar[data-chat] .vx-call-controls {
+    --meter: 10px;
+    --arrow: 28px;
+  }
+  .vx-toolbar[data-chat] .vx-action {
+    gap: 0;
+    justify-content: center;
+    width: 36px;
+  }
+  .vx-toolbar[data-chat] .vx-mode {
+    display: flex;
+    align-items: center;
+  }
+}
+/* No room on both sides any more: the modes still keep their place, a little left of the middle. */
+@media (max-width: 460px) {
+  .vx-toolbar[data-chat] .vx-call-controls {
+    padding-left: 0;
+  }
+}
+/* A phone-wide bar: the three choices keep their room for the microphone's input arrow; the group is still named Mode. */
+@media (max-width: 420px) {
+  .vx-toolbar[data-chat] .vx-mode > span {
     display: none;
   }
 }

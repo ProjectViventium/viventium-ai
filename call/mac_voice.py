@@ -61,6 +61,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from call.no_network import reach_this_mac  # noqa: E402
 from core import live, state  # noqa: E402
 
 LOOK = 0.25  # s: how often it looks whether another conversation started talking (one voice at a time)
@@ -86,6 +87,7 @@ PAGE_ON = "Your page's microphone is still on. Turn it off there, then try again
 MOVED = "Her voice moved to another conversation."
 GONE = "Viventium restarted."
 ENDED = "The conversation ended."
+NO_HEARING = "Local speech could not start. You can still type."  # (the page's own words for it: mind-line.tsx)
 
 
 class Refused(Exception):
@@ -255,6 +257,44 @@ async def page_microphone_off(room: str) -> bool:
         await asyncio.to_thread(live.withdraw, asked)
 
 
+def hearing() -> str:
+    """The active profile decides whether opening a microphone needs this Mac's speech server: "ready", "preparing", or
+    "failed" when the server of this start is down (as the page reads it: call/ui/app/api/token/ready.ts)."""
+    folder = state.logs()
+    if not (folder / ".local-hearing").exists():
+        return "ready"
+    from core import again
+
+    try:
+        owner = (folder / "stt.pid").read_text().strip()
+        record = json.loads((state.STATE_ROOT / "downloads/hearing.json").read_text())
+        if (not isinstance(record, dict) or type(record.get("owner")) is not int or record["owner"] < 2
+                or str(record["owner"]) != owner):
+            return "preparing"
+        if record.get("status") == "failed":
+            return "failed"
+        pid = record.get("pid")
+        ready = (record.get("status") == "ready" and type(pid) is int and pid > 1
+                 and again.listening(pid, state.LIVE_PORTS["stt"], owner=record["owner"]))
+        return "ready" if ready else "preparing"
+    except (OSError, ValueError, OverflowError):
+        return "preparing"
+
+
+async def join_after_hearing(back: bool, over: set[str] | None) -> tuple[dict, bool]:
+    # Keep the app's cancellation pipe active. No room claim, page handoff, or microphone while waiting.
+    waiting = False
+    while (now := await asyncio.to_thread(hearing)) != "ready":
+        if now == "failed":  # (their tap is told why; a come-back by itself tries again, as after any restart)
+            raise Refused(NO_HEARING, back=back)
+        if not waiting:
+            tell("preparing")
+            waiting = True
+        await asyncio.sleep(.5)
+    # Recheck other calls and newer microphone choices after the wait.
+    return await where_to_join(back=back, over=over)
+
+
 async def where_to_join(ask=route, back: bool = False, over: set[str] | None = None) -> tuple[dict, bool]:
     """The connection details to join with ({serverUrl, roomName, participantToken}), and whether as a page's leg. back:
     coming back by itself, never over a call (any call, or a microphone of this Mac on: it stays off); its own voice
@@ -370,6 +410,7 @@ async def run() -> tuple[str, int]:
 
 async def _run(kind: tuple) -> tuple[str, int]:
     from livekit import rtc
+    from livekit.rtc.participant import PublishTrackError
 
     began = time.monotonic()
     loop = asyncio.get_running_loop()
@@ -391,7 +432,7 @@ async def _run(kind: tuple) -> tuple[str, int]:
 
     back, over = coming_back(), tap_over()
     tell("joining")
-    joining = asyncio.ensure_future(where_to_join(back=back, over=over))
+    joining = asyncio.ensure_future(join_after_hearing(back, over))
     await asyncio.wait({joining, ended}, return_when=asyncio.FIRST_COMPLETED)
     if not joining.done():  # (ended while it was still asking where: nothing joined, nothing to close)
         joining.cancel()
@@ -415,16 +456,27 @@ async def _run(kind: tuple) -> tuple[str, int]:
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
+    def active() -> bool:
+        return admitted and not ended.done()
+
     def hers(publication, person) -> None:  # (only her voice is played: never another microphone in the room)
+        if not active():
+            return
         if _agent(person) and publication.kind == rtc.TrackKind.KIND_AUDIO and not publication.subscribed:
             publication.set_subscribed(True)
 
+    async def ready(identity: str) -> None:
+        if active():  # (the page may have taken the call before this task started)
+            await room.local_participant.send_text("ready", topic="viv.transcript-ready",
+                                                   destination_identities=[identity])
+
     def agent_now(person) -> None:
+        if not active():
+            return
         said = (person.attributes or {}).get("lk.agent.state", "")
         if said and not heard_state["ready_sent"]:  # (her session is up: the page's own signal, as the page sends it)
             heard_state["ready_sent"] = True
-            later(room.local_participant.send_text("ready", topic="viv.transcript-ready",
-                                                   destination_identities=[person.identity]))
+            later(ready(person.identity))
         if said != heard_state["state"]:
             heard_state.update(state=said, since=time.monotonic())
 
@@ -434,14 +486,20 @@ async def _run(kind: tuple) -> tuple[str, int]:
         if page_look.took_it(room.name, None if person is None else _microphone_on(person)):
             end(PAGE_TOOK, EXIT_OFF)
 
-    @room.on("track_published")
-    def _published(publication, person) -> None:
-        hers(publication, person)
-        page_moved()
+    async def look() -> list[dict]:
+        # A page or another conversation can take the call while this one connects or publishes.
+        if ended.done():
+            return []
+        talks = await asyncio.to_thread(live.conversations)
+        if not ended.done():
+            page_moved()
+            if newer_elsewhere(talks, room.name):
+                end(MOVED, EXIT_OFF)
+        return talks
 
     @room.on("track_subscribed")
     def _subscribed(track, publication, person) -> None:
-        if kind[0] == "files" and _agent(person) and publication.kind == rtc.TrackKind.KIND_AUDIO:
+        if active() and kind[0] == "files" and _agent(person) and publication.kind == rtc.TrackKind.KIND_AUDIO:
             later(_her_voice(track, kind[2], written))
 
     follow_her(room, agent_now)
@@ -452,7 +510,7 @@ async def _run(kind: tuple) -> tuple[str, int]:
             end(GONE, EXIT_BACK)
         page_moved()
 
-    for event in ("track_unpublished", "track_muted", "track_unmuted"):
+    for event in ("track_published", "track_unpublished", "track_muted", "track_unmuted"):
         room.on(event, page_moved)
     room.on("disconnected", lambda *_: end(ENDED, EXIT_BACK))
 
@@ -464,14 +522,17 @@ async def _run(kind: tuple) -> tuple[str, int]:
         later(read())
     room.register_text_stream_handler("viv.live", live_told)
 
+    admitted = False
     publication = source = None
     try:
+        room.on("reconnecting", lambda: reach_this_mac())  # (Wi-Fi off: the room on this Mac is still reached)
+        reach_this_mac()
         await room.connect(details["serverUrl"], details["participantToken"], rtc.RoomOptions(auto_subscribe=False))
-        page_moved()  # (the page as it is now, before this makes its microphone's audio source or publishes it: the user's
-        if ended.done():  # newer choice ends this here, and her ears never move to this)
+        room.local_participant.register_rpc_method("viv.sound", lambda _data: "on" if active() else "off")
+        await look()  # Recheck the latest choice before opening the microphone.
+        if ended.done():
             return await ended
         tell("joined", room=room.name, leg=leg)  # (the latest user choice elsewhere ends this from here: the app looks too)
-        room.local_participant.register_rpc_method("viv.sound", lambda _data: "on")  # (her voice can be heard here)
         if kind[0] == "platform":
             source = audio.create_audio_source()
         else:
@@ -482,19 +543,22 @@ async def _run(kind: tuple) -> tuple[str, int]:
         track = rtc.LocalAudioTrack.create_audio_track("microphone", source)
         publication = await room.local_participant.publish_track(
             track, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
+        first = await look()
+        if ended.done():
+            return await ended
+        # Subscribe only now. Tracks published while joining are already in the room.
+        admitted = True
+        room.on("track_published", hers)
         for person in list(room.remote_participants.values()):
             for pub in list(person.track_publications.values()):
                 hers(pub, person)
             if _agent(person):
                 agent_now(person)
-        page_moved()
         joined, followed = time.monotonic(), {"yet": False}
 
         async def watch() -> None:  # (one voice at a time; and her agent there, or this ends)
+            talks = first
             while not ended.done():
-                talks = await asyncio.to_thread(live.conversations)
-                if newer_elsewhere(talks, room.name):
-                    return end(MOVED, EXIT_OFF)
                 if not followed["yet"] and following(talks, room.name):  # (live: her ears on it, as her agent says;
                     followed["yet"] = True  # the app counts its tries by this, so never at a publish alone)
                     tell("live", room=room.name, leg=leg, seconds=round(time.monotonic() - began, 2))
@@ -504,9 +568,16 @@ async def _run(kind: tuple) -> tuple[str, int]:
                 if (heard_state["state"] == "listening" and time.monotonic() - heard_state["since"] >= QUIET):
                     listening.set()
                 await asyncio.sleep(LOOK)
+                talks = await look()
         later(watch())
         return await ended
+    except (rtc.ConnectError, PublishTrackError):
+        # A late join or publish failure cannot turn a handback into a request to retry.
+        if ended.done() and not ended.cancelled() and ended.result()[1] == EXIT_OFF:
+            return ended.result()
+        raise
     finally:
+        admitted = False
         for task in list(tasks):
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)

@@ -1,7 +1,9 @@
-"""Public Responses transport for the selected Light-owned ChatGPT grant."""
+"""Responses events for the selected ChatGPT plan, direct or through the provider's signed-in app."""
 import asyncio
+import json
 import time
-from contextlib import asynccontextmanager, suppress
+import uuid
+from contextlib import aclosing, asynccontextmanager, suppress
 
 import httpx2 as httpx
 import openai
@@ -96,7 +98,8 @@ async def _still(grant, admission=None):
     try:
         if admission is not None:
             await asyncio.to_thread(auth.require, admission, (admission.purpose,))
-        await asyncio.to_thread(sign_in.connection.ensure_current, grant)
+        if grant is not None:
+            await asyncio.to_thread(sign_in.connection.ensure_current, grant)
     except sign_in.SignInError as error:
         raise _auth_error(error) from None
 
@@ -227,8 +230,9 @@ class _Stream:
                     yield call
                 yield event
                 await asyncio.to_thread(_health, None)
-                with suppress(sign_in.SignInError):  # (it answered: its next limit rests from the first pause again)
-                    await asyncio.to_thread(sign_in.connection.answered, self.grant)
+                if self.grant is not None:
+                    with suppress(sign_in.SignInError):
+                        await asyncio.to_thread(sign_in.connection.answered, self.grant)
                 return
             if event.type == "response.refusal.delta":
                 if self.helper:
@@ -240,6 +244,91 @@ class _Stream:
                     sequence_number=event.sequence_number, logprobs=[])
             yield event
         raise _plan_error("stream_ended", 503)
+
+
+class _CodexEvents:
+    """Use the same LiveKit tool dispatch and admission checks as direct Responses calls."""
+
+    def __init__(self, values, approval):
+        self.values = values
+        self.approval = approval
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def __aiter__(self):
+        from openai.types import responses
+        from core import codex_plan
+        from settings.install import tool_path
+
+        values = self.values
+        choice = values.get("tool_choice", "auto")
+        tools = list(values.get("tools") or []) if choice != "none" else []
+        if isinstance(choice, dict):
+            tools = [t for t in tools if t.get("name") == choice.get("name")]
+            if len(tools) != 1:
+                raise _plan_error("unavailable", 400)
+        # The app server has no required tool choice. Only first-use drafts are return-only
+        # forms. Decisions and actions must still arrive as provider-native function calls.
+        required = isinstance(choice, dict) or choice == "required"
+        draft = self.approval.purpose == auth.Purpose.FIRST_GREETING and choice == "required"
+        effort = (values.get("reasoning") or {}).get("effort") or "low"
+        wait = values.get("timeout")
+        wait = getattr(wait, "read", wait)
+        model = values["model"]
+        request = codex_plan.stream(await asyncio.to_thread(tool_path, "codex", for_chat=True), model, effort,
+                                    identity=self.approval.account, instructions=values.get("instructions") or "",
+                                    messages=values["input"], tools=tools, draft=draft,
+                                    before_send=lambda: _still(None, self.approval), plan=self.approval.plan,
+                                    timeout=wait if isinstance(wait, (int, float)) and wait > 0 else 60)
+        identifier = uuid.uuid4().hex
+        response = responses.Response.model_construct(id=identifier, model=model, output=[], usage=None)
+        yield responses.ResponseCreatedEvent(type="response.created", response=response, sequence_number=0)
+        seq, called = 0, False
+        try:
+            async with aclosing(request):
+                async for part in request:
+                    seq += 1
+                    if isinstance(part, codex_plan.Draft):
+                        if not draft or len(tools) != 1 or tools[0].get("type") != "function":
+                            raise _plan_error("refused", 403)
+                        part = codex_plan.Tool(identifier, tools[0]["name"], part.fields)
+                    if isinstance(part, codex_plan.Text):
+                        if required:
+                            continue
+                        yield responses.ResponseTextDeltaEvent(
+                            type="response.output_text.delta", delta=part.delta, item_id=identifier, output_index=0,
+                            content_index=0, sequence_number=seq, logprobs=[])
+                    elif isinstance(part, codex_plan.Tool):
+                        called = True
+                        item = responses.ResponseFunctionToolCall(type="function_call", name=part.name,
+                                                                  arguments=json.dumps(part.arguments),
+                                                                  call_id=part.call_id)
+                        yield responses.ResponseOutputItemDoneEvent(type="response.output_item.done", output_index=0,
+                                                                     item=item, sequence_number=seq)
+                    elif isinstance(part, codex_plan.Usage):
+                        response.usage = responses.ResponseUsage(
+                            input_tokens=part.input_tokens, output_tokens=part.output_tokens,
+                            total_tokens=part.input_tokens + part.output_tokens,
+                            input_tokens_details=dict(cached_tokens=part.cached_tokens, cache_write_tokens=0),
+                            output_tokens_details=dict(reasoning_tokens=0))
+            if required and not called:
+                raise _plan_error("stream_ended", 422)
+        except codex_plan.CodexPlanError as error:
+            state = {"empty": "stream_ended", "effort_unavailable": "model_unavailable",
+                     "not_subscription": "signed_out", "permission_denied": "refused"}.get(error.state, error.state)
+            status = {"limited": 429, "timeout": 504, "model_unavailable": 404, "signed_out": 401,
+                      "account_changed": 401, "refused": 403}.get(state, 503)
+            if state in ("limited", "signed_out", "account_changed"):
+                await asyncio.to_thread(sign_in.connection.codex_failed, self.approval, state, error.reset)
+                if state == "account_changed":  # (theirs too, if it can carry her chat: the next turn is on it)
+                    sign_in.connection.codex_again()
+            await asyncio.to_thread(_health, status)
+            raise _plan_error(state if state in sign_in.STOP_WORDS else "unavailable", status) from None
+        yield responses.ResponseCompletedEvent(type="response.completed", response=response, sequence_number=seq + 1)
 
 
 def client(*, purpose=None):
@@ -258,6 +347,11 @@ def client(*, purpose=None):
             admission = await asyncio.to_thread(auth.require, auth.current.get(), roles)
         except sign_in.SignInError as error:
             raise _auth_error(error) from None
+        if admission.transport == "codex":
+            if await _off_now(sign_in.NEEDS):
+                raise _plan_error("off", 401)
+            names = {tool["name"] for tool in values.get("tools") or () if tool.get("type") == "function"}
+            return _Stream(_CodexEvents(values, admission), None, names, admission)
         request = _request(values)
         grant = None
         for attempt in range(2):

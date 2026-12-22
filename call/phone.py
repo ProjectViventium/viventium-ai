@@ -22,8 +22,9 @@ read, names another network, has ended or would last longer than 10 minutes: shu
 The page door reads each request. One for any other address than the phone's (a Host naming this computer, say) is
 refused, and every one it carries has this start's door pass (X-Viventium-Door; kept in her state, his alone), by which
 the page knows it came from the network: never "this computer" (call/ui/app/api/settings/carry.ts), and the call's
-routes only for a phone paired with a code shown on this Mac. The call door carries bytes: LiveKit checks every call's
-token itself. With calling from the phone off, LiveKit offers only this computer's own address (call/livekit.yaml).
+routes only for a phone paired with a code shown on this Mac. The call door carries bytes, for a pass of the present
+round of pairings only (_shown): LiveKit checks every call's pass itself, but would take one from before Forget paired
+phones too. With calling from the phone off, LiveKit offers only this computer's own address (call/livekit.yaml).
 
 Away from home, through Tailscale (Settings, Channels, Phone, its own switch: call/tailnet.py): while that switch is
 on and this Mac is in its tailnet, the same two doors also open on this Mac's tailnet addresses (never on every address,
@@ -45,6 +46,7 @@ state, his alone. His Mac shows the root's fingerprint, for the phone to check o
     python -m call.phone doors         the two doors (./vx runs them while calling from the phone is on)
 """
 import asyncio
+import base64
 import calendar
 import hashlib
 import http.client
@@ -82,7 +84,8 @@ ROOT_DAYS = 3650
 MARK = "X-Viventium-Door"
 NEARBY_MARK = "X-Viventium-Nearby"
 NEARBY_UDP = "X-Viventium-Nearby-UDP"
-NEARBY_HEADERS = {NEARBY_MARK.lower(), NEARBY_UDP.lower()}
+HANDOFF = "X-Viventium-Handoff"
+NEARBY_HEADERS = {NEARBY_MARK.lower(), NEARBY_UDP.lower(), HANDOFF.lower()}
 VISIT_MARK = "X-Viventium-Visit"  # (on every request the doors opened for /call on another Wi-Fi carry: never pairing)
 VISIT = HOME / "visit"  # (/call's 10 minutes on another Wi-Fi: that network and the end; chat/telegram.py writes it)
 VISIT_SECONDS = 600  # (10 minutes, never longer)
@@ -100,7 +103,8 @@ UNSAID = HOP | NEARBY_HEADERS | {MARK.lower(), VISIT_MARK.lower(), "forwarded", 
 LONGEST = 1 << 20  # (a phone sends the page a code or a call's settings: never more than this)
 # Never carried through the doors /call opened on another Wi-Fi: pairing (on the home Wi-Fi only), and this Mac's own
 # pages and what the page offers to hear or set up (a call going needs none of them).
-NOT_ON_VISIT = ("/pair", "/api/token/pair", "/api/samples", "/samples", "/api/settings", "/settings")
+NOT_ON_VISIT = ("/pair", "/api/token/pair", "/api/token/settings",
+                "/api/samples", "/samples", "/api/settings", "/settings")
 LOOK = 20  # seconds between looks at the network
 NEAR = 5  # (while calling from away is on: seconds between looks at Tailscale)
 
@@ -370,11 +374,14 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
         if door.visit and not door.near(self.client_address[0]):  # (/call's 10 minutes ended: no new request, even on
             return self._refuse(403, "Not open now.")  # a connection made before; a call going needs none of these)
         route = self.path.split("?", 1)[0].split("#", 1)[0]
-        if door.visit:  # (as the page could read it: decoded, normalised, any case: /p%61ir, //pair/ and /PAIR are /pair)
+        if door.visit or door.remote:  # (as the page could read it: decoded, normalised, any case: /p%61ir, //pair/ and /PAIR are /pair)
             try:
                 route = posixpath.normpath("/" + unquote(route, errors="strict").lstrip("/"))
             except UnicodeDecodeError:
                 return self._refuse(400, "Not a request this door carries.")
+        if door.remote and (route.lower().rstrip("/") in ("/pair", "/api/token/pair")
+                            or "%" in route or "\\" in route):
+            return self._refuse(403, "Pair on the saved network.")
         if door.visit and any(route.lower() == shut or route.lower().startswith(shut + "/") for shut in NOT_ON_VISIT):
             return self._refuse(403, "Only a call opens on this Wi-Fi.")
         if not door.host or hosts[0].strip().lower() != door.host:
@@ -397,6 +404,14 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
         if door.visit and not door.near(self.client_address[0]):  # (its body came after the 10 minutes ended)
             return self._refuse(403, "Not open now.")
         named = {n.strip().lower() for n in ",".join(self.headers.get_all("Connection") or []).split(",")}
+        # A paired iPhone refreshes its private route with the existing
+        # same-origin signed-cookie renewal. No credentials in URLs or logs.
+        enroll = None
+        if self.headers.get("X-Viventium-Relay") is not None:
+            from call.relay import access
+            if not access.enrollment(door, self.command, self.path, self.headers, body):
+                return self._refuse(403, "Use the paired local connection.")
+            enroll = access.stamp(door.relay_folder)
         page = http.client.HTTPConnection("127.0.0.1", door.to, timeout=120)
         try:
             page.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
@@ -414,6 +429,20 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
             page.close()
             return self._refuse(502, "Viventium's page did not answer.")
         try:
+            if enroll is not None and answer.status == 204 and answer.getheader("Set-Cookie"):
+                payload = access.answer(door.relay_folder, enroll)
+                if payload is None:
+                    return self._refuse(503, "Route not available.")
+                self.send_response_only(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Cache-Control", "private, no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Set-Cookie", answer.getheader("Set-Cookie"))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             self.send_response_only(answer.status, answer.reason)
             gone = HOP | NEARBY_HEADERS | {n.strip().lower() for n in ",".join(answer.headers.get_all("Connection") or []).split(",")}
             for name, value in answer.headers.items():
@@ -423,6 +452,13 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
                 self.send_header(NEARBY_MARK, door.nearby_ports)
                 if door.nearby_udp:
                     self.send_header(NEARBY_UDP, str(door.nearby_udp))
+                hub = _handoff(door)
+                if (hub and not door.remote and not door.visit and not door.vouch
+                        and self.command == "GET" and route == "/" and answer.status == 200
+                        and answer.headers.get_content_type() == "text/html"
+                        and self.headers.get("Sec-Fetch-Dest", "document") == "document"
+                        and hub.active() and hub.current()):
+                    self.send_header(HANDOFF, "1")
             if self.command == "HEAD" or answer.status in (204, 304) or answer.status < 200:
                 self.end_headers()
             elif answer.length is not None and not answer.chunked:  # (its length said: carried as it is)
@@ -454,6 +490,10 @@ class _Doorway(socketserver.ThreadingMixIn, http.server.HTTPServer):
         self.made, self.to, self.host, self.door_pass, self.visit = made, to, host.lower(), door_pass, visit
         self.idle = idle  # (/call's doors: every page connection, closed when their 10 minutes end; a call needs none)
         self.peer_current = None
+        self.relay_folder = None
+        self.remote = False
+        self.handoff = None
+        self.handoff_home = None
         self.nearby_ports = ""
         self.nearby_udp = None
         self.near, self.vouch = near or nearby, vouch
@@ -522,15 +562,73 @@ class _Threaded:
         threading.Thread(target=lambda: (self.server.shutdown(), self.server.server_close()), daemon=True).start()
 
 
+def _handoff(page):
+    # Nearby has its own helper socket and the same pinned home identity.
+    # Resolve the current hub for every stream, including after key rotation.
+    if not page or page.visit or page.vouch is not None:
+        return None
+    home = page.handoff_home
+    if home is None:
+        return page.handoff
+    if (page.remote or home.remote or home.visit or home.vouch is not None or not page.nearby_ports
+            or page.nearby_ports != home.nearby_ports or page.door_pass != home.door_pass):
+        return None
+    return home.handoff
+
+
+def paired_round(folder: Path) -> str:
+    """The present round of pairings; "" while no phone is paired. A pairing keeps both files (call/ui/app/api/token/
+    pairing.ts), Forget paired phones ends both; before 0.5.3 it left a new "paired" behind, alone: no phone either."""
+    try:
+        turn = (folder / "paired").read_text().strip()
+    except (OSError, ValueError):
+        return ""
+    return turn if len(turn) >= 16 and (folder / "trusted.json").is_file() else ""
+
+
+def round_mark(turn: str) -> str:
+    """What a phone's pass says of its round (call/ui/app/api/token/pairing.ts roundMark), also once LiveKit renews it."""
+    return hashlib.sha256(turn.encode()).hexdigest()[:32]
+
+
+NOT_NOW = b"HTTP/1.1 401 Unauthorized\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+
+
+async def _shown(reader: asyncio.StreamReader, folder: Path) -> tuple[bytes, str]:
+    """A phone's first request at the call's door and the round of pairings its pass says, when that is the present one
+    (else two empty: it is not carried)."""
+    try:
+        async with asyncio.timeout(15):
+            head = await reader.readuntil(b"\r\n\r\n")
+        turn = paired_round(folder)  # (after the request came: one that waited through Forget is not carried either)
+        for body in re.findall(rb"(?:[?&]access_token=|Bearer )[\w-]+\.([\w-]+)\.", head) if turn else ():
+            said = json.loads(base64.urlsafe_b64decode(body + b"=" * (-len(body) % 4)))
+            if said["attributes"]["viv.round"] == round_mark(turn):
+                return head, turn
+    except (OSError, ValueError, KeyError, TypeError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
+        pass  # (no request in time, or no pass that can be read)
+    return b"", ""
+
+
 async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to: int, near=None, vouch=None,
-                 held: set | None = None, idle: set | None = None) -> None:
+                 held: set | None = None, idle: set | None = None, page=None, folder: Path | None = None) -> None:
     """One connection, through: its bytes to this computer's port and back, as they are, until either side ends (or
     its doors shut, for the doors on the tailnet: held, so a call through them ends when they do). idle (/call's doors
     on another Wi-Fi): kept there until LiveKit takes its join (its WebSocket accepted, 101), so one that carries no
-    call is closed when their 10 minutes end, and a call that began inside them runs to its own end."""
+    call is closed when their 10 minutes end, and a call that began inside them runs to its own end. folder (every door
+    serve opens): it begins with a pass of the present round of pairings, and nothing the phone says is carried once that round ends."""
     peer = str((writer.get_extra_info("peername") or ("",))[0])
     if not (near or nearby)(peer) or (vouch is not None and not await asyncio.to_thread(vouch, peer)):
         writer.close()
+        return
+    tls = writer.get_extra_info("ssl_object")
+    if tls and tls.selected_alpn_protocol():
+        from call.relay.handoff import ALPN
+        hub = _handoff(page)
+        if tls.selected_alpn_protocol() != ALPN or not hub or vouch is not None:
+            writer.close()
+            return
+        await hub.accept(reader, writer, page.remote)
         return
     try:
         far_reader, far_writer = await asyncio.open_connection("127.0.0.1", to)
@@ -547,9 +645,15 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
             idle.discard(writer)
             return
 
+    turn = ""
+
     async def one_way(source: asyncio.StreamReader, sink: asyncio.StreamWriter, answers: bool = False) -> None:
         try:
             while chunk := await source.read(1 << 16):
+                if folder and (answers or sink is far_writer) and paired_round(folder) != turn:
+                    if answers:  # (a join LiveKit took while that round ended: Forget could not see it yet)
+                        break
+                    continue  # (nothing the phone says any more; LiveKit's goodbye still reaches it, and ends it)
                 if answers and idle is not None and writer in idle and chunk.startswith(b"HTTP/1.1 101 "):
                     if not (near or nearby)(peer):  # (taken only after the 10 minutes ended: no new call)
                         break
@@ -566,6 +670,13 @@ async def _carry(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, to:
                 pass
 
     try:
+        if folder:
+            first, turn = await _shown(reader, folder)
+            (far_writer if turn else writer).write(first or NOT_NOW)
+            if not turn:
+                writer.close()
+                far_writer.close()
+                return
         await asyncio.gather(one_way(reader, far_writer), one_way(far_reader, writer, answers=True))
     finally:
         if held is not None:
@@ -604,17 +715,22 @@ async def serve(folder: Path, doors: dict | None = None, host: str = "", page_ho
         raise ValueError("the doors open on one address of this Mac, never on every one")
     if vouch is not None and not tailnet.inside(host):
         raise ValueError("the doors that ask Tailscale who comes open only on this Mac's own tailnet address")
-    made = context(folder)
     loop = asyncio.get_running_loop()
     loop.set_exception_handler(lambda _loop, said: log.info("a connection ended: %s", type(said.get("exception")).__name__))
     servers, door_pass = [], door_pass or _new_pass()
+    page = None
     for door, (port, to) in (doors or DOORS).items():
+        made = context(folder)
         if door == "page":
             servers.append(_Threaded(_Doorway((host, port), made, to, _page_host() if page_host is None else page_host,
                                               door_pass, near, vouch, own, visit, idle)))
+            page = servers[-1].server
+            page.relay_folder = folder
         else:
-            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to, near, vouch, held, idle), host=host,
-                                                      port=port, ssl=made, ssl_handshake_timeout=15))
+            from call.relay.handoff import ALPN
+            made.set_alpn_protocols([ALPN])
+            servers.append(await asyncio.start_server(lambda r, w, to=to: _carry(r, w, to, near, vouch, held, idle, page, folder),
+                                                      host=host, port=port, ssl=made, ssl_handshake_timeout=15))
         log.info("%s door open on %s, to this computer's %s", door, port, to)
     return servers
 
@@ -799,6 +915,7 @@ class Doors:
         self.door_pass = _new_pass()
         self.lan, self.away = _Set(), _Set()
         self.env = dict(env)
+        self.relay: asyncio.Task | None = None
         self.peer: asyncio.Task | None = None
         self.unanswered = 0  # (Tailscale's status reads in a row it did not answer)
         self.said = None  # (why the doors on your network are shut, as the log last said it: each reason once)
@@ -853,12 +970,29 @@ class Doors:
         if mode == "visit" and self.lan.servers and self.visit != self.told:
             log.info("doors open for /call on this Wi-Fi until %s", time.strftime("%H:%M:%S", time.localtime(self.visit)))
         self.told = self.visit if mode == "visit" and self.lan.servers else 0.0
+        if self.relay and (not home or previous_home != self.home or self.lan.at != (ip, "home")
+                           or self.relay.done()):
+            await self.stop_relay()
+        if home and self.lan.at == (ip, "home") and not self.relay:
+            from call.relay import access
+            # A relay is chosen (the person's, or the release's taken now); "off" stays off.
+            if await asyncio.to_thread(access.adopt, self.folder, self.env):
+                active = dict(self.env, VX_LAN_NETWORK=self.home, VX_NEARBY_ADDRESS=ip)
+                self.relay = asyncio.create_task(access.run(self.folder, active, self.door_pass,
+                                                            self.lan.servers[0].server))
         await self.look_away()
         if (self.env.get("VX_NEARBY_HELPER") and self.lan.at == (ip, "home")
                 and home and self.peer is None):
             from call import nearby as peer
             active = dict(self.env, VX_LAN_NETWORK=self.home, VX_NEARBY_ADDRESS=ip)
-            self.peer = asyncio.create_task(peer.run(self.folder, active, self.door_pass))
+            self.peer = asyncio.create_task(peer.run(self.folder, active, self.door_pass,
+                                                     getattr(self.lan.servers[0], "server", None)))
+
+    async def stop_relay(self):
+        if self.relay is not None:
+            self.relay.cancel()
+            await asyncio.gather(self.relay, return_exceptions=True)
+            self.relay = None
 
     async def stop_peer(self) -> None:
         if self.peer is not None:
@@ -909,6 +1043,7 @@ class Doors:
                 await self.rest(NEAR if self.peer is not None or tailnet.on() else LOOK)
         finally:
             self._reopen_all()
+            await self.stop_relay()
             await self.stop_peer()
 
     async def rest(self, seconds: float) -> None:
@@ -923,7 +1058,11 @@ class Doors:
 
 
 async def _doors() -> None:
-    await Doors(dict(os.environ)).run()
+    env = dict(os.environ)
+    if "VX_RELAY" not in env:  # the release's relay, a setting kept beside call/relay/access.py
+        from call.relay import access
+        env["VX_RELAY"] = access.default() or ""
+    await Doors(env).run()
 
 
 if __name__ == "__main__":

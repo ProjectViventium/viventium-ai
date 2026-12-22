@@ -10,10 +10,10 @@ Typed state only, never words of his:
   no conversation. A status without `here` (written before it existed) reads as here: a dot when unsure.
 - the call mode and how she is shown are her settings (state/settings.json): every open room follows them, and a call
   mode chosen there is the next call's too.
-- an ask for her ears is not a setting but one ask (state/core/asks/ears.json, with an id), for one page: on, the latest
-  open conversation, or, with none open, the first page to open after it (the menu bar opened it); off, the latest one
-  whose microphone is on here; or one room named (her voice in the menu bar, asking the page it joins to turn its own
-  microphone off first). Exactly one room's agent claims it (under a lock), and then it is gone: never acted on twice,
+- an ask for her ears is not a setting but one ask (state/core/asks/ears.json, with an id), for one page: on, the open
+  conversation the person last acted in (opened, or their microphone turned on or off there), or, with none open, the
+  first page to open after it (the menu bar opened it); off, the latest one whose microphone is on here; or one room
+  named (her voice in the menu bar, asking the page it joins to turn its own microphone off first). Exactly one room's agent claims it (under a lock), and then it is gone: never acted on twice,
   never replayed on a reconnect or a page opened later, and dropped once it is too old.
 
 Her agent tells the page on the room's own text stream (topic "viv.live"): the page turns its microphone on or off (her
@@ -72,10 +72,14 @@ def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
     state.closed_dir(ROOMS)
     file = _room_file(room)
     fresh = file.with_name(f"{file.name}.{os.getpid()}.tmp")  # (never *.json: no reader takes it for a room)
+    now, kept = round(time.time(), 3), _kept(room)
+    # When the person last acted here: the room opening, or their microphone turned on or off in it. A refresh, or a
+    # mode every open room follows from her settings, rewrites the status but is no act (the menu bar's Ears: ask_ears).
+    acted = kept.get("acted", kept.get("t", now)) if kept and bool(kept.get("ears")) == bool(ears) else now
     with state.closed_file(fresh) as f:
         f.write(json.dumps({"room": room, "ears": bool(ears), "call": bool(call), "here": bool(here), "whose": whose,
                             "mode": mode,
-                            "pid": os.getpid(), "t": round(time.time(), 3)}))
+                            "pid": os.getpid(), "t": now, "acted": acted}))
     os.replace(fresh, file)
 
 
@@ -265,8 +269,8 @@ def ask_ears(on: bool, room: str | None = None) -> str:
     if room is not None:
         if not any(c["room"] == room for c in talks):
             return ""
-    elif on:
-        room = talks[0]["room"] if talks else ""
+    elif on:  # (the conversation the person last acted in, not the one whose status was written last)
+        room = max(talks, key=lambda c: c.get("acted", c.get("t", 0)))["room"] if talks else ""
     else:
         room = next((c["room"] for c in talks if c.get("ears") and this_mac(c)), "")
         if not room:
@@ -325,6 +329,7 @@ def changes(before: dict, now: dict) -> dict:
     told: dict = {}
     if now["call_mode"] != before["call_mode"] or now["mode_at"] != before["mode_at"]:  # (chosen again counts: a call
         told["mode"] = now["call_mode"]                                                 # may have switched on its page)
+        told["mode_at"] = now["mode_at"]  # (when it was chosen: a page never shows one older than its own last choice)
     if now["presence"] != before["presence"]:
         told["presence"] = now["presence"]
     return told

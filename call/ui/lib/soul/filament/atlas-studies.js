@@ -38,7 +38,7 @@ export const LIVING_STUDIES = Object.freeze([
     form: 'murmuration',
     activity: 'working',
     meaning:
-      'One intelligence, many places. Streams separate to work, exchange light and gather into one collective again. A study for GlassHive workers.',
+      'One intelligence, many places. Streams separate to work, exchange light and gather into one collective again. A study for workers.',
     gesture: 'Distributed effort, shared direction.',
     colors: [
       [110, 144, 249],
@@ -119,7 +119,7 @@ export const ATLAS_FORMS = Object.freeze(
         : {}),
       ...(f.id === 'murmuration'
         ? {
-            rationale: 'Murmuration stands for the collective work of GlassHive workers.',
+            rationale: 'Murmuration stands for the collective work of workers.',
           }
         : {}),
       ...(f.id === 'ink'

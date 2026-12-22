@@ -64,7 +64,11 @@ body {
    (`scale`, which adds to a button's own transform instead of replacing it). Never a disabled one; only where motion is
    welcome (none with reduced motion). Inline text links stay still (a transform does not apply to them). */
 @media (prefers-reduced-motion: no-preference) {
-  :is(button, [role="button"], [role="tab"], [role="switch"], a[href]):active:not(:disabled, [aria-disabled="true"], .vx-colors *) {
+  :is(button, [role='button'], [role='tab'], [role='switch'], a[href]):active:not(
+      :disabled,
+      [aria-disabled='true'],
+      .vx-colors *
+    ) {
     scale: 0.97;
   }
 }
@@ -137,6 +141,30 @@ body {
 }
 .vx-toolbar .endcap {
   justify-self: end;
+}
+/* Keep one live set of controls mounted while the room is behind Settings. */
+.vx-toolbar .vx-tools[hidden] {
+  display: none;
+}
+.vx-toolbar[data-chat] .endcap,
+.vx-toolbar .vx-tools {
+  min-width: 0;
+  max-width: 100%;
+}
+.vx-toolbar .vx-tools {
+  pointer-events: auto;
+}
+.vx-toolbar .vx-mode {
+  font-weight: 500;
+}
+.vx-toolbar .vx-call-controls :is(.vx-input-devices, button) {
+  flex-shrink: 0;
+}
+.vx-toolbar .vx-call-controls button {
+  padding-inline: 9px;
+}
+.vx-toolbar .vx-call-controls button:disabled {
+  cursor: default;
 }
 .vx-toolbar .anchors {
   gap: 4px;

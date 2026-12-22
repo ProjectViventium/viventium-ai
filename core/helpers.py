@@ -56,8 +56,16 @@ KEY = ":key"
 KEY_RESERVE = 3.0
 _down: dict[str, float] = {}
 UNSET = ("no_key", "not_here", "not_chosen")  # nothing to ask there yet: never passed over, only skipped
+# A sign-in check (its program's own status) that ran out of time: it says nothing about the sign-in. Never read as no
+# key or a sign-out: the account is not passed over or rested, keeps its place in the user's order, and is asked again next.
+CHECK_TIMED_OUT = "sign_in_check_timed_out"
+# Its program could not be started for that check (missing, not runnable): nothing is known of the sign-in either.
+CHECK_NOT_STARTED = "sign_in_program_did_not_start"
+# It started and answered, but with no readable sign-in status: nothing is known of the sign-in.
+CHECK_UNREADABLE = "sign_in_status_unreadable"
 # This request's own setting or content refused (a 400, or the model's refusal): about the request, never the helper's health
 REQUEST_REFUSED = ("status_400", "status_422", "refused")
+NOT_ITS_FAULT = (*REQUEST_REFUSED, CHECK_TIMED_OUT, CHECK_NOT_STARTED, CHECK_UNREADABLE)  # (never passed over for these)
 _said_fast = False  # (HELPERS_FAST set somewhere: said once in the log that it is not read)
 # A helper is passed over only for a real failure: unreachable, a 5xx, a limit, a sign-in or deployment missing, or a
 # timeout at its own full time (FULL). A timeout inside any shorter time a caller gave is that caller's, never the helper's.
@@ -295,7 +303,7 @@ def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = 
             # Passed over for a while only for what is the helper's: never a setting not there yet (a key added is
             # used at once), a caller's time too short to answer in, or a refusal of the request's own setting (400).
             short = e.why == "timeout" and given < FULL
-            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in REQUEST_REFUSED:
+            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in NOT_ITS_FAULT:
                 _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
             if e.why not in UNSET:
                 answer.took.append((said, round(time.monotonic() - began, 3)))
@@ -363,7 +371,7 @@ async def ask_async(messages: list[dict], *, max_tokens: int, wait: float, json_
                                            **({"account": account} if account != "" else {}))
         except Unavailable as e:
             short = e.why == "timeout" and given < FULL
-            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in REQUEST_REFUSED:
+            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in NOT_ITS_FAULT:
                 _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
             if e.why not in UNSET:
                 answer.took.append((said, round(time.monotonic() - began, 3)))
@@ -557,8 +565,9 @@ async def _claude_signed_in(tool: str, env: dict, folder: str, account: str = ""
     if known["tool"] == tool and now - known["at"] < fresh_for:
         return known["ok"]
     code, auth = await _claude_process([tool, "auth", "status", "--json"], env, folder)
-    if account and (code or type(auth.get("loggedIn")) is not bool
-                    or (auth["loggedIn"] and auth.get("authMethod") != "claude.ai")):
+    if type(auth.get("loggedIn")) is not bool:  # (nothing readable: not a sign-out, and not kept as one)
+        raise Unavailable(CHECK_UNREADABLE)
+    if account and (code or (auth["loggedIn"] and auth.get("authMethod") != "claude.ai")):
         raise Unavailable("no_key")
     ok = bool(auth.get("loggedIn")) and auth.get("authMethod") == "claude.ai"
     known.update(tool=tool, ok=ok, at=now)
@@ -646,9 +655,9 @@ async def _claude_signed(model, messages, max_tokens, wait, json_out, think, eff
                     args.extend(["--system-prompt-file", str(path)])
                 code, result = await _claude_process(args, env, folder, prompt)
     except TimeoutError:
-        raise Unavailable("no_key" if account and checking_status else "timeout") from None
+        raise Unavailable(CHECK_TIMED_OUT if checking_status else "timeout") from None
     except OSError:
-        raise Unavailable("no_key" if account and checking_status else "unreachable") from None
+        raise Unavailable(CHECK_NOT_STARTED if checking_status else "unreachable") from None
     if code or result.get("is_error"):
         status = result.get("api_error_status")
         if status in (401, 403):  # (refused for its sign-in: checked again at the next question)
@@ -713,6 +722,9 @@ async def _foundry_without_login(wait: float) -> tuple[str, float]:
                 with tempfile.TemporaryDirectory(prefix="vx-claude-") as folder:
                     if await _claude_signed_in(tool, clean_env(), folder):
                         raise Unavailable("no_key")
+        except Unavailable as error:  # (an unreadable status is no sign-in found here, as before)
+            if error.why != CHECK_UNREADABLE:
+                raise
         except TimeoutError:
             raise Unavailable("timeout") from None
         except OSError:

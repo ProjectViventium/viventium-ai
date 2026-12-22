@@ -66,6 +66,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ID = "acquaint"
 NAME = "Getting to know you"
 PROMPT = "prompts/light/acquaint"
+FIRST_PROMPT = "prompts/light/acquaint_first"  # (the first look on a Mac, first_look)
 WAIT = float(os.environ.get("ACQUAINT_WAIT") or 45 * 60)  # s one pass may take at most
 QUIET = 5 * 60  # s since the conversation last moved: a live turn is never shared with it
 LOOK = 10.0  # s between two looks for a call or a live turn while a pass goes on
@@ -87,9 +88,14 @@ HARNESS = {acquaint.CLAUDE: "claude-code", acquaint.CODEX: "codex-cli"}
 PROVIDER = {acquaint.CLAUDE: "Claude", acquaint.CODEX: "Codex", acquaint.MAC: "this Mac"}
 ROUTES = (acquaint.CLAUDE, acquaint.CODEX, acquaint.MAC)
 READ = "Read:"
+LOOKED = "Looked:"  # (a place it looked in by itself, outside its list, and one of three answers)
 ROLE = ("Viventium's Getting to know you: it reads the person's own stored conversations with their other AI apps, the "
         "files listed for it and nothing else, and writes conversation summaries and what it learned into their Life "
         "folder by small edits, never into Self/; it changes nothing else and sends no message to anyone")
+FIRST_ROLE = ("Viventium's Getting to know you: it reads the person's own stored conversations with their other AI apps that "
+              "are listed for it, looks further by itself in what this Mac lets it read (messages, mail, files, other "
+              "apps), and writes conversation summaries and what it learned into their Life folder by small edits, never into "
+              "Self/; it changes nothing else and sends no message to anyone")
 log = logging.getLogger("acquaint")
 
 
@@ -240,8 +246,26 @@ def first_pass() -> bool:
     online Worker that shares nothing with her voice. Only that one pass; every later pass keeps away from a call and a
     live turn. On the Local profile there is none: its Worker would share this Mac's model with her voice."""
     return (FIRST_DURING_GREETING and os.environ.get("WORKERS", "local") != "local"
-            and setup_begun() and not acquaint.cursor()
-            and not any(r["id"] == ID for r in schedules._load("runs")))
+            and setup_begun() and _none_ended())
+
+
+def _looked() -> bool:
+    """A Worker has read something here. What code alone marked read (_gather, NO_PERSON) is no look: a program's own
+    runs, the newest talks on many a new Mac, would else take the first look away before its Worker starts."""
+    return any(not str(r.get("why") or "").endswith(NO_PERSON) for r in acquaint.cursor().values())
+
+
+def _none_ended() -> bool:
+    """No pass has ended on this Mac yet: nothing read, none in its budget (kept for good) nor in the run log (which
+    rolls over)."""
+    return not _looked() and not _budget().get("last") and not any(r["id"] == ID for r in schedules._load("runs"))
+
+
+def first_look(items: list[dict]) -> bool:
+    """Whether this pass is the first look on this Mac, whose Worker also looks further by itself (FIRST_PROMPT): none
+    has ended yet, or nothing was ever read here and nothing is listed (_looks_alone). Every other pass reads its list
+    and nothing else (PROMPT)."""
+    return not _looked() and (not items or _none_ended())
 
 
 FIRST_DURING_GREETING = True  # (False makes the first pass wait too)
@@ -262,7 +286,7 @@ def not_now() -> str:
     if not life.life():
         return "there is no Life folder on this Mac"
     if not first_pass():
-        if call_live():
+        if night.call_active():
             return "a call is on"
         if _live_turn():
             return "a conversation is going on"
@@ -286,18 +310,26 @@ def _busy(local: bool, harness: str, first: bool) -> str:
     return ""
 
 
+def _looks_alone() -> bool:
+    """No pass has done its work yet: a person with nothing stored in another AI app still gets one, with an empty list,
+    whose Worker looks for itself (messages, mail, files, other apps). At most TRIES tries, then only what is
+    listed starts a pass, as before. Kept with the budget, which never rolls over as the run log does (_finish)."""
+    return not _looked() and int(_budget().get("alone") or 0) < acquaint.TRIES
+
+
 def pick(sources: list[dict], now: float | None = None) -> tuple[str, tuple, list[dict], dict]:
     """The route this pass takes and what it may read, in order: (route, (local, harness), its items due, why each
-    other route waits); _gather makes the batch. Routes take turns: the one whose pass came longest ago first.
+    other route waits); _gather makes the batch. Routes take turns: the one whose pass came longest ago first. With
+    nothing listed to read anywhere, the first pass still goes to one of them, its list empty (_looks_alone).
     ("", (), [], whys) when none may."""
     now = now or time.time()
     due = acquaint.due(sources, now=now)
     kept = _budget()
     last, held = kept.get("last", {}), kept.get("held", {})
-    whys = {}
+    whys, alone = {}, not due and _looks_alone()
     for route in sorted(ROUTES, key=lambda r: float(last.get(r) or 0)):
         items = [i for i in due if i["route"] == route]
-        if not items:
+        if not items and not alone:
             continue
         if float((held.get(route) or {}).get("until") or 0) > now:  # (its Worker could not start: its turn is over)
             whys[route] = held[route].get("why") or "its Worker could not start"
@@ -423,17 +455,20 @@ def instruction(route: str, batch_file: Path, items: list[dict], now: dt.datetim
     from brain import prompts as ledger
     from core import life
     now = now or dt.datetime.now()
-    root = life.life()
+    root, first = life.life(), first_look(items)
     where = [f"- The person's Life folder: {root}.",
              f"- What to read: {batch_file} ({len(items)} item(s), about "
              f"{sum(i.get('words', i['size']) for i in items) / 1024 ** 2:.1f} MB of words in all)."]
+    if first:  # (the folders macOS was answered yes for at setup: no other asks)
+        opened = ", ".join(sorted(acquaint._first_grants(None))) or "none"
+        where.insert(0, f"- The person's own home folder: {acquaint.home()}. Folders of theirs open to you: {opened}.")
     try:
         note = life.changes_note(forgets=True)
     except life.Unreadable as e:
         note = f"What the user corrected and asked to forget could not be read ({e})."
     if note:
         where.append("- " + note)
-    return (ledger.text(PROMPT).strip() + f"\n\nIt is {clock._now_text()}. Where things are, on this "
+    return (ledger.text(FIRST_PROMPT if first else PROMPT).strip() + f"\n\nIt is {clock._now_text()}. Where things are, on this "
             "Mac:\n" + "\n".join(where))
 
 
@@ -735,6 +770,37 @@ def _tokens_line(usage: dict) -> str:
     return f"- **tokens used:** {_used(usage):,}" + (f" ({new:,} new, {reread:,} re-read from the cache)" if reread else "")
 
 
+def looked_in(text: str) -> dict[str, str]:
+    """The places its Worker says it looked in outside its list, each as read, empty or not allowed by macOS: names and
+    those three answers only, whatever else it wrote on the line."""
+    said = {}
+    for line in (text or "").splitlines():
+        place, bar, answer = night._after(line, LOOKED).partition("|") if night._bare(line).startswith(LOOKED) else ("", "", "")
+        place, answer = " ".join(place.split())[:60], answer.strip(" `*.").lower()
+        kind = next((k for k in ("not allowed", "empty", "read") if answer.startswith(k)), "")
+        if bar and place and kind and len(said) < 40:
+            said[place] = "not allowed by macOS" if kind == "not allowed" else kind
+    return said
+
+
+def _answered(root: Path) -> dict:
+    """What the person answered macOS at setup, a no first of all: a folder they refused is never tried, so its Worker
+    cannot say so. Their calendar is read by the menu bar app, into a note of Life."""
+    from core import life
+    given = acquaint.permissions()
+    folders = given.get("folders") if isinstance(given.get("folders"), dict) else {}
+    said = {name: "not allowed by macOS" for name in acquaint._FIRST_ROOTS if folders.get(name) == "denied"}
+    if given.get("calendar") == "denied":
+        said["Calendar"] = "not allowed by macOS"
+    elif given.get("calendar") == "granted":
+        try:
+            events = [w for w in (root / "Calendar" / life.CALENDAR_NOTE).read_text().splitlines() if w.startswith("- ")]
+            said["Calendar"] = "read" if events and "Nothing in your calendar" not in events[0] else "empty"
+        except OSError:
+            said["Calendar"] = "not read yet"
+    return said
+
+
 def _receipt(root: Path, attempt: dict, line: dict) -> str:
     """The run's own receipt in Life (99_System/night-runs/): what was given, read, refused and left, by count and
     source, and why a source was unavailable; never a byte of what was read."""
@@ -751,6 +817,10 @@ def _receipt(root: Path, attempt: dict, line: dict) -> str:
                     f"{s['due']} not read yet" + (f"; refused or skipped: {s['skipped']}" if s.get("skipped") else ""))
     for route, why in (attempt.get("waits") or {}).items():
         body.append(f"- {PROVIDER[route]}: waits ({why})")
+    body += [f"- {place} (this Mac): {answer}" for place, answer in _answered(root).items()]
+    if line.get("looked"):
+        body += ["", "## Looked in by itself, outside its list (as its Worker says)", ""]
+        body += [f"- {place}: {answer}" for place, answer in line["looked"].items()]
     aside = line.get("set_aside") or {}
     if set(held) - set(aside):
         body += ["", "## Not counted as read (read again after the others)", ""]
@@ -848,6 +918,7 @@ def _line_of(attempt: dict) -> dict:
     return {"how": how, "why": why if how != "work" else "", "read": read, "held": held, "limited": limited,
             **({"left": left} if left is not None else {}), "left_said": left_said, "unhanded": unhanded,
             "usage": outcome.get("usage") or {}, "refused": door, "self": self_guard, "outside": outside,
+            "looked": looked_in(text),
             "unnamed": unnamed, "life": {k: v for k, v in (("wrote", wrote), ("not_named", unnamed),
                                                            ("named_outside", elsewhere[:20])) if v}}
 
@@ -938,6 +1009,8 @@ def _finish(attempt: dict) -> str:
         kept = _budget()
         kept.setdefault("last", {})[attempt["route"]] = time.time()
         kept.get("held", {}).pop(attempt["route"], None)
+        if not attempt["items"]:  # (its look with nothing listed: done for good, or one of its tries)
+            kept["alone"] = acquaint.TRIES if line["how"] == "work" else int(kept.get("alone") or 0) + 1
         _write(acquaint.folder() / "budget.json", kept)
         steps["budget"] = True
         _write(path, attempt)
@@ -1065,11 +1138,16 @@ async def _run(think, now) -> str:
         route, where, items, whys = pick(sources, at)
         if not route or route in tried:
             why = "; ".join(f"{PROVIDER[r]}: {w}" for r, w in whys.items()) or "nothing new to read"
-            night._status(ID, state="waiting", why=why, read=len(acquaint.cursor()), of=total)
+            # Keep the same per-source evidence as an active pass. Empty, unsupported,
+            # unavailable and recently active are different outcomes. Never store paths.
+            read = acquaint.cursor()
+            night._status(ID, state="waiting", why=why, read=len(read), of=total,
+                          sources=acquaint.counts(sources, read), waits=whys)
             return "later"
         occurrence = schedules.stamp(schedules.instant(dt.datetime.now()))
+        listed = bool(items)
         items, marked = _gather(items, occurrence, *_most(where[0]))
-        if not items:
+        if listed and not items:
             if not marked:  # (nothing it could read now: this route sits out its turn, as one that could not start)
                 hold(route, "its conversations cannot be read now", time.time())
             continue  # (else each one it looked at was read by code: no words of a person in it)
@@ -1156,13 +1234,14 @@ async def _attempt_kept(think, sources, route, local, harness, items, whys, tota
             account = xperfect.parts(token)[1] if token != harness else ""
             try:
                 outcome = await (think or xp.think)(f"Routine: {NAME}", instruction(route, batch_file, items), harness,
-                                                    "", wait=WAIT, started=started, owned=True, role=ROLE,
+                                                    "", wait=WAIT, started=started, owned=True,
+                                                    role=FIRST_ROLE if first_look(items) else ROLE,
                                                     **({"account": account} if account else {}))
                 if await _refused_in_run(outcome, token, tokens, local, xp, attempt, attempt_file):
                     outcome = None
                     continue  # (refused by its provider for this account while it ran, nothing written: the next one)
                 if outcome and outcome.get("state") == "completed" and night.online(token, local):
-                    night.accounts.up(token)
+                    night.accounts.up(token, alone=True)  # (nobody asked for it: core/accounts.ALONE)
                 break
             except Exception as e:  # noqa: BLE001 (no room now, xPerfect away, a refusal: it says why and comes again)
                 why = not_started(e)
@@ -1211,13 +1290,15 @@ async def _refused_in_run(outcome, token: str, tokens: list[str], local: bool, x
         return False
     if token == tokens[-1]:  # (the pass's own outcome, as before; that account rests and is told once all the same)
         if night.online(token, local):
-            night.accounts.down(token, outcome["failure_class"], until=outcome.get("cooldown_until"))
+            night.accounts.down(token, outcome["failure_class"], until=outcome.get("cooldown_until"),
+                                alone=True)
         return False
     if xp is not None and attempt.get("worker"):
         if await night._shown_end(xp, attempt, attempt_file) is None:
             return False  # (its end not shown: the pass keeps its claim, as before)
     if night.online(token, local):
-        night.accounts.down(token, outcome["failure_class"], until=outcome.get("cooldown_until"))
+        night.accounts.down(token, outcome["failure_class"], until=outcome.get("cooldown_until"),
+                            alone=True)
     from brain import xperfect
     attempt.update(worker="", run_id="", route_tried=[*attempt.get("route_tried", []), token],
                    routes_down=[*attempt.get("routes_down", []),  # (typed: its first is what a failed pass says first)

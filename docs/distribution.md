@@ -11,18 +11,46 @@ Give each command a new output directory. The export reads tracked product files
 so the exported folder can build the same product. The build leaves a DMG and its drag-to-Applications layout.
 The app contains the source it needs for setup. It installs that source in `~/.viventium-light` on first open
 and keeps the app bundle read-only. Models and other dependencies come from their upstream distributors during
-setup. A Mac with Homebrew keeps using it for the system tools. On an Apple silicon Mac without Homebrew, Viventium AI
+setup. If Homebrew is absent or leaves required commands missing on Apple silicon, Viventium AI
 installs its own pinned set into `~/.viventium-light-home/system-tools`, with no administrator approval or password.
 Apple’s developer tools are not needed to run the downloaded app. A small Mac can
 require one Grok sign-in, as explained in the setup window.
 
 See [the download inventory](downloads.md) for pins, verification, remaining limits and repair steps.
 
-The build seals the assembled app with an ad-hoc signature, without hardened runtime. A real signing identity
-enables hardened runtime and a secure timestamp for the app and its nested code. It verifies the seal on the mounted image and
+With no signing identity named, the build seals the assembled app with an ad-hoc signature, without hardened runtime. That
+is for trying it. A release is signed with the release certificate or a Developer ID, both with hardened runtime for the app
+and its nested code (see the next section). The build verifies the seal on the mounted image and
 again after copying the app out, then runs that signed copy with `--icon` to load its libraries and exit without
 touching an installation. A launch failure fails the build. The candidate has no Developer ID signature or notarization. Gatekeeper
 can block a quarantined copy.
+
+## One certificate for every release
+
+macOS keeps what a person allowed (folders, microphone, calendar) for the signature it was given to. An ad-hoc signature is
+new in every build, so an ad-hoc update is a new app to macOS and asks again. Until a Developer ID is there,
+every release is therefore signed with one certificate of our own, made once.
+
+`tools/package/signing.sh make` makes it: a self-signed code-signing certificate, valid for 20 years, its key in a keychain
+file of its own outside the repository. It runs once, ever. It writes the certificate's two hashes to `tools/package/release-signing.json`, which is committed: a release is built only for the certificate named there.
+The keychain's password is a random one in the login keychain, and macOS asks the maintainer before any program may read
+it: press Allow, never Always Allow, or any program could read it from then on. The keychain itself is open only from
+`signing.sh open` to `signing.sh lock`, and on the Mac's search list only while one command runs (`signing.sh use`, the whole
+build for a release). While it is open, any program of yours can sign with it, so lock it after every release. Keep an offline copy of both. If the key is lost, every person answers macOS's questions
+once more. If it is stolen it cannot be revoked, and its holder could sign a program that inherits what people allowed.
+
+`tools/package/signing.sh check APP` refuses an app the certificate did not sign. It asks codesign whether the signature is
+that certificate's; it does not read what the app says of itself. A designated requirement is only words, so an ad-hoc app can
+name our certificate, and a requirement on the identifier alone would let any program take the name and the microphone with it.
+
+The first update onto the certificate asks once more, and so does the later step to a Developer ID. Seen on a test Mac on
+21 December 2026 with the real updater: after an ad-hoc update macOS asked for microphone and calendar again, an update
+from one signed version to the next asked nothing, and an ad-hoc app that took our identifier was asked for microphone
+and calendar, not given them.
+
+An app built from source with `./vx app` is signed ad-hoc, so macOS asks again after a rebuild that changes it. To keep one
+signature over your own rebuilds, name your identity in `VX_SIGN_IDENTITY` and the keychain file that holds it in
+`VX_SIGN_KEYCHAIN`, and run `tools/package/signing.sh use ./vx app`.
 
 ## Signing and notarization
 
@@ -39,8 +67,8 @@ and Gatekeeper (`spctl`) must accept both as notarized Developer ID.
 Without an Apple account, `release.sh --stand-in` runs every local step for real: the build signed ad-hoc with
 hardened runtime (`VX_SIGN_STANDIN=1`), the checks under stand-in rules, the zip and the disk image. Apple's steps,
 the update key's and the draft are printed and counted as not run. With Sparkle in, a stand-in's launcher loads
-Sparkle's ad-hoc framework only through a test-only library exception. build.sh never uses it with a real identity,
-and the release rules refuse it. A Developer ID build loads Sparkle as its own team's code, so its first launch is
+Sparkle's ad-hoc framework only through a library exception. build.sh never uses it with a Developer ID,
+and the Developer ID rules refuse it. A Developer ID build loads Sparkle as its own team's code, so its first launch is
 the first proof of that load.
 
 Follow [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
@@ -53,7 +81,7 @@ without it, where setup installs Viventium AI's own set.
 Release builds supply `VX_UPDATE_FEED` and `VX_UPDATE_PUBLIC_KEY` together. The public key is base64 Ed25519.
 Only those builds link the pinned, SHA-256-checked official Sparkle framework. Ordinary builds and `./vx app`
 contain no updater. The host is the mark or login keeper, with one updater lock. An update relaunch uses a private
-marker and opens no window or page. App replacement leaves the runtime running outside the bundle.
+marker and brings back a window that was open or that you were waiting for. App replacement leaves the runtime running outside the bundle.
 
 The packaged runtime is `~/.viventium-light`. Its fixed private home is the sibling
 `~/.viventium-light-home`, selected by `VX_HOME`. Checkout paths stay unchanged when it is unset.
@@ -65,6 +93,12 @@ media weights and sdcpp binaries, TTS sample outputs, and backups. Life, Keychai
 model caches keep their existing independent homes. Python environments, node packages, page builds, the native
 build, downloaded xPerfect source and harness programs are rebuilt or prepared for each release. Only directory
 links are used for managed environments. Atomic settings writes cannot replace a persistent-file link.
+
+If a first installation stopped before Python was available, the native installer can resume it. It requires the
+first-run marker, an intact supported payload, and no completed setup, checkout or previous release. It takes the
+lifecycle and preparation locks, verifies both payloads and atomically exchanges their directories. The unfinished
+folder stays intact under a unique name. The private home stays in place. A running installation still uses the
+update and rollback steps below.
 
 Preparation has no crash checkpoints: the complete mark is written last. Recovery discards unfinished stages.
 A build that failed three times waits for a newer one; its count is read before anything is prepared for it.
@@ -107,11 +141,20 @@ the release's feed. A wrong key would strand every install: no later update coul
 Releases and their signed feed need a **public, ungated host**; a private repository cannot serve
 Sparkle. The feed is the website's own `updates/appcast.xml`: each release replaces it, and after the deploy a GET of
 the feed URL must return the release's file byte for byte. A release is Developer ID signed and notarized, or, with
-`--ad-hoc`, signed ad-hoc with Apple's steps left out (macOS then asks for Open Anyway at first open). Use a
-separately reviewed sanitized export, never this checkout or its history.
+`--own-certificate`, signed with the release certificate and Apple's steps left out (macOS then asks for Open Anyway at the
+first open). It is never signed ad-hoc. Build it
+from the public source, never from a working copy that holds anything private.
+
+With the release certificate, name three things: `VX_SIGN_KEYCHAIN`, the file that holds its key;
+`VX_SIGN_TIMESTAMP`, whether Apple's time service signs for it (yes: tried on 21 December 2026); and `VX_SIGN_LIBRARY`,
+whether the launcher needs macOS's exception to load Sparkle (yes: both carry the same certificate, but without an Apple
+team macOS refuses to load one into the other, and the app stops at launch). The exception has a price until a Developer ID
+is there: macOS no longer checks who signed a library the launcher loads, so a program that can change the app's files
+could run inside it with what the person allowed. Run
+`tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.1 0.5.1 66 \
+tools/package/release.sh --dry-run v0.5.3 0.5.3 150 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 

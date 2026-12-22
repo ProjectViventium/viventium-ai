@@ -13,25 +13,18 @@ struct LightApp: App {
     @State private var paired = Paired()
     @State private var call = CallSession()
 
-    init() { Look.loadType() }
+    init() {
+        Look.loadType()
+    }
 
     var body: some Scene {
         WindowGroup {
-            #if DEBUG
-            if PhoneTrial.cleaning {
-                Text("Ending the private device test").task { await PhoneTrial.removeTrial() }
-            } else { app }
-            #else
             app
-            #endif
         }
     }
 
     private var app: some View {
         Root(paired: paired, call: call)
-            #if DEBUG
-            .defaultAppStorage(PhoneTrial.preferences)
-            #endif
             .onOpenURL { paired.take($0.absoluteString) }  // (the code on the Mac, from the iPhone's Camera)
     }
 }
@@ -45,22 +38,35 @@ private struct PhonePage: View {
     @State private var route: PeerRoute?
     @State private var proxy: ProxyConfiguration?
     @State private var prepared = false
-    @State private var settings = false
+    @State private var lift = ThreadLift()
+    let controls: CGFloat
+    @Binding var settings: Bool
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
         Group {
             if prepared {
                 Shell(origin: origin, paired: paired, call: call, nearby: route, proxy: proxy,
-                      presenting: call.screenUp, settings: $settings)
+                      settings: $settings, lift: lift)
+                    .background { ThreadGlass(state: lift) }
+                    .overlay(alignment: .top) {
+                        if paired.chatReady && !settings && phase == .active {
+                            ThreadHandle(state: lift, paired: paired)
+                        }
+                    }
                     .overlay(alignment: .top) {
                         Arrival(ready: paired.chatReady && !paired.reaching && paired.problem == nil,
                                 quiet: phase != .active || settings || call.phase != .idle)
                     }
-                    .sheet(isPresented: $settings) {
-                        PhoneSettings().presentationDetents([.fraction(0.79), .large])
+                    .onChange(of: controls, initial: true) { _, height in
+                        lift.controls = max(58, ceil(height))
+                        paired.page?.liftThread(lift.fraction)
                     }
-                    .onChange(of: call.screenUp || paired.reaching || paired.problem != nil) { _, busy in
+                    .sheet(isPresented: $settings) {
+                        PhoneSettings(paired: paired).presentationDetents([.large])
+                            .overlay { PrivacyCover() }
+                    }
+                    .onChange(of: paired.reaching || paired.problem != nil) { _, busy in
                         if busy { settings = false }
                     }
             } else {
@@ -70,10 +76,7 @@ private struct PhonePage: View {
                     let configuration: ProxyConfiguration?
                     do {
                         path = try await PeerRoute.find(origin: origin, scanned: paired.scanned, root: paired.root,
-                                                        preferNearby: paired.preferNearby) { event in
-                            #if DEBUG
-                            PhoneTrial.note(event)
-                            #endif
+                                                        preferNearby: paired.preferNearby, pairing: paired.pendingScan) { event in
                         }
                         configuration = try await path?.configuration()
                     } catch {
@@ -93,19 +96,33 @@ private struct PhonePage: View {
     }
 }
 
+private struct PrivacyCover: View {
+    @Environment(\.scenePhase) private var phase
+    var body: some View {
+        // Do not cover controls during transient inactive states, including
+        // the system audio panel. Keep a private snapshot in the background.
+        if phase == .background {
+            Look.page.ignoresSafeArea().overlay {
+                Image("Glass").resizable().scaledToFit().frame(width: 60, height: 60)
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .transition(.identity)
+        }
+    }
+}
+
 struct Root: View {
     let paired: Paired
     let call: CallSession
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
-        #if DEBUG && targetEnvironment(simulator)
-        if let show = TestVoice.show { Staged(show: show) } else { app }
-        #else
         app
-        #endif
     }
 
+    @State private var settings = false
+    @State private var controls: CGFloat = 58
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var still
@@ -113,18 +130,10 @@ struct Root: View {
     private var app: some View {
         ZStack(alignment: .top) {
             // (behind the bars above and below the page: the page's own colour, never black)
-            (call.screenUp || scheme == .dark ? Look.page : Look.pearl).ignoresSafeArea()
+            (scheme == .dark ? Look.page : Look.pearl).ignoresSafeArea()
             if paired.address != nil, let origin = paired.current {
-                PhonePage(origin: origin, paired: paired, call: call)
+                PhonePage(origin: origin, paired: paired, call: call, controls: controls, settings: $settings)
                     .id("\(origin.absoluteString) \(paired.round)")
-                    .mask(alignment: .top) {
-                        if call.screenUp {
-                            Rectangle().frame(height: call.faceFrame.height).offset(y: call.faceFrame.minY)
-                        } else { Rectangle() }
-                    }
-                    .opacity(!call.screenUp || call.faceVisible ? 1 : 0)
-                    .allowsHitTesting(!call.screenUp)
-                    .accessibilityHidden(call.screenUp)
                 if paired.reaching || paired.problem == .unreachable {
                     Reaching(paired: paired).transition(.opacity)
                 } else if let problem = paired.problem {
@@ -137,50 +146,169 @@ struct Root: View {
                 Button("Return to paired Mac", action: paired.returnToSaved)
                     .buttonStyle(Pill(main: false)).padding(.top, 8)
             }
-            if call.screenUp {
-                CallScreen(call: call)
-            } else if call.phase != .idle {
-                CallBar(call: call)
+            if call.phase != .idle {
+                CallBar(call: call, settings: $settings)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controls = $0 }
+                    .onDisappear { controls = 58 }
             }
         }
         .preferredColorScheme(appearance.scheme)
-        .coordinateSpace(name: "Companion")
-        .overlay {
-            if phase != .active {
-                Look.page.ignoresSafeArea().overlay {
-                    Image("Glass").resizable().scaledToFit().frame(width: 60, height: 60)
-                }
-                .accessibilityHidden(true)
-                .transition(.identity)
-            }
-        }
+        .overlay { PrivacyCover() }
         .animation(still ? nil : .easeOut(duration: 0.20), value: paired.reaching)
         .onChange(of: phase) { _, now in if now == .active { paired.wake() } }  // (back in front: reached at once)
     }
 }
 
-#if DEBUG && targetEnvironment(simulator)
-/// One message staged for a look on the Simulator (VIV_TEST_SHOW), drawn by the app's own views with nothing reached.
-/// It keeps a made-up Mac in this app's settings: the next real run starts from a fresh install.
-struct Staged: View {
-    let show: String
-    @State private var paired = Paired()
 
-    var body: some View {
-        Group {
-            switch show {
-            case "local-network-off": Reaching(paired: paired)
-            case "trust-new": TrustProblem(problem: .newRoot, paired: paired)
-            case "scan-again": TrustProblem(problem: .newRoot, paired: paired)
-            default: TrustProblem(problem: .notTrustedYet, paired: paired)
+
+/// Only geometry crosses the page boundary. Keep the scroll view, editor, and
+/// renderer in the same document as the person pulls the conversation up.
+@Observable @MainActor
+final class ThreadLift {
+    private(set) var top: CGFloat = 0
+    private(set) var travel: CGFloat = 0
+    var controls: CGFloat = 58
+    private(set) var fraction: CGFloat = 0
+    private(set) var visible = false
+    /// What the glass under the raised messages takes its light from: the page's own small live picture of the face.
+    private(set) var under: UIImage?
+    @ObservationIgnored private var fade: Task<Void, Never>?
+    @ObservationIgnored private var anchor: CGFloat?
+    @ObservationIgnored private var token = 0
+    var dragging: Bool { anchor != nil }
+
+    func measured(_ y: CGFloat, travel height: CGFloat, scroll: Bool) {
+        guard y.isFinite, height.isFinite, (0...5000).contains(y), (0...5000).contains(height) else { return }
+        top = y
+        travel = height
+        if height < 16 { visible = false }
+        else if scroll && !dragging { reveal() }
+    }
+
+    func lit(_ picture: String) {
+        guard picture.utf8.count < 200_000 else { return }
+        under = Data(base64Encoded: picture).flatMap(UIImage.init(data:))
+    }
+
+    func reveal() {
+        fade?.cancel()
+        visible = true
+        fade = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(2.6)) } catch { return }
+            self?.visible = false
+        }
+    }
+
+    func move(by dy: CGFloat, page: ShellCoordinator?) {
+        guard travel > 0 else { return }
+        if anchor == nil { token += 1; anchor = fraction; fade?.cancel() }
+        set((anchor ?? fraction) - dy / travel, page: page)
+    }
+
+    private func set(_ amount: CGFloat, page: ShellCoordinator?) {
+        fraction = min(1, max(0, amount))
+        page?.liftThread(fraction)
+    }
+
+    func toggle(_ page: ShellCoordinator?, animate: Bool) {
+        let next: CGFloat = fraction < 0.5 ? 1 : 0
+        let start = fraction
+        token += 1
+        let epoch = token
+        guard animate else { set(next, page: page); reveal(); return }
+        Task { [weak self, weak page] in
+            for i in 1...12 {
+                guard let self, self.token == epoch, let page else { return }
+                let t = CGFloat(i) / 12
+                self.set(start + (next - start) * (1 - pow(1 - t, 3)), page: page)
+                try? await Task.sleep(for: .milliseconds(16))
             }
         }
-        .onAppear {
-            if let mac = URL(string: "https://mac.local:3443") {
-                paired.pair(mac, scanned: show == "scan-again" ? Data(count: 32) : nil)
-            }
-            if show == "local-network-off" { Nearby.shared.stageRefused() }
+        reveal()
+    }
+
+    func release() {
+        anchor = nil
+        reveal()
+    }
+
+    func reset() {
+        token += 1
+        fade?.cancel()
+        anchor = nil
+        visible = false
+        fraction = 0
+        travel = 0
+        under = nil
+    }
+}
+
+/// Apple's glass has no public way into a web page. It lies here, under the see-through page, which leaves its own
+/// ground and face out where the messages rise over them (call/ui lib/phone-glass.ts). An older Mac sends no picture and
+/// keeps the page's own blur. Reduce Transparency is the glass's own business.
+private struct ThreadGlass: View {
+    let state: ThreadLift
+
+    var body: some View {
+        if #available(iOS 26, *), let under = state.under {
+            Color.clear
+                .overlay(alignment: .top) { Image(uiImage: under).resizable().scaledToFit() }
+                .overlay {
+                    Color.clear.glassEffect(.regular, in: UnevenRoundedRectangle(topLeadingRadius: 24, topTrailingRadius: 24))
+                        .padding(.top, state.top).padding(.bottom, -60)  // (past the home bar: no lower edge)
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 }
-#endif
+
+private struct ThreadHandle: View {
+    let state: ThreadLift
+    let paired: Paired
+    @Environment(\.accessibilityReduceMotion) private var still
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @GestureState private var pressing = false
+
+    /// Plain, as a sheet's grabber is: it sits on the edge of the messages' glass, and glass never lies on glass.
+    private var handle: some View {
+        Capsule().fill(.primary.opacity(0.6)).frame(width: 38, height: 4)
+    }
+
+    var body: some View {
+        if state.travel >= 16 && (state.visible || voiceOver) {
+            handle
+                .frame(width: 92, height: 44)
+                .contentShape(Rectangle())
+                .scaleEffect(pressing && !still ? 1.07 : 1)
+                .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .updating($pressing) { _, down, _ in down = true }
+                    .onChanged { event in
+                        if state.dragging || abs(event.translation.height) >= 4 {
+                            state.move(by: event.translation.height, page: paired.page)
+                        }
+                    }
+                    .onEnded { event in
+                        if state.dragging { state.release() }
+                        else if abs(event.translation.width) < 12 {
+                            state.toggle(paired.page, animate: !still)
+                        }
+                    })
+                .onChange(of: pressing) { _, down in
+                    if !down && state.dragging { state.release() }
+                }
+                .accessibilityElement()
+                .accessibilityAddTraits(.isButton)
+                .accessibilityLabel(state.fraction < 0.5 ? "Expand messages" : "Show more of Soulface")
+                .accessibilityIdentifier("Message divider")
+                .accessibilityValue("\(Int((state.fraction * 100).rounded()))%")
+                .accessibilityAction { state.toggle(paired.page, animate: !still) }
+                .accessibilityAdjustableAction { direction in
+                    state.move(by: state.travel * (direction == .increment ? -0.25 : 0.25), page: paired.page)
+                    state.release()
+                }
+                .offset(y: max(58, state.top - 14))  // (just inside the sheet, as the system's own grabber)
+                .transition(.opacity)
+        }
+    }
+}

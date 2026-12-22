@@ -14,6 +14,7 @@ python: Viventium AI,cffi,2.1.1,MIT-0
 python: Viventium AI,charset-normalizer,3.5.2,MIT
 python: Viventium AI,click,8.5.1,BSD-3-Clause
 python: Viventium AI,colorama,0.4.6,BSD License
+python: Viventium AI,cryptography,50.0.2,Apache-2.0 OR BSD-3-Clause
 python: Viventium AI,docstring_parser,0.18.0,MIT
 python: Viventium AI,eval_type_backport,0.4.0,MIT
 python: Viventium AI,filelock,4.2.9,MIT
@@ -29,6 +30,7 @@ python: Viventium AI,httpcore,1.0.9,BSD-3-Clause
 python: Viventium AI,httpcore2,2.16.0,BSD-3-Clause
 python: Viventium AI,httpx,0.28.1,BSD-3-Clause
 python: Viventium AI,httpx2,2.16.0,BSD-3-Clause
+python: Viventium AI,httpx2-jsfetch,1.0,not installed on a Mac (another platform)
 python: Viventium AI,huggingface_hub,2.4.0,Apache-2.0
 python: Viventium AI,idna,3.20,BSD-3-Clause
 python: Viventium AI,Jinja2,3.1.6,BSD License
@@ -895,7 +897,7 @@ model,mflux-community/z-image-turbo-mflux-q8,4ccff28,"Apache-2.0 (its model card
 model,mflux-community/qwen-image-2-1-mflux-q8,f5c8cc7 (not installed),Qwen Research License (research and evaluation only without commercial licence)
 model,unsloth/MiniMax-H3-GGUF,babc040 (not installed),"MiniMax H3 Community License (territory, attribution and commercial terms)"
 model,MIT/ast-finetuned-audioset-10-10-0.4593,f826b80,BSD-3-Clause (test download excluded from the release)
-vendored: xPerfect (brain/xperfect),xPerfect,07dac78 + brain/patches 0001 0002 0004-0007 0011-0016 0018-0061,Apache-2.0
+vendored: xPerfect (brain/xperfect),xPerfect,07dac78 + brain/patches 0001 0002 0004-0007 0011-0016 0018-0062,Apache-2.0
 vendored: call page,agent-starter-react (LiveKit),9e1fc2f,MIT
 vendored: font,Inter Tight,variable,SIL OFL 1.1 (licence file beside it)
 vendored: font,Public Sans,variable,SIL OFL 1.1 (licence file beside it)

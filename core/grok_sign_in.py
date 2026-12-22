@@ -643,11 +643,18 @@ def refused(used: str) -> str | None:
 
 # -- Signing in: xAI's device flow, in your browser, one at a time --
 
-def _pending(unless_cancelled_since: float | None = None, **state) -> bool:
+def _pending(unless_cancelled_since: float | None = None, *, cancel_for: dict | None = None, **state) -> bool:
     """Write how a sign-in stands, under a short lock of its own, so a cancel and the helper's next state never cross: with
     unless_cancelled_since, nothing is written if it was cancelled since then (False)."""
     with closed_file(PENDING.with_name("grok-sign-in.pending.lock"), "w") as held:  # (never the refresh lock's own file)
         fcntl.flock(held, fcntl.LOCK_EX)
+        if cancel_for is not None:
+            # Checking the process can take time. Recheck its identity under the same lock as the write.
+            current = _said()
+            if current.get("state") not in ("starting", "waiting") or any(
+                current.get(field) != cancel_for.get(field) for field in ("pid", "started")
+            ):
+                return False
         if unless_cancelled_since is not None:
             said = _said()
             if said.get("state") == "cancelled" and float(said.get("at") or 0) >= unless_cancelled_since:
@@ -692,7 +699,9 @@ def status(on: bool | None = None) -> dict:
     already knows of the item (settings/runtime asks it once, briefly); else it is read here."""
     out: dict = {"on": signed_in() if on is None else on}
     said = _said()
-    if said.get("state") == "waiting" and float(said.get("until") or 0) > time.time() and _alive(said):
+    if said.get("state") == "starting" and _alive(said):
+        out["pending"] = True
+    elif said.get("state") == "waiting" and float(said.get("until") or 0) > time.time() and _alive(said):
         out["setup"] = {"url": str(said.get("url") or ""), "code": str(said.get("code") or "")}
     elif said.get("state") in ENDED and (not out["on"] or said["state"] == "keychain_locked"):
         out.update(last=said["state"], at=float(said.get("at") or 0))
@@ -709,8 +718,7 @@ def cancel() -> bool:
     """End a sign-in that waits (yours, from the page or a terminal): its helper sees it within a quarter of a second
     and keeps nothing (no signal is sent to any process). Whether one was waiting."""
     said = under_way()
-    _pending(state="cancelled")
-    return bool(said)
+    return bool(said) and _pending(cancel_for=said, state="cancelled")
 
 
 def begin() -> dict:
@@ -728,7 +736,7 @@ def begin() -> dict:
     return {"device_code": device, "code": code, "url": full, "page": page, "until": time.time() + lasts, "every": every}
 
 
-def login(show=None, open_page: bool = True, sleep=None) -> str:
+def login(show=None, open_page: bool = True, sleep=None, *, browser_only: bool = False) -> str:
     """Sign her in: a code from auth.x.ai, its page opened in your browser (the code filled in), then asked every few
     seconds until you approve, refuse, cancel or its time is up. "signed_in", "denied", "expired", "failed", "cancelled",
     "keychain_locked" or "busy" (another sign-in is under way on this Mac). show(url, code): where a terminal says them."""
@@ -738,12 +746,12 @@ def login(show=None, open_page: bool = True, sleep=None) -> str:
     except Unavailable:
         return "busy"
     try:
-        return _login(show, open_page, sleep)
+        return _login(show, open_page, sleep, browser_only=browser_only)
     finally:
         device_lock.__exit__(None, None, None)
 
 
-def _login(show, open_page: bool, sleep) -> str:
+def _login(show, open_page: bool, sleep, *, browser_only: bool = False) -> str:
     me = {"pid": os.getpid(), "started": _start_of(os.getpid())}
     _pending(state="starting", **me)
     started = _said()["at"]
@@ -763,16 +771,32 @@ def _login(show, open_page: bool, sleep) -> str:
         if cancelled():
             return "cancelled"
         log.warning("her Grok sign-in could not start (%s)", e)
-        _pending(state="failed")
-        return "failed"
+        return "failed" if _pending(cancel_for=me, state="failed") else "cancelled"
+
+    def failed_open():
+        return "failed" if _pending(cancel_for=me, state="failed") else "cancelled"
+
+    # Only Settings and the interactive login can show the page and code for manual approval.
+    if browser_only and (not open_page or flow["url"] == flow["page"]):
+        return failed_open()
     if cancelled() or not _pending(unless_cancelled_since=started, state="waiting", url=flow["url"], code=flow["code"],
                                    until=round(flow["until"], 1), **me):  # (cancelled while its code was asked for: it stays so)
         return "cancelled"
     if show:
         show(flow["page"], flow["code"])
     if open_page:
-        subprocess.run(["open", flow["url"]], capture_output=True, timeout=20, check=False)
-    every, token_endpoint = flow["every"], discovery(SIGN_IN_WAIT)["token_endpoint"]
+        try:
+            opened = subprocess.run(["open", flow["url"]], capture_output=True, timeout=20, check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            opened = False
+        if browser_only and not opened:
+            return failed_open()
+    if cancelled():
+        return "cancelled"
+    try:
+        every, token_endpoint = flow["every"], discovery(SIGN_IN_WAIT)["token_endpoint"]
+    except (Unavailable, ValueError):
+        return failed_open()
     while True:
         left = flow["until"] - time.time()
         if left <= 0 or cancelled():
@@ -782,9 +806,11 @@ def _login(show, open_page: bool, sleep) -> str:
             break
         status_, said = _ask(token_endpoint, {"grant_type": DEVICE_GRANT, "client_id": CLIENT_ID, "device_code": flow["device_code"]},
                              wait=min(SIGN_IN_WAIT, max(1.0, flow["until"] - time.time())))
+        if cancelled():
+            return "cancelled"
         error = str(said.get("error") or "")
         if status_ == 200 and said.get("access_token") and said.get("refresh_token"):
-            return _approved(said, flow["until"], cancelled)
+            return _approved(said, flow["until"], cancelled, started)
         if error == "authorization_pending" or status_ == 0:
             continue
         if error == "slow_down":
@@ -792,15 +818,11 @@ def _login(show, open_page: bool, sleep) -> str:
             continue
         how = {"access_denied": "denied", "authorization_denied": "denied", "expired_token": "expired"}.get(error, "failed")
         log.warning("her Grok sign-in did not finish (%s %s)", status_, error or "no code")
-        _pending(state=how)
-        return how
-    if cancelled():
-        return "cancelled"
-    _pending(state="expired")
-    return "expired"
+        return how if _pending(cancel_for=me, state=how) else "cancelled"
+    return "expired" if _pending(cancel_for=me, state="expired") else "cancelled"
 
 
-def _approved(said: dict, until: float, cancelled) -> str:
+def _approved(said: dict, until: float, cancelled, started: float) -> str:
     """You approved it: kept, unless its time is up or it was cancelled meanwhile (then whatever was kept before stays,
     or is put back as it was)."""
     try:
@@ -811,13 +833,17 @@ def _approved(said: dict, until: float, cancelled) -> str:
             try:
                 _keep(_tokens(said, None))
             except KeychainLocked:
-                _pending(state="keychain_locked")
-                return "keychain_locked"
+                return "keychain_locked" if _pending(unless_cancelled_since=started, state="keychain_locked") else "cancelled"
             except (OSError, ValueError) as e:
                 log.warning("her Grok sign-in was approved but could not be kept (%s)", type(e).__name__)
-                _pending(state="failed")
-                return "failed"
-            if time.time() >= until or cancelled():  # (its time ran out, or it was cancelled, while it was kept: put back)
+                return "failed" if _pending(unless_cancelled_since=started, state="failed") else "cancelled"
+            # The success and cancel writes share a lock. Only one may win while the prior sign-in is restorable.
+            failed = False
+            try:
+                kept = time.time() < until and _pending(unless_cancelled_since=started, state="signed_in")
+            except OSError:
+                kept, failed = False, True
+            if not kept:
                 if before:
                     with contextlib.suppress(OSError):
                         _put(before)
@@ -825,22 +851,22 @@ def _approved(said: dict, until: float, cancelled) -> str:
                     _forget()
                 if cancelled():
                     return "cancelled"
+                if failed:
+                    return "failed"
                 raise Unavailable("past its time")
     except Unavailable:
         if cancelled():
             return "cancelled"
-        _pending(state="expired")
-        return "expired"
+        return "expired" if _pending(unless_cancelled_since=started, state="expired") else "cancelled"
     with _mem:
         _memory.clear()
     _bump()
     _backed()
-    _pending(state="signed_in")
     log.info("her Grok sign-in is kept")
     return "signed_in"
 
 
-if __name__ == "__main__":
+def main():
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     action = sys.argv[1] if len(sys.argv) > 1 else "status"
     if action == "status":
@@ -851,7 +877,11 @@ if __name__ == "__main__":
     if action in ("login", "start"):
         terminal = action == "login"
         said = login(show=(lambda page, code: print(f"Open {page} and enter the code {code} (it opens in your browser now).",
-                                                    flush=True)) if terminal else None)
+                                                    flush=True)) if terminal else None, browser_only=not terminal)
+        if said == "signed_in":
+            from core import accounts
+
+            accounts.up(NEEDS)
         if terminal:
             print({"signed_in": "Signed in: her mind can use your Grok subscription.", "denied": "The sign-in was refused.",
                    "expired": "The code expired before it was approved. Run this again.",
@@ -862,3 +892,7 @@ if __name__ == "__main__":
             print(said)
         sys.exit(0 if said == "signed_in" else 1)
     sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

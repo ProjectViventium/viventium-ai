@@ -17,7 +17,7 @@ import { ChevronDown, ChevronLeft, ChevronRight, Orbit, Scaling } from 'lucide-r
 import { useSessionContext } from '@livekit/components-react';
 import { Filaments } from '@/components/app/filaments';
 import { watchWork } from '@/hooks/use-soul-work';
-import { type SoulBody, useSoulBody } from '@/lib/soul-choice';
+import { PHONE_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
 import { type FaceSize, faceSize } from './conversation-state';
 import './soul.css';
@@ -320,9 +320,6 @@ function Destinations({ report }: { report: Report }) {
   );
 }
 
-// Phone appearance is local. No admin page, private artwork or extra setup.
-const phoneBodies: SoulBody[] = ['field', 'filament', 'dot', 'face', 'tree', 'brain', 'brie'];
-
 function PhoneBody() {
   const [body, choose] = useSoulBody();
   return (
@@ -333,7 +330,7 @@ function PhoneBody() {
         value={body}
         onChange={(e) => choose(e.currentTarget.value as SoulBody)}
       >
-        {phoneBodies.map((id) => (
+        {PHONE_BODIES.map((id) => (
           <option key={id} value={id}>
             {catalog[id].name}
           </option>
@@ -346,6 +343,7 @@ function PhoneBody() {
 
 export function ConversationOrbit({
   toolbar,
+  inline = false,
   children,
   hasSettings,
   compact,
@@ -357,6 +355,7 @@ export function ConversationOrbit({
   compact: boolean;
   size: FaceSize;
   toolbar?: HTMLElement | null;
+  inline?: boolean;
   onSize: (size: FaceSize) => void;
 }) {
   const [report, setReport] = useState<Report>(null);
@@ -364,7 +363,7 @@ export function ConversationOrbit({
     <label className="vx-thread-size" title="Choose a size to keep while chatting">
       <Scaling aria-hidden size={15} />
       <select
-        aria-label={report ? 'Soulface size' : 'Viventium size'}
+        aria-label={toolbar || report ? 'Soulface size' : 'Viventium size'}
         value={size}
         onChange={(e) => onSize(faceSize(e.currentTarget.value))}
       >
@@ -388,7 +387,7 @@ export function ConversationOrbit({
             {report.workload === 1 ? 'worker' : 'workers'}
           </span>
         )}
-        {compact && report && (
+        {!inline && compact && report && (
           <FaceTap
             className="vx-compact-touch"
             type="button"
@@ -398,15 +397,17 @@ export function ConversationOrbit({
           />
         )}
       </div>
-      {toolbar
-        ? createPortal(
-            <div className="vx-phone-faces" role="group" aria-label="Soulface controls">
-              {report && <PhoneBody />}
-              {sizeMenu}
-            </div>,
-            toolbar
-          )
-        : sizeMenu}
+      {inline
+        ? null
+        : toolbar
+          ? createPortal(
+              <div className="vx-phone-faces" role="group" aria-label="Soulface controls">
+                <PhoneBody />
+                {sizeMenu}
+              </div>,
+              toolbar
+            )
+          : sizeMenu}
     </div>
   );
 }

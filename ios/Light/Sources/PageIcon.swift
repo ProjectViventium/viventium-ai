@@ -1,0 +1,85 @@
+import SwiftUI
+
+/// The icons of the page's own bar, drawn from the same set's 24-point outlines (Lucide, ISC licence, as the page's:
+/// docs/dependencies.csv), so nothing changes shape when the native bar takes the page bar's place.
+enum PageIcon: Shape {
+    case settings, microphone, microphoneOff, speaker, speakerOff, waiting
+
+    @MainActor var shown: some View {
+        drawn(20).frame(width: 44, height: 44).contentShape(Rectangle())
+    }
+
+    @MainActor func drawn(_ side: CGFloat) -> some View {
+        stroke(style: StrokeStyle(lineWidth: side / 12, lineCap: .round, lineJoin: .round))
+            .frame(width: side, height: side).accessibilityHidden(true)
+    }
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        func line(_ x: CGFloat, _ y: CGFloat, _ x2: CGFloat, _ y2: CGFloat) {
+            p.move(to: CGPoint(x: x, y: y))
+            p.addLine(to: CGPoint(x: x2, y: y2))
+        }
+        // (angles grow clockwise on screen; a turn from a larger to a smaller one goes the other way)
+        func turn(_ x: CGFloat, _ y: CGFloat, _ radius: CGFloat, _ from: Double, _ to: Double) {
+            p.addArc(center: CGPoint(x: x, y: y), radius: radius, startAngle: .degrees(from), endAngle: .degrees(to), clockwise: to < from)
+        }
+        func corner(_ x: CGFloat, _ y: CGFloat, _ x2: CGFloat, _ y2: CGFloat, _ radius: CGFloat) {
+            p.addArc(tangent1End: CGPoint(x: x, y: y), tangent2End: CGPoint(x: x2, y: y2), radius: radius)
+        }
+        switch self {
+        case .settings:
+            line(14, 17, 5, 17)
+            line(19, 7, 10, 7)
+            p.addEllipse(in: CGRect(x: 14, y: 14, width: 6, height: 6))
+            p.addEllipse(in: CGRect(x: 4, y: 4, width: 6, height: 6))
+        case .microphone:
+            line(12, 19, 12, 22)
+            line(19, 10, 19, 12)
+            turn(12, 12, 7, 0, 180)
+            p.addLine(to: CGPoint(x: 5, y: 10))
+            p.addRoundedRect(in: CGRect(x: 9, y: 2, width: 6, height: 13), cornerSize: CGSize(width: 3, height: 3))
+        case .microphoneOff:
+            line(12, 19, 12, 22)
+            line(15, 9.34, 15, 5)
+            turn(12, 5, 3, 0, -153.7)
+            p.move(to: CGPoint(x: 16.95, y: 16.95))
+            turn(12, 12, 7, 45, 180)
+            p.addLine(to: CGPoint(x: 5, y: 10))
+            p.move(to: CGPoint(x: 18.89, y: 13.23))
+            turn(12, 12, 7, 10.1, 0)
+            p.addLine(to: CGPoint(x: 19, y: 10))
+            line(2, 2, 22, 22)
+            line(9, 9, 9, 12)
+            turn(12, 12, 3, 180, 45)
+        case .speaker, .speakerOff:
+            p.move(to: CGPoint(x: 11, y: 12))
+            corner(11, 3, 6, 8, 0.705)
+            corner(6, 8, 2, 8, 1.4)
+            corner(2, 8, 2, 16, 1)
+            corner(2, 16, 6, 16, 1)
+            corner(6, 16, 11, 21, 1.4)
+            corner(11, 21, 11, 12, 0.705)
+            p.closeSubpath()
+            if self == .speaker {
+                p.move(to: CGPoint(x: 16, y: 9))
+                turn(12, 12, 5, -36.87, 36.87)
+                p.move(to: CGPoint(x: 19.364, y: 5.636))
+                turn(13, 12, 9, -45, 45)
+            } else {
+                line(22, 9, 16, 15)
+                line(16, 9, 22, 15)
+            }
+        case .waiting:
+            line(12, 2, 12, 6)
+            line(16.2, 7.8, 19.1, 4.9)
+            line(18, 12, 22, 12)
+            line(16.2, 16.2, 19.1, 19.1)
+            line(12, 18, 12, 22)
+            line(4.9, 19.1, 7.8, 16.2)
+            line(2, 12, 6, 12)
+            line(4.9, 4.9, 7.8, 7.8)
+        }
+        return p.applying(CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24).concatenating(.init(translationX: rect.minX, y: rect.minY)))
+    }
+}

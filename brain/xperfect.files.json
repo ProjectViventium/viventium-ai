@@ -1650,7 +1650,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "386c4e5642feb06690dc91df7ba68847482b9d3ed448132e3377fabdfebf056e"
+      "sha256": "16af6a77b4be58125cf6203cbba4e96b66b9197b79dbbe89997501129f42347a"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -1762,7 +1762,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/service.py": {
       "executable": false,
-      "sha256": "c234b5889fc6383c968f60a0e0563388d78771d4222253449f0f8b7c603aed16"
+      "sha256": "4517969bb49e750ca406bc31591a0e14d359bfde6383c100c9ffbde65124e252"
     },
     "runtime_phase1/src/workers_projects_runtime/service_assertions.py": {
       "executable": false,
@@ -2439,6 +2439,10 @@
     "runtime_phase1/tests/test_control_plane_mcp.py": {
       "executable": false,
       "sha256": "ffd2aa92858f371fbfd19308462e5216a8cd641e95b0933cc05185120264ea6e"
+    },
+    "runtime_phase1/tests/test_conversation_at_a_limit.py": {
+      "executable": false,
+      "sha256": "ade455dede723294ae460ca3a18ce9b55e314a67c04f594620d5a152172ca4fe"
     },
     "runtime_phase1/tests/test_conversation_attachment_ledger.py": {
       "executable": false,
@@ -3573,6 +3577,9 @@
     },
     "xperfect-0061-keep-current-result-notices-whole.patch": {
       "sha256": "aa40a1b0df4dede78b06778ea579b575fab174cc6ee39f42639b493773653b48"
+    },
+    "xperfect-0062-a-conversation-at-its-accounts-limit-ends-at-once-with-its-reason.patch": {
+      "sha256": "4e909f37c0f55acf6cd8c578523d9d59818152546e53090e520c41215ad3e1ab"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

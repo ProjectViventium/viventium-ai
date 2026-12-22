@@ -1,16 +1,21 @@
 """The few downloads outside package locks. Check bytes before publishing or executing them."""
 import argparse
+import email.utils
+import errno
 import hashlib
 import http.client
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 
@@ -133,38 +138,132 @@ def voice_notice():
     return ""
 
 
+class ToolUnavailable(ValueError):
+    """A supported tool must start successfully before setup can use it."""
+
+
+class Unverified(ValueError):
+    """These bytes do not match the release."""
+
+
+class DownloadSpace(OSError):
+    """The current transfer reached its reserved space."""
+
+
+class DownloadStalled(OSError):
+    """A new transfer and a resume both stopped at the same point."""
+
+
+class RetryDownload(OSError):
+    """Another verified transfer can make progress without repeating setup."""
+
+
+class TransferCut(RetryDownload):
+    """A response began but did not deliver the rest of the file."""
+
+
+# Temporary failures permit a fresh connection. Other client errors need a change or a server delay.
+RETRY_HTTP = (408, 421, 425, 500, 502, 503, 504)
+
+
+def receive(partial, url, spec, *, resume=True):
+    offset = partial.stat().st_size if resume and partial.exists() else 0
+    request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status == 206:
+                if not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
+                    raise Unverified("The server returned the wrong download range")
+            else:
+                offset = 0  # A server may ignore Range. Never append its full response.
+            # A complete answer with the wrong size is not an interrupted connection.
+            size, length = spec.get("size"), getattr(response, "length", None)
+            if size is not None and length is not None and (
+                    offset + length > size or (response.status == 200 and length != size)):
+                raise Unverified(f"{partial.name} has the wrong size")
+            with partial.open("ab" if offset else "wb") as handle:
+                # A sized read can lose everything since the last full block on a timeout.
+                since, received = time.monotonic(), 0
+                while True:
+                    try:
+                        chunk = response.read1(1 << 20)
+                    except (TimeoutError, ConnectionError, http.client.IncompleteRead) as error:
+                        raise TransferCut("Download interrupted") from error
+                    if not chunk:
+                        break
+                    if size is not None and handle.tell() + len(chunk) > size:
+                        raise Unverified(f"{partial.name} is larger than expected")
+                    handle.flush()  # Count short writes and other activity during a slow read.
+                    if shutil.disk_usage(partial.parent).free < 10 * 2**30 + len(chunk):
+                        raise DownloadSpace("Keep at least 10 GB free to download")
+                    handle.write(chunk)
+                    # Match the bootstrap transfer. A trickle can keep a socket open indefinitely.
+                    received += len(chunk)
+                    now = time.monotonic()
+                    if now - since >= 30:
+                        if received < 1024 * (now - since):
+                            raise TransferCut("Download stalled")
+                        since, received = now, 0
+            if getattr(response, "length", None):  # An early EOF can look like success on a sized read.
+                raise TransferCut("Download interrupted")
+    except urllib.error.HTTPError as error:
+        if offset and error.code in (400, 412, 416):
+            partial.unlink(missing_ok=True)
+        elif error.code not in RETRY_HTTP or (error.headers and error.headers.get("Retry-After")):
+            raise
+        raise RetryDownload(f"Download interrupted (HTTP {error.code})") from error
+    if not matches(partial, spec):
+        if size is not None and partial.stat().st_size < size:
+            if response.status == 200 and response.chunked:
+                raise Unverified(f"{partial.name} has the wrong size")
+            raise TransferCut(f"{partial.name} was interrupted")
+        raise Unverified(f"{partial.name} did not verify")
+
+
 def fetch(path, url, spec):
-    """Keep an interrupted transfer; replace a bad file only after its replacement verifies."""
+    """Only publish verified bytes. Retry this file first, before restarting all of setup."""
     if matches(path, spec):
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".part")
-    if partial.is_symlink():
+    if partial.is_symlink() or (partial.is_file() and partial.stat().st_nlink > 1):
         partial.unlink()
-    offset = partial.stat().st_size if partial.exists() else 0
-    request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            if offset and response.status == 206:
-                if not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
-                    partial.unlink(missing_ok=True)
-                    raise ValueError("The server returned the wrong download range")
-            else:
-                offset = 0  # A server may ignore Range; never append its full response.
-            with partial.open("ab" if offset else "wb") as handle:
-                while chunk := response.read(1 << 20):
-                    if shutil.disk_usage(path.parent).free < 10 * 2**30:
-                        raise OSError("Keep at least 10 GB free to download")
-                    handle.write(chunk)
-    except urllib.error.HTTPError as error:
-        if error.code == 416:
+    retried_clean, resume, stopped_at = False, True, None
+    for attempt in range(3):
+        if matches(partial, spec):  # Interrupted between the final write and publication.
+            break
+        if "size" in spec and partial.exists() and partial.stat().st_size >= spec["size"]:
+            partial.unlink()
+        try:
+            receive(partial, url, spec, resume=resume)
+            break
+        except Unverified:
             partial.unlink(missing_ok=True)
-        raise
-    if not matches(partial, spec):
-        if "size" in spec and partial.stat().st_size < spec["size"]:
-            raise ValueError(f"{path.name} was interrupted")
-        partial.unlink(missing_ok=True)
-        raise ValueError(f"{path.name} did not verify")
+            if retried_clean or attempt == 2:
+                raise
+            retried_clean = True  # One immediate clean request. Never loop on a wrong file.
+        except urllib.error.HTTPError:
+            raise  # A permanent refusal or an explicit wait belongs to the caller.
+        except (RetryDownload, urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as error:
+            if isinstance(error, urllib.error.URLError) and isinstance(error.reason, ssl.SSLCertVerificationError):
+                raise error.reason from error  # Keep certificate checks on. A different network can help.
+            if matches(partial, spec):  # The connection closed after the last byte.
+                break
+            resume = True
+            if isinstance(error, TransferCut) and partial.is_file():
+                saved = partial.stat().st_size
+                if stopped_at is not None and saved <= stopped_at:
+                    if attempt == 2:
+                        raise DownloadStalled("The download kept stopping at the same point") from error
+                    # A server can ignore Range and truncate every reply. Give a fresh connection
+                    # one full request. Keep the prefix until that connection actually answers.
+                    resume = False
+                    continue
+                stopped_at = saved
+            if attempt == 2:
+                raise
+            if attempt:
+                time.sleep(1)
     os.replace(partial, path)
 
 
@@ -263,20 +362,76 @@ def shared_tool(name):
     return ""
 
 
+def tool_version(program):
+    try:
+        result = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=15,
+                                stdin=subprocess.DEVNULL)
+        return result.stdout.strip() if not result.returncode else ""
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return ""
+
+
+def older_codex(version):
+    """Earlier clients lack isolated dynamic tools. They still work for their own Worker tasks."""
+    fields = version.split()
+    if len(fields) != 2 or fields[0] != "codex-cli":
+        return False
+    try:
+        parts = tuple(map(int, fields[1].split(".")[:2]))
+    except ValueError:
+        return False
+    return len(parts) == 2 and parts < (0, 179)
+
+
+def preferred_names():
+    """The only allowed overrides point to this release's own verified worker commands."""
+    directory = ROOT / "tools/harnesses/preferred"
+    if directory.is_symlink() or (directory.exists() and not directory.is_dir()):
+        raise ToolUnavailable("Invalid private command folder")
+    entries = list(directory.iterdir()) if directory.exists() else []
+    if any(entry.name not in {"claude", "codex"} or not entry.is_symlink()
+           or entry.readlink() != Path("..") / "bin" / entry.name for entry in entries):
+        raise ToolUnavailable("The private command folder contains an unexpected entry")
+    return [entry.name for entry in entries]
+
+
 def harness(name):
     shared = shared_tool(name)
+    private = ROOT / "tools/harnesses"
+    # Only the broken tool may take precedence over a shared one. A healthy sibling keeps its own path.
+    preferred = private / "preferred" / name
+    target = Path("..") / "bin" / name
+    preferred_names()
     if shared:
-        # Do not replace a tool another app uses. Record the version it actually reports.
-        result = subprocess.run([shared, "--version"], capture_output=True, text=True, timeout=15,
-                                stdin=subprocess.DEVNULL)
-        if result.returncode or not result.stdout.strip():
-            raise ValueError(f"{name} could not report its version")
-        home().mkdir(parents=True, exist_ok=True)
-        (home() / f"shared-{name}.json").write_text(json.dumps({"path": shared, "version": result.stdout.strip()}))
-        return
+        version = tool_version(shared)
+        if version:
+            if preferred.is_symlink() and preferred.readlink() == target:
+                preferred.unlink()
+            home().mkdir(parents=True, exist_ok=True)
+            (home() / f"shared-{name}.json").write_text(json.dumps({"path": shared, "version": version}))
+            if name == "codex" and older_codex(version):
+                # Optional chat compatibility. Leave the user's command and the Workers' PATH alone.
+                try:
+                    install_harness(name)
+                except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException):
+                    print("The Codex chat helper is unavailable. Other chat connections still work.", file=sys.stderr)
+            return
+    install_harness(name)
+    if shared or preferred.is_symlink():
+        if not tool_version(private / "bin" / name):
+            raise ToolUnavailable(f"{name} could not report its version")
+        if shared and not preferred.is_symlink():
+            preferred.parent.mkdir(exist_ok=True)
+            preferred.symlink_to(target)
+
+
+def install_harness(name):
     if harness_ready(name, full=True):
         return
-    pin = MANIFEST["harnesses"][name]["platforms"][platform.machine()]
+    try:
+        pin = MANIFEST["harnesses"][name]["platforms"][platform.machine()]
+    except KeyError as error:
+        raise ToolUnavailable(f"No verified {name} for this Mac") from error
     archive = home() / (name + ".tgz")
     print(f"  download: {name}", flush=True)
     fetch(archive, pin["url"], pin)
@@ -289,7 +444,7 @@ def harness(name):
         candidates = [p for p in stage.rglob("*") if p.name in (name, name + ".exe")
                       and p.is_file() and p.stat().st_mode & 0o111]
         if len(candidates) != 1:
-            raise ValueError(f"{name} has no unique executable")
+            raise ToolUnavailable(f"{name} has no unique executable")
         binary = candidates[0].relative_to(stage).as_posix()
         proof = {"pin": pin, "binary": binary, "files": files(stage), "stat": files(stage, hashes=False)}
         (stage / ".verified.json").write_text(json.dumps(proof))
@@ -305,7 +460,7 @@ def harness(name):
         pending.symlink_to(Path("..") / name / binary)
         os.replace(pending, link)
     if not harness_ready(name, full=True):
-        raise ValueError(f"{name} did not verify")
+        raise Unverified(f"{name} did not verify")
 
 
 def xperfect_proof(root=ROOT, pin=None):
@@ -352,14 +507,50 @@ def xperfect_check(root=ROOT, pin=None):
                 raise ValueError("The Workers' Git index does not match their pin or checked files")
 
 
+def retry_delay(value):
+    """Retry-After is a number of seconds or an HTTP date. Never display the header itself."""
+    value = (value or "").strip()
+    if value.isascii() and value.isdecimal():
+        return max(1, int(value)) if len(value) <= 9 else 3601
+    try:
+        return max(1, math.ceil(email.utils.parsedate_to_datetime(value).timestamp() - time.time()))
+    except (ValueError, OSError, TypeError, OverflowError):
+        return 60
+
+
+def refusal(error, *, report, background=None):
+    status = error.code
+    wait = error.headers.get("Retry-After") if error.headers else None
+    if status == 429 or (wait and status in RETRY_HTTP + (409, 413, 423)):
+        seconds = retry_delay(wait)
+        if seconds > 3600:
+            return 76
+        if report and (background or os.environ.get("VX_FROM_APP")):
+            marker = background or data("logs/blocked", ROOT)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=marker.parent, delete=False) as pending:
+                pending.write(f"download {seconds}\n".encode())
+            os.replace(pending.name, marker)
+        return 75
+    if status in (401, 403, 407, 451):
+        return 77
+    if (300 <= status < 500 and status not in RETRY_HTTP) or status in (501, 505):
+        return 69
+    return 1
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part", choices=("voice", "hearing", "harnesses", "claude", "codex", "xperfect", "upgrade-report"))
+    parser.add_argument("part", choices=("voice", "hearing", "harnesses", "preferred", "claude", "codex", "xperfect", "upgrade-report"))
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--prepare", action="store_true", help="report voice preparation for the running conversation")
+    parser.add_argument("--prepare", action="store_true", help="prepare hearing or voice in the background for the running conversation")
     parser.add_argument("--pending", action="store_true", help="mark voice preparation before starting its background process")
     parser.add_argument("--pin", help="the xPerfect gitlink already read by status")
     args = parser.parse_args()
+    # Foreground setup may stop the app. Optional speech downloads only defer their own retry.
+    background = None
+    if args.prepare and not args.check and args.part in ("hearing", "voice"):
+        background = data(f"logs/blocked-{args.part}", ROOT)
     try:
         if args.part == "upgrade-report":
             print(json.dumps(upgrade_report(), indent=2))
@@ -367,10 +558,18 @@ def main():
             voice_status("preparing")
         elif args.part == "xperfect":
             xperfect_check(pin=args.pin)
+        elif args.part == "preferred":
+            # Status checks use local file metadata. A new login checks every byte before running.
+            for name in preferred_names():
+                if not harness_ready(name, full=args.check):
+                    raise ToolUnavailable(f"{name} did not verify")
         elif args.part in ("harnesses", "claude", "codex"):
             for name in (("claude", "codex") if args.part == "harnesses" else (args.part,)):
                 if args.check:
-                    if not shared_tool(name) and not harness_ready(name, full=True):
+                    shared = shared_tool(name)
+                    if shared and not tool_version(shared):
+                        raise ToolUnavailable(f"{name} could not report its version")
+                    if not shared and not harness_ready(name, full=True):
                         raise ValueError(f"{name} did not verify")
                 else:
                     harness(name)
@@ -379,11 +578,34 @@ def main():
                 voice_status("preparing")
             for key in (("voice", "speech-tokenizer") if args.part == "voice" else ("turn-en", "turn-multilingual")):
                 snapshot(key, check=args.check, report=args.prepare)
+            if background:
+                background.unlink(missing_ok=True)
             if args.part == "voice" and args.prepare:
-                voice_status("ready")
+                # Managed speech still has to bind its server. Until then keep the configured backup.
+                voice_status("preparing" if os.environ.get("VX_MANAGED_VOICE") == "1" else "ready")
     except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException, subprocess.SubprocessError) as error:
         if args.part == "voice" and args.prepare:
             voice_status("failed")
+        if isinstance(error, DownloadStalled):
+            print(f"  {error}", file=sys.stderr)
+            return 79
+        if isinstance(error, ssl.SSLCertVerificationError):
+            print("  Could not verify the download service.", file=sys.stderr)
+            return 80
+        if isinstance(error, DownloadSpace) or (isinstance(error, OSError) and error.errno == errno.ENOSPC):
+            print("  Keep at least 10 GB free to download.", file=sys.stderr)
+            return 28  # vx asks for space and resumes the same transfer.
+        if isinstance(error, OSError) and (
+                error.errno in (errno.EROFS, errno.EDQUOT, errno.EFBIG, errno.EISDIR, errno.ENOTDIR)
+                or (isinstance(error, PermissionError) and error.filename is not None)):
+            print("  Could not save a setup file.", file=sys.stderr)
+            return 74
+        if isinstance(error, urllib.error.HTTPError):
+            print(f"  Download stopped (HTTP {error.code}).", file=sys.stderr)
+            return refusal(error, report=not args.check, background=background)
+        if isinstance(error, (ToolUnavailable, Unverified)):
+            print(f"  {error}", file=sys.stderr)
+            return 78 if isinstance(error, ToolUnavailable) else 65
         repair = ("Keep this copy and install a fresh copy of Viventium." if args.part == "xperfect" else
                   "Run ./vx up again to repair it.")
         print(f"  {args.part} is not ready. {repair}", file=sys.stderr)

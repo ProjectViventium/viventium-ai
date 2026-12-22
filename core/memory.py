@@ -43,6 +43,7 @@ import threading
 import socket
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -113,9 +114,26 @@ def embed(texts: list[str], timeout: float = 120.0) -> np.ndarray:
     """Unit vectors for these texts from the local embedding model. Raises when it does not answer (why_not says why
     in words)."""
     body = json.dumps({"model": EMBED_MODEL, "input": texts, "keep_alive": -1}).encode()
-    request = urllib.request.Request(EMBED_URL + "/api/embed", data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as reply:
-        vectors = np.asarray(json.load(reply)["embeddings"], dtype=np.float32)
+    if os.environ.get("VX_RUNTIME") == "live":
+        # A managed model belongs to this launch. Never give a note, question or record to another
+        # listener, HTTP proxy or redirect target. Independent test benches supply their own endpoint.
+        import http.client
+        port = _loopback_port()
+        if port is None or not _server_id():
+            raise OSError("No verified local embedding server")
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        try:
+            connection.request("POST", "/api/embed", body=body, headers={"Content-Type": "application/json"})
+            with connection.getresponse() as reply:
+                if reply.status != 200:
+                    raise OSError("Local embedding model did not answer")
+                vectors = np.asarray(json.load(reply)["embeddings"], dtype=np.float32)
+        finally:
+            connection.close()
+    else:
+        request = urllib.request.Request(EMBED_URL + "/api/embed", data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=timeout) as reply:
+            vectors = np.asarray(json.load(reply)["embeddings"], dtype=np.float32)
     return vectors / np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-9)
 
 
@@ -274,15 +292,94 @@ def _text_layer(db: sqlite3.Connection, root: Path) -> None:
             db.execute("INSERT OR REPLACE INTO meta VALUES('text', ?)", (TEXT_FORM,))
 
 
-def _server() -> bool:
-    """Whether the embedding server answers now (a refresh then embeds; else it keeps words only, for later)."""
-    if os.environ.get("MEMORY_EMBED") == "off":
-        return False
+def _loopback_port() -> int | None:
+    """The port of the configured meaning model (EMBED_URL, as the configuration that starts it gives it) when it is
+    plain HTTP on this Mac's loopback address; None for any other address."""
     try:
-        embed(["ready"], timeout=10.0)
-        return True
+        where = urllib.parse.urlsplit(EMBED_URL)
+        port = where.port
+    except ValueError:
+        return None
+    if where.scheme != "http" or where.hostname != "127.0.0.1" or where.path.strip("/") or where.query or not port:
+        return None
+    return port
+
+
+def _server_id() -> str:
+    """Passive identity of the meaning model that vectors are made with, never a request to it. In her live launch
+    (VX_RUNTIME=live, which vx exports to the parts it starts) it is the recorded local embedding process listening on
+    the configured port; nothing else counts there. Outside it (the bench, a test, a probe) the run's own configuration
+    supplies the endpoint and no process of ours is recorded for it, so the endpoint it names is the identity."""
+    if os.environ.get("MEMORY_EMBED") == "off":
+        return ""
+    if os.environ.get("VX_RUNTIME") != "live":
+        return f"endpoint:{EMBED_URL.rstrip('/')}" if EMBED_URL else ""
+    port = _loopback_port()
+    if port is None:
+        return ""
+    from core.state import logs
+    try:
+        target = logs() / "embed-model.pid"
+        if target.is_symlink() or target.stat().st_size > 20:
+            return ""
+        pid = int(target.read_text())
+        if pid <= 1:
+            return ""
+        from core import processes
+        from core.again import listening
+        file = logs() / "processes" / f"{pid}.json"
+        if file.is_symlink() or file.stat().st_size > 1024:
+            return ""
+        record = json.loads(file.read_text())
+        rows = processes.table()
+        group, state, birth = rows[pid]
+        if (group != pid or state.startswith("Z") or record.get("pid") != pid
+                or record.get("name") != "embed-model" or not processes.same(record, pid, birth, file)):
+            return ""
+        for child, (leader, status, started) in rows.items():
+            if leader == pid and not status.startswith("Z") and listening(child, port):
+                return f"{pid}:{birth}/{child}:{started}"
+    except Exception:  # noqa: BLE001  (missing or unproved owner: no readiness claim)
+        pass
+    return ""
+
+
+def _batch(texts: list[str], size: int, timeout: float = 120.0) -> np.ndarray:
+    """Do not mark text indexed on a short, invalid or incompatible embedding response."""
+    vectors = np.asarray(embed(texts, timeout=timeout), dtype=np.float32)
+    if (vectors.ndim != 2 or len(vectors) != len(texts) or not vectors.shape[1]
+            or (size and vectors.shape[1] * vectors.itemsize != size) or not np.isfinite(vectors).all()):
+        raise OSError("Incomplete or incompatible embeddings")
+    return vectors
+
+
+def _vector_size() -> int:
+    if os.environ.get("MEMORY_EMBED") == "off":
+        return 0
+    try:
+        probe = _batch(["ready"], 0, timeout=10.0)
+        return probe.nbytes if probe.any() else 0
     except Exception:  # noqa: BLE001  (away, slow or refusing: words only this time)
-        return False
+        return 0
+
+
+def _prepare_vectors(db: sqlite3.Connection, size: int) -> None:
+    """Retain words, retry invalid widths and incomplete files, including an older partial batch."""
+    with db:
+        changed = db.execute("UPDATE chunks SET vec=NULL WHERE vec IS NOT NULL AND "
+                             "(typeof(vec) != 'blob' OR length(vec) != ?)", (size,))
+        if changed.rowcount:
+            db.execute("INSERT OR REPLACE INTO meta VALUES('taken', COALESCE((SELECT value FROM meta WHERE key='taken'), 0) + 1)")
+        missing = [(path,) for path, count in db.execute(
+            "SELECT DISTINCT f.path, f.size FROM files f JOIN chunks c ON c.path=f.path "
+            "WHERE f.embedded=1 AND c.vec IS NULL AND length(c.text)>=?", (LEAST,)) if _wants_vectors(path, count)]
+        db.executemany("UPDATE files SET embedded=0 WHERE path=?", missing)
+        db.execute("INSERT OR REPLACE INTO meta VALUES('vector_bytes', ?)", (str(size),))
+
+
+def _expected_size(db: sqlite3.Connection) -> int:
+    row = db.execute("SELECT value FROM meta WHERE key='vector_bytes'").fetchone()
+    return int(row[0]) if row and str(row[0]).isdigit() else 0
 
 
 def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
@@ -302,25 +399,32 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
             return {"busy": True}
         db = _open()
         with db:
-            if (row := db.execute("SELECT value FROM meta WHERE key='model'").fetchone()) and row[0] != EMBED_MODEL:
-                db.execute("DELETE FROM chunks"); db.execute("DELETE FROM files")  # another model: other vectors
-            if (row := db.execute("SELECT value FROM meta WHERE key='life'").fetchone()) and row[0] != str(root):
-                db.execute("DELETE FROM chunks"); db.execute("DELETE FROM files")  # another Life folder
-            if (db.execute("SELECT value FROM meta WHERE key='chunker'").fetchone() or [""])[0] != CHUNKER:
-                db.execute("DELETE FROM chunks"); db.execute("DELETE FROM files")  # cut another way: built again
-            db.execute("INSERT OR REPLACE INTO meta VALUES('model', ?)", (EMBED_MODEL,))
-            db.execute("INSERT OR REPLACE INTO meta VALUES('life', ?)", (str(root),))
-            db.execute("INSERT OR REPLACE INTO meta VALUES('chunker', ?)", (CHUNKER,))
+            previous = dict(db.execute("SELECT key, value FROM meta"))
+            if (previous.get("model", EMBED_MODEL) != EMBED_MODEL or previous.get("life", str(root)) != str(root)
+                    or previous.get("chunker") != CHUNKER):
+                # A word-only rebuild under a different identity cannot inherit the previous model's receipt.
+                db.execute("DELETE FROM meta WHERE key IN ('embedding_server', 'vector_bytes')")
+                db.execute("DELETE FROM chunks")
+                db.execute("DELETE FROM files")
+            db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)",
+                           (("model", EMBED_MODEL), ("life", str(root)), ("chunker", CHUNKER)))
         _text_layer(db, root)
         with closed_file(INDEX.with_suffix(".fresh"), "w"):
             pass  # (its time: when the notes were last looked at, fresh_words)
         now = _files(root)
+        if vectors:
+            with db:
+                db.execute("DELETE FROM meta WHERE key='embedding_server'")
+        owner = _server_id() if vectors else ""
+        size = _vector_size() if vectors else 0
+        if size:
+            _prepare_vectors(db, size)
         had = {p: ((m, s), e, w) for p, m, s, e, w in db.execute("SELECT path, mtime_ns, size, embedded, words FROM files")}
         for path in [p for p in had if now.get(p) != had[p][0]]:
             with db:
                 db.execute("DELETE FROM chunks WHERE path=?", (path,)); db.execute("DELETE FROM files WHERE path=?", (path,))
             done["removed"] += path not in now
-        server = vectors and _server()
+        server = bool(size)
         if vectors and not server:
             done["vectors"] = "later: the embedding server did not answer"
         new = [p for p in now if now[p] != had.get(p, (None,))[0]]
@@ -351,7 +455,8 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
                 try:
                     for i in range(0, len(long), BATCH):
                         batch = long[i:i + BATCH]
-                        for at, vector in zip(batch, embed([f"{path}\n{_heading(every, j)}{every[j][1]}" for j in batch])):
+                        texts = [f"{path}\n{_heading(every, j)}{every[j][1]}" for j in batch]
+                        for at, vector in zip(batch, _batch(texts, size)):
                             vectors_of[at] = vector.tobytes()
                 except Exception as e:  # noqa: BLE001  (its server went away: words now, vectors on a later refresh)
                     server, wanted, vectors_of = False, False, {}
@@ -366,14 +471,20 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
             done["embedded"] += len(vectors_of)
             done["files"] += 1
         if not done.get("more") and server:
-            done["short"] = _short_vectors(db, began, seconds)
-        if not done.get("more") and server:
-            try:  # (her conversation record, newest first, in the time left)
+            try:
+                done["short"] = _short_vectors(db, began, seconds)
                 done.update(_refresh_said(db, began, seconds))
             except life.Unreadable:
                 done["said"] = "unreadable"  # (nothing of it added or kept while the change list cannot be read)
-            except OSError as e:  # (its server away: Life's files are kept, the record waits for the next refresh)
+            except Exception as e:  # noqa: BLE001  (keep the words, retry an interrupted embedding pass)
                 done["said"] = f"not now: {why_not(e)}"
+                done["vectors"] = f"later: {why_not(e)}"
+            if owner and "vectors" not in done and not done.get("more"):
+                if owner != _server_id():
+                    done["vectors"] = "later: the embedding server changed"
+                else:
+                    with db:
+                        db.execute("INSERT OR REPLACE INTO meta VALUES('embedding_server', ?)", (owner,))
         db.close()
     return {**done, "seconds": round(time.monotonic() - began, 1)}
 
@@ -409,11 +520,8 @@ def _short_vectors(db: sqlite3.Connection, began: float, seconds: float | None) 
         heads = [(db.execute("SELECT text FROM chunks WHERE path=? AND line<? AND ltrim(text) LIKE '#%' ORDER BY line DESC "
                              "LIMIT 1", (path, line)).fetchone() or [""])[0].split("\n")[0]
                  if not text.lstrip().startswith("#") else "" for _, path, line, text in batch]
-        try:
-            vectors = embed([f"{path}\n{head}\n{text}" if head else f"{path}\n{text}"
-                             for (_, path, _, text), head in zip(batch, heads)])
-        except Exception:  # noqa: BLE001  (its server away: on a later refresh)
-            break
+        vectors = _batch([f"{path}\n{head}\n{text}" if head else f"{path}\n{text}"
+                          for (_, path, _, text), head in zip(batch, heads)], _expected_size(db))
         with db:
             for (row, *_), vector in zip(batch, vectors):
                 db.execute("UPDATE chunks SET vec=? WHERE id=? AND vec IS NULL", (vector.tobytes(), row))
@@ -645,21 +753,26 @@ def _refresh_said(db: sqlite3.Connection, began: float, seconds: float | None) -
     """The record's messages in the index as they stand now: a message forgotten or changed since leaves it at once,
     then the ones not in it yet are embedded, newest first, until `seconds` (the next refresh or top-up goes on). A
     message already there as it stands is never embedded again."""
-    want, had = said_now(), {}
-    for line, text in db.execute("SELECT line, text FROM chunks WHERE path=? ORDER BY id", (SAID,)):
+    want, had, missing = said_now(), {}, set()
+    for line, text, absent in db.execute("SELECT line, text, vec IS NULL FROM chunks WHERE path=? ORDER BY id", (SAID,)):
         had.setdefault(line, []).append(text)
+        if absent:
+            missing.add(line)
     gone = [n for n in had if n not in want or had[n] != want[n][1]]
     with db:
         for n in gone:
             db.execute("DELETE FROM chunks WHERE path=? AND line=?", (SAID, n))
-    todo, done = [n for n in sorted(want, reverse=True) if n in gone or n not in had], {"said": 0, "dropped": len(gone)}
+    todo = [n for n in sorted(want, reverse=True) if n in gone or n not in had or n in missing]
+    done = {"said": 0, "dropped": len(gone)}
     for at in range(0, len(todo), BATCH):
         if seconds is not None and time.monotonic() - began > seconds:
             done["more"] = True
             break
         parts = [(n, piece) for n in todo[at:at + BATCH] for piece in want[n][1]]
-        vectors = embed([f"{_who(want[n][0])}\n{piece}" for n, piece in parts], timeout=30.0)
+        vectors = _batch([f"{_who(want[n][0])}\n{piece}" for n, piece in parts], _expected_size(db), timeout=30.0)
         with db:  # (a message's pieces land together)
+            for n in missing.intersection(todo[at:at + BATCH]):
+                db.execute("DELETE FROM chunks WHERE path=? AND line=?", (SAID, n))
             for (n, piece), vector in zip(parts, vectors):
                 db.execute("INSERT INTO chunks(path, line, text, vec) VALUES(?,?,?,?)", (SAID, n, piece, vector.tobytes()))
         done["said"] += len(parts)
@@ -810,7 +923,7 @@ def _index_now() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
     global _loaded
     root = life.life()
     try:
-        stamp = (INDEX.stat().st_mtime_ns, str(root))
+        stamp = (INDEX.stat().st_mtime_ns, str(root), EMBED_MODEL, CHUNKER)
     except OSError:
         return np.zeros((0, 1), dtype=np.float32), []
     if not root:  # no Life folder: no memory (a test without one never reads an index built from a real one)
@@ -819,16 +932,27 @@ def _index_now() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
         db = _open()
         mine = (db.execute("SELECT value FROM meta WHERE key='life'").fetchone() or [""])[0] == str(root) and (
             db.execute("SELECT value FROM meta WHERE key='chunker'").fetchone() or [""])[0] == CHUNKER
+        mine = mine and (db.execute("SELECT value FROM meta WHERE key='model'").fetchone() or [""])[0] == EMBED_MODEL
+        width = _expected_size(db)
         taken = (db.execute("SELECT value FROM meta WHERE key='taken'").fetchone() or ["0"])[0]
         # Only what was added since, when nothing was taken out (a top-up adds the record's newest messages every few
         # turns: the whole index read again each time took longer than a turn's wait). How far it was read is the
         # newest id among the rows read, never a max(id) read apart from them: a top-up committing between the two
         # reads listed its passages twice on the next reload
-        kept = _loaded if _loaded is not None and _loaded[0][1] == stamp[1] and _loaded[2] and _loaded[3] == taken else None
+        kept = _loaded if _loaded is not None and _loaded[0][1:] == stamp[1:] and _loaded[2] and _loaded[3] == taken else None
+        if not mine or (kept and width and kept[1].shape[1] * kept[1].itemsize != width):
+            kept = None
         since = kept[4] if kept else 0
         rows = db.execute("SELECT id, path, line, text, vec FROM chunks WHERE id > ? AND vec IS NOT NULL",
                           (since,)).fetchall() if mine else []  # (a passage found by words alone has no vector)
         db.close()
+        if rows:
+            if not width and kept:
+                width = kept[1].shape[1] * kept[1].itemsize
+            if not width and isinstance(rows[0][4], bytes):
+                width = len(rows[0][4])
+            if not width or width % 4 or any(not isinstance(r[4], bytes) or len(r[4]) != width for r in rows):
+                return np.zeros((0, 1), dtype=np.float32), []
         matrix = np.frombuffer(b"".join(r[4] for r in rows), dtype=np.float32).reshape(len(rows), -1) if rows \
             else np.zeros((0, 1), dtype=np.float32)
         listed = [(r[1], r[2], r[3]) for r in rows]
@@ -909,7 +1033,7 @@ def _nearest(query: str | list[str], k: int, under: tuple[str, ...], timeout: fl
     if not parts:
         return Near()
     try:
-        asked = np.concatenate([embed([ASK + part for part in parts[i:i + BATCH]], timeout=timeout)
+        asked = np.concatenate([_batch([ASK + part for part in parts[i:i + BATCH]], 0, timeout=timeout)
                                 for i in range(0, len(parts), BATCH)])
     except Exception as e:  # noqa: BLE001 (the server did not answer: said, and the word match still answers)
         return Near(answered=False, why=why_not(e))
@@ -2454,8 +2578,6 @@ def status() -> dict:
     search by meaning (its index, its model); the conversation record and the days a new conversation carries; the
     standing view and when it was written; the change list."""
     import datetime as dt
-    import socket
-    from urllib.parse import urlsplit
     from core import relationship
     root = life.life()
     core_file = root / "Views" / life.CORE_NAME if root else None
@@ -2463,15 +2585,11 @@ def status() -> dict:
         record = len(life.record_rows())
     except OSError:
         record = 0
-    parts = urlsplit(EMBED_URL)
-    try:
-        with socket.create_connection((parts.hostname or "127.0.0.1", parts.port or 80), timeout=0.3):
-            model = True
-    except OSError:
-        model = False
     index = stats() if root else {"index": False}
+    model = bool(index.pop("model_ready", False))
     built = life.core_applied(core_file) if core_file and core_file.exists() else 0  # (whole, or a section since)
-    return {"life": bool(root), "index": index, "meaning": bool(model and index.get("passages")), "model": model,
+    return {"life": bool(root), "index": index, "meaning": bool(model and index.get("vector_bytes")),
+            "model": model,
             "record": record, "carried_days": relationship.RECENT_SPAN / 86400,  # (a new conversation's span: core/relationship.recent)
             "core": dt.datetime.fromtimestamp(built).isoformat(timespec="minutes") if built else "",
             "core_due": bool(root and life.core_is_stale()) if built else False, **_list_state()}
@@ -2488,18 +2606,36 @@ def stats() -> dict:
     if not INDEX.exists():
         return {"index": False}
     db = _open()
+    meta = dict(db.execute("SELECT key, value FROM meta"))
+    current = (meta.get("model") == EMBED_MODEL and meta.get("life") == str(life.life())
+               and meta.get("chunker") == CHUNKER)
+    width = _expected_size(db)
+    low, high = db.execute("SELECT min(CASE WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END), "
+                           "max(length(vec)) FROM chunks WHERE vec IS NOT NULL").fetchone()
+    ready = (current and os.environ.get("MEMORY_EMBED") != "off" and (low is None or low == high == width)
+             and bool(meta.get("embedding_server")) and meta["embedding_server"] == _server_id())
     out = {"files": db.execute("SELECT count(*) FROM files").fetchone()[0],
            "passages": db.execute("SELECT count(*) FROM chunks").fetchone()[0],
-           "model": (db.execute("SELECT value FROM meta WHERE key='model'").fetchone() or [""])[0],
+           "model": meta.get("model", ""), "model_ready": ready,
+           "vector_bytes": width if width and low == high == width else 0,
            "bytes": INDEX.stat().st_size}
     db.close()
     return out
 
 
+def _refresh_command(options: list[str]) -> int:
+    result = refresh(seconds=60, vectors=False) if "--words" in options else refresh()
+    print(json.dumps(result))
+    if "--require-model" in options and (result.get("busy") or result.get("life") is False or result.get("more")
+                                         or "vectors" in result or not stats().get("model_ready")):
+        return 1  # Local keeps word search and retries meaning on the next keeper pass.
+    return 0
+
+
 if __name__ == "__main__":  # python -m core.memory refresh | stats | search "<query>"
     import sys
     if sys.argv[1] == "refresh":
-        print(json.dumps(refresh(seconds=60, vectors=False) if "--words" in sys.argv else refresh()))
+        sys.exit(_refresh_command(sys.argv[2:]))
     elif sys.argv[1] == "stats":
         print(json.dumps(stats()))
     elif sys.argv[1] == "search":

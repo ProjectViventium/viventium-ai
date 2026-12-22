@@ -172,6 +172,7 @@ export function refusedKey(option: Option, settings: Settings) {
 
 export function Missing({ option, refused }: { option: Option; refused?: boolean }) {
   if (!option.needs && !refused) return null;
+  if (option.companion) return <span className="vs-hint">Set up on Mac</span>;
   if (option.needs === 'model') return <Install item={option.install} />; // one click gets it
   return (
     <button

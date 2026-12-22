@@ -4,86 +4,149 @@ Your first conversation, with a picture of each step.
 
 **[Download for Mac](https://github.com/ProjectViventium/viventium-ai/releases/latest/download/Viventium-AI.dmg)**
 
+Using Terminal? [Install from source](#install-from-source).
+
 ## 1. Download and open
 
-Open the downloaded disk image. Drag **Viventium AI** into **Applications**.
+Open the downloaded disk image and drag **Viventium AI** into **Applications**. Apple has not notarized the app yet,
+so macOS stops the disk image or, later, the app: go to **System Settings › Privacy & Security**, click **Open
+Anyway**, enter your Mac password if prompted, and open it again. macOS asks this at most once for each.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/install-1-download.png">
-  <img src="images/install-1-download.jpg" alt="Drag Viventium AI on the right to the Applications folder on the left." width="524">
-</picture>
+<img src="images/install-1-download.png" alt="Drag Viventium AI from the left to Applications on the right, along a ribbon of glass. Under it, the Open Anyway step." width="524">
 
-Open **Viventium AI** from Applications. Look for the large **V** on its icon.
-If macOS blocks it, go to **System Settings › Privacy & Security**.
-Click **Open Anyway** and enter your Mac password if prompted.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/install-2-applications.png">
-  <img src="images/install-2-applications.jpg" alt="Finder shows Viventium AI selected in blue in the Applications folder." width="454">
-</picture>
+Open **Viventium AI** from Applications. Its icon is a **V** in coloured glass.
 
 ## 2. Let the Mac get ready
 
-Viventium downloads the tools it needs. If your Mac already has Homebrew, Viventium uses it.
-Otherwise, it keeps the tools in its own folder. You can connect your AI while setup continues.
+Viventium uses the tools already on your Mac. If your account cannot add tools to a shared
+Homebrew installation, Viventium gets its own verified tools in your user folder.
+Stay online while it downloads what it needs.
+If **This Mac is not online** appears, reconnect to the internet. Setup resumes automatically.
+Viventium retries interrupted downloads automatically. If the service asks you to wait, setup shows when
+it will resume, even if you reopen the app. If the connection keeps dropping at the same point,
+setup tries a fresh transfer and then waits for a reconnect. You can also click **Try again**.
+If Viventium cannot verify the download service, check your Mac’s date and time or try another network.
+Setup resumes when you reconnect. If it cannot save a file, check that you can save files in your home
+folder and click **Try again**. If you need more space, setup resumes when you make room.
+You can connect your AI while setup continues. If setup closes before the first answer,
+open the app again to continue. If a speech file has to wait, you can still
+type in a ready conversation. Only that download waits for its service to allow another attempt.
 
 ## 3. Connect your AI
 
-Click **Connect** beside **Claude**, **ChatGPT** or **Grok**. Sign in with that provider in your browser,
-then return to Viventium. To use an API key, click **+**. You can add more accounts later in Settings.
+While **Checking…** appears, Viventium is looking for an existing connection.
+If the check takes too long, **Check again** looks for a connection without starting sign-in.
+**Subscription** or an enabled switch means the account is already connected.
+If a plan is off or unavailable, you can choose a different plan.
+If the first plan cannot answer, connect another one. Setup can use it and keeps your saved preferences.
+While a plan check or approval is pending, setup can use another ready plan. It waits before using a saved API key.
+If your saved sign-in was rejected, choose **Reconnect**. If only a key is saved, **Connect plan** adds a subscription.
+Using a saved API key can incur charges.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/connect.png">
-  <img src="images/install-3-connect.jpg" alt="Connect your AI with Claude, ChatGPT or Grok" width="460">
-</picture>
+If Codex already has a compatible ChatGPT subscription, setup shows **ChatGPT** once with **via Codex**.
+You can start without another sign-in. At a plan limit, the reset time appears when the provider supplies it.
+You can choose another available plan. Codex can also run worker tasks.
+On a Mac with 32 GB of memory or more, you can run fully on the Mac with no account.
+If setup says **Optional**, you can skip sign-in.
 
-On a Mac with 32 GB of memory or more, Viventium can also start with no account and run fully on the Mac.
+If you need a connection, choose one account for chat. Click **Connect** beside it.
+A desktop app can be signed in while the browser still needs your approval.
+If you see **Getting ready** or **Connecting…**, wait.
+If you see **Finish in browser**, switch to your browser. It may recognize your account.
+Check the account shown, sign in if asked and approve access. Grok may show **Grok Build**.
+Return to Viventium when you finish. If sign-in fails, click **Retry** when it appears.
 
-On first launch, macOS may ask for microphone access as setup finishes. Choose **Allow** to talk by voice.
-You can also type.
+For an API key, click **or API key** beside the provider. If the option is hidden, click **+** first.
+You can also add accounts later in Settings.
+
+<img src="images/connect.png" alt="Connect your AI with Claude, ChatGPT or Grok" width="460">
+
+During setup, macOS asks for your folders, your calendar and your microphone, one after the other. Choose **Allow** for
+the microphone to talk by voice. You can also type.
 
 ## 4. Say hello
 
-When everything is ready, the conversation opens by itself. Viventium asks you one short question, by name, and waits
-for your answer: type, or press the microphone and talk. Then, unless your answer starts some work, it tells you about
-Wing and Settings, lighting each in the menu bar's panel.
+When everything is ready, the conversation opens by itself. Viventium asks you one short question, by name, and waits.
+Type at the bottom and press **Send**. If your answer starts a task, Viventium gets to work.
+Otherwise, the V panel in the menu bar can highlight Settings and, when voice is available, Wing.
 
-Some browsers keep a page silent until you click on it. If yours does, the page shows **Turn on sound**: click it
-(or click anywhere on the page, or start typing) and Viventium says hello. It waits for you rather than speak
-into silence.
+Look just above the message box for the selected model and plan. **Local** means chat uses a model on this Mac.
+Select that line to open **Brain**. At the top center, **Mode** turns voice on: tap **Talk**, **Wing** or
+**Listen only**. Tap another to change it, or tap the lit one to turn voice off.
+If you have two or more named inputs, use the arrow beside the microphone to choose one.
+Use the speaker to mute this page. Replies stay visible.
+Open **Settings** to follow the system appearance or choose a light or dark theme.
 
-For that first question, Viventium uses your name on the Mac (or your connected account's name), with the time, the
-time zone and the region your Mac is set to, and what it has learned about you so far (below). It asks for no
-permission. These go to the mind Viventium runs on (the one you connected, or the model on this Mac).
+The Mac window uses the microphone answer you gave macOS at setup, and asks nothing more.
+To change it, use **System Settings → Privacy & Security → Microphone**. A browser manages its own microphone permission.
 
-While the Mac gets ready, Viventium starts getting to know you. In the background, a Claude Worker reads your recent
-Claude Code conversations and a Codex Worker your Codex ones, each on its own account, and they write what they learn
-into your Life folder. Your first question may name one recent thing from them. Your browser history is read only while
-Viventium runs fully on this Mac, by the model on this Mac. Installing Viventium is the yes to this: nothing is asked.
+If a browser shows **Turn on sound**, click it to hear the greeting. If you muted playback, press the speaker again.
+
+While setup runs, Viventium looks for context for your first conversation. macOS may ask about your calendar and
+folders. You can decline and still chat. A folder you decline stays closed to Viventium, but declining does not stop
+the first look described below. Viventium saves what it learns in your Life folder, `~/Documents/Viventium/Life`, so
+it needs your Documents folder for that. Your chosen AI can use short observations and the name on your Mac or
+connected account to ask a first question.
+
+On Macs with a local memory model, that model reads parts of a few recent notes, documents and message exports in
+the Documents, Desktop and Downloads folders you allow. It does this at setup, and after an update from a version
+without it, until it has found something once. Up to three short phrases copied from those files, with the file's
+date, can reach the AI you connected; from this check, the files and their names do not. On an 8 GB Mac this local
+check is unavailable.
+
+When connected, a Claude Worker handles Claude Code history and a Codex Worker handles Codex history. Each uses its
+own account. On a new Mac, or where Viventium has not got to know you yet, the Worker's first look, and only that
+one, also goes through the folders you allowed, what your other apps keep in `~/Library/Application Support`, and
+your messages and mail if macOS lets it. macOS does not ask you about most of what those apps keep. Every later pass
+reads only the stored conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed
+unless you give Viventium AI Full Disk Access yourself in System Settings; it never asks for that. The first look
+needs 30 GB of free space and a connected Claude or ChatGPT plan, or the Local setup, where all of it stays on this
+Mac. Browser history stays on this Mac and is read only when Viventium runs fully on this Mac.
 
 ## Install from source
 
-Follow the [Terminal steps](../README.md#install) to start the conversation from source. Building the menu
-bar app and the nearby iPhone helper also needs Apple's Command Line Tools. Both come with the Mac download.
+On an 8, 16 or 24 GB Mac, setup in Terminal uses an AI account you already connected in Viventium.
+If asked, choose a listed plan for Claude, ChatGPT or Grok and approve access in your browser.
+
+You can chat without Apple’s developer tools. To build the menu bar app and nearby iPhone helper
+from source, install Apple’s Command Line Tools first. The Mac download includes both.
+
+In the [Terminal steps](../README.md#from-the-source), copy both lines together.
+If the first line is cut off, scroll the code block to the right to see the end.
+Keep Terminal open until setup finishes or Viventium says you can close it.
+Keep `viventium-ai-main`. It holds your history and settings. Run `./vx up` there to start Viventium again.
 
 ## Pair an iPhone
 
-[Build the companion app in Xcode](https://github.com/ProjectViventium/viventium-ai/blob/v0.5.1/ios/README.md#install-and-pair) using the same release as your Mac.
-On the Mac, open **Settings → Channels → Phone** and choose **Connect your phone**.
-With both devices on the same Wi-Fi, open the iPhone app and scan the code. Keep the Mac awake.
+**In the phone's browser,** on the same Wi-Fi as your Mac, with no app to install: on the Mac, open **Settings →
+Channels → Phone** and choose **No app on this phone? Pair in the browser**. Scan the code and follow the page. It
+has the phone trust your Mac's certificate once.
 
-Choose a face and size in chat. The phone button starts a call. Open the settings button to adjust captions
-and appearance on the iPhone.
+**With the iPhone app,** also away from home. It is not in the App Store yet, so you build it with Xcode 26 or
+later. Use the iPhone source from the same release as your Mac app.
 
-| Choose a face | Talk with captions | Adjust the display |
-| --- | --- | --- |
-| ![The Soulface menu in chat](images/iphone-face.jpg) | ![A call showing its caption and mode controls](images/iphone-call.jpg) | ![Appearance and caption settings](images/iphone-settings.jpg) |
+- **Mac download or Homebrew.** Find your Mac app’s version in [Releases](https://github.com/ProjectViventium/viventium-ai/releases). Download **Source code (zip)** and unzip it.
+- **Source install.** Use your existing folder.
+
+In that folder, open `ios/README.md` and follow **Install and pair**.
+It covers the build for your iPhone and the one that has voice away from home.
+Keep the Mac awake and both devices on the same Wi-Fi.
+On the Mac, open **Settings → Channels → Phone**. Click **Connect your phone** if shown.
+On the iPhone, open Viventium, scan the code and allow local network access if asked.
+
+Chat opens by itself. Tap **Talk**, **Wing** or **Listen** at the top to start voice, another to change it, and the
+lit one to turn it off. **Listen** is **Listen only** on the Mac. Live words show under the bar.
+Tap the sliders to open **Settings** for the appearance, the face's size, larger captions and permissions.
+
+| Chat | Voice, with **Talk** on |
+|---|---|
+| <img src="images/iphone-chat.jpg" alt="Chat on the iPhone, with Talk, Wing and Listen at the top" width="220"> | <img src="images/iphone-talk.jpg" alt="Talk is lit at the top: tap it again to turn voice off" width="220"> |
 
 ## The V in the menu bar
 
 Click the **V** to open the panel. Point at a control to see what it does at the top of the panel.
 
-Choose **Talk**, **Wing** or **Listen only** in the top row. You can speak without opening a page.
+If voice is available, choose **Talk**, **Wing** or **Listen only** in the top row. You can speak without opening a page.
 A dot on the V shows the active mode. Click the lit button again to return to chat only.
 Your choice stays in effect after a restart.
 
@@ -110,6 +173,9 @@ When the file is ready, select **Download** beside its name in the conversation.
 
 Open **Settings** from the V panel. At the top, choose where Viventium runs.
 With **Local** selected, you can see which model runs on your Mac.
+Once the chat model and tools are ready, you can reopen Local chat without Wi-Fi.
+If the optional memory model is unavailable, Local keeps word search working.
+It retries meaning search in the background without restarting your conversation.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="images/settings-dark.png">
@@ -131,17 +197,14 @@ Choose a region or a step to inspect it.
 The Mac needs more free space for the first setup.
 Free up the amount shown. Viventium goes on by itself.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="images/not-enough-space.png">
-  <img src="images/not-enough-space.jpg" alt="Not enough space. This Mac needs 18 GB more. Free the amount shown on your Mac." width="572">
-</picture>
+<img src="images/not-enough-space.png" alt="Not enough space. Free up 18 GB. Viventium goes on by itself." width="460">
 
 ### Viventium did not start
 
 A setup step did not finish. The window says which.
 Press **Try again**. Setup goes on from where it stopped.
 
-![Viventium did not start, with the reason](images/did-not-start.jpg)
+<img src="images/did-not-start.png" alt="Viventium did not start, with the reason and Try again" width="460">
 
 Still stuck? The window's one line names the step; include it when you ask for help.
 
@@ -159,7 +222,9 @@ leave the app and its files in place and ask for help.
 
 ## Later
 
-- In **Settings**, look under **This Mac** for **Open at login**.
+- The installed app opens by itself when you log in. A copy run from source does not. To stop that, open **Settings** and turn off **Open at login** under
+  **This Mac**. An update keeps your choice. After the first start macOS may show a notice, **App Background Activity**:
+  Viventium can run in the background. There is nothing to do.
 - **Turn off:** the power control in the V panel. Viventium rests until you open the app again, or until the Mac
   restarts when it starts at login.
 - **Installed from source:** the viventium-ai-main folder holds Viventium's conversation history and settings, so keep

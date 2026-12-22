@@ -18,6 +18,37 @@ const LIVE = path.join(STATE, 'core', 'call-live');
 const HOLDS = path.join(STATE, 'core', 'call-live.d', 'page');
 const HEALTH = `http://127.0.0.1:${process.env.AGENT_PORT ?? '8870'}/`;
 
+// Local speech starts independently of typing. Never expose process IDs to a client or
+// accept a previous launch's ready record while its replacement is loading.
+export async function hearing(): Promise<'preparing' | 'ready' | 'failed' | undefined> {
+  try {
+    await fs.access(path.join(LOGS, '.local-hearing'));
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'preparing';
+  }
+  try {
+    const [owner, record] = await Promise.all([
+      fs.readFile(path.join(LOGS, 'stt.pid'), 'utf8'),
+      fs.readFile(path.join(STATE, 'downloads', 'hearing.json'), 'utf8'),
+    ]);
+    const service = JSON.parse(record);
+    if (
+      !Number.isSafeInteger(service.owner) ||
+      service.owner < 2 ||
+      String(service.owner) !== owner.trim()
+    )
+      return 'preparing';
+    if (service.status === 'failed') return 'failed';
+    if (service.status !== 'ready' || !Number.isSafeInteger(service.pid) || service.pid < 2)
+      return 'preparing';
+    process.kill(service.owner, 0);
+    process.kill(service.pid, 0);
+    return 'ready';
+  } catch {
+    return 'preparing';
+  }
+}
+
 async function restarting(): Promise<boolean> {
   try {
     const pending = JSON.parse(await fs.readFile(path.join(LOGS, 'settings-pending.json'), 'utf8'));

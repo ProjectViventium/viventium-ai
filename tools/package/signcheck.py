@@ -5,8 +5,9 @@
                                   with hardened runtime and a secure timestamp, and none may be debugged.
   signcheck.py APP --stand-in     The same signing with an ad-hoc signature (a dry run of the signed build): hardened
                                   runtime everywhere; the test-only library exception only where Sparkle is in the app.
-  signcheck.py APP --ad-hoc       A release signed ad-hoc, with no Developer ID: every Mach-O sealed ad-hoc and valid,
-                                  none debuggable, no library exception (hardened runtime is not required).
+  signcheck.py APP --certificate  A release with no Developer ID: every Mach-O signed by the one certificate that
+                                  release-signing.json names, with hardened runtime, and none may be debugged. Asked of
+                                  codesign, not read: an app can claim any requirement it likes, or our identifier.
   ... --feed URL --update-key KEY The app carries exactly this update feed and EdDSA public key (a wrong key strands
                                   every install: no later update could be accepted).
   ... --previous OLD_APP          Sparkle's own update policy (Sparkle 2.10.1, SUUpdateValidator.m) from the installed
@@ -16,13 +17,19 @@ Every Mach-O in the app must be one the build makes (a stray binary, or one insi
 notary service). Each failure is one line; the exit status is 0 only when every check passes.
 """
 import argparse
+import hashlib
+import json
 import plistlib
+import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import zipfile
 from pathlib import Path
 
+PIN = Path(__file__).resolve().parent / 'release-signing.json'  # the one certificate (signing.sh make)
+IDENTIFIER = 'ai.viventium.light'
 LAUNCHER = 'Contents/MacOS/Viventium'
 NEARBY = 'Contents/Helpers/ViventiumNearby'
 SPARKLE = 'Contents/Frameworks/Sparkle.framework'
@@ -94,8 +101,29 @@ def signature(code: Path) -> dict:
     return info
 
 
-def check(app: Path, mode: str) -> list[str]:
+def meets(code: Path, requirement: str) -> bool:
+    """Whether the signature itself meets a requirement: codesign's answer, whatever the code says of itself."""
+    return subprocess.run(['codesign', '--verify', '--strict', f'-R={requirement}', str(code)], capture_output=True).returncode == 0
+
+
+def certificate(code: Path) -> str:
+    """The SHA-256 of the certificate that signed it, or an empty value."""
+    with tempfile.TemporaryDirectory() as folder:
+        subprocess.run(['codesign', '-d', f'--extract-certificates={folder}/c', str(code)], capture_output=True)
+        leaf = Path(folder) / 'c0'
+        return hashlib.sha256(leaf.read_bytes()).hexdigest() if leaf.is_file() else ''
+
+
+def asked_for(app: Path) -> str:
+    """The app's designated requirement: what macOS keeps beside everything a person allows this app."""
+    shown = subprocess.run(['codesign', '-d', '-r-', str(app)], capture_output=True, text=True).stdout
+    return next((line.split('=> ', 1)[1].strip() for line in shown.splitlines() if line.startswith('designated => ')), '')
+
+
+def check(app: Path, mode: str, pin: dict | None = None) -> list[str]:
     fails = []
+    if mode == 'certificate' and not (pin and re.fullmatch('[0-9a-f]{40}', pin.get('sha1', '')) and re.fullmatch('[0-9a-f]{64}', pin.get('sha256', ''))):
+        return [f'there is no release certificate yet ({PIN.name}, made once by signing.sh make)']
     found, packed = machos(app)
     sparkle = (app / SPARKLE).is_dir()
     expected = [LAUNCHER, NEARBY] + (SPARKLE_CODE if sparkle else [])
@@ -113,7 +141,7 @@ def check(app: Path, mode: str) -> list[str]:
         if not info['valid']:
             fails.append(f'{rel}: its signature does not verify (codesign --verify --strict)')
         flags = info['flags']
-        if 'runtime' not in flags and mode != 'ad-hoc':
+        if 'runtime' not in flags:
             fails.append(f'{rel}: no hardened runtime (flags {flags or "none"})')
         if info['entitlements'].get(DEBUGGABLE):
             fails.append(f'{rel}: {DEBUGGABLE} (a debuggable build is refused by the notary service)')
@@ -127,12 +155,19 @@ def check(app: Path, mode: str) -> list[str]:
                 fails.append(f'{rel}: {NO_LIBRARY_CHECK} (the stand-in exception must never ship)')
             teams.add(info['team'])
         else:
-            if 'adhoc' not in flags:
+            if mode == 'certificate':
+                if not meets(app / rel, f'certificate leaf = H"{pin["sha1"]}"') or certificate(app / rel) != pin['sha256']:
+                    fails.append(f'{rel}: not signed by the release certificate')
+            elif 'adhoc' not in flags:
                 fails.append(f'{rel}: a {mode} build is signed ad-hoc only (flags {flags})')
-            if library and mode == 'ad-hoc':
-                fails.append(f'{rel}: {NO_LIBRARY_CHECK} (the stand-in exception must never ship)')
-            elif library and not (rel == LAUNCHER and sparkle):
+            if library and not (rel == LAUNCHER and sparkle):
                 fails.append(f'{rel}: {NO_LIBRARY_CHECK} only on the launcher, and only with Sparkle in the app')
+    if mode == 'certificate':
+        # (for a certificate that signed itself, leaf and root are the same one; codesign writes either word)
+        wanted = [f'identifier "{IDENTIFIER}" and certificate {place} = H"{pin["sha1"]}"' for place in ('root', 'leaf')]
+        asked = asked_for(app)
+        if asked not in wanted or not meets(app, asked):
+            fails.append(f'macOS would not keep what a person allowed over an update: the app is known by {asked or "its build alone"}')
     if mode == 'release' and len(teams) > 1:
         fails.append(f'more than one team signs this app: {sorted(map(str, teams))}')
     whole = subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], capture_output=True, text=True)
@@ -187,12 +222,13 @@ def main() -> int:
     kind = parser.add_mutually_exclusive_group(required=True)
     kind.add_argument('--release', action='store_const', dest='mode', const='release')
     kind.add_argument('--stand-in', action='store_const', dest='mode', const='stand-in')
-    kind.add_argument('--ad-hoc', action='store_const', dest='mode', const='ad-hoc')
+    kind.add_argument('--certificate', action='store_const', dest='mode', const='certificate')
     parser.add_argument('--previous', type=Path)
     parser.add_argument('--feed')
     parser.add_argument('--update-key')
     args = parser.parse_args()
-    fails = check(args.app, args.mode)
+    pin = json.loads(PIN.read_text()) if PIN.is_file() else None
+    fails = check(args.app, args.mode, pin)
     if args.previous:
         fails += update_policy(args.previous, args.app, args.mode)
     if args.feed is not None or args.update_key is not None:

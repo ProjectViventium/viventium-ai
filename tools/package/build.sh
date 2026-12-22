@@ -8,9 +8,21 @@ version=${2:?Supply a version such as 0.1.0}
 build=${3:?Supply an increasing build number}
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$build" =~ ^[0-9]+$ ]]
 # VX_SIGN_STANDIN=1: a dry run of the signed build with no Apple account (ad-hoc, with hardened runtime). It is never
-# combined with a real identity, so its test-only library exception can never reach a release.
+# combined with a real identity, so an ad-hoc signature can never reach a release.
 if [ -n "${VX_SIGN_STANDIN:-}" ] && [ "${VX_SIGN_IDENTITY:--}" != - ]; then
   echo "VX_SIGN_STANDIN is a dry run: it signs ad-hoc only, never with $VX_SIGN_IDENTITY" >&2; exit 1
+fi
+# The release certificate (signing.sh) is not Apple's, so two things a Developer ID settles are said by the release:
+# VX_SIGN_TIMESTAMP=yes|no, whether Apple's time service signs for it, and VX_SIGN_LIBRARY=yes|no, whether the launcher
+# needs leave to load Sparkle, which carries the same certificate but no team.
+own=$(bash "$root/tools/package/signing.sh" id 2>/dev/null || true)
+if [ -n "$own" ] && [ "${VX_SIGN_IDENTITY:--}" = "$own" ]; then
+  for said in "${VX_SIGN_TIMESTAMP:-}" "${VX_SIGN_LIBRARY:-}"; do
+    case "$said" in yes|no) ;; *) echo "The release certificate needs VX_SIGN_TIMESTAMP and VX_SIGN_LIBRARY, yes or no" >&2; exit 1 ;; esac
+  done
+  : "${VX_SIGN_KEYCHAIN:?The release certificate needs VX_SIGN_KEYCHAIN, the file that holds its key}"
+else
+  own=
 fi
 mkdir "$out"
 out=$(cd "$out" && pwd)
@@ -32,7 +44,7 @@ bin="$app/Contents/MacOS/Viventium"
 peer="$app/Contents/Helpers/ViventiumNearby"
 mkdir -p "$app/Contents/Helpers" "$app/Contents/MacOS" "$app/Contents/Resources" "$tmp/AppIcon.iconset" "$volume"
 python3 "$root/tools/package/export.py" --payload "$app/Contents/Resources/Light"
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$root" python3 -c 'import json; from settings.catalog import setup_accounts; print(json.dumps(setup_accounts()))' \
+PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$root" python3 -c 'import json; from settings import setup_catalog; print(json.dumps(setup_catalog()))' \
   > "$app/Contents/Resources/SetupAccounts.json"
 sparkle=
 flags=()
@@ -59,8 +71,8 @@ swiftc -target arm64-apple-macos15.0 -O -module-cache-path "$tmp/modules" \
 swiftc -target arm64-apple-macos15.0 -O -module-cache-path "$tmp/modules" \
   -o "$peer" "$root/tools/nearby/main.swift"
 for side in 16 32 128 256 512; do
-  "$bin" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}.png" "$side"
-  "$bin" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}@2x.png" "$((side * 2))"
+  "$bin" "$root" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}.png" "$side"
+  "$bin" "$root" --icon "$tmp/AppIcon.iconset/icon_${side}x${side}@2x.png" "$((side * 2))"
 done
 iconutil -c icns -o "$app/Contents/Resources/AppIcon.icns" "$tmp/AppIcon.iconset"
 cat >"$app/Contents/Info.plist" <<EOF
@@ -83,6 +95,9 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>NSBonjourServices</key><array><string>_viventium._tcp</string><string>_viventium._udp</string></array>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
   <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Viventium keeps your Life folder here and uses your notes to get to know you.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Viventium looks for recent work on your Desktop to help you pick up where you left off.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Viventium looks for recent notes and exports here to understand what you are working on.</string>
   <key>NSMicrophoneUsageDescription</key><string>Viventium uses your microphone when you turn on voice in a conversation or the menu bar.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
@@ -118,10 +133,16 @@ app_options=()
 calendar_entitlement='<key>com.apple.security.personal-information.calendars</key><true/>'
 microphone_entitlement='<key>com.apple.security.device.audio-input</key><true/>'
 if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
+  library=""
+  if [ -n "$own" ]; then
+    if [ "$VX_SIGN_TIMESTAMP" = no ]; then sign_options=(--options runtime --timestamp=none); fi
+    sign_options+=(--keychain "$VX_SIGN_KEYCHAIN")
+    if [ -n "$sparkle" ] && [ "$VX_SIGN_LIBRARY" = yes ]; then library='<key>com.apple.security.cs.disable-library-validation</key><true/>'; fi
+  fi
   cat >"$tmp/app.entitlements" <<APP
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement</dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$library</dict></plist>
 APP
   app_options=(--entitlements "$tmp/app.entitlements")
 elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
@@ -147,14 +168,15 @@ if [ -n "$sparkle" ]; then
 fi
 codesign --force ${sign_options[@]+"${sign_options[@]}"} --sign "$identity" "$peer"
 codesign --force ${sign_options[@]+"${sign_options[@]}"} ${app_options[@]+"${app_options[@]}"} --sign "$identity" "$app"
-hdiutil create -volname "Viventium AI" -srcfolder "$layout" -fs HFS+ -format UDZO "$image"
-hdiutil attach -readonly -nobrowse -mountpoint "$volume" "$image"
+bash "$root/tools/package/dmg.sh" "$layout" "$image"
+hdiutil attach -readonly -noautoopen -nobrowse -mountpoint "$volume" "$image"
 mounted=1
 codesign --verify --deep --strict --verbose=2 "$volume/$app_name"
 ditto "$volume/$app_name" "$tmp/Applications/$app_name"
 hdiutil detach "$volume"
 mounted=
 codesign --verify --deep --strict --verbose=2 "$tmp/Applications/$app_name"
+if [ -n "$own" ]; then bash "$root/tools/package/signing.sh" check "$tmp/Applications/$app_name"; fi
 bash "$root/tools/package/check-launch.sh" "$tmp/Applications/$app_name"
 mv "$layout" "$out/DMG layout"
 mv "$image" "$out/Viventium AI.dmg"

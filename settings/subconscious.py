@@ -99,12 +99,19 @@ def merged(coordinator: dict, cortices: list[dict]) -> str:
     return "\n\n".join(part for part in (coordinator["before"], listed, coordinator["after"]) if part)
 
 
-def show() -> dict:
+def chosen() -> dict:
+    """The coordinator and the cards as they are set now: what came with Light, with what you changed."""
     base, saved = defaults(), cards.kept(PAGE)
     cortices = [{**c, **{f: v for f, v in saved.get("cards", {}).get(c["id"], {}).items() if f in FIELDS}} for c in base["cortices"]]
     cortices += [{"group": "own", "region": "", "does": "", "sign": "sparkles", "system": False, "hands_back": "thought", **own}
                  for own in saved.get("own", [])]
     coordinator = {**base["coordinator"], **{f: v for f, v in saved.get("coordinator", {}).items() if f in ("on", "runs_on", "effort", "wait")}}
+    return {"base": base, "saved": saved, "coordinator": coordinator, "cortices": cortices}
+
+
+def show() -> dict:
+    now = chosen()
+    base, saved, coordinator, cortices = now["base"], now["saved"], now["coordinator"], now["cortices"]
     env, last = _profile(), _last()
     from brain import rounds
     for c in cortices:

@@ -37,6 +37,9 @@ public final class Relay: @unchecked Sendable {
         guard door.scheme?.lowercased() == "wss", let host = door.host, !host.isEmpty,
               let number = UInt16(exactly: door.port ?? 443), number > 0,
               let port = NWEndpoint.Port(rawValue: number) else { throw RelayError.notTheDoor }
+        if nearby?.usesCompanion == true || CompanionRelay.forced {
+            guard nearby?.signaling(for: door) != nil else { throw RelayError.notTheDoor }
+        }
         let local = NWParameters.tcp
         // (bound to 127.0.0.1, so only this phone reaches it. Not `acceptLocalOnly`: on iOS that resets every loopback
         // connection)
@@ -60,16 +63,19 @@ public final class Relay: @unchecked Sendable {
         }
         listener.newConnectionHandler = { [weak relay] inbound in  // (on the relay's queue)
             guard let relay, !relay.stopped else { return inbound.cancel() }
-            var targets = names.map { name in
+            // A first local call can outlive enrollment. Recheck before each reconnect.
+            let managed = nearby?.canRelay == true || CompanionRelay.forced
+            var targets = (managed ? [] : names).map { name in
                 Self.outbound(to: .hostPort(host: .init(reach ?? name), port: port),
                               name: name, queue: relay.queue, trusts: trusts)
             }
             if let endpoint = nearby?.signaling(for: door) {
                 targets.insert(Self.outbound(to: endpoint, name: host, queue: relay.queue, trusts: trusts), at: 0)
             }
+            guard !targets.isEmpty else { return inbound.cancel() }
             let dial = Dial(relay: relay, inbound: inbound, targets: targets)
             relay.carried.append(dial)
-            dial.start(on: relay.queue)
+            dial.start(on: relay.queue, timeout: managed ? 16 : 4)
         }
         listener.start(queue: relay.queue)
         relay.queue.asyncAfter(deadline: .now() + 5) { opened.resume(.failure(RelayError.closed)) }  // (never ready)
@@ -88,18 +94,25 @@ public final class Relay: @unchecked Sendable {
         }
     }
 
-    /// Close the door and every connection it carries (the call ended). Nothing is taken after this.
+    /// Close the door (the call ended). Nothing is taken after this. LiveKit has just sent its goodbye and closes its own
+    /// end within 250 ms, so a connection in use ends with it. Cut at once, the goodbye was lost on a slow way to the Mac:
+    /// the old call stayed in the room for 20 seconds and the next one was refused. After a second nothing is left open.
     public func stop() {
         queue.async { [self] in
+            guard !stopped else { return }
             stopped = true
             listener.cancel()
-            let calls = carried
-            carried.removeAll()
-            calls.forEach { $0.close() }
+            carried.filter { !$0.selected }.forEach { $0.close() }
+            queue.asyncAfter(deadline: .now() + 1) { [self] in
+                let calls = carried
+                carried.removeAll()
+                calls.forEach { $0.close() }
+            }
         }
     }
 
     static func outbound(to endpoint: NWEndpoint, name: String, queue: DispatchQueue,
+                          handoff: Bool = false, wifi: Bool = false,
                           trusts: @escaping @Sendable (SecTrust, String) -> Bool) -> NWConnection {
         let tls = NWProtocolTLS.Options()
         sec_protocol_options_set_tls_server_name(tls.securityProtocolOptions, name)
@@ -109,7 +122,13 @@ public final class Relay: @unchecked Sendable {
             if !trusted { Self.log.error("his Mac's call door: not the root scanned or pinned, closed") }
             complete(trusted)
         }, queue)
-        let options = NWParameters(tls: tls, tcp: .init())
+        let tcp = NWProtocolTCP.Options()
+        if handoff {
+            sec_protocol_options_add_tls_application_protocol(tls.securityProtocolOptions, CallStream.alpn)
+            tcp.noDelay = true
+        }
+        let options = NWParameters(tls: tls, tcp: tcp)
+        if wifi { options.requiredInterfaceType = .wifi }
         if case .service = endpoint { PeerRoute.enableWiFi(options) }
         return NWConnection(to: endpoint, using: options)
     }
@@ -121,7 +140,7 @@ public final class Relay: @unchecked Sendable {
         private let inbound: NWConnection
         private var targets: [NWConnection]
         private var alternate: [NWConnection]
-        private var selected = false
+        private(set) var selected = false  // (a way to the Mac is chosen and carries bytes)
 
         init(relay: Relay, inbound: NWConnection, targets: [NWConnection]) {
             self.relay = relay
@@ -130,7 +149,7 @@ public final class Relay: @unchecked Sendable {
             alternate = Array(targets.dropFirst())
         }
 
-        func start(on queue: DispatchQueue) {
+        func start(on queue: DispatchQueue, timeout: Int) {
             inbound.stateUpdateHandler = { [weak self] state in
                 switch state {
                 case .failed, .cancelled: self?.close()
@@ -159,7 +178,7 @@ public final class Relay: @unchecked Sendable {
             targets.first?.start(queue: queue)
             // A stalled lookup must leave time for the alternate within the existing deadline.
             queue.asyncAfter(deadline: .now() + 1) { [weak self] in self?.tryAlternate(on: queue) }
-            queue.asyncAfter(deadline: .now() + 4) { [weak self] in
+            queue.asyncAfter(deadline: .now() + .seconds(timeout)) { [weak self] in
                 if let self, !selected { close() }
             }
         }

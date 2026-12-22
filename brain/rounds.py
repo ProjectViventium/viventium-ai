@@ -779,9 +779,19 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
     by side, as designed, instead of in turn at xPerfect's one-at-a-time fence (a second waited up to 120 s, then
     had no room). Its cost on Hybrid: xPerfect wakes the coordinator once when each such run ends, one short report."""
     from brain import xperfect
+    from core import accounts
+
+    async def own_sign_in(token: str, missing: str = "") -> None:
+        """Whether a harness's own sign-in, apart from the chat's, was there for this run (accounts.ALONE): its row in
+        Settings asks for it once one found it missing. Nothing is kept here of any other account, as before."""
+        if token in accounts.ALONE and (not missing or accounts.kind(missing) == "sign_in"):
+            with contextlib.suppress(OSError, ValueError):
+                await (asyncio.to_thread(accounts.down, token, missing, alone=True) if missing
+                       else asyncio.to_thread(accounts.up, token, alone=True))
     try:
         xp = _xp()
         order = await xp.routes([where.harness, *xperfect.backups(where.harness)])
+        order.sort(key=lambda t: t in accounts.ALONE and accounts.resting(t, alone=True))  # (that one missing: last)
     except Exception as e:  # noqa: BLE001 (no xPerfect here: no thought)
         return "", f"no_xperfect:{type(e).__name__}"
     busy_place = getattr(xperfect, "PlaceBusy", None)  # (xPerfect's typed answer, where it is there)
@@ -862,6 +872,7 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
                 return failed("your_work")
             if busy_place is not None and isinstance(e, busy_place):
                 return failed(f"place_busy:{getattr(e, 'capacity_class', '') or 'full'}")
+            await own_sign_in(token, xperfect.failure_class_of(e) or "unknown")
             return failed(type(e).__name__)
         finally:
             if (part := _PART.get()) is not None:
@@ -896,8 +907,10 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
             return failed("unframed")
         if outcome["state"] == "completed":
             ran.update(route=token, model=outcome.get("model") or (_plan_option(harness) or {}).get("model", harness))
+            await own_sign_in(token)
             return outcome["output_text"], "ok"
         why = outcome["failure_class"] or outcome["state"]
+        await own_sign_in(token, why)
         failed(why)  # no route answered yet; failure alone is not fallback use
         if outcome["failure_class"] not in xperfect.ROUTE_DOWN:
             break

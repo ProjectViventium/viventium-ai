@@ -3210,6 +3210,14 @@ a.vs-act {
   }
 }
 @media (max-width: 520px) {
+  /* Keep each mode and its description anchored as the hint changes width. */
+  #voice .vs-foot > .vs-seg {
+    flex-basis: 100%;
+    justify-content: center;
+  }
+  #voice .vs-foot .vs-seg-tip {
+    max-width: 100%;
+  }
   .vs-seg-tip {
     right: auto;
     left: 0;

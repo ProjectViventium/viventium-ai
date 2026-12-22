@@ -135,7 +135,7 @@ async def _helper(path, pin, *ports, address, proof, timeout=12):
         raise
 
 
-async def _serve(folder: Path, env: dict, door_pass: str) -> None:
+async def _serve(folder: Path, env: dict, door_pass: str, home=None) -> None:
     address, saved = env["VX_NEARBY_ADDRESS"], env["VX_LAN_NETWORK"]
 
     def current():
@@ -154,6 +154,7 @@ async def _serve(folder: Path, env: dict, door_pass: str) -> None:
                                   near=lambda ip: ip == "127.0.0.1", own=lambda _: False,
                                   door_pass=door_pass, held=held)
     page.server.peer_current = current
+    page.server.handoff_home = home
     page.server.nearby_ports = f"{route.signal},{route.media}"
     page_port, call_port = page.server.server_port, call.sockets[0].getsockname()[1]
     serving = [asyncio.create_task(server.serve_forever()) for server in (page, call)]
@@ -202,12 +203,12 @@ async def _serve(folder: Path, env: dict, door_pass: str) -> None:
         receipt.unlink(missing_ok=True)
 
 
-async def run(folder: Path, env: dict, door_pass: str) -> None:
+async def run(folder: Path, env: dict, door_pass: str, home=None) -> None:
     """Keep Bonjour independent from the ordinary doors. Retry after a network
     change, denied permission, a name conflict, or a delayed LiveKit start."""
     while True:
         try:
-            await _serve(folder, env, door_pass)
+            await _serve(folder, env, door_pass, home)
         except INVALID as error:
             log.info("nearby Wi-Fi unavailable (%s)", type(error).__name__)
         await asyncio.sleep(5)

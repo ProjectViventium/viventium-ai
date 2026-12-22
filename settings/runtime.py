@@ -34,7 +34,7 @@ from core.paths import data
 
 from core.harness_status import Connection, connection
 from settings import catalog, install, store
-from settings.store import ROOT, clean_env, private_open, private_write, read
+from settings.store import ROOT, clean_env, private_open, private_write, read, write
 
 OFFLINE = os.environ.get("VX_SETTINGS_OFFLINE") == "1"  # tests: no Keychain, no network, no harness CLIs
 # The test bench's page (tools/bench/bench.py): the menu bar, starting with this Mac and the app are this Mac's own and
@@ -432,6 +432,7 @@ def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY") -> str:
                 block["KEYS_OFF"] = " ".join(key for key in off if key != name)
                 store.save_block(path, block)
         own_off(name, False)
+        store.write(LOGS / ".first-key", name)  # (its name: setup takes no other saved key in its place, setup_mind)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return "The key was saved. Viventium could not turn it on. Try again."
     return ""
@@ -445,6 +446,7 @@ def _signing() -> Path:
     return LOGS / "settings-signing-in.json"  # (a harness's own sign-in started here: {name: when})
 
 
+LOGIN_FOR = 900.0  # s a harness's own login may wait for the person in their browser (worker_sign_in_done)
 SIGNING_FOR = 300.0  # s such a sign-in is looked at afresh at every look, until it is signed in
 _cache_lock = threading.Lock()  # (one look asks two sign-ins at once; each keeps its answer in the same file)
 
@@ -501,12 +503,25 @@ def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subpro
 
 def _signed_in(name: str, *, setup: bool = False) -> bool:
     spec, waiting = catalog.SIGN_INS[name], signing_in(name)
-    known = _kept(_sign_ins())
+    with _cache_lock:
+        known = _kept(_sign_ins())
     # The setup window looks every two seconds: a sign-in made in another app must not wait a minute, and a slow tool
-    # must not hold up finding another account (its rows are asked side by side: service.setup_accounts).
-    max_age = 4 if setup else 60
+    # must not hold up finding another account (its rows are asked side by side: service.setup_accounts). Nor must a
+    # "signed out" its program said itself: she could answer on it again while the line under her reply still said "Needs
+    # setup". One that gave no answer (slow), or is not installed, keeps its minute.
+    last = known.get(name) or {}
+    said_out = last and not last.get("ok") and not last.get("unavailable") and install.tool_path(name)
+    max_age = 4 if setup or said_out else 60
+    # A working Claude Code command can use a key. First chat requires the
+    # same subscription as core.helpers._claude_signed_in, even on a cache hit.
+    chat = setup and name == "claude"
     if not waiting and name in known and 0 <= time.time() - known[name]["t"] < max_age:
-        return known[name]["ok"]
+        row = known[name]
+        if not chat or not row["ok"] or row.get("unavailable"):
+            return row["ok"]
+        if "chat" in row:
+            return row["chat"] is True
+    eligible = True
     ok, plan, unavailable, began = False, "", False, None
     if tool := install.tool_path(name):
         try:
@@ -514,6 +529,13 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
             status = connection(name, done.returncode)
             ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
             plan = _plan_said(name, done.stdout) if ok else ""
+            if chat and ok:
+                try:
+                    auth = json.loads(done.stdout)
+                except (TypeError, ValueError):
+                    auth = None
+                eligible = (isinstance(auth, dict) and auth.get("loggedIn") is True
+                            and auth.get("authMethod") == "claude.ai")
             began = getattr(done, "began", None)
         except (OSError, subprocess.TimeoutExpired):
             unavailable = True
@@ -530,17 +552,20 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
         known[name] = {"ok": ok, "t": time.time(), **({"plan": plan} if plan else {})}
         if unavailable:
             known[name]["unavailable"] = True
+        elif chat and ok:
+            known[name]["chat"] = eligible
         private_write(_sign_ins(), json.dumps(known))
         if ok and waiting:  # (signed in: nothing is under way any more)
             stamps = _kept(_signing())
             stamps.pop(name, None)
             private_write(_signing(), json.dumps(stamps))
-    return ok
+    return ok and eligible
 
 
 def sign_in_unavailable(name: str) -> bool:
     """The last check could not tell whether this tool is signed in (it did not answer in time, or cannot say)."""
-    return not (OFFLINE or BENCH) and _kept(_sign_ins()).get(name, {}).get("unavailable") is True
+    with _cache_lock:  # A concurrent worker check writes the same cache.
+        return not (OFFLINE or BENCH) and _kept(_sign_ins()).get(name, {}).get("unavailable") is True
 
 
 def _plan_said(name: str, said: str) -> str:
@@ -768,12 +793,24 @@ def own_signed_in(name: str) -> bool:
     return own_presence(name)[0]
 
 
-def own_off(name: str, off: bool) -> None:
+def setup_off(name: str) -> bool:
+    """Only setup's own switch may undo a decision made there. Preserve earlier Settings changes."""
+    flag = LOGS / f"{name}.off"
+    try:
+        return not flag.is_symlink() and read(flag) == "setup\n"
+    except (OSError, UnicodeError):
+        return False
+
+
+def own_off(name: str, off: bool, *, setup: bool = False) -> None:
     """The page's own switch for a sign-in of Light's own (logs/<name>.off, beside the profile marker): a call and
     Telegram read it before each request (brain/queen._turned_off), and no profile line can undo it. Off wins."""
     flag = LOGS / f"{name}.off"
     if off:
-        private_write(flag, "off\n")
+        if setup:
+            write(flag, "setup\n")
+        else:
+            private_write(flag, "off\n")
     else:
         flag.unlink(missing_ok=True)
 
@@ -796,7 +833,53 @@ def own_sign_in(name: str) -> dict:
         return {"on": own_signed_in(name) or bool(said.get("on")), **{k: said[k] for k in ("setup", "last", "checking") if k in said}}
     on, checking = own_presence(name)
     from core import grok_sign_in
-    return {**grok_sign_in.status(on=on), **({"checking": True} if checking else {})}
+    status = dict(grok_sign_in.status(on=on))
+    if on and (state := _plan_state(name)):
+        status["state"] = state
+    return {**status, **({"checking": True} if checking else {})}
+
+
+def _plan_state(name: str) -> str:
+    """Use the same failure lifetime in setup and Settings. A past outage cannot block a new start."""
+    from core import accounts
+    from settings.service import standing
+
+    return standing(accounts.states().get(accounts.route(name)), None, time.time())
+
+
+def check_existing_plan() -> bool:
+    """Ask the local CLI in a detached helper once per launch. The Settings request never waits for it."""
+    flag = LOGS / "settings-chat-check"
+    try:
+        with locked("settings-chat-check", wait=False) as gate:
+            if gate is None:
+                return True
+            if flag.is_symlink():
+                return False
+            if flag.is_file():
+                stamp = flag.stat().st_mtime_ns
+                age = (time.time_ns() - stamp) / 1e9
+                result = read(flag)
+                if result == "checking" and 0 <= age < 12:
+                    return True
+                # A temporary problem may be checked again. An unsupported account waits for a new start.
+                latest = max((p.stat().st_mtime_ns for p in (LOGS / "agent.pid", LOGS / ".first-ready") if p.is_file()), default=0)
+                if stamp >= latest and (result == "done" or 0 <= age < 60):
+                    return False
+            write(flag, "checking")
+            try:
+                env = clean_env()
+                if "VX_SETTINGS_ROOT" in os.environ:
+                    env["VX_SETTINGS_ROOT"] = os.environ["VX_SETTINGS_ROOT"]
+                subprocess.Popen([sys.executable, "-m", "settings", "check-chat-plan"], cwd=CODE, env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+            except OSError:
+                write(flag, "retry")
+                return False
+            return True
+    except (OSError, ValueError):
+        return False
 
 
 def chatgpt_status() -> dict:
@@ -805,7 +888,7 @@ def chatgpt_status() -> dict:
 
 
 def _chatgpt_status() -> dict:
-    from core import accounts, chatgpt_sign_in as sign_in
+    from core import chatgpt_sign_in as sign_in
 
     try:
         status = ({"state": "connected" if own_signed_in(sign_in.NEEDS) else "signed_out"} if OFFLINE
@@ -815,7 +898,7 @@ def _chatgpt_status() -> dict:
         status, registrations = {"state": "unavailable"}, []
     health = status["state"]
     if health == "connected":
-        found = accounts.states().get(accounts.route(sign_in.NEEDS), {}).get("state")
+        found = _plan_state(sign_in.NEEDS)
         status["state"] = {"down": "unavailable", "sign_in": "sign_in", "refused": "refused"}.get(found, health)
     # Reconnect starts from the registration in use, or from a new one ("Use another account") once that one was revoked
     # or its sign-in refused: its old registration can be refused for good (sent again after a revocation,
@@ -824,7 +907,8 @@ def _chatgpt_status() -> dict:
     return {**status, "on": health in ("connected", "limited", "refresh_unavailable", "unauthorized")
             or health == "unavailable" and bool(status.get("account")),
             "reconnect": "" if ended else status.get("account") or "",
-            "privacy": catalog.CHATGPT_PRIVACY, "registrations": registrations}
+            "privacy": sign_in.CODEX_PRIVACY if status.get("transport") == "codex" else catalog.CHATGPT_PRIVACY,
+            "registrations": registrations}
 
 
 def chatgpt_check(turning_on: bool = False) -> str:
@@ -839,6 +923,8 @@ def chatgpt_check(turning_on: bool = False) -> str:
         return ""
     try:
         sign_in.connection.check(off_too=turning_on)
+    except sign_in.Limited:
+        return "ChatGPT plan limit reached. Your current chat model is unchanged."
     except sign_in.NotSignedIn as error:
         if error.state != "off":
             with contextlib.suppress(OSError):
@@ -861,25 +947,36 @@ def connect_chatgpt(account: str | None) -> str:
     env = {**clean_env(), **{k: os.environ[k] for k in names if os.environ.get(k)}}
     if BENCH and (path := os.environ.get("VX_SIWC_CONSENT_FILE")):
         env["VX_SIWC_CONSENT_FILE"] = path
-    subprocess.Popen([sys.executable, "-m", "settings", "chatgpt-connect", account or ""], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
-                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    for _ in range(30):
-        status = chatgpt_sign_in.connection.status()
-        if status["pending"] or status.get("account") and status["state"] == "connected":
+    failed = "ChatGPT sign-in could not start."
+    try:
+        helper = subprocess.Popen([sys.executable, "-m", "settings", "chatgpt-connect", account or ""],
+                                  cwd=CODE, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+        for _ in range(30):
+            code = helper.poll()
+            if code is not None:
+                return "" if code == 0 else failed
+            if chatgpt_sign_in.connection.pending(opened=True):
+                return ""
+            time.sleep(0.05)
+        if helper.poll() == 0 or chatgpt_sign_in.connection.pending():
             return ""
-        time.sleep(0.05)
-    return "ChatGPT sign-in could not start."
+    except (OSError, ValueError):
+        pass
+    return failed
 
 
-def finish_chatgpt(account: str) -> None:
+def finish_chatgpt(account: str) -> bool:
     from core import accounts, chatgpt_sign_in as sign_in
 
     try:
         sign_in.browser_login(account or None,
                               consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") if BENCH else None)
     except (OSError, ValueError, sign_in.SignInError):
-        return
-    accounts.up(sign_in.NEEDS)
+        return False
+    if sign_in.connection.status().get("state") == "connected":
+        accounts.up(sign_in.NEEDS)
+    return True
 
 
 def cancel_sign_in(name: str) -> None:
@@ -902,13 +999,13 @@ def cancel_sign_in(name: str) -> None:
     own_known(name)
 
 
-def own_sign_in_done(name: str) -> None:
+def own_sign_in_done(name: str) -> bool:
     """A quiet helper of the page's (python -m settings own-sign-in NAME): xAI's device flow, its page opened in your
     browser, until you approve it, refuse it or it expires. Signed in: how her mind was last found is cleared, and a mind
     whose backup stood in for it comes back online at her next calm moment (as when a key is added)."""
     from core import accounts, grok_sign_in
     if grok_sign_in.login() != "signed_in":
-        return
+        return False
     own_known(name)  # (a running call or Telegram drops its old token at its next request: grok_sign_in's stamp)
     accounts.up(name)
     from settings import service, store
@@ -917,6 +1014,7 @@ def own_sign_in_done(name: str) -> None:
         env = store.values(now["profile"], service.KEYS)
         if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env):
             apply_when_idle(now["profile"], f"{name} sign-in")
+    return True
 
 
 def sign_in(name: str) -> str:
@@ -939,29 +1037,61 @@ def sign_in(name: str) -> str:
         began = time.time()
         # (a test's stand-ins of xAI, loopback only, go with it: core/grok_sign_in never sends anything else there)
         env = {**clean_env(), **{k: os.environ[k] for k in ("VX_STATE", "GROK_AUTH_ISSUER", "GROK_PLAN_URL") if os.environ.get(k)}}
-        subprocess.Popen([sys.executable, "-m", "settings", "own-sign-in", name], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(60):  # (its code, on the page as soon as xAI gives it; a result older than this start is not its)
-            _own_now.pop(name, None)
-            now = own_sign_in(name)
-            if now.get("setup") or float(now.get("at") or 0) >= began:
-                break
-            time.sleep(0.25)
-        now = own_sign_in(name)
-        own_known(name)
-        return "" if now.get("setup") or now.get("on") or grok_sign_in.under_way() else "Grok's sign-in could not start. Try again in a moment."
+        failed = "Grok's sign-in could not start. Try again in a moment."
+        try:
+            helper = subprocess.Popen([sys.executable, "-m", "settings", "own-sign-in", name],
+                                      cwd=CODE, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+            for _ in range(60):
+                code = helper.poll()
+                if code is not None:
+                    return "" if code == 0 else failed
+                if grok_sign_in.under_way().get("state") == "waiting" or grok_sign_in.kept_since(began):
+                    return ""
+                time.sleep(0.25)
+            return "" if helper.poll() == 0 or grok_sign_in.under_way() or grok_sign_in.kept_since(began) else failed
+        except (OSError, ValueError):
+            return failed
+        finally:
+            own_known(name)
     spec = catalog.SIGN_INS.get(name)
     if spec is None:
         return "That sign-in does not exist."
     if not install.tool_ready(name):
         return f"Install {install.name(name)} first."
     if not OFFLINE:
-        subprocess.Popen([install.tool_path(name), *spec["login"][1:]], cwd=ROOT, env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        # (a program that cannot say later whether it is signed in: a quiet helper waits for how its login ends)
+        login = ([sys.executable, "-m", "settings", "worker-sign-in", name] if name in _untold()
+                 else [install.tool_path(name), *spec["login"][1:]])
+        subprocess.Popen(login, cwd=CODE if name in _untold() else ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         env={**clean_env(), **{k: os.environ[k] for k in ("VX_STATE",) if os.environ.get(k)}},
                          stderr=subprocess.DEVNULL)
         with _cache_lock:  # (under way: asked again at every look until it is signed in, SIGNING_FOR at most)
             private_write(_signing(), json.dumps({**_kept(_signing()), name: time.time()}))
         recheck(name)
     return ""
+
+
+def _untold() -> dict[str, str]:
+    """The harnesses whose own program cannot say whether it is signed in, by their sign-in here (core/accounts.ALONE)."""
+    from core import accounts
+    return {accounts.PLANS[harness]: harness for harness in accounts.ALONE}
+
+
+def worker_sign_in_done(name: str) -> bool:
+    """A quiet helper of the page's (python -m settings worker-sign-in NAME): a harness's own login, from start to end,
+    where only its end says whether it is signed in now (_untold). Signed in: a miss its Workers found is cleared."""
+    from core import accounts
+    ok = False
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        ok = subprocess.run([install.tool_path(name), *catalog.SIGN_INS[name]["login"][1:]], cwd=ROOT, env=clean_env(),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=LOGIN_FOR).returncode == 0
+    if ok:
+        accounts.up(_untold()[name], alone=True)
+    with _cache_lock:  # (nothing is under way any more)
+        private_write(_signing(), json.dumps({k: v for k, v in _kept(_signing()).items() if k != name}))
+    return ok
 
 
 def local_models() -> set[str]:
@@ -1251,7 +1381,7 @@ def phone_renewed() -> bool:
 
 def phone_paired() -> bool:
     """Whether a phone is paired on this Mac now, as the page would let it in (call/ui/app/api/token/pairing.ts): the
-    round of pairings there is now ("paired": made with the first pairing, made new by Forget paired phones), a pairing
+    round of pairings there is now ("paired": made with the first pairing, ended by Forget paired phones), a pairing
     kept in that round (trusted.json, written at each pairing since the round began) whose phone trusts the root this
     Mac has now. A record left from an earlier setup, round or root, or one that cannot be read: no phone is set up
     (a record left from before would otherwise open /call's 10 minutes)."""
@@ -1269,12 +1399,12 @@ def phone_paired() -> bool:
 
 
 def forget_phones() -> str:
-    """Unpair every phone at once: a new round of pairings (not a secret), which the page reads at every request
-    (call/ui/app/api/token/pairing.ts), so every phone paired before is refused from its next request on, with no
-    restart; a code waiting to be typed is void too. Returns "" or why not. The Keychain is not touched."""
-    import secrets
+    """Unpair every phone at once: the round of pairings ends (the next pairing makes a new one), so the page refuses each
+    phone from its next request on (call/ui/app/api/token/pairing.ts, which also ends what a phone has open), the call's
+    door carries nobody (call/phone.py) and no relay is contacted (call/relay/access.py), with no restart; a code
+    waiting to be typed is void too. Returns "" or why not. The Keychain is not touched."""
     try:
-        private_write(phone_state() / "paired", secrets.token_hex(16))
+        (phone_state() / "paired").unlink(missing_ok=True)
         (phone_state().parent / "phone-pairing.json").unlink(missing_ok=True)
         (phone_state() / "trusted.json").unlink(missing_ok=True)  # (no phone paired: none to tell of a new root)
     except OSError:
@@ -1309,6 +1439,7 @@ RESTART_AGAIN = " Turn Viventium off and open it again to start with it."  # (th
 # switch-over (its verdict newer than this record) decides it alone: heard, and nothing is said; not heard, said as it is
 # now (no answer in time may pass by asking again; anything else needs another mind, chosen right here under Brain).
 RESTART_MIND = "Your change is saved, but Viventium's mind did not answer. Choose another one under Brain."
+RESTART_OFFLINE = "Your change is saved. This Mac is not online, and Viventium's mind needs a connection. It answers again once this Mac is back online."
 RESTART_SILENT = "Your change is saved, but Viventium's mind did not answer in time. Turn Viventium off and open it again to ask it again."
 
 
@@ -1330,7 +1461,7 @@ def applying() -> dict:
     if later or code in (["3"], ["4"]):  # (her mind's own latest result)
         if heard == ["answered"]:
             return {"state": "idle"}
-        return {"state": "failed", "why": RESTART_SILENT if heard == ["silent"] else RESTART_MIND}
+        return {"state": "failed", "why": {"silent": RESTART_SILENT, "offline": RESTART_OFFLINE}.get("".join(heard), RESTART_MIND)}
     return {"state": "failed", "why": RESTART_FAILED + ("" if BENCH else RESTART_AGAIN)}
 
 

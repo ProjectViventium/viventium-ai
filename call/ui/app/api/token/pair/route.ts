@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { allowed, fromPhone } from '../../settings/carry';
 import { newCode, redeem, trusted } from '../pairing';
+import { scanned } from '../settings/access';
 
 // Pairing the phone (../pairing.ts): this Mac's own page asks for a code to show (this computer only), and the phone,
 // at the phone address, types it once.
@@ -41,11 +42,16 @@ export async function PUT(req: Request) {
       ? new NextResponse(null, { status: 204, headers: { ...headers, 'Set-Cookie': renewed } })
       : new NextResponse('This phone is not paired.', { status: 403, headers });
   }
-  const cookie = await redeem(req, body?.code);
-  if (!cookie)
+  const phone = await redeem(req, body?.code);
+  if (!phone)
     return new NextResponse('That code did not work. Ask your Mac for a new one.', {
       status: 403,
       headers,
     });
-  return new NextResponse(null, { status: 204, headers: { ...headers, 'Set-Cookie': cookie } });
+  // (kept or not, the phone is paired: without it, Settings on the phone asks this Mac, as a phone paired before does)
+  await scanned(phone.settings, phone.before).catch(() => {});
+  return new NextResponse(null, {
+    status: 204,
+    headers: { ...headers, 'Set-Cookie': phone.cookie },
+  });
 }

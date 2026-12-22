@@ -7,6 +7,7 @@ import {
   useSessionContext,
   useTrackToggle,
 } from '@livekit/components-react';
+import { defaultInputInstead } from '@/lib/microphone-wish';
 
 const trackSourceToProtocol = (source: Track.Source) => {
   // NOTE: this mapping avoids importing the protocol package as that leads to a significant bundle size increase
@@ -71,11 +72,15 @@ export function useInputControls({
 }: UseInputControlsProps = {}): UseInputControlsReturn {
   const {
     local: { microphoneTrack },
+    room,
   } = useSessionContext();
 
   const microphoneToggle = useTrackToggle({
     source: Track.Source.Microphone,
-    onDeviceError: (error) => onDeviceError?.({ source: Track.Source.Microphone, error }),
+    onDeviceError: (error) =>
+      void defaultInputInstead(room, error, (why) =>
+        onDeviceError?.({ source: Track.Source.Microphone, error: why })
+      ),
   });
 
   const cameraToggle = useTrackToggle({

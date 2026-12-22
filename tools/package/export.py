@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Export the product from a private Git checkout without copying its history or runtime."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -29,7 +31,22 @@ IPHONE_PROJECT = {
     "ios/Light.xcodeproj/xcshareddata/xcschemes/Light.xcscheme", "ios/LightCore/Package.swift",
     "ios/Light/Info.plist", "ios/Light/Sources/Settings.bundle/Root.plist", "ios/Light/Sources/Fonts/InterTight-OFL.txt",
 }
-IPHONE_SWIFT = {"ios/Light/Sources", "ios/LightCore/Sources/LightCore", "ios/LightCore/Tests/LightCoreTests", "ios/LightUITests"}
+# (the phone's build tools, each read whole: build-device.sh keeps its execute bit, recovery_stats.py is what the build
+# runs, test_recovery_stats.py is the offline check ios/README.md tells the builder to run)
+IPHONE_TOOLS = {"ios/tools/build-device.sh", "ios/tools/recovery_stats.py", "ios/tools/test_recovery_stats.py"}
+# (the relay server's guide and build, where ios/README.md sends a self-hosted operator; each read whole; never in the app)
+RELAY_SERVER = {f"tools/companion-relay/{name}" for name in (
+    "README.md", "broker.py", "prepare.py", "quota.py", "requirements.txt", "test_service.py")}
+IPHONE_SWIFT = {"ios/Light/Sources", "ios/LightCore/Sources/LightCore", "ios/LightCore/Tests/LightCoreTests"}
+# The phone's test harness stays in the development checkout: the trial file, the app tests that drive it, their target
+# in the project, and every DEBUG branch (public_phone). A Release build compiles the same code from either source.
+PHONE_TRIAL = "ios/Light/Sources/PhoneTrial.swift"
+TEST_TARGET = re.compile(rb"^(\t+)AA0{20}2[0-9A]\b[^\n]*(?:,|;|\{\n(?s:.*?)^\1\};)\n", re.M)  # (its objects and each mention of them)
+EMPTY_SECTION = re.compile(rb"/\* Begin (\w+) section \*/\n/\* End \1 section \*/\n\n")
+TESTABLE = re.compile(rb"\n *<TestableReference\b.*?</TestableReference>", re.S)
+PRIVATE_PART = re.compile(rb"<!-- private -->\n.*?<!-- end private -->\n", re.S)
+PHONE_HARNESS = re.compile(rb"PhoneTrial|TrialWatch|LightUITests|RealPhoneTests|VIV_(?!FRESH_RTP\b)[A-Z]|"
+                           rb"^\s*#(?:else)?if\b.*\bDEBUG\b|<!-- (?:end )?private -->")
 SOUL_MODULES = {"call/ui/lib/soul/bodies/colin27.glb", "call/ui/lib/soul/bodies/brie-coat.webp"} | {f"call/ui/lib/soul/{module}.js" for module in (
     "art-format", "bodies/art", "bodies/brie", "bodies/catalog",
     "bodies/common", "bodies/field", "bodies/index", "expression", "forces",
@@ -51,12 +68,36 @@ BINARY = re.compile(
     r"speech/sounds/(?:chatterbox-turbo-8bit-default|xai-eve)/(?:chuckle|gasp|laugh|sigh)-[1-6]\.wav|"
     r"ios/Light/Sources/(?:Fonts/InterTight-Variable\.woff2|Assets\.xcassets/(?:"
     r"AppIcon\.appiconset/AppIcon-1024|Glass\.imageset/Glass|Mark\.imageset/Mark)\.png)|"
-    r"docs/images/[a-z0-9-]+\.(?:jpg|png)"
+    r"docs/images/[a-z0-9-]+\.(?:jpg|png)|tools/(?:menubar/icon|package/drag-window)\.webp"
 )
 RUNTIME_DIRS = {".git", ".github", ".next", ".venv", ".build", "__pycache__", "backups", "exports",
                 "logs", "models", "node_modules", "private", "screenshots", "sessions", "state"}
 EMAIL = re.compile(rb"(?<![\w@])([a-z0-9][a-z0-9._%+-]*@[a-z0-9.-]+\.[a-z]{2,})(?![\w.-])", re.I)
 PATH_OR_CHAT = re.compile(rb"(?<![\w.])/(?:Us" rb"ers|ho" rb"me)/[\w.-]+/|(?:co" rb"dex://|cla" rb"ude\.ai/chat/)")
+# What the phone project must never carry (ios/): a device id, a signing team (the builder passes theirs at build time,
+# ios/README.md), or an address at a named host outside the reviewed public sites and the reserved test names.
+DEVICE_ID = re.compile(rb"(?<![0-9A-Fa-f])0000[0-9A-Fa-f]{4}-[0-9A-Fa-f]{16}(?![0-9A-Fa-f])")
+SIGNING_TEAM = re.compile(rb"(?:DEVELOPMENT_TEAM|DevelopmentTeam)\s*=\s*\"?[A-Z0-9]{10}\b")
+URL_HOST = re.compile(rb"[a-z][a-z0-9+.-]*://(?:[^/\s@\"'<>]*@)?([A-Za-z0-9.-]+)", re.I)
+TEST_HOSTS = (b"example", b"test", b"local", b"localhost", b"invalid", b"internal", b"lan")  # (RFC 2606, 6761, 6762)
+PUBLIC_HOSTS = (b"example.com", b"example.org", b"example.net", b"apple.com", b"github.com", b"livekit.io", b"sil.org",
+                b"viventium.ai")
+
+
+def private_host(value):
+    """A named host in an address that is neither a reserved test name nor a reviewed public site."""
+    for found in URL_HOST.findall(value):
+        host = found.rstrip(b".").lower()
+        labels = host.split(b".")
+        if (len(labels) < 2 or not all(re.fullmatch(rb"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label) for label in labels)
+                or labels[-1].isdigit()):
+            continue  # (a bare name, a number address or a malformed name a test feeds in: not a site)
+        if labels[-1] in TEST_HOSTS or any(host == site or host.endswith(b"." + site) for site in PUBLIC_HOSTS):
+            continue
+        return True
+    return False
+
+
 APPROVED_ADDRESSES = {
     "call/ui/fonts/CommitMono-OFL.txt": {b"eigi0088" b"@gmail.com"},  # copyright notice
     "brain/night.py": {b"night" b"@viventium.invalid"},  # synthetic record source
@@ -64,6 +105,7 @@ APPROVED_ADDRESSES = {
         {b"pat.quill" b"@example.invalid"},  # the made-up address its own test redacts
 }
 APPROVED_PATHS = {  # made-up paths in a patch's own test, kept byte for byte so the patch still applies
+    "tools/companion-relay/README.md": {b"/ho" b"me/data/"},  # the relay host's own storage mount, no person's folder
     "brain/patches/xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch": {b"/Us" b"ers/someone/"},
     "brain/patches/xperfect-0044-a-claude-worker-that-links-no-file-delivers-the-files-its-tools-wrote.patch": {b"/Us" b"ers/synthetic/"},
     "brain/patches/xperfect-0058-a-failure-reason-keeps-no-e-mail-address-id-or-token.patch": {b"/Us" b"ers/synthetic-person/"},
@@ -76,7 +118,8 @@ APPROVED_NAME_LINES = {  # the maker's own lines, by the SHA-256 of each exact l
         "7329411fe4b6083c74573fcb6bd4a282ceb8df1e8376b5114f878a156dd3b011",  # line 3
     },
 }
-WORDS_CHECK = ROOT / "tests/probes/r52_public_docs.py"  # (the development checkout's: the public source has no tests)
+# The public words check lives only in the development checkout; an export of an export says it is not run.
+WORDS_CHECK = ROOT / "tests" / "probes" / "r52_public_docs.py"
 APPROVED_FINDINGS = {  # a secret scan's hit on a made-up value in a patch's own test: (file, rule, line): the value
     ("brain/patches/xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch", "generic-api-key", 144):
         b"token=" b"abcdef123456",
@@ -94,66 +137,161 @@ def selected(name, *, payload):
             or name.endswith((".local.env", ".env.local"))):
         return False
     if head == "ios":  # Xcode builds the phone separately. Keep user settings and signing data out.
-        return not payload and (name in IPHONE_PROJECT or BINARY.fullmatch(name) is not None or
-                                (path.suffix == ".swift" and path.parent.as_posix() in IPHONE_SWIFT) or
-                                (name.startswith("ios/Light/Sources/Assets.xcassets/") and path.name == "Contents.json"))
+        return not payload and name != PHONE_TRIAL and (
+            name in IPHONE_PROJECT | IPHONE_TOOLS or BINARY.fullmatch(name) is not None or
+            (path.suffix == ".swift" and path.parent.as_posix() in IPHONE_SWIFT) or
+            (name.startswith("ios/Light/Sources/Assets.xcassets/") and path.name == "Contents.json"))
     if head == "profiles":
         return name == "profiles/resources.tsv" or (
             len(path.parts) == 2 and path.suffix == ".env" and path.stem in PROFILES)
     if head in PRODUCT:
         return name != "brain/xperfect" and not name.startswith("brain/xperfect/") and name != "call/ui/README.md"
     return name == "tools/nearby/main.swift" or name.startswith(("tools/media/", "tools/menubar/", "tools/desktop/", "tools/system/")) or (
-        not payload and name.startswith("tools/package/")
+        not payload and (name.startswith("tools/package/") or name in RELAY_SERVER)
     )
+
+
+def public_phone(name, contents):
+    """A phone file as the public source carries it: without the test harness. The compiler's own rule decides what a
+    DEBUG branch is, through Apple's unifdef; Swift's one word it does not know is spelled its way and back."""
+    if name.endswith(".swift"):
+        cut = subprocess.run(["unifdef", "-t", "-UDEBUG"], input=contents.replace(b"#elseif", b"#elif"),
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if cut.returncode not in (0, 1):
+            raise SystemExit(f"The DEBUG branches could not be cut: {name}")
+        contents = cut.stdout.replace(b"#elif", b"#elseif")
+    elif name.endswith(".pbxproj"):
+        contents = EMPTY_SECTION.sub(b"", TEST_TARGET.sub(b"", contents))
+    elif name.endswith(".xcscheme"):
+        contents = TESTABLE.sub(b"", contents)
+    elif name.endswith(".md"):
+        contents = PRIVATE_PART.sub(b"", contents)
+    left = [str(n) for n, line in enumerate(contents.splitlines(), 1) if PHONE_HARNESS.search(line)]
+    if left:
+        raise SystemExit(f"The phone's test harness is still in {name}, lines {', '.join(left[:20])}")
+    return contents
 
 
 def identities():
     configured_name = subprocess.run(["git", "-C", str(ROOT), "config", "--get", "user.name"],
                                      capture_output=True, text=True).stdout
-    names = {Path.home().name, ROOT.owner(), *configured_name.split()} - {"root", "admin", "runner", "user"}
+    import pwd
+    account = pwd.getpwuid(os.getuid()).pw_name  # (the account's own name, never the last part of whatever HOME is)
+    names = {account, ROOT.owner(), *configured_name.split()} - {"root", "admin", "runner", "user"}
     return {name.encode() for name in names if len(name) > 2}
 
 
 def identity_failures(tree, names):
     """Locations in the tree that hold an address, a private path or one of the names. A line APPROVED_NAME_LINES
-    names, byte for byte, may hold a name; its addresses and paths are still checked."""
+    names, byte for byte, may hold a name; its addresses and paths are still checked. In the page built at export
+    (BUILT_PAGE: minified libraries) a name counts as a whole word only: a library's own longer word that begins like
+    a name is not one; the name alone, in any case, still is."""
     private_name = re.compile(rb"\b(?:" + b"|".join(map(re.escape, names)) + rb")\w*\b", re.I) if names else None
+    whole_name = re.compile(rb"\b(?:" + b"|".join(map(re.escape, names)) + rb")\b", re.I) if names else None
     failed = []
     for file in sorted(tree.rglob("*")):
         if not file.is_file():
             continue
         name = file.relative_to(tree).as_posix()
+        names_here = whole_name if name.startswith(BUILT_PAGE + "/") else private_name
         raw = file.read_bytes()
         if BINARY.fullmatch(name):
             raw = b"\n".join(re.findall(rb"[\x20-\x7e]{8,}", raw))
         for line, value in enumerate(raw.splitlines(), 1):
             emails = set(EMAIL.findall(value)) - APPROVED_ADDRESSES.get(name, set())
             emails = {email for email in emails if not re.search(rb"\d@\d", email)}
-            name_hit = private_name and private_name.search(value)
+            name_hit = names_here and names_here.search(value)
             if name_hit and hashlib.sha256(value).hexdigest() in APPROVED_NAME_LINES.get(name, set()):
                 name_hit = None
             path_hit = PATH_OR_CHAT.search(value)
             if path_hit and path_hit.group(0) in APPROVED_PATHS.get(name, set()) and not name_hit:
                 path_hit = None
-            if path_hit or emails or name_hit:
+            phone = name.startswith("ios/") and (DEVICE_ID.search(value) or SIGNING_TEAM.search(value)
+                                                 or private_host(value))
+            if path_hit or emails or name_hit or phone:
                 failed.append(f"{name}:{line}")
         if PATH_OR_CHAT.search(os.fsencode("/" + name)) or (private_name and private_name.search(os.fsencode(name))):
             failed.append(f"{name} (filename)")
     return failed
 
 
+def scanner_env():
+    return {name: value for name, value in os.environ.items() if not name.startswith("GITLEAKS_")}
+
+
+BUILT_PAGE = "call/ui/.next"
+# Her page is built once here, for the app, in this fixed folder: Next writes the folder it built in into its server
+# files, so a build in the checkout or a temporary folder shipped that path (66 files). This one names no one.
+PAGE_BUILD = Path("/private/tmp/viventium-page")
+PAGE_LEFT_OUT = ("cache", "trace", "types")  # (the build's own cache and records: nothing next start reads)
+# Next writes keys into the page it builds: a preview (draft mode) signing and encryption key and an action
+# (server action) encryption key, made at random. Shipped, every install would share them. The page uses neither feature,
+# so the build is given these placeholders, which are no secret, through Next's own key cache and environment; vx gives
+# the page server its own action key at every start (start_ui), which Next reads before the built one.
+PAGE_PREVIEW = {"previewModeId": "0" * 32, "previewModeSigningKey": "0" * 64, "previewModeEncryptionKey": "0" * 64}
+PAGE_ACTION_KEY = "A" * 43 + "="  # (32 zero bytes)
+
+
+def ship_page(tree):
+    """Build the page from the tree's own sources in PAGE_BUILD and put its runtime output into the tree. Nothing that
+    names this checkout, this home or the export's folder may ship; the build folder goes either way."""
+    ui = PAGE_BUILD / "call/ui"
+    # (one folder, one export at a time: a second waits here until the first ends. Every account of this Mac can write
+    # beside it, so a link under either name, or a folder that is not ours to remove, stops the export)
+    turn = os.open(f"{PAGE_BUILD}.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(turn, fcntl.LOCK_EX)
+        shutil.rmtree(PAGE_BUILD, ignore_errors=True)
+        PAGE_BUILD.mkdir(mode=0o700)
+    except BaseException:
+        os.close(turn)
+        raise
+    try:
+        shutil.copytree(tree / "call/ui", ui)
+        (ui / ".next/cache").mkdir(parents=True)
+        (ui / ".next/cache/.previewinfo").write_text(json.dumps({**PAGE_PREVIEW, "expireAt": 4102444800000}))
+        env = {**os.environ, "NEXT_TELEMETRY_DISABLED": "1", "VX_UPDATE_BUILD": "1",
+               "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY": PAGE_ACTION_KEY}
+        for key in ("VX_HOME", "NEXT_DIST_DIR"):
+            env.pop(key, None)
+        subprocess.run(["pnpm", "install", "--frozen-lockfile", "--prefer-offline", "--silent"], cwd=ui, env=env,
+                       check=True)
+        subprocess.run([str(ui / "node_modules/.bin/next"), "build"], cwd=ui, env=env, check=True,
+                       stdout=subprocess.DEVNULL)
+        preview = json.loads((ui / ".next/prerender-manifest.json").read_text()).get("preview") or {}
+        action = json.loads((ui / ".next/server/server-reference-manifest.json").read_text()).get("encryptionKey")
+        if {k: preview.get(k) for k in PAGE_PREVIEW} != PAGE_PREVIEW or action != PAGE_ACTION_KEY:
+            raise SystemExit("The page build made its own keys; none may ship.")
+        needles = {os.fsencode(str(p)) for p in (ROOT, ROOT.resolve(), Path.home(), tree, tree.resolve())}
+        carried = sorted(str(f.relative_to(ui)) for f in (ui / ".next").rglob("*")
+                         if f.is_file() and f.relative_to(ui / ".next").parts[0] not in PAGE_LEFT_OUT
+                         and any(n in f.read_bytes() for n in needles))
+        if carried:
+            raise SystemExit("The page build carries a build or home path (locations only):\n" + "\n".join(carried))
+        shutil.copytree(ui / ".next", tree / BUILT_PAGE, ignore=lambda folder, names: [
+            n for n in names if Path(folder) == ui / ".next" and n in PAGE_LEFT_OUT])
+    finally:
+        shutil.rmtree(PAGE_BUILD, ignore_errors=True)
+        os.close(turn)
+
+
 def scan(tree):
     failed = identity_failures(tree, identities())
     if failed:
         raise SystemExit("Identity scan failed (locations only):\n" + "\n".join(failed))
+    # (the scanner's own rules, whole: no note on a line, no settings file in the tree and none of this Mac's lets a key pass)
+    told = [name for name in (".gitleaks.toml", ".gitleaksignore") if os.path.lexists(tree / name)]
+    if told:
+        raise SystemExit("The tree carries settings of the secret scan: " + ", ".join(told))
     with tempfile.TemporaryDirectory(prefix="light-scan-") as temp:
         report = Path(temp) / "findings.json"
-        result = subprocess.run(["gitleaks", "dir", "--redact=100", "--no-banner", "--log-level=error",
-                                 "--report-format=json", f"--report-path={report}", "."], cwd=tree,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        result = subprocess.run(["gitleaks", "dir", "--ignore-gitleaks-allow", "--redact=100", "--no-banner",
+                                 "--log-level=error", "--report-format=json", f"--report-path={report}", "."], cwd=tree,
+                                env=scanner_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             found = json.loads(report.read_text()) if report.is_file() else []
-            left = [item for item in found if not approved_finding(tree, item)]
+            found = [built_match(tree, item, Path(temp)) for item in found]
+            left = [item for item in found if not approved_finding(tree, item) and not built_code(item)]
             if result.returncode != 1 or not found or left:
                 for item in left:
                     print(f"{item['File']}:{item['StartLine']} ({item['RuleID']})")
@@ -175,6 +313,36 @@ def public_words(tree):
                      + "\n".join(found or [f"the check did not finish (exit {result.returncode})"]))
 
 
+# The secret scan's loose rule (generic-api-key) on the page built at export has one harmless hit: minified code that
+# counts a font's keys and atlases (no example stands here: this file is scanned too). It is judged by the whole matched
+# text, to its end, and by those two names: the hit's value alone can be the harmless start of a longer string that
+# holds a password.
+# Anything else, any other rule, and the same text outside the built page still stop the export.
+BUILT_CODE = re.compile(r"\w{1,3}\.keyCount,\w{1,3}=\w{1,3}\.atlasCount;")
+
+
+def built_code(item):
+    return (item.get("RuleID") == "generic-api-key" and str(item.get("File", "")).startswith(BUILT_PAGE + "/")
+            and not item.get("Tags") and bool(BUILT_CODE.fullmatch(str(item.get("Match", "")))))
+
+
+def built_match(tree, item, temp):
+    """A loose-rule hit in the built page, with its text read again from that file alone (the main scan redacts it), in
+    a private temporary report; never printed. Every other hit comes back as it was."""
+    if item.get("RuleID") != "generic-api-key" or not str(item.get("File", "")).startswith(BUILT_PAGE + "/"):
+        return item
+    report = temp / "built.json"
+    report.unlink(missing_ok=True)
+    subprocess.run(["gitleaks", "dir", "--ignore-gitleaks-allow", "--redact=0", "--no-banner", "--log-level=error",
+                    "--report-format=json", f"--report-path={report}", item["File"]], cwd=tree, env=scanner_env(),
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    again = json.loads(report.read_text()) if report.is_file() else []
+    report.unlink(missing_ok=True)
+    same = [a for a in again if (a.get("RuleID"), a.get("StartLine"), a.get("StartColumn")) ==
+            (item.get("RuleID"), item.get("StartLine"), item.get("StartColumn"))]
+    return {**item, "Match": same[0].get("Match", "")} if len(same) == 1 else item
+
+
 def approved_finding(tree, item):
     """A hit APPROVED_FINDINGS names, at its line, with its made-up value still on that line."""
     value = APPROVED_FINDINGS.get((item.get("File"), item.get("RuleID"), item.get("StartLine")))
@@ -182,6 +350,20 @@ def approved_finding(tree, item):
         return False
     lines = (Path(tree) / item["File"]).read_bytes().splitlines()
     return item["StartLine"] <= len(lines) and value in lines[item["StartLine"] - 1]
+
+
+# The relay a release starts with (call/relay/access.py reads a missing file as none). The one public relay goes out in
+# the source and in the app. Any other address is left out of the public source, whatever is set; an app built for
+# testing can carry one (VX_EXPORT_PRIVATE_RELAY=1).
+PRIVATE_RELAY = "call/relay/default.origin"
+PUBLIC_RELAY = b"wss://viventium-relay.azurewebsites.net"
+
+
+def private_relay_kept(payload, address=b""):
+    if address.strip() == PUBLIC_RELAY or payload and os.environ.get("VX_EXPORT_PRIVATE_RELAY") == "1":
+        return True
+    print(f"Left out: {PRIVATE_RELAY} names a private relay host, so this export has no default relay.")
+    return False
 
 
 def export(destination, *, payload):
@@ -219,7 +401,10 @@ def export(destination, *, payload):
             if not stat.S_ISREG(source.lstat().st_mode):
                 raise SystemExit(f"Unexpected file type: {name}")
             target = tree / name
-            if target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | IPHONE_PROJECT | {
+            if name == PRIVATE_RELAY:
+                if not private_relay_kept(payload, source.read_bytes()):
+                    continue
+            elif target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | IPHONE_PROJECT | {
                 "profiles/resources.tsv", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
             }:
                 raise SystemExit(f"Unreviewed file type: {name}")
@@ -230,6 +415,8 @@ def export(destination, *, payload):
                     raise SystemExit("A private body is still in the picker's list.")
             if not BINARY.fullmatch(name):
                 contents.decode("utf-8")
+                if name.startswith("ios/"):
+                    contents = public_phone(name, contents)
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(contents)
             target.chmod(0o755 if mode == "100755" else 0o644)
@@ -243,6 +430,8 @@ def export(destination, *, payload):
         if not archive_pin.is_file() or not re.fullmatch(rf"{pin} [0-9a-f]{{64}}\n", archive_pin.read_text()):
             raise SystemExit("The xPerfect archive checksum must match the selected commit.")
         (tree / "brain/xperfect.pin").write_text(pin + "\n")
+        if payload:
+            ship_page(tree)
         scan(tree)
         if not payload:
             if manifest.is_file():  # (an exported source exporting again: it has no tests, and was checked when made)

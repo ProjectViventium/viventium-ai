@@ -19,7 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { prepareArt } from '@/lib/soul-art';
-import { SOUL_BODIES, type SoulBody, saveArt, useSoulBody } from '@/lib/soul-choice';
+import { PHONE_BODIES, SOUL_BODIES, type SoulBody, saveArt, useSoulBody } from '@/lib/soul-choice';
 import { soulView } from '@/lib/soul-signals';
 import { isSheet } from '@/lib/soul/art-format.js';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
@@ -246,34 +246,36 @@ export function SoulChoice({ settings }: { settings: Settings }) {
         />
         <div className="vs-soul-forms">
           <div role="radiogroup" aria-label="Soulface">
-            {SOUL_BODIES.filter((id) => id !== 'art' || art).map((id) => (
-              <label key={id}>
-                <input
-                  type="radio"
-                  name={name}
-                  checked={id === body}
-                  onChange={() => {
-                    setError('');
-                    choose(id);
-                    setFailed(false);
-                  }}
-                />
-                {id === 'art' ? (
-                  <span
-                    className="vs-soul-art"
-                    data-sheet={art && isSheet(art)}
-                    aria-hidden
-                    style={{ backgroundImage: `url("${art}")` }}
+            {(settings.companion ? PHONE_BODIES : SOUL_BODIES)
+              .filter((id) => id !== 'art' || art)
+              .map((id) => (
+                <label key={id}>
+                  <input
+                    type="radio"
+                    name={name}
+                    checked={id === body}
+                    onChange={() => {
+                      setError('');
+                      choose(id);
+                      setFailed(false);
+                    }}
                   />
-                ) : (
-                  <Shape body={id} />
-                )}
-                {catalog[id].name}
-                {id === body && <Check aria-hidden size={14} strokeWidth={2.4} />}
-              </label>
-            ))}
+                  {id === 'art' ? (
+                    <span
+                      className="vs-soul-art"
+                      data-sheet={art && isSheet(art)}
+                      aria-hidden
+                      style={{ backgroundImage: `url("${art}")` }}
+                    />
+                  ) : (
+                    <Shape body={id} />
+                  )}
+                  {catalog[id].name}
+                  {id === body && <Check aria-hidden size={14} strokeWidth={2.4} />}
+                </label>
+              ))}
           </div>
-          {!art && (
+          {!settings.companion && !art && (
             <button
               className="vs-soul-add"
               type="button"
@@ -286,7 +288,7 @@ export function SoulChoice({ settings }: { settings: Settings }) {
             </button>
           )}
         </div>
-        {body === 'art' && (
+        {!settings.companion && body === 'art' && (
           <div className="vs-soul-manage">
             <span>{art && isSheet(art) ? '9 poses · On this device' : 'On this device'}</span>
             <button type="button" disabled={busy} onClick={() => picker.current?.click()}>
@@ -313,9 +315,11 @@ export function SoulChoice({ settings }: { settings: Settings }) {
                     : 'Preview animations'}
               </span>
               {!playing ? (
-                <button type="button" aria-expanded={guide} onClick={() => setGuide(!guide)}>
-                  Art guide <ChevronDown size={14} aria-hidden />
-                </button>
+                settings.companion ? null : (
+                  <button type="button" aria-expanded={guide} onClick={() => setGuide(!guide)}>
+                    Art guide <ChevronDown size={14} aria-hidden />
+                  </button>
+                )
               ) : (
                 <button type="button" onClick={() => play(undefined)} aria-label="Stop preview">
                   <Square size={11} fill="currentColor" aria-hidden />

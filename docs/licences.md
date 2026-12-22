@@ -26,6 +26,8 @@ unused fonts. See [dependencies.csv](dependencies.csv) for the dependency invent
 | Feelings plugin values (the Nature profiles and the capsule size limit) | From viventium-feelings. Apache-2.0, as its manifest says. Notice kept: [Viventium-Feelings-Apache-2.0.txt](notices/Viventium-Feelings-Apache-2.0.txt). |
 | Life template (`life-template/`) | Copied from Project Viventium (`templates/life-v0.01`). FSL-1.1-ALv2, same notice file as the media package. |
 | Brie's coat | Made for Viventium AI with an AI image generator. |
+| The app's icon and the installer window's picture (`tools/menubar/icon.webp`, `tools/package/drag-window.webp`) | Made for Viventium AI with an AI image generator, then cut to shape and adjusted. The V is Viventium AI's own mark. |
+| The diagram and the xPerfect.ai banner in the README (`docs/images/how-it-fits-*.png`, `docs/images/xperfect-banner-*.jpg`) | Made for Viventium AI. The banner carries xPerfect.ai's own mark, set in Inter Tight. |
 | Simplex noise 3D (the noise routine in `call/ui/lib/soul/bodies/common.js`) | Ian McEwan and Stefan Gustavson, Ashima Arts. MIT, as the credit beside the code says. Notice kept: [Ashima-Arts-simplex-noise-MIT.txt](notices/Ashima-Arts-simplex-noise-MIT.txt). |
 
 The pinned [xPerfect source](https://github.com/xPerfectAI/xPerfect) downloads with its Apache-2.0 licence

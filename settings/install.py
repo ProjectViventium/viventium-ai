@@ -284,12 +284,14 @@ def tool_ready(name: str) -> bool:
     return bool(tool_path(name))
 
 
-def tool_path(name: str) -> str:
+def tool_path(name: str, *, for_chat: bool = False) -> str:
     """Where a provider's command-line tool is: on the PATH, in this project's own tools/, or its installer's own place."""
     command = catalog.SIGN_INS[name]["check"][0]
     if name in ("claude", "codex"):
         from core.downloads import harness_ready, shared_tool
         shared = shared_tool(name)
+        if for_chat and name == "codex" and harness_ready(name):
+            return str(CODE / "tools/harnesses/bin" / name)
         return shared or (str(CODE / "tools/harnesses/bin" / name) if harness_ready(name) else "")
     if name == "grok":
         import platform

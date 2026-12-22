@@ -1,0 +1,239 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 3bd0823..fe665fc 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -348,17 +348,41 @@ def _codex_preauthoring_failed_thread_id(stdout: str) -> str:
+     return thread_id
+ 
+ 
++def _codex_turn_lines(stdout: str) -> str:
++    """The lines a turn is judged by, without the two kinds its native launch (native_input) prints around them: the
++    launch's own progress, and the echo of what the model was given (its developer's and user's items, and its
++    configuration). Neither is anything the model or a tool did."""
++
++    kept: list[str] = []
++    for line in stdout.splitlines():
++        try:
++            event = json.loads(line)
++        except json.JSONDecodeError:
++            event = None
++        if isinstance(event, dict):
++            payload = event.get("payload")
++            if event.get("type") in {"codex.runtime.phase", "codex.rpc"} or (
++                event.get("type") == "response_item"
++                and isinstance(payload, dict)
++                and (payload.get("role") in {"developer", "user"} or payload.get("type") == "configuration_update")
++            ):
++                continue
++        kept.append(line)
++    return "\n".join(kept)
++
++
+ def _codex_failed_thread(stdout: str) -> tuple[str, bool]:
+     """Bind one failed CLI turn to its native thread, including authored turns.
+ 
+     Authored turns may be classified from the app-server's typed failure, but
+     must never be retried or switched to a fallback automatically.
+     """
++    if len(stdout.encode("utf-8", errors="ignore")) > 4 * 1024 * 1024:
++        return "", False
++    stdout = _codex_turn_lines(stdout)
+     preauthoring = _codex_preauthoring_failed_thread_id(stdout)
+     if preauthoring:
+         return preauthoring, False
+-    if len(stdout.encode("utf-8", errors="ignore")) > 4 * 1024 * 1024:
+-        return "", False
+     events: list[dict[str, object]] = []
+     for raw_line in stdout.splitlines():
+         if not raw_line.strip():
+@@ -15199,6 +15223,9 @@ raise SystemExit(exit_code)
+                 classification = classify_cli_failure(
+                     stdout=stdout, stderr=stderr, runtime_name=self.runtime_name, exit_code=exit_code,
+                 )
++                if not classification.structured:
++                    # (a limit its program answered itself, typed on the error and never in the words it printed)
++                    classification = classify_runtime_error(error, runtime_name=self.runtime_name)
+             error.failure_classification = _private_cli_failure_classification(
+                 classification, exit_code=exit_code, stdout=stdout, stderr=stderr,
+             )
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index 84fb2ba..4dc97c6 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -6323,6 +6323,18 @@ class WorkersProjectsService:
+             )
+         return _bounded_float_env("GLASSHIVE_RETRY_MAX_DELAY_S", 300.0, min_value=0.1, max_value=86400.0)
+ 
++    def _provider_reset_is_waited_for(self, worker: dict, exc: BaseException) -> bool:
++        """Whether a rate-limited run stays queued until the time its provider named. A conversation's own run
++        waits no longer than any retry may pause: past that it ends with its typed class at once, as one that meets
++        the route's cooldown does, so its caller can use its fallback or another account. (Queued to a reset days
++        ahead, it held the whole conversation, with nothing said.)"""
++
++        wait = getattr(exc, "retry_after_s", None)
++        return wait is not None and (
++            self._trusted_run_lane(worker) != "conversation"
++            or float(wait) <= self._retry_max_delay_s("provider_rate_limited")
++        )
++
+     def _retry_delay_s(self, failure_class: str, attempts: int, *, lane: str = "mission") -> float:
+         base = self._retry_base_delay_s(failure_class, lane=lane)
+         max_delay = self._retry_max_delay_s(failure_class)
+@@ -16398,7 +16410,7 @@ class WorkersProjectsService:
+                         and (
+                             str(failure_fields.get("failure_class") or "")
+                             != "provider_rate_limited"
+-                            or getattr(exc, "retry_after_s", None) is not None
++                            or self._provider_reset_is_waited_for(refreshed_worker, exc)
+                         )
+                     ):
+                         self._requeue_retryable_run(refreshed_worker, run, exc, failure_fields=failure_fields)
+@@ -17430,7 +17442,7 @@ class WorkersProjectsService:
+                         and (
+                             str(failure_fields.get("failure_class") or "")
+                             != "provider_rate_limited"
+-                            or getattr(exc, "retry_after_s", None) is not None
++                            or self._provider_reset_is_waited_for(refreshed_worker, exc)
+                         )
+                     ):
+                         self._requeue_retryable_run(refreshed_worker, run, exc, failure_fields=failure_fields)
+diff --git b/runtime_phase1/tests/test_conversation_at_a_limit.py b/runtime_phase1/tests/test_conversation_at_a_limit.py
+new file mode 100644
+index 0000000..e0a67e2
+--- /dev/null
++++ b/runtime_phase1/tests/test_conversation_at_a_limit.py
+@@ -0,0 +1,134 @@
++"""A conversation's own run that meets its account's limit ends at once with the limit's typed class, though the provider
++named its reset: the caller can then use its fallback or another account. A brief throttle is still waited for, and a
++mission's run waits for any reset."""
++import json
++import sys
++import time
++
++import pytest
++
++from workers_projects_runtime.api import StubRuntime
++from workers_projects_runtime.failure_classification import classify_runtime_error
++from workers_projects_runtime.openclaw_runtime import ProviderRateLimitError, RuntimeErrorBase
++from workers_projects_runtime.profile_runtime import HostCodexCliRuntime, _codex_failed_thread
++from workers_projects_runtime.service import WorkersProjectsService
++from workers_projects_runtime.store import Store
++
++THREAD = '01900000-0000-7000-8000-000000000001'
++WEEK = 7 * 86_400
++
++
++def printed(native, made=()):
++    """What a turn refused at its account's limit prints: as the CLI's own exec prints it, or as its native launch does,
++    with the launch's progress and the echo of the input around it. made: what the model did before the refusal."""
++    said = {'message': "You've hit your usage limit. Synthetic words."}
++    if not native:
++        return [{'type': 'thread.started', 'thread_id': THREAD}, {'type': 'turn.started'}, *made,
++                {'type': 'error', **said}, {'type': 'turn.failed', 'error': said}]
++
++    def call(method):
++        return [{'type': 'codex.rpc', 'method': method, 'phase': phase} for phase in ('started', 'completed')]
++
++    def given(role, text):
++        return {'type': 'response_item', 'payload': {'type': 'message', 'role': role,
++                                                     'content': [{'type': 'input_text', 'text': text}]}}
++    return [{'type': 'codex.runtime.phase', 'phase': 'process_ready'}, *call('initialize'), *call('thread/start'),
++            {'type': 'thread.started', 'thread_id': THREAD}, *call('turn/start'),
++            {'type': 'turn.started', 'thread_id': THREAD, 'turn_id': 'turn'},
++            {'type': 'response_item', 'payload': {'type': 'additional_tools', 'role': 'developer', 'tools': []}},
++            given('developer', 'Synthetic rules'),
++            given('user', 'Synthetic source ' * 20_000),  # (a long message: its echo is not the turn's size)
++            {'type': 'response_item', 'payload': {'type': 'configuration_update'}}, *made,
++            {'type': 'turn.failed', 'error': {**said, 'codexErrorInfo': 'usageLimitExceeded'}, 'native_status': 'failed'}]
++
++
++@pytest.mark.parametrize('native', [False, True])
++@pytest.mark.parametrize('made', [
++    {'type': 'item.completed', 'item': {'id': 'item', 'type': 'command_execution'}},
++    {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant', 'content': []}},
++    {'type': 'response_item', 'payload': {'type': 'function_call', 'name': 'synthetic'}},
++])
++def test_a_refused_turn_is_bound_to_its_thread_and_what_the_model_made_counts(native, made):
++    def lines(*did):
++        return '\n'.join(map(json.dumps, printed(native, did)))
++    assert _codex_failed_thread(lines()) == (THREAD, False)
++    assert _codex_failed_thread(lines(made)) == (THREAD, True)  # (work was done: never tried again by itself)
++
++
++def limited_conversation(tmp_path, monkeypatch, reset_at, native):
++    """One conversation turn of a native CLI whose account is at its limit: its real words, and its typed answer."""
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / 'state'))
++    worker = {'worker_id': 'wrk_limit_fixture', 'tenant_id': 'local', 'owner_id': 'owner', 'name': 'Synthetic limit',
++              'profile': 'codex-cli', 'runtime': 'codex-cli', 'execution_mode': 'host',
++              'workspace_root': str(tmp_path / 'workspace'), 'trusted_run_lane': 'conversation',
++              'bootstrap_bundle_json': json.dumps({'run_mode': 'conversation', 'provider_model': 'synthetic-model'})}
++    runtime._host_workspace_dir(worker).mkdir(parents=True, exist_ok=True)
++    info = runtime._host_runtime_info(worker)
++    monkeypatch.setattr(runtime, 'ensure_worker_ready', lambda _worker: info)
++    monkeypatch.setattr(runtime, '_native_provider_authority_receipt', lambda *a, **k: None)
++    monkeypatch.setattr(runtime, '_command_stdin_text', lambda *a, **k: None)
++    said = {'message': "You've hit your usage limit. Synthetic words."}
++    script = tmp_path / 'limited.py'
++    script.write_text('import sys\n' + ''.join(
++        f'print({json.dumps(event)!r}, flush=True)\n' for event in printed(native)) + 'sys.exit(1)\n')
++    monkeypatch.setattr(runtime, '_build_command', lambda *a: ([sys.executable, str(script)], {}))
++    snapshot = {'rateLimitReachedType': 'rate_limit_reached', 'secondary': None,
++                'primary': {'usedPercent': 100, 'windowDurationMins': 10080, 'resetsAt': reset_at}}
++    monkeypatch.setattr(runtime, '_query_codex_provider_control', lambda _worker, thread: (
++        {'thread': {'id': thread, 'modelProvider': 'openai', 'turns': [
++            {'id': 'turn', 'status': 'failed', 'items': [{'id': 'item', 'type': 'userMessage'}],
++             'error': {**said, 'codexErrorInfo': 'usageLimitExceeded'}}]}},
++        {'rateLimits': snapshot, 'rateLimitsByLimitId': {'codex': snapshot}}))
++    runtime.set_run_start_observer(lambda _payload: None)
++    with pytest.raises(RuntimeErrorBase) as caught:
++        runtime._run_conversation_task(worker, 'Synthetic source', run_id='run_limit', timeout_sec=5)
++    return caught.value
++
++
++@pytest.mark.parametrize('native', [False, True])
++def test_a_conversation_keeps_the_limit_its_program_answered(tmp_path, monkeypatch, native):
++    error = limited_conversation(tmp_path, monkeypatch, int(time.time()) + WEEK, native)
++    kept = classify_runtime_error(error, runtime_name='codex-cli')
++    assert kept.failure_class == 'provider_rate_limited' and kept.structured and kept.retryable
++    assert error.retry_after_s == 86_400.0  # (the day a queue may wait at most; the route's own record keeps the reset)
++
++
++class AtItsLimit(StubRuntime):
++    wait = WEEK
++
++    def run_task(self, worker, instruction, timeout_sec=None, run_id=None):
++        raise ProviderRateLimitError('provider throttled', retry_after_s=self.wait, provider_event_source='http')
++
++
++@pytest.mark.parametrize('lane,wait,state', [
++    ('conversation', WEEK, 'failed'),
++    ('conversation', 60, 'queued'),  # (a throttle that passes sooner than a retry may pause: waited for, as before)
++    ('mission', WEEK, 'queued'),
++])
++def test_a_conversations_run_never_waits_for_a_far_reset(tmp_path, lane, wait, state):
++    store, runtime = Store(str(tmp_path / 'runtime.db')), AtItsLimit()
++    runtime.wait = wait
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False)
++    try:
++        project = store.create_project('owner-a', 'Synthetic', 'A limit', 'codex-cli')
++        worker = store.create_worker(project_id=project['project_id'], owner_id='owner-a', name='Synthetic', role='worker',
++                                     profile='codex-cli', backend='', runtime='codex-cli', model='synthetic-model',
++                                     trusted_run_lane=lane)
++        if lane == 'conversation':
++            store.upsert_provider_session(tenant_id='local', owner_id='owner-a', conversation_id='conv', agent_id='agent',
++                                          model_id='codex-cli:synthetic-model', project_id=project['project_id'],
++                                          worker_id=worker['worker_id'], workspace_dir=str(tmp_path),
++                                          access_mode='workspace')
++        run_id = service.assign_run(worker['worker_id'], 'Synthetic work')['run_id']
++        until = time.monotonic() + 20
++        while time.monotonic() < until and not store.get_run(run_id)['failure_class'].startswith('provider_'):
++            time.sleep(0.05)
++        run = store.get_run(run_id)
++        assert run['state'] == state, (run['state'], run['failure_class'], run['error_text'])
++        assert run['failure_class'] == 'provider_rate_limited' and run['failure_structured'] == 1
++        if state == 'failed':  # (what its caller's own fallback asks of the run)
++            assert run['failure_retryable'] == 1 and not run['retry_attempts'] and not run['output_text']
++        else:
++            assert run['retry_after']
++    finally:
++        service.shutdown()

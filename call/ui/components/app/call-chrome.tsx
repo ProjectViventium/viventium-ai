@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { nativePair } from '@/lib/native-call';
+import { ConversationToolbar } from './conversation-toolbar';
 
 // A visit that starts in Settings never allocates a room or requests a token. After the first
 // conversation the same room survives every in-app route, including a trip to Brain replay.
@@ -204,6 +205,7 @@ export function CallChrome({
   const [started, start] = useState(chat),
     [section, setSection] = useState(0),
     [find, setFind] = useState(false);
+  const [toolbar, setToolbar] = useState<HTMLDivElement | null>(null);
   const [talking, setTalking] = useState(false);
   const [muteError, setMuteError] = useState(false);
   useEffect(() => {
@@ -372,7 +374,7 @@ export function CallChrome({
   return (
     <>
       {!(ready && nativePair()) && (
-        <header className="vx-toolbar vx-colors">
+        <header className="vx-toolbar vx-colors" data-chat={chat || undefined}>
           <div className="startcap">
             <button
               className="vx-action"
@@ -385,7 +387,7 @@ export function CallChrome({
               ) : (
                 <ArrowLeft size={16} />
               )}
-              {chat ? 'Settings' : settings ? 'Conversation' : views[parent]}
+              <span>{chat ? 'Settings' : settings ? 'Conversation' : views[parent]}</span>
             </button>
             {!chat && talking && (
               <button
@@ -399,6 +401,7 @@ export function CallChrome({
               </button>
             )}
           </div>
+          <div ref={setToolbar} className="vx-tools" hidden={!chat} />
           {settings ? (
             <nav className="anchors" aria-label="Settings sections">
               {chapters.map((c, i) => (
@@ -412,36 +415,40 @@ export function CallChrome({
                 </button>
               ))}
             </nav>
-          ) : (
+          ) : chat ? null : (
             <div className="crumb">{views[path]}</div>
           )}
           <div className="endcap">
             <Finder go={go} open={find} setOpen={setFind} />
-            <div className="schemes" role="group" aria-label="Appearance">
-              {themes.map(([key, title, Icon]) => (
-                <button
-                  key={key}
-                  title={title}
-                  aria-label={title}
-                  aria-pressed={ready && key === theme}
-                  onClick={() => setTheme(key)}
-                >
-                  <Icon size={15.5} />
-                </button>
-              ))}
-            </div>
+            {!chat && (
+              <div className="schemes" role="group" aria-label="Appearance">
+                {themes.map(([key, title, Icon]) => (
+                  <button
+                    key={key}
+                    title={title}
+                    aria-label={title}
+                    aria-pressed={ready && key === theme}
+                    onClick={() => setTheme(key)}
+                  >
+                    <Icon size={15.5} />
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </header>
       )}
       {(chat || started) && (
         <div hidden={!chat} className="vx-room">
-          <Conversation
-            onTalkingChange={setTalking}
-            tokenServerId={tokenServerId}
-            tokenEndpoint="/api/token"
-            agentName={agentName}
-            isVideoInputSupported={false}
-          />
+          <ConversationToolbar.Provider value={toolbar}>
+            <Conversation
+              onTalkingChange={setTalking}
+              tokenServerId={tokenServerId}
+              tokenEndpoint="/api/token"
+              agentName={agentName}
+              isVideoInputSupported={false}
+            />
+          </ConversationToolbar.Provider>
         </div>
       )}
       {children}

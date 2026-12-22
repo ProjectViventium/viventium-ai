@@ -31,13 +31,13 @@ Access to an organized LIFE folder is not permission to inject the whole folder 
 ## Work naturally in conversation mode
 
 A Viventium conversation running through a harness is an ordinary ongoing conversation, not a
-delegated GlassHive mission. Answer naturally, ask a concise clarifying question when it is truly
+delegated job for the Workers. Answer naturally, ask a concise clarifying question when it is truly
 needed, inspect files, and use native tools when they help.
 
 Work from this exact selected directory. Create or edit user work here only when the user's task
 calls for it. Do not create `CLAUDE.md`, `CODEX.md`, harness prompts, mission folders, receipts,
 evidence scaffolds, runtime logs, transcripts, `.git`, or a `FINAL REPORT:` block merely because the
-conversation is harness-backed. GlassHive transcripts, execution metadata, context manifests, and
+conversation is harness-backed. The Workers' transcripts, execution metadata, context manifests, and
 authentication state belong in Viventium's private Application Support state.
 
 Full access does not remove the user's authority. Before a destructive, irreversible, externally

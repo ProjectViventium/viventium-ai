@@ -8,8 +8,9 @@ import {
   useRef,
   useState,
 } from 'react';
+import { type Room, RoomEvent } from 'livekit-client';
 import { PencilLine } from 'lucide-react';
-import { nativePair } from '@/lib/native-call';
+import { nativePair, watchCallReturn } from '@/lib/native-call';
 import { catchUpSuggestion } from './conversation-state';
 
 // Keep an unsent draft with its live page, above the room's reconnect boundary. No browser
@@ -43,8 +44,29 @@ function usePageDraft() {
 
 const Draft = createContext<ReturnType<typeof usePageDraft> | null>(null);
 
-export function ConversationDraft({ children }: { children: ReactNode }) {
+export function ConversationDraft({
+  children,
+  room,
+  joining,
+}: {
+  children: ReactNode;
+  room: Room;
+  joining: boolean;
+}) {
   const draft = usePageDraft();
+  const pending = useRef(false);
+  useLayoutEffect(() => {
+    pending.current = joining || draft.isSending;
+  }, [joining, draft.isSending]);
+  useLayoutEffect(() => {
+    if (!nativePair()) return;
+    const guard = watchCallReturn(room, () => pending.current);
+    room.on(RoomEvent.ConnectionStateChanged, guard.stateChanged);
+    return () => {
+      guard.dispose();
+      room.off(RoomEvent.ConnectionStateChanged, guard.stateChanged);
+    };
+  }, [room]);
   // A room reconnect keeps this provider alive. Only the existence of a draft
   // crosses the boundary. Never persist its words, copy files or auto-submit.
   const busy = Boolean(draft.message || draft.files.length || draft.isSending);

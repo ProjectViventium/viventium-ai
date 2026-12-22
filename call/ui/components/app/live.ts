@@ -2,7 +2,10 @@
 
 import { useEffect, useRef } from 'react';
 import { useSessionContext } from '@livekit/components-react';
+import { useHearing } from '@/components/app/mind-line';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
+import { defaultInputInstead, wishMicrophone } from '@/lib/microphone-wish';
+import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
 
 // The page's side of what the menu bar changes on this conversation (lib/live.ts): her agent's messages on the room's
@@ -10,6 +13,9 @@ import { nativePair } from '@/lib/native-call';
 export function useLive(onMode: (id: string) => void) {
   const { room } = useSessionContext();
   const mode = useRef(onMode);
+  const hearing = useHearing();
+  const blocked = useRef(hearing);
+  blocked.current = hearing;
   mode.current = onMode;
   useEffect(() => {
     if (!room) return;
@@ -19,14 +25,19 @@ export function useLive(onMode: (id: string) => void) {
           microphone: (on) => {
             // The native phone uses CallKit, even while its call is starting.
             // A Mac menu command must never open a parallel WebKit microphone.
-            if (nativePair() || window.vivSheet) return;
+            if (nativePair() || window.vivSheet || (on && blocked.current)) return;
+            wishMicrophone(room.localParticipant, on);
             return room.localParticipant
               .setMicrophoneEnabled(on)
               .catch((error) =>
-                window.dispatchEvent(new CustomEvent(MICROPHONE_FAILED, { detail: error }))
+                defaultInputInstead(room, error, (why) =>
+                  window.dispatchEvent(new CustomEvent(MICROPHONE_FAILED, { detail: why }))
+                )
               );
           },
-          mode: (id) => mode.current(id),
+          mode: (id, at) => {
+            if (pageModes.shows(at)) mode.current(id); // (never one older than this page's own last choice)
+          },
           look: () => window.dispatchEvent(new Event(LOOK_AGAIN)),
         });
       } catch {

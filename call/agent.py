@@ -48,6 +48,7 @@ from core import live as conversation  # noqa: E402
 from core import page_sound, tooltrace  # noqa: E402
 from core.downloads import voice_notice  # noqa: E402
 from core.offloop import OrderedIO  # noqa: E402
+from call.no_network import reach_this_mac  # noqa: E402
 from call.voice_key import VoiceKey  # noqa: E402
 from speech import live as live_voice  # noqa: E402
 from speech import sounds  # noqa: E402
@@ -114,6 +115,15 @@ def time_his_words(drafted: bool, vad, session) -> dict:
     vad.update_options(min_silence_duration=use["VAD_SILENCE"])
     session.update_options(endpointing_opts={"min_delay": use["TURN_MIN_DELAY"]})
     return {"drafted": drafted, "vad_silence": use["VAD_SILENCE"], "min_delay": use["TURN_MIN_DELAY"]}
+
+
+async def update_voice_instructions(queen: Queen, on: bool) -> None:
+    # Updating instructions warms the call's process with the session's current tools.
+    # Give it the right set now so the first request can reuse that process.
+    instructions = await asyncio.to_thread(queen._compose_instructions)
+    await queen.update_tools(([put_in_chat] if on else [])
+                             + [t for t in queen.tools if getattr(t, "id", None) != "put_in_chat"])
+    await queen.update_instructions(instructions)
 
 
 def prewarm(proc: JobProcess) -> None:
@@ -375,6 +385,7 @@ def on_this_mac(identity: str | None) -> bool:
 
 
 LEG_OF = "viv.leg_of"  # (a call leg's page, signed into its token by this Mac's token route: call/ui/app/api/token/route.ts)
+INITIAL_MODE = "viv.initial_mode"
 
 
 def room_options() -> room_io.RoomOptions:
@@ -394,6 +405,8 @@ class His:
         self.room, self.room_io = room, session_room_io  # (a callable: her session's room input, once she has started)
         self._page: str | None = None
         self._ears: str | None = None
+        self.started = None  # signed phone binding whose first microphone was admitted
+        self.requested = set()  # older tokens can make their initial choice by RPC
 
     def page(self) -> str | None:
         """His page: the first person her session linked (LiveKit's own pick), remembered once; a leg linked first (she
@@ -419,11 +432,22 @@ class His:
     def counts(self, identity: str) -> bool:  # (what he asks from the room, from his page or a leg of it: Talk, Wing or Listen only)
         return any(p.identity == identity for p in self.people())
 
+    def sources(self) -> list:
+        # A signed start that is invalid, competing or not yet checked must
+        # never start audio under the saved default. Keep an existing call.
+        people = self.people()
+        if self.started is not None:
+            for p in people:
+                if PhoneOutput.binding(p) == self.started and _microphone(p):
+                    return [p]
+        return [p for p in people if INITIAL_MODE not in (p.attributes or {})
+                and (not self.requested or PhoneOutput.binding(p) not in self.requested)]
+
     def microphone(self, muted: bool = False) -> bool:  # (a published microphone track of his, not muted unless muted)
-        return any(_microphone(p, muted_too=muted) for p in self.people())
+        return any(_microphone(p, muted_too=muted) for p in self.sources())
 
     def ears(self) -> str | None:  # (whom her ears follow: a leg of his page while it publishes a microphone, else the page)
-        return next((p.identity for p in self.room.remote_participants.values() if self.leg(p) and _microphone(p)), self.page())
+        return next((p.identity for p in self.sources() if self.leg(p) and _microphone(p)), self.page())
 
     def follow(self) -> str | None:
         """Her ears (her speech-to-text, and his spoken lines' identity) to whom they follow now: LiveKit's own switch
@@ -447,6 +471,81 @@ class His:
 def _microphone(person, muted_too: bool = True) -> bool:
     return any(pub.source == rtc.TrackSource.SOURCE_MICROPHONE and (muted_too or not pub.muted)
                for pub in person.track_publications.values())
+
+
+class PhoneStart:
+    """One initial choice per signed phone leg. Only its first live microphone
+    applies that choice. Later mode changes survive mute and reconnect."""
+
+    def __init__(self, his: His, voice: dict) -> None:
+        self.his, self.voice = his, voice
+        self.binding = self.mode = self.switched = None
+        # A replacement agent cannot recover a later live choice from an
+        # already publishing leg's original token. Never replay it on startup.
+        self.used = {PhoneOutput.binding(p) for p in his.people()
+                     if INITIAL_MODE in (p.attributes or {}) and _microphone(p)}
+        his.room.local_participant.register_rpc_method("viv.mode.begin", self.begin)
+
+    async def advertise(self) -> None:
+        if not self.voice.get("ended") and self.his.page() is not None:
+            with contextlib.suppress(Exception):  # no capability seen: the phone uses the RPC
+                await self.his.room.local_participant.set_attributes({"viv.initial_mode.v1": "1"})
+
+    def available(self, person, mode) -> bool:
+        return (mode in ("talk", "wing", "listen") and self.his.leg(person)
+                and person.kind == rtc.ParticipantKind.PARTICIPANT_KIND_STANDARD
+                and (person.attributes or {}).get(INITIAL_MODE, mode) == mode
+                and not self.voice["on"] and not self.voice.get("ended")
+                and not any(p is not person and (self.his.leg(p) or _microphone(p)) for p in self.his.people()))
+
+    def begin(self, request: rtc.RpcInvocationData) -> str:
+        person = self.his.room.remote_participants.get(request.caller_identity)
+        mode = request.payload
+        # A data packet may reach the agent before participant_connected.
+        # Only an absent roster entry is transient. No authority comes from the request.
+        if person is None:
+            raise rtc.RpcError(2001, "Participant not yet visible.")
+        if (not self.available(person, mode) or _microphone(person)
+                or not (binding := PhoneOutput.binding(person)) or binding in self.used
+                or (binding == self.binding and mode != self.mode)):
+            raise rtc.RpcError(2000, "This voice start is not available.")
+        self.binding, self.mode = binding, mode
+        self.his.requested.add(binding)
+        return mode
+
+    def live(self, person, mode) -> bool:
+        """A live choice made while starting muted must win on first unmute."""
+        if (self.voice.get("ended") or mode not in ("talk", "wing", "listen")
+                or self.his.room.remote_participants.get(person.identity) is not person):
+            return False
+        if person.identity == self.his.page():
+            return True
+        binding = PhoneOutput.binding(person)
+        if binding and binding == self.his.started:
+            return True
+        if not self.his.leg(person) or any(p is not person and self.his.leg(p) for p in self.his.people()):
+            return False
+        if INITIAL_MODE not in (person.attributes or {}) and (not binding or binding != self.binding):
+            return True  # earlier phone without an initial choice
+        if not binding or binding in self.used or not self.available(person, person.attributes.get(INITIAL_MODE, self.mode)):
+            return False
+        self.switched = binding
+        self.voice["mode_read"] = True
+        return True
+
+    def apply(self, queen: Queen) -> None:
+        person = next((p for p in self.his.people() if self.his.leg(p) and _microphone(p, muted_too=False)), None)
+        if person is None or not (binding := PhoneOutput.binding(person)) or binding in self.used:
+            return
+        mode = self.mode if self.binding == binding else (person.attributes or {}).get(INITIAL_MODE)
+        if not self.available(person, mode):
+            return
+        self.used.add(binding)
+        self.his.started = binding
+        if binding != self.switched:
+            queen.call_mode = mode
+        self.binding = self.mode = self.switched = None
+        self.voice["mode_read"] = True  # even explicit Talk when Talk is already the default
 
 
 async def show_worker_approval(participant, note, text: str, history: str, *, recipients: list[str],
@@ -757,6 +856,7 @@ async def call(ctx: JobContext) -> None:
     )
 
     phone_output = None
+    phone_start = None
 
     @session.on("conversation_item_added")
     def _on_item(ev) -> None:
@@ -804,7 +904,9 @@ async def call(ctx: JobContext) -> None:
         note("speech", id=speech.id, source=ev.source, user_initiated=ev.user_initiated)
         speech.add_done_callback(lambda s: note("speech_done", id=s.id, interrupted=s.interrupted,
                                                 items=[item.id for item in s.chat_items]))
-        if ev.user_initiated or ev.source == "generate_reply":
+        # (a "say" carries words already given and asks no mind, so it is never a turn her mind left silent: before, the
+        # notice's own say ended with no words of hers and was told again, every 10 s of a call where nobody spoke)
+        if ev.source != "say" and (ev.user_initiated or ev.source == "generate_reply"):
             begun = time.time()
             channel = channel_now()
             speech.add_done_callback(lambda s: turn_notice(s, begun, channel))
@@ -1206,16 +1308,14 @@ async def call(ctx: JobContext) -> None:
                 with contextlib.suppress(Exception):
                     queen.update_options(tts=tts())
             if "mode_read" not in voice:  # (the settings page's choice on the first microphone in this room; after
-                # that, what he switched to on the page stays, through a mute and back)
+                # that, what the user switched to on the page stays, through a mute and back)
                 saved = await asyncio.to_thread(state.setting, "call_mode", "talk")
                 if "mode_read" not in voice:  # a live choice while the disk read ran wins
                     voice["mode_read"] = True
                     queen.call_mode = saved
                     if phone_output is not None:
                         phone_output.changed()
-        await queen.update_instructions(await asyncio.to_thread(queen._compose_instructions))
-        await queen.update_tools(([put_in_chat] if on else [])
-                                 + [t for t in queen.tools if getattr(t, "id", None) != "put_in_chat"])
+        await update_voice_instructions(queen, on)
         note("voice_on" if on else "voice_off")
         if on:
             note("mode", mode=queen.call_mode)
@@ -1224,7 +1324,10 @@ async def call(ctx: JobContext) -> None:
                 await disk.run(jobs.here, channel_now())  # (its file lock off the call's loop, in order: core/offloop)
             if opening and voice["opened"] and not voice["greeted"] and not said_here["any"] and queen.first_speech is None:
                 voice["greeted"] = True  # nothing said yet: it opens as a call does, once
-                await queen.greet([], [])
+                # (beside this lock, as her replies are: a hang-up while she greets is seen at once, and the next call starts)
+                opener = asyncio.create_task(queen.greet([], []))
+                moving.add(opener)
+                opener.add_done_callback(moving.discard)
 
     moving: set[asyncio.Task] = set()
 
@@ -1256,8 +1359,11 @@ async def call(ctx: JobContext) -> None:
         moving.add(task)
         task.add_done_callback(moving.discard)
 
-    async def switch(reader) -> None:
-        await switch_to((await reader.read_all()).strip())
+    async def switch(reader, person) -> None:
+        mode = (await reader.read_all()).strip()
+        if (ctx.room.remote_participants.get(person.identity) is person
+                and (phone_start is None or phone_start.live(person, mode))):
+            await switch_to(mode)
 
     async def switch_to(mode: str) -> bool:  # Talk, Wing or Listen only, now (the page's switch, or the menu bar's)
         if mode not in ("talk", "wing", "listen") or mode == queen.call_mode:
@@ -1315,7 +1421,7 @@ async def call(ctx: JobContext) -> None:
     def on_mode(reader, who) -> None:  # (from his page or a call leg of it: His.counts)
         if not his.counts(who):
             return
-        task = asyncio.create_task(switch(reader))
+        task = asyncio.create_task(switch(reader, ctx.room.remote_participants[who]))
         switching.add(task)
         task.add_done_callback(switching.discard)
     ctx.room.register_text_stream_handler("viv.mode", on_mode)
@@ -1394,6 +1500,10 @@ async def call(ctx: JobContext) -> None:
     def his_left(person) -> None:  # the last of his gone, for LiveKit's own reasons: the conversation ends, as before
         if his.closes(person):
             note("closing", who=person.identity[-8:])
+            # (her process goes with her session: left alone in the room until LiveKit closed it, 20 s later, it held its
+            # place, and a Mac with room for two said it had as many conversations open as it takes. While something of
+            # his last seconds is still being decided, it ends as before: Queen.settled)
+            session.once("close", lambda _: queen.settled() and ctx.shutdown("they left"))
             session.shutdown(drain=False)  # (LiveKit's public close: the one its own room input makes, not waiting
             # for her words to finish)
     # (on the room before her session starts: it then runs ahead of LiveKit's own room input, which forgets its link to
@@ -1405,12 +1515,18 @@ async def call(ctx: JobContext) -> None:
     options = room_options()
     if words is not None:
         options.text_output = room_io.TextOutputOptions(next_in_chain=words)
+
+    def no_network(*_) -> None:  # (Wi-Fi off, before or in a conversation: the room on this Mac is still reached)
+        if reach_this_mac():
+            note("no_network")
+    ctx.room.on("reconnecting", no_network)
+    await asyncio.to_thread(no_network)
     await session.start(room=ctx.room, agent=queen, room_options=options)
 
-    # A phone can recreate the whole page on cold return. Continue a recent
-    # voice conversation without another opener. First hello and owed results
-    # still follow their own paths, as do ordinary browser and Mac rooms.
-    resuming = ctx.job.room.metadata == "viv.native-audio.v1" and resumes_call(earlier, time.time())
+    # A room opened inside the conversation pause (a phone's cold return, the menu bar opened again, a call after
+    # typing) continues the same conversation without another opener. First hello and owed results still follow
+    # their own paths.
+    resuming = resumes_call(earlier, time.time())
     if resuming:
         voice["greeted"] = resuming
     if words is not None and session.output.audio is not None:
@@ -1424,6 +1540,16 @@ async def call(ctx: JobContext) -> None:
         ctx.add_shutdown_callback(close_phone)
 
     def his_moved(*_args) -> None:  # her ears to his call leg while it publishes a microphone, else to his page (His)
+        nonlocal phone_start
+        # Until the page is known, the phone can retry a missing method.
+        if words is not None and phone_start is None and not voice.get("ended") and linked() is not None:
+            phone_start = PhoneStart(his, voice)
+            if phone_output is not None and ears is not None and mouth is not None:
+                announcing = asyncio.create_task(phone_start.advertise())
+                moving.add(announcing)
+                announcing.add_done_callback(moving.discard)
+        if phone_start is not None:
+            phone_start.apply(queen)  # before following the microphone or starting the async voice switch
         if phone_output is not None:
             phone_output.moved()
         if (to := his.follow()) is not None:

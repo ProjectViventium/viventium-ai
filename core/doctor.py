@@ -113,10 +113,12 @@ def report(facts: dict) -> tuple[list[str], list[str]]:
         if keeper == "blocked":
             say(False, "", "Starting with this Mac: on, but macOS is holding it back, so nothing starts by itself.",
                 "System Settings › Privacy & Security › Files and Folders: allow Viventium (macOS asks once).")
+        elif keeper == "waits":  # (set by her first start; macOS reads it at login: ./vx open_at_login)
+            say(True, "Starting with this Mac: on, from your next login.", "", "")
         else:
             say(keeper == "ok", "Starting with this Mac: on, and macOS lets it.",
                 "Starting with this Mac: on, but its keeper has not been heard from (it looks every two minutes).",
-                "Turn it off and on again in Settings › System, or: ./vx autostart on")
+                "Quit Viventium and open it again, or: ./vx autostart on")
     else:
         lines.append("  --   Starting with this Mac: off. (Settings › System turns it on.)")
     count = facts.get("reminders", 0)
@@ -216,6 +218,8 @@ def gather(args) -> dict:
         keeper = "blocked" if note.get("blocked") else "ok" if time.time() - float(note.get("at", 0)) < KEEPER_QUIET else "silent"
     except (OSError, ValueError, TypeError):
         keeper = "silent"
+    if getattr(args, "keeper_waits", False):
+        keeper = "waits"
     try:
         from core import schedules
         reminders = len(schedules.upcoming())
@@ -249,7 +253,7 @@ def main(argv: list[str]) -> int:
     ask.add_argument("--ready-code", type=int, default=0)
     ask.add_argument("--ready-file", default="")
     ask.add_argument("--source", default="")
-    for flag in ("stopped", "autostart", "local-models", "telegram"):
+    for flag in ("stopped", "autostart", "local-models", "telegram", "keeper-waits"):
         ask.add_argument(f"--{flag}", action="store_true")
     args = ask.parse_args(argv)
     lines, wrong = report({**gather(args), "source": args.source})

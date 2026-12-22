@@ -48,7 +48,7 @@ export function connectionUses(s: Settings, a: Account): Uses {
 }
 
 // runtime.chatgpt_status uses "connected". Native account records use an empty failure state.
-function healthy(state: string) {
+export function healthy(state: string) {
   return !state || state === 'connected';
 }
 

@@ -274,11 +274,17 @@ def _working(job: dict) -> bool:
     return not (job.get("question") or job.get("needs_input") or job.get("unreachable") or job.get("unreachable_since"))
 
 
+def call_active() -> bool:
+    """A room reserves a call before its first speech or periodic call-live mark."""
+    from core import live
+    return call_live() or any(room.get("call") for room in live.conversations())
+
+
 def _busy(local: bool, harness: str) -> str:
     """Why the night waits now ("" when it need not): a call is on, or a job of yours runs or waits on that place."""
     from brain import xperfect
     from core import jobs
-    if call_live():
+    if call_active():
         return "a call is on"
     first = os.environ.get("WORKER_PROFILE", "")
     if any(_working(j) and (xperfect.on_this_mac(j) if local else (j.get("harness") or first) == harness or not xperfect.mixed())
@@ -1398,8 +1404,10 @@ def catch_up(now: dt.datetime | None = None) -> list[str]:
         why = _busy(*place(next(r for r in routines.read() if r["id"] == routine))[:2]) or (
             "" if routines._quiet_moment() else "you are talking with Viventium")
         if why:
-            if status(routine).get("why") != why:
-                _status(routine, state="waiting", why=why, occurrence=occurrence, catch_up=True)
+            # Several rooms can wake on the same transition. Publish the wait once, before any new claim.
+            with schedules.exclusive():
+                if not _holds(routine) and status(routine).get("why") != why:
+                    _status(routine, state="waiting", why=why, occurrence=occurrence, catch_up=True)
             continue
         schedules.annotate(routine, occurrence, catch_up={"missed": kept.get("missed", line.get("why", "")),
                                                           "t": time.time(), "tries": int(kept.get("tries") or 0) + 1})
@@ -1723,9 +1731,10 @@ def ready(order: list[str], local: bool) -> tuple[list[str], float]:
     known = accounts.states()
     now = [t for t in order if not _waits(t, local, known)]
     waiting = [t for t in order if t not in now]  # (resting or refused)
-    probes = [t for t in waiting if accounts.probe_due(t)]  # (at its limit or refused, its probe due: tried, as the last)
-    ends = [accounts.probe_at(known.get(accounts.route(t))) or accounts.rest_end(known.get(accounts.route(t)))
-            for t in waiting if t not in probes]
+    probes = [t for t in waiting if accounts.probe_due(t)  # (at its limit or refused, its probe due: tried, as the last)
+              and (accounts.last_found(t, known) or {}).get("state") != "sign_in"]  # (never with its own sign-in missing)
+    ends = [accounts.probe_at(last) or accounts.rest_end(last)
+            for last in (accounts.last_found(t, known) for t in waiting if t not in probes)]
     return now + probes, (min(ends) if ends and not now and not probes else 0.0)
 
 
@@ -1733,7 +1742,7 @@ def _waits(token: str, local: bool, known: dict | None = None) -> bool:
     """Whether a routine's route waits (online, and resting or its account refused): tried only as its probe."""
     known = accounts.states() if known is None else known
     return online(token, local) and ((known.get(accounts.route(token)) or {}).get("state") == "refused"
-                                     or accounts.resting(token))
+                                     or accounts.resting(token, alone=True))
 
 
 def resting_why(rests: float, what: str) -> str:
@@ -1763,7 +1772,7 @@ def waiting_state(token: str, local: bool) -> dict | None:
     """A route a routine left out or put last as it waits (ready), as its account was last found: typed, as a route it
     tried and found down (xperfect.route_state), so a failure still says the first route's cause first."""
     from brain import xperfect
-    last = accounts.states().get(accounts.route(token)) if online(token, local) else None
+    last = accounts.last_found(token, accounts.states()) if online(token, local) else None
     if not isinstance(last, dict) or last.get("state") not in KINDS:
         return None
     harness, account = xperfect.parts(token)
@@ -1781,7 +1790,7 @@ def refused_at_start(token: str, error: BaseException, local: bool = False) -> s
     if refused not in xperfect.ROUTE_DOWN:
         return ""
     if online(token, local):
-        accounts.down(token, refused)
+        accounts.down(token, refused, alone=True)
     return refused
 
 
@@ -1897,9 +1906,9 @@ async def _try_routes(routine, item, occurrence, night, part, lines, words, thin
             return None
         if online(token, where_local):  # (the account it ran on, as found: its routes, the page, a notice)
             if settled.get("state") == "completed":
-                accounts.up(token)
+                accounts.up(token, alone=True)
             elif settled.get("state") == "failed" and settled.get("failure_class") in xperfect.ROUTE_DOWN:
-                accounts.down(token, settled["failure_class"], until=settled.get("cooldown_until"))
+                accounts.down(token, settled["failure_class"], until=settled.get("cooldown_until"), alone=True)
         if settled.get("state") == "failed" and settled.get("failure_class") in xperfect.ROUTE_DOWN:
             found = xperfect.route_state(token, settled.get("failure_class"), settled.get("cooldown_until"))
             failed_routes = ([found if s["route"] == token else s for s in failed_routes]

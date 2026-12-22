@@ -8,3 +8,11 @@
 
 The page is call/ui/app/settings; it talks to this through one route (call/ui/app/api/settings).
 """
+
+
+def setup_catalog():
+    """Chat capability for the installer before any account checks. This never confirms sign-in."""
+    from .catalog import PARTS, setup_accounts
+
+    plans = {item["needs"] for item in PARTS["mind"]["options"] if item["where"] == "plan"}
+    return [dict(row, carriesMind=row["connect"] in plans) for row in setup_accounts()]

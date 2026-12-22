@@ -55,7 +55,8 @@ export function AgentSessionProvider({
   return (
     <SessionProvider session={session}>
       {children}
-      <RoomAudioRenderer {...roomAudioRendererProps} />
+      {/* Starting a microphone can unmute attached elements. Keep playback detached while silent. */}
+      {!roomAudioRendererProps.muted && <RoomAudioRenderer {...roomAudioRendererProps} />}
     </SessionProvider>
   );
 }

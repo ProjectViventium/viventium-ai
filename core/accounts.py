@@ -41,6 +41,11 @@ PLANS = {"claude-code": "claude", "codex-cli": "codex", "grok-build": "grok"}
 # A sign-in Light makes itself, for her mind (core/grok_sign_in): its own account, apart from the Worker's plan of the
 # same provider (a Grok Build job done never clears what her mind's sign-in was last found)
 OWN = {"grok_mind", "chatgpt_mind"}
+# A harness with two sign-ins: a job the person asks for runs on their chat's own, and a run nobody asked for (Sleep,
+# Dreaming, a cortex) reads the program's own. That second one missing is kept apart, under this name, written and read
+# only for such a run (alone=True): it says nothing of the person's own jobs. Before, one night routine that found it
+# missing put Grok behind an account at its limit for a day, and they were told to sign in to a Grok that answered.
+ALONE = {"grok-build": "workers:grok"}
 # xPerfect's typed failure classes, as one word for the page
 LIMITED = {"provider_rate_limited", "provider_quota_exhausted"}
 SIGN_IN = {"provider_auth_missing", "provider_unauthorized",
@@ -281,18 +286,21 @@ def _epoch(value) -> float | None:
         return None
 
 
-def down(name: str, failure_class: str = "", seen: float | None = None, by: str = "", until=None) -> None:
+def down(name: str, failure_class: str = "", seen: float | None = None, by: str = "", until=None,
+         alone: bool = False) -> None:
     """This account was found not answering (a Worker's route down, the mind set aside), as of now. seen (a sign-in Light
     makes itself, OWN, whose finding is kept behind the answer): when it was found; a finding older than its last answer
     is dropped, never written over it. by: what found it, where not a turn of her mind's ("voice": her voice's own
     provider, call/voice_key.py); the page counts a key's fault only while that use is chosen.
     until: when its provider said it answers again (a limit's reset, as xPerfect kept it: resting). Found again in the
     same state, it keeps what it had: the reset already known (a finding without a time never erases a later one) and
-    whether it was told (tell_once); another state starts afresh."""
+    whether it was told (tell_once); another state starts afresh. alone: found by a run nobody asked for (ALONE)."""
+    key = ALONE.get(name, "") if alone and kind(failure_class) == "sign_in" else ""
+    key = key or route(name)
     with _locked() as known:
-        last = known.get(route(name), {})
+        last = known.get(key, {})
         answers = known.get("sign_in_answers")
-        answered = answers.get(route(name), 0) if isinstance(answers, dict) else 0
+        answered = answers.get(key, 0) if isinstance(answers, dict) else 0
         if type(answered) not in (int, float):
             answered = 0
         if seen is not None and max(answered, float(last.get("answered") or 0)) >= seen:
@@ -304,21 +312,24 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
         same = last.get("state") == state
         ends = [t for t in (_epoch(until), _epoch(last.get("until")) if same else None) if t is not None and t > at]
         harness = name.partition("@")[0]
-        known[route(name)] = {"state": state, "since": (last.get("since") if same else None) or at, "seen": at,
-                              **({"by": by} if by else {}), **({"of": harness} if harness in PLANS else {}),
-                              **({"until": max(ends)} if ends else {}),
-                              **({"told": last["told"]} if same and last.get("told") else {}),
-                              **({"probed": last["probed"]} if same and last.get("probed") else {})}
+        known[key] = {"state": state, "since": (last.get("since") if same else None) or at, "seen": at,
+                      **({"by": by} if by else {}), **({"of": harness} if harness in PLANS else {}),
+                      **({"until": max(ends)} if ends else {}),
+                      **({"told": last["told"]} if same and last.get("told") else {}),
+                      **({"probed": last["probed"]} if same and last.get("probed") else {})}
 
 
-def up(name: str, seen: float | None = None) -> None:
+def up(name: str, seen: float | None = None, alone: bool = False) -> None:
     """This account answered again (a job done on it, the mind taken back). seen (OWN, kept behind the answer): when it
-    answered, kept so a failure found earlier but written later never lands over it."""
+    answered, kept so a failure found earlier but written later never lands over it. alone: a run nobody asked for was
+    done on it, or its program's own sign-in was just made (ALONE): that sign-in is there, and when is kept."""
     key = route(name)
     sign_in = key == "plan:claude" or key.startswith("account:")
     if sign_in:
         seen = time.time() if seen is None else seen
     with _locked() as known:
+        if alone and name in ALONE:
+            known[ALONE[name]] = {"answered": time.time()}
         last = known.get(key, {})
         if seen is None:
             known.pop(key, None)
@@ -461,10 +472,20 @@ def probe_due(name: str, now: float | None = None, *, take: bool = False) -> boo
         return True
 
 
-def resting(name: str, now: float | None = None) -> bool:
+def resting(name: str, now: float | None = None, alone: bool = False) -> bool:
     """Whether this route was last found needing a log-in (within a day), refused (within an hour), or at its limit
-    (until its provider's reset, else 30 minutes): typed, as down() kept it, never a provider's words."""
-    return (time.time() if now is None else now) < rest_end(states().get(route(name)))
+    (until its provider's reset, else 30 minutes): typed, as down() kept it, never a provider's words. alone: asked for
+    a run nobody asked for (last_found)."""
+    known = states()
+    last = last_found(name, known, now) if alone else known.get(route(name))
+    return (time.time() if now is None else now) < rest_end(last)
+
+
+def last_found(name: str, known: dict, now: float | None = None) -> dict | None:
+    """What holds this route back for a run nobody asked for, as down() kept it: its program's own sign-in while that
+    rests as missing (ALONE), else what its account was last found."""
+    own = known.get(ALONE.get(name, ""))
+    return own if (time.time() if now is None else now) < rest_end(own) else known.get(route(name))
 
 
 # A Worker's account that cannot answer until you do something (kind(): its sign-in, or a plan its provider refused),

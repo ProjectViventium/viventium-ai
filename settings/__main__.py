@@ -1,5 +1,5 @@
 """python -m settings show | apply < JSON | menu [apply < JSON] | applier | sample [voice] | install ID | recognize
-                      | phone-off | own-sign-in NAME
+                      | phone-off | own-sign-in NAME | worker-sign-in NAME
                       | subconscious show|apply | scheduling show|apply | prompts show   (the pages of their own)"""
 import json
 import os
@@ -19,14 +19,34 @@ elif action == "first-run-key":  # the native window, before the page is running
     print("API key saved.")
 elif action == "setup-accounts":
     print(json.dumps(service.setup_accounts(os.environ)))
+elif action == "setup-connect":
+    if len(sys.argv) != 3:
+        sys.exit(1)
+    state = service.setup_connect(sys.argv[2])
+    if sys.argv[2] == "chatgpt_mind":
+        print(json.dumps({"state": state}))
+    else:
+        print("signed_in" if state == "connected" else state)
+    sys.exit(0 if state == "connected" else 1)
+elif action == "setup-terminal":
+    if len(sys.argv) > 3 or not sys.stdin.isatty():
+        sys.exit(1)
+    choice = service.setup_terminal(os.environ, sys.argv[2] if len(sys.argv) == 3 else None, sys.stdin, sys.stderr)
+    if not choice:
+        sys.exit(1)
+    print(choice)
 elif action == "setup-mind":
     sys.exit(0 if service.setup_mind(os.environ) else 1)
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)
-    runtime.own_sign_in_done(sys.argv[2] if len(sys.argv) > 2 else "")
+    sys.exit(0 if runtime.own_sign_in_done(sys.argv[2] if len(sys.argv) > 2 else "") else 1)
+elif action == "worker-sign-in":  # a harness's own login whose end is its only answer (the page starts it: runtime.sign_in)
+    sys.exit(0 if runtime.worker_sign_in_done(sys.argv[2]) else 1)
 elif action == "end-sign-in":  # an added account's sign-in, ended if still unfinished after its time (runtime)
     runtime.end_sign_in(sys.argv[2], sys.argv[3], float(sys.argv[4]))
+elif action == "check-chat-plan":
+    service.check_chat_plan()
 elif action == "chatgpt-connect":
-    runtime.finish_chatgpt(sys.argv[2])
+    sys.exit(0 if runtime.finish_chatgpt(sys.argv[2]) else 1)
 elif action == "install":  # one thing this Mac lacks, from start to end (settings/install.py)
     from settings import install
     sys.exit(install.run(sys.argv[2] if len(sys.argv) > 2 else ""))

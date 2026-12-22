@@ -11,7 +11,7 @@ schedule:
   scheduleRef: existing_daily_memory_hardening
   cadence: inherited
 executor:
-  kind: glasshive
+  kind: workers
   profile: configured_runtime_default
 inputs:
   lifeRefs:

@@ -2,7 +2,6 @@
 
 import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Track } from 'livekit-client';
 import {
@@ -26,7 +25,7 @@ import {
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
 import { useConversationDraft } from '@/components/app/conversation-draft';
-import type { ConversationMind } from '@/components/app/conversation-state';
+import { useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import {
@@ -36,9 +35,18 @@ import {
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { DeliveryUnconfirmed, chatReceipt } from '@/lib/chat-receipt';
-import { handOff, nativeCall } from '@/lib/native-call';
+import { wishMicrophone } from '@/lib/microphone-wish';
+import { MODES, tapMode } from '@/lib/mode-tap';
+import { type InlineDial, handOff, inlineCalls, nativeCall } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
 import { StartProblem } from '@/lib/start-call';
+
+// Their phone's own bar (a narrow row): the same three modes, the third one short.
+const PHONE_MODES = [
+  ['talk', 'Talk'],
+  ['wing', 'Wing'],
+  ['listen', 'Listen'],
+] as const;
 
 // A phone or tablet (a touch screen, even with a mouse or iPhone Mirroring's pointer on it): its keyboard comes up
 // only when the user taps the box. On iPhone and iPad (WebKit's touch-callout) the box's text is 16px, so Safari does not
@@ -71,12 +79,10 @@ const MOTION_PROPS: MotionProps = {
     hidden: {
       height: 0,
       opacity: 0,
-      marginBottom: 0,
     },
     visible: {
       height: 'auto',
       opacity: 1,
-      marginBottom: 12,
     },
   },
   initial: 'hidden',
@@ -229,7 +235,7 @@ function AgentChatInput({
   }, [chatOpen, here, inputRef]);
 
   return (
-    <div className={cn('vx-draft mb-3 flex min-w-0 grow flex-col gap-2 text-sm', className)}>
+    <div className={cn('vx-draft flex min-w-0 grow flex-col gap-2 text-sm', className)}>
       <AttachedFiles
         files={files}
         onRemove={
@@ -396,7 +402,7 @@ export interface AgentControlBarProps extends UseInputControlsProps {
    * @default false
    */
   isChatOpen?: boolean;
-  /** The phone hosts its call and sound controls above the conversation. */
+  /** The conversation header hosts the live controls. Null while the header mounts. */
   toolbar?: HTMLElement | null;
   /** Viventium has not joined the chat yet: the text box waits (a typed chat). */
   waiting?: boolean;
@@ -416,10 +422,10 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   onDeviceError?: (error: { source: Track.Source; error: Error }) => void;
   /** How she is on the call now (Talk, Wing, Listen only): handed to their phone's app with the call. */
   callMode?: string;
-  /** Selected options as reported by this Mac. Settings are unavailable on a paired phone. */
-  modeName?: string;
-  mind?: ConversationMind;
-  hasSettings?: boolean;
+  /** Her voice modes as her settings name them (their hints). */
+  modes?: ReadonlyArray<{ id: string; hint: string }>;
+  /** A tap on a mode in the top bar chooses it (shown, told to her agent, saved): lib/mode-tap.ts. */
+  onMode?: (id: string) => void;
 }
 
 /**
@@ -460,9 +466,8 @@ export function AgentControlBar({
   onDeviceError,
   onIsChatOpenChange,
   callMode = 'talk',
-  modeName,
-  mind,
-  hasSettings = false,
+  modes,
+  onMode,
   className,
   ...props
 }: AgentControlBarProps & ComponentProps<'div'>) {
@@ -486,10 +491,34 @@ export function AgentControlBar({
     handleCameraDeviceSelectError,
   } = useInputControls({ onDeviceError, saveUserChoices });
   // In their phone's app, the microphone hands the call to the app (lib/native-call.ts); in a browser, as before.
+  const hearing = useHearing();
   const bridge = useMemo(() => nativeCall(), []);
+  const [dial, setDial] = useState<InlineDial | null>(null);
+  const inline = useMemo(
+    () => (bridge && window.vivInlineVoice === true ? inlineCalls(bridge, room, setDial) : null),
+    [bridge, room]
+  );
+  useEffect(() => {
+    if (!inline) return;
+    const hidden = () => {
+      if (document.hidden) inline.cancel();
+    };
+    window.addEventListener('vivCallActive', inline.reset);
+    document.addEventListener('visibilitychange', hidden);
+    return () => {
+      window.removeEventListener('vivCallActive', inline.reset);
+      document.removeEventListener('visibilitychange', hidden);
+      inline.reset();
+    };
+  }, [inline]);
+  useEffect(() => {
+    if (waiting) inline?.cancel();
+  }, [inline, waiting]);
   const [dialing, setDialing] = useState(false);
   const toggleMicrophone = useCallback(
     async (on: boolean) => {
+      if (on && hearing) return;
+      wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
       if (!on || !bridge) return microphoneToggle.toggle(on);
       const page = { room: room.name, identity: room.localParticipant.identity };
       if (window.vivCallActive) return;
@@ -501,7 +530,7 @@ export function AgentControlBar({
         setDialing(false);
       }
     },
-    [bridge, microphoneToggle, room, callMode, onDeviceError]
+    [bridge, microphoneToggle, room, callMode, onDeviceError, hearing]
   );
 
   // Words and files go as one chat message: LiveKit's own attachments (each file a byte stream the message names),
@@ -537,30 +566,80 @@ export function AgentControlBar({
   }
 
   const actions = (
-    <div className="vx-compose-foot flex items-center gap-1">
-      {hasSettings && (
-        <Link
-          className="vx-mind"
-          href="/settings#brain"
-          prefetch={false}
-          data-state={mind?.state}
-          title={mind?.detail ?? 'Choose a mind in Brain'}
-        >
-          <span>{mind?.label ?? 'Brain'}</span>
-        </Link>
-      )}
-      {hasSettings && (
-        <Link className="vx-mode" href="/settings#voice" prefetch={false} title="Voice settings">
-          {visibleControls.microphone ? modeName || 'Voice' : 'Voice off'}
-        </Link>
+    <div className="vx-call-controls flex items-center gap-1">
+      {/* Mode: Talk, Wing, Listen only, as in the menu bar. A tap turns her voice on in it, another changes it, the lit one
+          turns it off (lib/mode-tap.ts). Their phone's app has its own buttons below. */}
+      {visibleControls.microphone && !bridge && onMode && (
+        <div className="vx-mode" role="group" aria-label="Mode">
+          <span aria-hidden>Mode</span>
+          <div className="vx-mode-choices">
+            {MODES.map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                aria-pressed={microphoneToggle.enabled && id === callMode}
+                title={modes?.find((m) => m.id === id)?.hint}
+                disabled={
+                  microphoneToggle.pending || ((waiting || !!hearing) && !microphoneToggle.enabled)
+                }
+                onClick={() =>
+                  void tapMode(microphoneToggle.enabled, callMode, id, {
+                    choose: onMode,
+                    microphone: toggleMicrophone,
+                  })
+                }
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
       )}
       <div className="vx-input-devices flex gap-1">
-        {visibleControls.microphone && bridge && (
+        {visibleControls.microphone && inline && (
+          <div className="vx-phone-modes" role="group" aria-label="Start a voice call">
+            {PHONE_MODES.map(([mode, label]) => {
+              const pending = dial?.mode === mode;
+              return (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-label={
+                    pending ? (dial.posted ? `Connecting ${label}` : `Cancel ${label}`) : label
+                  }
+                  aria-busy={pending}
+                  disabled={waiting || dial?.posted}
+                  onPointerDown={(event) => {
+                    // Keep the typing caret and software keyboard when voice starts.
+                    if (document.activeElement instanceof HTMLTextAreaElement)
+                      event.preventDefault();
+                  }}
+                  onMouseDown={(event) => {
+                    if (document.activeElement instanceof HTMLTextAreaElement)
+                      event.preventDefault();
+                  }}
+                  onClick={async () => {
+                    const why = await inline.select(mode);
+                    if (why)
+                      onDeviceError?.({
+                        source: Track.Source.Microphone,
+                        error: new StartProblem(why),
+                      });
+                  }}
+                >
+                  {pending && <Loader aria-hidden className="motion-safe:animate-spin" />}
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        {visibleControls.microphone && bridge && !inline && (
           <button
             type="button"
             aria-label={dialing ? 'Connecting…' : 'Voice call'}
             className="vx-phone-start"
-            disabled={waiting || dialing}
+            disabled={waiting || dialing || !!hearing}
             onClick={() => void toggleMicrophone(true)}
           >
             <Phone aria-hidden size={17} strokeWidth={2} />
@@ -575,7 +654,9 @@ export function AgentControlBar({
             aria-label="Toggle microphone"
             source={Track.Source.Microphone}
             pressed={microphoneToggle.enabled}
-            disabled={microphoneToggle.pending || (waiting && !microphoneToggle.enabled)}
+            disabled={
+              microphoneToggle.pending || ((waiting || !!hearing) && !microphoneToggle.enabled)
+            }
             audioTrack={microphoneTrack}
             onPressedChange={toggleMicrophone}
             onActiveDeviceChange={handleAudioDeviceChange}
@@ -674,8 +755,11 @@ export function AgentControlBar({
         <button
           type="button"
           className="vx-phone-settings inline-flex items-center justify-center rounded-full"
-          aria-label="iPhone settings"
-          onClick={() => window.vivPhoneSettings?.()}
+          aria-label={inline ? 'Settings' : 'iPhone settings'}
+          onClick={() => {
+            inline?.cancel();
+            window.vivPhoneSettings?.();
+          }}
         >
           <Settings2 aria-hidden size={20} />
         </button>
@@ -699,7 +783,7 @@ export function AgentControlBar({
 
   return (
     <div
-      aria-label="Voice assistant controls"
+      aria-label="Message composer"
       className={cn(
         'vx-composer bg-background border-input/50 dark:border-muted flex flex-col border p-3 drop-shadow-md/3',
         variant === 'livekit' ? 'rounded-[31px]' : 'rounded-lg',
@@ -711,7 +795,7 @@ export function AgentControlBar({
         {...MOTION_PROPS}
         inert={!(isChatOpen || isChatOpenUncontrolled)}
         animate={isChatOpen || isChatOpenUncontrolled ? 'visible' : 'hidden'}
-        className="border-input/50 flex w-full items-start overflow-hidden border-b"
+        className="flex w-full items-start overflow-hidden"
       >
         <AgentChatInput
           chatOpen={isChatOpen || isChatOpenUncontrolled}
@@ -724,7 +808,7 @@ export function AgentControlBar({
         />
       </motion.div>
 
-      {toolbar ? createPortal(actions, toolbar) : actions}
+      {toolbar ? createPortal(actions, toolbar) : toolbar === undefined && actions}
     </div>
   );
 }

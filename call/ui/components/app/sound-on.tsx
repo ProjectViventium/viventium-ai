@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { ParticipantKind, type Room, RoomEvent } from 'livekit-client';
 import { Volume2 } from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
@@ -28,13 +28,20 @@ function sample(): HTMLAudioElement {
 
 export function SoundOn({ muted }: { muted: boolean }) {
   const { room } = useSessionContext();
-  const [off, setOff] = useState(false);
-  const silent = useRef(false); // (the same, for the gesture listeners)
+  const [blocked, setBlocked] = useState<Room | null>(null);
+  const off = !!room && blocked === room;
+  const silent = useRef<Room | null>(null); // (the same, for the gesture listeners)
 
-  const mark = useCallback((value: boolean) => {
-    silent.current = value;
-    setOff(value);
-  }, []);
+  // Muting, handing audio to a native call or leaving the room retires pending playback checks.
+  const generation = useRef(0);
+
+  const mark = useCallback(
+    (value: boolean) => {
+      silent.current = value && room ? room : null;
+      setBlocked(silent.current);
+    },
+    [room]
+  );
 
   const tell = useCallback(() => {
     if (!room) return;
@@ -51,36 +58,56 @@ export function SoundOn({ muted }: { muted: boolean }) {
 
   // In the person's own click or key press: LiveKit plays every attached track now, then the page tries hers again.
   const turnOn = useCallback(() => {
-    if (!room || !silent.current || window.location.pathname !== '/') return;
+    if (!room || muted || silent.current !== room || window.location.pathname !== '/') return;
+    const attempt = ++generation.current;
+    const active = () => attempt === generation.current && room.canPlaybackAudio;
     const started = room.startAudio();
     const unlocked = sample().play(); // (the same gesture: a page with no track of hers yet is allowed too)
     void Promise.allSettled([started, unlocked]).then(async () => {
-      if (room.canPlaybackAudio && (await canHear(herElements(room), sample))) {
+      if (!active()) return;
+      if ((await canHear(herElements(room), sample)) && active()) {
         mark(false);
         tell();
       }
     });
-  }, [room, mark, tell]);
+  }, [room, muted, mark, tell]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!room) return;
+    const retire = () => {
+      generation.current += 1;
+    };
+    const disconnected = () => {
+      retire();
+      mark(false);
+    };
     const status = () => {
       if (!room.canPlaybackAudio) mark(true);
     };
     room.on(RoomEvent.AudioPlaybackStatusChanged, status);
+    room.on(RoomEvent.Disconnected, disconnected);
     room.registerRpcMethod('viv.sound', async () => {
-      const on = room.canPlaybackAudio && (await canHear(herElements(room), sample));
+      if (muted) {
+        status();
+        return 'off';
+      }
+      const request = generation.current;
+      const heard = room.canPlaybackAudio && (await canHear(herElements(room), sample));
+      if (request !== generation.current) return 'off';
+      const on = heard && room.canPlaybackAudio;
       mark(!on);
       return on ? 'on' : 'off';
     });
     const events = ['mousedown', 'keydown', 'touchend'] as const;
     for (const name of events) window.addEventListener(name, turnOn, true);
     return () => {
+      retire();
+      room.off(RoomEvent.Disconnected, disconnected);
       room.off(RoomEvent.AudioPlaybackStatusChanged, status);
       room.unregisterRpcMethod('viv.sound');
       for (const name of events) window.removeEventListener(name, turnOn, true);
     };
-  }, [room, mark, turnOn]);
+  }, [room, muted, mark, turnOn]);
 
   // A muted conversation or a native call has no web audio to unlock.
   // Keep the room handshake and gesture listener ready for an explicit unmute.

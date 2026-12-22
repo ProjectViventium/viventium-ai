@@ -1,21 +1,57 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Room, TokenSource } from 'livekit-client';
-import { useRemoteParticipants, useSession } from '@livekit/components-react';
+import { DefaultReconnectPolicy, ParticipantEvent, Room, TokenSource, Track } from 'livekit-client';
+import {
+  usePersistentUserChoices,
+  useRemoteParticipants,
+  useSession,
+} from '@livekit/components-react';
 import { WarningIcon } from '@phosphor-icons/react/dist/ssr';
 import { AgentSessionProvider } from '@/components/agents-ui/agent-session-provider';
 import { ConversationDraft } from '@/components/app/conversation-draft';
-import { MindLine } from '@/components/app/mind-line';
+import { Hearing, MindLine, useCallStatus } from '@/components/app/mind-line';
 import { SoundOn } from '@/components/app/sound-on';
 import { ViewController } from '@/components/app/view-controller';
 import { Toaster } from '@/components/ui/sonner';
 import { useSpeakerOff } from '@/hooks/use-speaker';
 import { useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
-import { NATIVE_AUDIO, legIn, nativePair } from '@/lib/native-call';
+import { holdMicrophoneWish } from '@/lib/microphone-wish';
+import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { SAY, claimResult, open, ready } from '@/lib/start-call';
 import './conversation.css';
+
+// LiveKit 2.22.2 saves getConstraints() for the next capture. Some browsers omit a
+// preference or device ID. Without an ID, LiveKit drops all options on restart.
+// Fill gaps only in the SDK's saved request. Leave the actual input and its settings alone.
+function keepMicrophonePreferences(room: Room) {
+  const owner = room.localParticipant;
+  const retain = () => {
+    const microphone = owner.getTrackPublication(Track.Source.Microphone)?.audioTrack;
+    const requested = room.options.audioCaptureDefaults;
+    if (
+      !microphone ||
+      microphone.isUserProvided ||
+      microphone.getProcessor() ||
+      !requested?.echoCancellation
+    ) {
+      return;
+    }
+    const saved = microphone.constraints;
+    if (!Object.isExtensible(saved) || saved.echoCancellation === false) return;
+    if (!saved.deviceId && requested.deviceId) saved.deviceId = requested.deviceId;
+    saved.echoCancellation ??= requested.echoCancellation;
+  };
+
+  owner.on(ParticipantEvent.LocalTrackPublished, retain);
+  owner.on(ParticipantEvent.TrackMuted, retain);
+  retain();
+  return () => {
+    owner.off(ParticipantEvent.LocalTrackPublished, retain);
+    owner.off(ParticipantEvent.TrackMuted, retain);
+  };
+}
 
 const IN_DEVELOPMENT = process.env.NODE_ENV !== 'production';
 
@@ -68,6 +104,12 @@ export function App({
     [tokenServerId, tokenEndpoint]
   );
 
+  // The microphone the person picked last time. LiveKit keeps it in this page's storage when they pick one and leaves
+  // reading it back to the page. Asked for exactly, as LiveKit's own list does: a preferred one may be passed over for
+  // this Mac's default. Unplugged since: lib/microphone-wish.ts defaultInputInstead.
+  const { userChoices } = usePersistentUserChoices({ preventSave: true });
+  const input = userChoices.audioDeviceId;
+
   // The page is the conversation (the requirement: no "start call" step, no chat/call path separation). It joins at
   // once with the microphone off: typing works straight away, and the microphone button makes it a call in the same
   // room (her agent follows the microphone: call/agent.py set_voice). In order, leaving nothing open when a step fails
@@ -77,13 +119,39 @@ export function App({
   // Her room, made once. When the microphone goes off (a call ends), its track is stopped, not only muted: a muted
   // track keeps the device open, so an iPhone still showed its microphone in use after End, until the page closed
   // (seen on an iPhone). The next call takes the microphone afresh (as the check before the room opens does).
-  const ownRoom = useMemo(() => new Room({ publishDefaults: { stopMicTrackOnMute: true } }), []);
+  const ownRoom = useMemo(
+    () =>
+      new Room({
+        audioCaptureDefaults: {
+          // Prefer the room's WebRTC playback as the echo reference (Chromium 141 and later). The Mac app's WebKit reads
+          // this as on, its default, and cancels against the Mac's own output.
+          // @ts-expect-error The pinned SDK types only describe boolean echo cancellation.
+          echoCancellation: { ideal: 'remote-only' },
+          ...(input && input !== 'default' && { deviceId: { exact: input } }),
+        },
+        publishDefaults: { stopMicTrackOnMute: true },
+        ...(nativePair() && {
+          reconnectPolicy: new PairedReconnectPolicy(new DefaultReconnectPolicy()),
+        }),
+      }),
+    [input] // (read once, when the page opens: a pick made here goes to the room by itself)
+  );
+  useEffect(() => keepMicrophonePreferences(ownRoom), [ownRoom]);
+  useEffect(
+    () =>
+      holdMicrophoneWish(ownRoom.localParticipant, [
+        ParticipantEvent.TrackUnmuted,
+        ParticipantEvent.LocalTrackPublished,
+      ]),
+    [ownRoom]
+  ); // (an off tap wins: lib/microphone-wish.ts)
   const session = useSession(tokenSource, {
     room: ownRoom,
     ...(agentName && { agentName }),
     ...(!tokenServerId && nativePair() && { participantMetadata: NATIVE_AUDIO }),
   });
   const { start, end, room, connectionState } = session;
+  const status = useCallStatus(connectionState);
   const [problem, setProblem] = useState('');
   const [round, setRound] = useState(0); // (each try to join; a failed one schedules the next)
   const joining = useRef<AbortController | null>(null);
@@ -109,7 +177,7 @@ export function App({
   useEffect(() => {
     if (!nativePair()) return;
     // A network change or foreground event may bring a pending retry forward.
-    // A connected or recovering room, active call or outstanding join owns its own lifetime.
+    // The paired page's recovery guard handles rooms still reconnecting.
     const wake = () => {
       if (
         room.state !== 'disconnected' ||
@@ -123,7 +191,10 @@ export function App({
       retryTimer.current = undefined;
       setRound((n) => n + 1);
     };
-    window.vivWake = wake;
+    window.vivWake = () => {
+      window.dispatchEvent(new Event('viv:wake'));
+      wake();
+    };
     window.addEventListener('online', wake);
     document.addEventListener('visibilitychange', wake);
     return () => {
@@ -307,16 +378,19 @@ export function App({
       <AppSetup onFailed={onFailed} onHere={onHere} />
       <main className="vx-chat" data-on-call={onCall || undefined}>
         {/* These warnings have their own space, even at large text sizes or in a short window. */}
-        <MindLine />
+        <MindLine {...status} />
         <SoundOn muted={speakerOff || onPhone || onCall} />
-        <ConversationDraft>
-          <ViewController
-            isVideoInputSupported={isVideoInputSupported}
-            onTalkingChange={onTalkingChange}
-            problem={problem}
-            onRetry={checking || connectionState !== 'disconnected' ? undefined : retry}
-          />
-        </ConversationDraft>
+        <Hearing.Provider value={status.hearing}>
+          <ConversationDraft room={room} joining={checking}>
+            <ViewController
+              isVideoInputSupported={isVideoInputSupported}
+              onTalkingChange={onTalkingChange}
+              onCall={onCall}
+              problem={problem}
+              onRetry={checking || connectionState !== 'disconnected' ? undefined : retry}
+            />
+          </ConversationDraft>
+        </Hearing.Provider>
       </main>
       <Toaster
         icons={{

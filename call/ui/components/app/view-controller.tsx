@@ -12,9 +12,9 @@ import {
 } from '@livekit/components-react';
 import { AgentSessionView_01 } from '@/components/agents-ui/blocks/agent-session-view-01';
 import {
-  CallMode,
   ModeToast,
   useCallMode,
+  useChooseMode,
   useModeToast,
   useSeen,
 } from '@/components/app/call-mode';
@@ -49,6 +49,8 @@ const VIEW_MOTION_PROPS = {
 interface ViewControllerProps {
   isVideoInputSupported: boolean;
   onTalkingChange?: (talking: boolean) => void;
+  /** Their phone's app has a call on (its own microphone, never this page's: app.tsx). */
+  onCall?: boolean;
   /** Why joining did not work yet, in plain words ('' when none); the page asks again by itself. */
   problem?: string;
   /** Ask again now instead of waiting. */
@@ -58,6 +60,7 @@ interface ViewControllerProps {
 export function ViewController({
   isVideoInputSupported,
   onTalkingChange,
+  onCall = false,
   problem = '',
   onRetry,
 }: ViewControllerProps) {
@@ -103,11 +106,12 @@ export function ViewController({
   const agent = useAgent();
   const { resolvedTheme } = useTheme();
   const { mode, setMode, modes, mind, hasSettings } = useCallMode();
+  const chooseMode = useChooseMode(setMode); // (the top bar's Mode: lib/mode-tap.ts)
   useLive(setMode); // (the menu bar's ears, Wing and Listen only, and eyes, through her agent: live.ts)
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
   useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
-  // One conversation: typing works at once; the microphone makes it a call in the same room, and only then does how
-  // she is with you while talking (Talk, Wing, Listen only) show.
+  // One conversation: typing works at once; the microphone, or a tap on a mode in the top bar, makes it a call in the
+  // same room.
   const talking = isConnected && isMicrophoneEnabled;
   // Display the real local microphone in Settings too, including during a reconnect.
   useEffect(() => {
@@ -127,7 +131,6 @@ export function ViewController({
   return (
     <>
       {/* Mode changes must never unmount the transcript, microphone controls or draft. */}
-      {talking && <CallMode mode={mode} modes={modes} onChange={setMode} />}
       <AnimatePresence>
         {talking && toast && <ModeToast key="mode-toast" mode={toast} />}
       </AnimatePresence>
@@ -137,6 +140,7 @@ export function ViewController({
         onRetry={onRetry}
         {...VIEW_MOTION_PROPS}
         talking={talking}
+        onCall={onCall}
         mode={mode}
         earlier={earlier}
         messages={messages}
@@ -157,7 +161,8 @@ export function ViewController({
         audioVisualizerColor={resolvedTheme === 'dark' ? '#e2c69c' : '#b8a184'}
         mind={mind}
         hasSettings={hasSettings}
-        modeName={modes.find((item) => item.id === mode)?.name}
+        modes={modes}
+        onMode={chooseMode}
       />
     </>
   );

@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { statSync } from 'node:fs';
 import { soulView } from '@/lib/soul-signals';
+import { endPhones } from '../token/pairing';
 import { allowed, headers, settings } from './carry';
 
 // Her settings: what she runs on now (GET) and saving one change (POST). Both are answered by the
@@ -91,6 +92,10 @@ export async function POST(req: Request) {
       unknown
     >;
     saves += 1;
+    if (want.forget_phones && answer.ok && !(await endPhones())) {
+      answer.ok = false;
+      answer.why = 'No phone is paired now, but one may still be in a chat or a call. Try again.';
+    }
     // (what the change answered with is the last look; a change that answered without one is looked at afresh next)
     last = answer.state ? kept({ ...(answer.state as object), watch }) : null;
     return NextResponse.json(answer, { headers });

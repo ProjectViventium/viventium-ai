@@ -50,11 +50,12 @@ PLAN_RETIRED = "ChatGPT plan background work ended. Its workspace and receipts w
 # Called with each job id that leaves (told and past FOLLOW_UP, told with no route to keep, or cancelled), after the
 # file is written: what was kept for that job elsewhere goes with it (brain/queen.py adds xPerfect's forget_texts).
 LEAVING: list = []
+_call_at = float("inf")  # Earliest call result released here while the room could not take it.
 log = logging.getLogger("jobs")
 
 
 @contextmanager
-def _locked(file: Path | None = None, default=dict):
+def _locked(file: Path | None = None, default=dict, *, read_only: bool = False):
     """Read-modify-write under a file lock: a call and Telegram may touch jobs at the same time. (The jobs file by
     default, read when called: a test moves it, inside its own state.) Every file of it is his alone from the start
     (core/state.private_file: 0600 in folders 0700, never through a link): a job holds his words and its Worker's whole
@@ -62,9 +63,11 @@ def _locked(file: Path | None = None, default=dict):
     from core.state import private_file
     file = Path(file or FILE)
     with private_file(file.with_suffix(".lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         data = json.loads(file.read_text()) if file.exists() else default()
         yield data
+        if read_only:
+            return
         tmp = file.with_suffix(".tmp")
         with private_file(tmp, "w") as out:
             out.write(json.dumps(data, indent=1))
@@ -311,13 +314,57 @@ def owed(take: bool = False) -> list[str]:
     return words
 
 
+def _call_time(job: dict) -> float:
+    """When a released result can wake its named call, including any retry delay."""
+    if (job.get("dest") != "call" or job.get("checking") or spoken(job)
+            or not tellable({**job, "not_before": 0})):
+        return float("inf")
+    return max(float(job.get("not_before") or 0), float((job.get("wait") or {}).get("call", 0)))
+
+
+def _arm_call(job: dict) -> None:
+    # Called under the jobs lock. Keep only a deadline, never job data.
+    global _call_at
+    _call_at = min(_call_at, _call_time(job))
+
+
+def _call_due() -> bool:
+    """Coalesce releases made while muted. A second presence before adoption must not ring twice."""
+    global _call_at
+    if time.time() < _call_at:
+        return False
+    with _locked(read_only=True) as jobs:
+        now = time.time()
+        if now < _call_at:
+            return False
+        _call_at = float("inf")
+        ready = False
+        for job in jobs.values():
+            if job.get("owner") is None:
+                at = _call_time(job)
+                if at <= now:
+                    ready = True
+                else:
+                    _call_at = min(_call_at, at)
+        return ready
+
+
 def here(channel: str, *, results_only: bool = False) -> None:
     """This process can tell results on `channel` now: a call in Talk with him there, a typed chat around his turns,
     Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his microphone
     muted, Wing or Listen only: the call's mode says how, call/agent.py result_voice); his moments keep to present().
     Said every 20 s; it lapses after FRESH or when this process ends."""
+    pid = str(os.getpid())
     with _locked(_here_file()) as seen:
-        seen[str(os.getpid())] = {"channel": channel, "at": time.time(), **({"results": True} if results_only else {})}
+        previous, now = seen.get(pid), time.time()
+        seen[pid] = {"channel": channel, "at": now, **({"results": True} if results_only else {})}
+    if channel == "call":
+        # Muting can switch the room to typing without changing its last presence. Coalesce any
+        # results released meanwhile. The normal claim still checks ownership, destination and retry time.
+        fresh = (isinstance(previous, dict) and previous.get("channel") == channel
+                 and isinstance(previous.get("at"), (int, float)) and now - FRESH < previous["at"] <= now)
+        if _call_due() or not fresh:
+            _notify([_ears() / f"{pid}.fifo"])
 
 
 def gone() -> None:
@@ -414,6 +461,8 @@ def release(job_id: str = "") -> None:
         for job in jobs.values():
             if job.get("owner") == os.getpid() and job_id in ("", job["job_id"]):
                 job["owner"], let_go = None, True
+                if job_id:
+                    _arm_call(job)
     if let_go:
         ring()
 
@@ -431,6 +480,10 @@ def ring() -> None:
         ears = [ear for ear in _ears().iterdir() if ear.suffix == ".fifo" and ear.stem != str(os.getpid())]
     except OSError:
         return
+    _notify(ears)
+
+
+def _notify(ears) -> None:
     for ear in ears:
         try:
             fd = os.open(ear, os.O_WRONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -519,6 +572,8 @@ def failed(job_id: str, channel: str, why: str) -> bool:
         cycles = fails[channel] // TRIES
         job.setdefault("wait", {})[channel] = time.time() + WAIT * 2 ** (cycles - 1)
         job["owner"] = None
+        if channel == "call":
+            _arm_call(job)
     ring()
     return True
 

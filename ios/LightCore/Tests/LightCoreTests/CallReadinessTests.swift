@@ -58,6 +58,53 @@ final class CallPlayoutTests: XCTestCase {
         XCTAssertFalse(call.canReceive(id))
     }
 
+    func testHandoffNeedsFreshFlatRTPAndRequestsOnlyOneRepair() {
+        var p = CallPlayout()
+        p.sample(20, now: 0, stream: "a")
+        p.beginHandoff(now: 0.1)
+        // The last in-flight packet is not proof of a healthy transfer.
+        for t in [1.0, 2.0, 3.0, 4.0, 5.0] {
+            p.sample(21, now: t, stream: "a")
+            XCTAssertEqual(p.takeHandoffStall(now: t), t == 4)
+        }
+    }
+
+    func testPathNotificationAfterFirstFlatReport() {
+        var p = CallPlayout()
+        p.sample(10, now: 1, stream: "a")
+        p.sample(10, now: 2, stream: "a")
+        p.beginHandoff(now: 2.1)
+        for t in [3.0, 4.0, 5.0] {
+            p.sample(10, now: t, stream: "a")
+            XCTAssertEqual(p.takeHandoffStall(now: t), t == 5)
+        }
+    }
+
+    func testNoHandoffRestartOnHealthyMissingOldOrReplacedMedia() {
+        for scenario in ["progress", "missing", "aged", "new", "reset", "pause", "sdk", "expired", "none"] {
+            var p = CallPlayout()
+            p.sample(30, now: scenario == "aged" ? -4 : 0, stream: "a")
+            if scenario != "none" { p.beginHandoff(now: 0.2) }
+            if scenario == "pause" { p.invalidateInput() }
+            if scenario == "sdk" { p.beginReconnect() }
+            if scenario == "reset" { p.restartTrack() }
+            let t = scenario == "expired" ? 6.0 : 1.0
+            let track = scenario == "new" ? "b" : "a"
+            let count: UInt64 = scenario == "progress" ? 44 : 30
+            p.sample(scenario == "missing" ? nil : count, now: t, stream: track, lastPacketMS: 900)
+            XCTAssertFalse(p.takeHandoffStall(now: t), scenario)
+            if scenario == "progress" {
+                p.sample(80, now: t + 1, stream: track, lastPacketMS: 1900)
+                XCTAssertFalse(p.takeHandoffStall(now: t + 1))
+                p.sample(80, now: t + 4, stream: track)
+                XCTAssertFalse(p.takeHandoffStall(now: t + 4))
+                continue
+            }
+            p.sample(count, now: t + 3, stream: track)
+            XCTAssertFalse(p.takeHandoffStall(now: t + 3), scenario)
+        }
+    }
+
     func testUnknownAndStaleSamplesAreNotStalls() {
         var p = CallPlayout()
         XCTAssertFalse(p.stalled(now: 0))
@@ -417,5 +464,125 @@ extension CallPlayoutTests {
         XCTAssertNil(state.previewText(on: route))
         state.finishReconnect(on: route)
         XCTAssertNil(state.previewText(on: route))
+    }
+}
+
+extension CallPlayoutTests {
+    func testReplacementNeedsTwoFreshSamplesOnOneReceiver() {
+        var state = CallPlayout()
+        func sample(_ count: UInt64, _ time: Double, _ arrival: Double, _ id: String = "A", age: Double = 5) -> Bool {
+            state.confirmReplacement(count, stream: id, now: time, lastPacketMS: arrival, reportMS: arrival + age)
+        }
+        XCTAssertFalse(sample(1, 0, 1000))
+        state.restartTrack()
+        XCTAssertFalse(sample(1, 0, 1000))
+        XCTAssertFalse(sample(1, 0.2, 1000))
+        XCTAssertFalse(sample(7, 0.22, 1180, "B"))
+        XCTAssertFalse(sample(8, 0.23, 1190, "B"))
+        XCTAssertTrue(sample(9, 0.42, 1370, "B"))
+        XCTAssertFalse(state.waitingForMedia)
+        XCTAssertFalse(sample(11, 0.7, 1600, "B"))
+    }
+
+    func testReplacementRejectsStaleStatisticsAndLateReconnectCallbacks() {
+        for age in [-1.0, 251.0, Double.infinity, Double.nan] {
+            var state = CallPlayout()
+            state.restartTrack()
+            XCTAssertFalse(state.confirmReplacement(1, stream: "A", now: 0, lastPacketMS: 1000, reportMS: 1010))
+            XCTAssertFalse(state.confirmReplacement(2, stream: "A", now: 0.2, lastPacketMS: 1200, reportMS: 1200 + age))
+            XCTAssertFalse(state.confirmReplacement(3, stream: "A", now: 0.4, lastPacketMS: 1400, reportMS: 1410))
+            state.beginReconnect()
+            XCTAssertFalse(state.confirmReplacement(4, stream: "A", now: 0.6, lastPacketMS: 1600, reportMS: 1601))
+            XCTAssertTrue(state.waitingForMedia)
+        }
+    }
+
+    func testNoProofFromPacketBurstResetOrSuspendedReceiver() {
+        for (elapsed, arrival, count) in [(0.01, 1200.0, 20), (0.20, 1010, 5), (0.21, 1550, 7),
+                                          (0.8, 1780, 8), (0.2, 1200, 2), (0.2, 900, 5)] {
+            var state = CallPlayout()
+            state.restartTrack()
+            XCTAssertFalse(state.confirmReplacement(3, stream: "A", now: 0, lastPacketMS: 1000, reportMS: 1001))
+            XCTAssertFalse(state.confirmReplacement(UInt64(count), stream: "A", now: elapsed,
+                                                    lastPacketMS: arrival, reportMS: arrival + 5))
+            XCTAssertTrue(state.waitingForMedia)
+        }
+    }
+
+    func testSameWordsStillCommitAndCannotRegressToLive() {
+        var state = CallPlayout()
+        let route = CallPlayout.Route(call: UUID(), leg: "voice", sid: "track", generation: "b")
+        let live = #"{"generation":"b","version":2,"replies":[],"preview":"Same words","delayed":false}"#
+        XCTAssertTrue(state.apply(live, from: route, current: route))
+        XCTAssertEqual(state.previewText(on: route), "Same words")
+        XCTAssertTrue(state.apply(#"{"generation":"b","version":3,"replies":[{"id":"1","text":"Same words"}],"delayed":false}"#, from: route, current: route))
+        XCTAssertFalse(state.apply(live, from: route, current: route))
+        XCTAssertNil(state.previewText(on: route))
+        XCTAssertEqual(state.lines, ["Same words"])
+    }
+}
+
+extension CallPlayoutTests {
+    func testDiscontinuousTransmissionNeedsFreshProofAfterCachedPacket() {
+        var state = CallPlayout()
+        state.restartTrack()
+        XCTAssertFalse(state.confirmReplacement(2, stream: "A", now: 0, lastPacketMS: 1000, reportMS: 1041))
+        XCTAssertFalse(state.confirmReplacement(2, stream: "A", now: 0.29, lastPacketMS: 1000, reportMS: 1330))
+        XCTAssertTrue(state.waitingForMedia)
+        XCTAssertTrue(state.confirmReplacement(3, stream: "A", now: 0.36, lastPacketMS: 1375, reportMS: 1403))
+    }
+}
+
+extension CallPlayoutTests {
+    func testQuickReconnectChecksCurrentReceiverImmediately() {
+        let route = CallPlayout.Route(call: UUID(), leg: "native", sid: "a", generation: "x")
+        var state = CallPlayout()
+        state.sample(20, now: 1, stream: "one", lastPacketMS: 1000)
+        state.beginReconnect(on: route)
+        state.finishReconnect(on: route, quick: true)
+        XCTAssertTrue(state.needsReplacementProof)
+        XCTAssertFalse(state.confirmReplacement(20, stream: "one", now: 1.4, lastPacketMS: 1000, reportMS: 1400))
+        XCTAssertFalse(state.confirmReplacement(22, stream: "one", now: 1.6, lastPacketMS: 1590, reportMS: 1600))
+        XCTAssertTrue(state.confirmReplacement(23, stream: "one", now: 1.8, lastPacketMS: 1790, reportMS: 1800))
+        XCTAssertTrue(state.canPlay(now: 1.8))
+    }
+
+    func testBurstThenDiscontinuousTransmissionPreservesFreshBaseline() {
+        var state = CallPlayout()
+        state.restartTrack()
+        for (i, last, now) in [(1, 1000, 1020), (2, 1020, 1090), (2, 1020, 1340), (2, 1020, 1400)] {
+            XCTAssertFalse(state.confirmReplacement(UInt64(i), stream: "A", now: Double(now)/1000,
+                                                   lastPacketMS: Double(last), reportMS: Double(now)))
+        }
+        XCTAssertTrue(state.confirmReplacement(4, stream: "A", now: 1.45, lastPacketMS: 1440, reportMS: 1450))
+    }
+
+    func testCounterRollbackInsideBurstNeedsANewBaseline() {
+        var state = CallPlayout()
+        state.restartTrack()
+        XCTAssertFalse(state.confirmReplacement(1, stream: "A", now: 1, lastPacketMS: 1000, reportMS: 1020))
+        XCTAssertFalse(state.confirmReplacement(7, stream: "A", now: 1.05, lastPacketMS: 1040, reportMS: 1050))
+        XCTAssertFalse(state.confirmReplacement(3, stream: "A", now: 1.20, lastPacketMS: 1190, reportMS: 1200))
+        XCTAssertTrue(state.waitingForMedia)
+    }
+}
+
+extension CallReadinessTests {
+    func testOnlyOneRetryBeforePublicationAndNoneAfterEnd() {
+        let id = UUID()
+        var first = CallReadiness(id)
+        XCTAssertFalse(first.retryTimedOutJoin(UUID()))
+        XCTAssertTrue(first.retryTimedOutJoin(id))
+        XCTAssertFalse(first.retryTimedOutJoin(id))
+        first.roomConnected(id)
+        first.audioActive(true, for: id)
+        XCTAssertTrue(first.beginPublishing(id))
+        XCTAssertFalse(first.beginPublishing(id))
+        var connected = CallReadiness(id)
+        connected.roomConnected(id)
+        XCTAssertFalse(connected.retryTimedOutJoin(id))
+        var ended = CallReadiness(id)
+        ended.end()
+        XCTAssertFalse(ended.retryTimedOutJoin(id))
     }
 }

@@ -14,8 +14,10 @@ const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a
 // While something is under way the page looks afresh every two seconds; otherwise it asks the server's cheap answer
 // every eight, and not at all while its tab is hidden (seen again, it looks afresh at once). Opened again in this
 // window, it shows what it last showed at once, before any answer (lib/last.ts).
-export function useSettings() {
-  const [settings, setSettings] = useState<Settings | null>(() => recall<Settings>('settings'));
+export function useSettings(phone = false) {
+  const [settings, setSettings] = useState<Settings | null>(() =>
+    phone ? null : recall<Settings>('settings')
+  );
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(0);
   const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
@@ -27,8 +29,8 @@ export function useSettings() {
   const read = useRef(false); // (a good answer since this page opened)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    remember('settings', settings);
-  }, [settings]);
+    if (!phone) remember('settings', settings);
+  }, [phone, settings]);
 
   const say = useCallback((text: string) => {
     setNotice(text);
@@ -41,7 +43,7 @@ export function useSettings() {
       if (pending.current) return; // never paint an older answer over a choice still being saved
       const mine = ++asked.current;
       try {
-        const answer = await look(fresh);
+        const answer = await look(fresh, phone);
         read.current = true;
         if (!pending.current && mine > painted.current) {
           painted.current = mine;
@@ -54,10 +56,13 @@ export function useSettings() {
         return answer.age;
       } catch {
         // (what it last showed stays, but never as if current: nothing read since this page opened says so)
-        if (!read.current) say('The settings could not be read. Is Viventium running?');
+        if (pending.current || mine <= painted.current) return;
+        painted.current = mine;
+        if (phone) setSettings(null);
+        if (phone || !read.current) say('The settings could not be read. Is Viventium running?');
       }
     },
-    [say]
+    [phone, say]
   );
 
   useEffect(() => {
@@ -115,7 +120,7 @@ export function useSettings() {
           return had ? now(had) : had;
         });
       const run = queue.current.then(async () => {
-        const saved = await post(change);
+        const saved = await post(change, phone);
         pending.current -= 1;
         setSaving((n) => n - 1);
         painted.current = asked.current; // (a look asked before this answer is older than it)
@@ -131,7 +136,7 @@ export function useSettings() {
         if (!pending.current) {
           if (before) setSettings(before); // (put back as it was at once; the fresh look follows)
           try {
-            setSettings(await show(true));
+            setSettings(await show(true, phone));
           } catch {
             /* the next look will bring it */
           }
@@ -141,7 +146,7 @@ export function useSettings() {
       queue.current = run.catch(() => undefined);
       return run;
     },
-    [say]
+    [phone, say]
   );
 
   return { settings, save, notice, say, saving: saving > 0, saved, refresh };

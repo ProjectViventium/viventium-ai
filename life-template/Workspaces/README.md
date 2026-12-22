@@ -1,7 +1,7 @@
 # Workspaces
 
-Every Codex, Claude, GlassHive, or other delegated mission works inside one bounded folder created
-by the worker runtime:
+Every job the Workers do, on Codex, Claude or another AI, works inside one bounded folder created
+by the Workers' runtime:
 
 `Workspaces/<agent-type>/<YYYY-MM-DD>-<slug>/`
 
@@ -17,9 +17,10 @@ unrelated Life data are never part of the handoff.
 The first slice is host-native with `workspace_root` configured to this directory. A Docker or
 sandbox worker sees only its mission mount and bootstrap bundle unless a narrow read-only Life
 reference mount is explicitly added to the current runtime contract. This fixture does not claim
-that folder placement alone changes current GlassHive mounts or callback behavior.
+that folder placement alone changes the Workers' current mounts or callback behavior.
 
-This is a logical contract, not a second GlassHive artifact system. During implementation,
+This is a logical contract, not a second store for the Workers' files. During implementation,
 `MISSION.md` must compile to or alias the current `project-definition.md`; completion and evidence
 must continue to use the current line-anchored `FINAL REPORT:` and `glasshive-run/evidence.json`
-surfaces. The receipt may index that evidence, but it must never become a competing source of truth.
+surfaces (`glasshive-run/` is the folder where the Workers' runtime keeps its own record of each run;
+it writes the folder by that name). The receipt may index that evidence, but it must never become a competing source of truth.

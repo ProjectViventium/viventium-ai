@@ -7,9 +7,18 @@ public struct CallReadiness {
     private var room = false
     private var audio = false
     private var publishing = false
+    private var retried = false
     private var ended = false
 
     public init(_ id: UUID) { self.id = id }
+
+    /// The caller must first classify a transport timeout. Never reopen a
+    /// connected leg or start a second microphone after a late callback.
+    public mutating func retryTimedOutJoin(_ call: UUID) -> Bool {
+        guard call == id, !ended, !retried, !room, !publishing else { return false }
+        retried = true
+        return true
+    }
 
     public mutating func roomConnected(_ call: UUID) {
         if id == call && !ended { room = true }
@@ -31,6 +40,13 @@ public struct CallReadiness {
 
     public func canReceive(_ call: UUID) -> Bool {
         id == call && room && publishing && audio && !ended
+    }
+
+    public enum Stage: String { case room, audio, microphone }
+    public var waitingFor: Stage {
+        if !room { return .room }
+        if !audio { return .audio }
+        return .microphone
     }
 
     public mutating func end() { ended = true }
@@ -77,11 +93,18 @@ public struct CallPlayout {
         }
     }
     private var report: Report?
+    // Read only on a new receiver. Keep the SDK’s normal cadence independent
+    // so missing or stale rapid samples cannot disrupt the fallback.
+    private var probe: Report?
+    private var latestFresh: Report?
+    private var probingReplacement = false
     private var continuous: (route: Route, last: Report)?
     private var verifying = false
     private var count: UInt64?
     private var advanced: TimeInterval?
     private var sampled: TimeInterval?
+    private var sampledStream: String?
+    private var handoff: (time: TimeInterval, stream: String, packets: UInt64)?
     private var recoveringTrack = false
     private var flowingSince: TimeInterval?
     public var waitingForMedia: Bool { reconnecting || recoveringTrack }
@@ -91,10 +114,14 @@ public struct CallPlayout {
     // An older Mac may have no input acknowledgement. Its call still works.
     public private(set) var listening: Bool?
     public private(set) var mode: String?
-    public mutating func invalidateInput() { listening = nil }
+    public mutating func invalidateInput() {
+        listening = nil
+        handoff = nil
+    }
 
     private var version = 0
     private var replyIDs = Set<String>()
+    private var lastReplyID: String?
     private var pendingRecovery = false
     private var snapshotRoute: Route?
     private var reconnecting = false
@@ -120,10 +147,28 @@ public struct CallPlayout {
         return true
     }
 
+    public struct Caption: Equatable {
+        public let lines: [String]
+        public let live: Bool
+        public let id: String?
+    }
+
+    /// A saved answer can contain exactly the same words as the last partial.
+    /// Change the phase and words together, including after a signaling restart.
+    public func caption(on current: Route?) -> Caption {
+        if let text = previewText(on: current) { return Caption(lines: [text], live: true, id: preview?.stream) }
+        let saved = captions(on: current, soundOff: false)
+        return Caption(lines: saved, live: false, id: saved.isEmpty ? nil : lastReplyID)
+    }
+
     public func previewText(on current: Route?) -> String? {
         if let current, current == snapshotRoute, !reconnecting, let resumedWords { return resumedWords }
         guard let preview, preview.visible, preview.route == current else { return nil }
         return preview.text
+    }
+
+    public func isPreview(_ stream: String, on route: Route) -> Bool {
+        !reconnecting && preview?.stream == stream && preview?.route == route && preview?.visible == true
     }
 
     public mutating func endPreview(_ stream: String) {
@@ -147,9 +192,16 @@ public struct CallPlayout {
             return
         }
         sampled = now
+        sampledStream = stream
         let next = stream.map { Report(stream: $0, packets: packets, time: now,
                                        lastPacketMS: lastPacketMS, received: received) }
         let advancing = count.map { packets > $0 } ?? (packets > 0)
+        // The first one-second update can contain packets from before the
+        // switch. Require two advancing post-switch reports to disarm.
+        if let handoff, let report, report.time >= handoff.time, advancing,
+           let next, next.follows(report) {
+            self.handoff = nil
+        }
         if verifying, !reconnecting, advancing, let report, let next, next.follows(report),
            now - (advanced ?? now) <= 2.3 {
             recoveringTrack = false
@@ -181,6 +233,28 @@ public struct CallPlayout {
         }
     }
 
+    /// Only watch the live subscriber through a physical path change.
+    /// Never infer a broken connection from silence, a missing report,
+    /// an old sample or a different stream.
+    public mutating func beginHandoff(now: TimeInterval) {
+        // The first flat report can arrive before the path notification.
+        guard !waitingForMedia, let count, count > 0, let sampled, let sampledStream,
+              (0...1.8).contains(now - sampled) else { return }
+        handoff = (now, sampledStream, count)
+    }
+
+    public mutating func takeHandoffStall(now: TimeInterval) -> Bool {
+        guard let prior = handoff else { return false }
+        guard sampled == now, sampledStream == prior.stream, let count, count >= prior.packets,
+              (0...5).contains(now - prior.time), !reconnecting else {
+            handoff = nil
+            return false
+        }
+        guard now - prior.time >= 2.5, stalled(now: now) else { return false }
+        handoff = nil
+        return true
+    }
+
     public func stalled(now: TimeInterval) -> Bool {
         guard let advanced, let sampled, now - sampled <= 1.8 else { return false }
         return now - advanced >= 2.5
@@ -193,7 +267,57 @@ public struct CallPlayout {
         !reconnecting && !recoveringTrack && !stalled(now: now)
     }
 
+    public var needsReplacementProof: Bool {
+        probingReplacement && verifying && !reconnecting && recoveringTrack
+    }
+
+    /// Evidence on the current replacement receiver only. Two actual packet
+    /// arrivals must span a useful part of a second on both clocks. Opus
+    /// discontinuous transmission can be as sparse as 5 packets per second.
+    @discardableResult
+    public mutating func confirmReplacement(_ packets: UInt64, stream: String, now: TimeInterval,
+                                            lastPacketMS: Double, reportMS: Double) -> Bool {
+        guard needsReplacementProof, !stream.isEmpty,
+              packets > 0, lastPacketMS.isFinite, lastPacketMS > 0 else { probe = nil; return false }
+        guard (0...250).contains(reportMS - lastPacketMS) else {
+            // A cached report ages during Opus silence. It cannot establish
+            // liveness or erase a previously valid sample of that exact packet.
+            if let probe, let latestFresh, probe.stream == stream, latestFresh.stream == stream,
+               latestFresh.packets == packets, latestFresh.lastPacketMS == lastPacketMS,
+               reportMS.isFinite, reportMS > lastPacketMS, now >= latestFresh.time,
+               now - probe.time <= 0.6 { return false }
+            probe = nil
+            return false
+        }
+        let next = Report(stream: stream, packets: packets, time: now, lastPacketMS: lastPacketMS, received: nil)
+        let previous = latestFresh
+        latestFresh = next
+        guard let first = probe, first.stream == stream, let initial = first.lastPacketMS,
+              let previous, previous.stream == stream, let last = previous.lastPacketMS,
+              packets >= previous.packets, lastPacketMS >= last, now >= previous.time,
+              now - first.time <= 0.6 else {
+            probe = next
+            return false
+        }
+        let elapsed = now - first.time
+        guard packets > first.packets, elapsed >= 0.15, lastPacketMS - initial >= 140,
+              lastPacketMS - initial <= elapsed * 1000 + 180 else { return false }
+        // Update the baseline. The next regular sample still detects stalls.
+        verifying = false
+        probingReplacement = false
+        probe = nil
+        recoveringTrack = false
+        sampled = now
+        sampledStream = stream
+        advanced = now
+        count = packets
+        report = next
+        return true
+    }
+
     public mutating func restartTrack() {
+        probingReplacement = true
+        probe = nil
         continuous = nil
         verifying = true
         preview = nil
@@ -212,6 +336,9 @@ public struct CallPlayout {
     /// Signaling can deliver a one-use caption before LiveKit completes the reconnect.
     /// A stall may have already marked the start of this interruption.
     public mutating func beginReconnect(on current: Route? = nil) {
+        handoff = nil
+        probingReplacement = false
+        probe = nil
         continuous = nil
         if !reconnecting, !recoveringTrack, let current, let report {
             continuous = (current, report)
@@ -233,6 +360,9 @@ public struct CallPlayout {
             if quick, let continuous, current == continuous.route {
                 report = continuous.last
                 verifying = true
+                // Let the normal continuity report or two fresh readings
+                // prove this exact receiver, whichever arrives first.
+                probingReplacement = true
             }
             continuous = nil
         }
@@ -243,6 +373,7 @@ public struct CallPlayout {
     }
 
     private mutating func resetMedia() {
+        probe = nil
         invalidateInput()
         recoveringTrack = true
         flowingSince = nil
@@ -281,8 +412,10 @@ public struct CallPlayout {
         listening = snapshot.listening
         if let value = snapshot.mode, ["talk", "wing", "listen"].contains(value) { mode = value }
         var seen = Set<String>()
+        lastReplyID = nil
         lines = snapshot.replies.compactMap { row in
             guard !row.id.isEmpty, !row.text.isEmpty, seen.insert(row.id).inserted else { return nil }
+            lastReplyID = row.id
             return row.text
         }
         // Repeated words may be a new reply. A retry or deletion alone is not.

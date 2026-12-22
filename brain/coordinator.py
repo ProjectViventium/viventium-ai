@@ -339,6 +339,14 @@ class One:
         order = [h for h in dict.fromkeys([lead, *xperfect.harnesses()]) if h in AIS]
         return [t for t in await self.xp.routes(order) if xperfect.parts(t)[0] in AIS and not accounts.resting(t)]
 
+    async def all_out(self) -> bool:
+        """Whether a message put to her coordinator now would only be refused: the account her conversation runs on
+        rests, and she has no other to move to. (Once it is back, its rest over, the next message goes to it again.)"""
+        record = saved()
+        kept = record.get("conversation_id", "")
+        route = self._route(kept) if kept else record.get("configured", "")
+        return bool(route) and accounts.resting(route) and not await self._next(route)
+
     async def move(self, conversation: str, why: str, snap: dict) -> str:
         """Her conversation's own account refused (why: its typed class; snap: that conversation). Called with
         _one_at_a_time held. The account rests and is named once (core/accounts.down, as a Worker's route), once per

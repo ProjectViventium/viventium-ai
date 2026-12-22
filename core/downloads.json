@@ -168,15 +168,15 @@
       }
     },
     "codex": {
-      "version": "0.172.0",
+      "version": "0.179.0",
       "platforms": {
         "arm64": {
-          "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-arm64.tgz",
-          "sha512": "076dfdc04ee919e3a68f295fa8bca60c8c2e2f8420411ee9419739a611e9677b7c515927a3d012ddd34f129ae6ec0cd91f0de47f623a51ffae3857e319e8042d"
+          "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-arm64.tgz",
+          "sha512": "24eccc6bfb92c02d471f8aa7c8db5617d32be5cc23175644c82f8995a8488dad77681c3c2b5ac429d48985849475d1b66a9ad4c256883c702d8ecf104908e732"
         },
         "x86_64": {
-          "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.172.0-darwin-x64.tgz",
-          "sha512": "86b2fd350c07f44d16a8af18a1fa9ee9f8a91355c3497c7f0b67f048e6a05dd4d17236173ab7d0f5f48229a2995ebff19b8dc04ddb114a3186027f082611a684"
+          "url": "https://registry.npmjs.org/@openai/codex/-/codex-0.179.0-darwin-x64.tgz",
+          "sha512": "93451c379f9835c383eccb1148ff2686129189df36feb46bb08460126c51bf6ae6ea97a4eeb3905457bbbb05b208ba503d0b7e1f6c69282faed686121da35291"
         }
       }
     }

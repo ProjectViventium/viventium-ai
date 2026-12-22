@@ -22,13 +22,13 @@ struct Shell: UIViewRepresentable {
     let call: CallSession
     let nearby: PeerRoute?
     let proxy: ProxyConfiguration?
-    let presenting: Bool
     @Binding var settings: Bool
+    let lift: ThreadLift
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
     @Environment(\.scenePhase) private var scene
 
     func makeCoordinator() -> ShellCoordinator {
-        ShellCoordinator(paired: paired, call: call, nearby: nearby, settings: $settings)
+        ShellCoordinator(paired: paired, call: call, nearby: nearby, settings: $settings, lift: lift)
     }
 
     // A previous Mac UI renders its desktop toolbar even on a paired phone. Its
@@ -38,6 +38,96 @@ struct Shell: UIViewRepresentable {
     (() => {
       const show = () => window.webkit.messageHandlers.vivPair.postMessage('settings');
       window.vivPhoneSettings = show;
+      // Earlier Mac pages own the renderer but their desktop-only presence request
+      // leaves it off. Use that page's normal preference events after React mounts.
+      // No desktop settings request, extra renderer, microphone or new room.
+      const root = document.documentElement;
+      const key = 'viventium.soul.body';
+      const bodies = ['Field','Filament','Dot','Face','Tree','Brain','Brie'];
+      if (location.pathname === '/') {
+        const save = () => {
+          try {
+            const face = localStorage.getItem(key) || '';
+            const size = localStorage.getItem('viventium.conversation.size') || '';
+            window.webkit.messageHandlers.vivPair.postMessage({face, size});
+          } catch {}
+        };
+        window.addEventListener('storage', e => { if (e.key === key) save(); });
+        window.addEventListener('viv:soul-body', save);
+        window.addEventListener('pagehide', save);
+        document.addEventListener('change', e => {
+          if (e.target.closest?.('.vx-thread-size,.viv-face-menus')) requestAnimationFrame(save);
+        });
+        document.addEventListener('click', e => {
+          if (e.target.closest?.('.vx-compact-touch')) requestAnimationFrame(save);
+        });
+        window.vivKeepFace = save;
+      }
+      const enable = () => window.dispatchEvent(new CustomEvent('viv:soul-saved',
+        { detail: { shown: 'soulface', bands: {} } }));
+      window.vivLegacyFace = () => {
+        if (location.pathname !== '/' || document.querySelector('.vx-phone-tools')) return;
+        const room = document.querySelector('header.vx-toolbar + .vx-room:not([hidden])');
+        const size = room?.querySelector('.vx-stage .vx-thread-size select');
+        if (!size) return;
+        const bar = room.previousElementSibling;
+        const existing = bar.querySelector('.viv-face-menus');
+        if (existing?.source === size) return;
+        existing?.remove();
+        const group = document.createElement('div');
+        group.className = 'viv-face-menus';
+        group.source = size;
+        group.setAttribute('role','group');
+        group.setAttribute('aria-label','Soulface controls');
+        const add = (name, options) => {
+          const label = document.createElement('label');
+          const select = document.createElement('select');
+          select.setAttribute('aria-label',name);
+          for (const option of options) select.add(option);
+          label.append(select);
+          group.append(label);
+          return select;
+        };
+        const face = add('Soulface', bodies.map(name => new Option(name, name.toLowerCase())));
+        try {
+          const saved = localStorage.getItem(key);
+          if (bodies.some(name => name.toLowerCase() === saved)) face.value = saved;
+        } catch {}
+        face.onchange = () => {
+          try {
+            localStorage.setItem(key,face.value);
+            window.dispatchEvent(new StorageEvent('storage',{key,newValue:face.value}));
+            enable();
+          } catch { face.setCustomValidity('Cannot save this face on this phone.'); face.reportValidity(); }
+        };
+        const scale = add('Soulface size',Array.from(size.options,o => new Option(o.text,o.value)));
+        scale.value = size.value;
+        scale.onchange = () => {
+          size.value = scale.value;
+          size.dispatchEvent(new Event('change',{bubbles:true}));
+        };
+        group.sync = () => { if (scale.value !== size.value) scale.value = size.value; };
+        bar.append(group);
+        const settingsButton = bar.querySelector('.startcap > button');
+        settingsButton?.setAttribute('aria-label','Settings');
+        enable();
+        setTimeout(() => {
+          if (group.isConnected && room.querySelector('.vx-identity')) enable();
+        }, 380);
+        window.vivPresent = meter => {
+          const large = meter?.height > 0;
+          root.toggleAttribute('data-viv-active', !!meter);
+          root.toggleAttribute('data-legacy-call',large);
+          if (large) {
+            root.style.setProperty('--call-top',meter.top + 'px');
+            root.style.setProperty('--call-height',meter.height + 'px');
+          } else {
+            root.style.removeProperty('--call-top');
+            root.style.removeProperty('--call-height');
+          }
+          return large && !!room.querySelector('.vx-soul canvas[data-body][data-activity]');
+        };
+      };
       const toolbar = 'header.vx-toolbar';
       const settings = toolbar + ' .startcap > button.vx-action:first-child';
       const finder = toolbar + ' .endcap > button.vx-action[aria-haspopup="dialog"]';
@@ -87,6 +177,36 @@ struct Shell: UIViewRepresentable {
           header.vx-toolbar + .vx-room .vx-input-devices button[data-slot=toggle] {
             background: var(--chat-ink); color: var(--chat-ground);
           }
+          header.vx-toolbar:has(.viv-face-menus) .startcap button:first-child {
+            font-size: 0; width: 44px; padding: 0; gap: 0; display: grid; place-items: center;
+          }
+          .viv-face-menus {
+            position: absolute; top: 7px; left: 56px; right: 104px; margin: auto;
+            display: flex; width: max-content; max-width: calc(100% - 160px);
+            align-items: center; border-radius: 24px; pointer-events: auto;
+            background: var(--chat-glass,rgba(128,128,128,.09));
+            box-shadow: inset 0 0 0 1px var(--chat-edge,rgba(128,128,128,.18));
+          }
+          .viv-face-menus label { min-width: 0; position: relative; }
+          .viv-face-menus label+label::before { content:''; position:absolute; left:0; top:13px; height:18px; width:1px; background:currentColor; opacity:.22 }
+          .viv-face-menus label::after { content:''; position:absolute; right:11px; top:18px; width:6px; height:6px; border:solid currentColor; border-width:0 1px 1px 0; transform:rotate(45deg); pointer-events:none }
+          .viv-face-menus select {
+            appearance:none; background:transparent; color:inherit; border:0; padding:0 24px 0 13px;
+            height:44px; width:100%; min-width:54px; font:560 14px -apple-system,system-ui;
+          }
+          .viv-face-menus select:active { background:rgba(128,128,128,.12); border-radius:22px }
+          @media (max-width: 349px) {
+            .viv-face-menus {left:46px; right:95px; max-width:calc(100% - 141px)}
+            .viv-face-menus select {font-size:13px;padding-inline:9px 21px}
+          }
+          header.vx-toolbar:has(.viv-face-menus) + .vx-room .vx-stage .vx-thread-size {display:none}
+          html[data-legacy-call] .vx-chat { visibility:hidden }
+          html[data-legacy-call] .vx-chat .vx-stage {
+            position:fixed; inset:var(--call-top) 0 auto; height:var(--call-height);
+            visibility:visible; background:#0d0e11; overflow:hidden;
+          }
+          html[data-legacy-call] .vx-locus { --face-side:min(100cqh,100cqw) }
+          html[data-legacy-call] .vx-stage :is(.vx-soul-label,.vx-active-work,.vx-compact-touch,.vx-orbit) {visibility:hidden}
           html[data-viv-active] header.vx-toolbar:has(+ .vx-room:not([hidden])),
           html[data-viv-active] header.vx-toolbar + .vx-room .vx-compose-foot { visibility: hidden }
         `;
@@ -97,13 +217,17 @@ struct Shell: UIViewRepresentable {
 
     // This controller is exclusive to the main conversation. Refresh the scripts
     // together so a reload of the same web view also uses the latest choice.
-    static func prepareConversation(_ content: WKUserContentController, muted: Bool, appearance: PhoneAppearance?) {
+    static func prepareConversation(_ content: WKUserContentController, paired: Paired) {
+        let muted = paired.chatMuted, appearance = paired.appearance
         content.removeAllUserScripts()
         // next-themes reads this before first paint. Import an existing choice
         // on upgrade instead of resetting someone's preferred appearance.
         let theme = """
         if (location.pathname === '/') {
           try {
+            const body = '\(paired.face?.rawValue ?? "")', scale = '\(paired.scale?.rawValue ?? "")';
+            if (body) localStorage.setItem('viventium.soul.body', body);
+            if (scale) localStorage.setItem('viventium.conversation.size', scale);
             const theme = '\(appearance?.rawValue ?? "")';
             if (theme) localStorage.setItem('theme', theme);
             else window.webkit.messageHandlers.vivPair.postMessage('theme:' + (localStorage.getItem('theme') || 'system'));
@@ -111,44 +235,34 @@ struct Shell: UIViewRepresentable {
         }
         """
         content.addUserScript(WKUserScript(source: theme, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-phone', ''); window.vivChatMuted = \(muted);",
+        content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-phone', ''); document.documentElement?.setAttribute('data-viv-inline', ''); window.vivInlineVoice = true; window.vivChatMuted = \(muted);",
                                            injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        if #available(iOS 26, *) {
+            content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-glass', '');",
+                                               injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         content.addUserScript(WKUserScript(source: phoneSettings, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         content.addUserScript(WKUserScript(source: painted, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
     }
 
     func makeUIView(context: Context) -> WKWebView {
         let setup = WKWebViewConfiguration()
-        #if DEBUG
-        setup.websiteDataStore = PhoneTrial.store()
-        #else
         setup.websiteDataStore = .default()
-        #endif
         setup.websiteDataStore.proxyConfigurations = proxy.map { [$0] } ?? []
         setup.allowsInlineMediaPlayback = true
         setup.mediaTypesRequiringUserActionForPlayback = []
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivCall")
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivPainted")
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivPair")
-        Self.prepareConversation(setup.userContentController, muted: paired.chatMuted, appearance: paired.appearance)
+        Self.prepareConversation(setup.userContentController, paired: paired)
         let web = context.coordinator.made(setup)
-        #if DEBUG
-        PhoneTrial.note(nearby == nil ? "standard route" : "nearby TLS verified")
-        #endif
+        paired.page = context.coordinator
         // (the scanned link once: the page pairs itself; a Mac that does not answer is said within 12 s, never a blank page)
         let first = URLRequest(url: paired.request(on: origin), cachePolicy: nearby == nil ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData,
                                timeoutInterval: paired.away == nil ? 12 : 6)
         let round = paired.round, waiting = paired
         let both = paired.cookieHosts
         Task { @MainActor [weak web] in
-            #if DEBUG
-            if CallSession.simulator || TestVoice.quiet {
-                // No hardware output from a greeting before the tester can reach
-                // the speaker control. The separate LiveKit test leg records to file.
-                await web?.setAllMediaPlaybackSuspended(true)
-                PhoneTrial.note("recorded trial web playback suspended")
-            }
-            #endif
             await Self.share(setup.websiteDataStore.httpCookieStore, among: both)
             guard waiting.round == round else { return }
             web?.load(first)
@@ -185,14 +299,22 @@ struct Shell: UIViewRepresentable {
         if (!wrap?.isConnected) wrap = document.querySelector('.vx-compose-wrap');
         const next = location.pathname === '/' && !!wrap &&
           !wrap.querySelector('.vx-connect') && !!wrap.querySelector('.vx-composer textarea');
+        if (next) window.vivLegacyFace?.();
         if (next === ready) return;
         ready = next;
+        if (ready) window.vivKeepFace?.();
         window.webkit.messageHandlers.vivPair.postMessage(ready ? 'chatReady' : 'chatWaiting');
       };
       new MutationObserver(records => {
         if (!wrap?.isConnected || records.some(r => r.target === wrap)) sync();
       }).observe(document.body, { childList: true, subtree: true });
       sync();
+      document.addEventListener('change', () => requestAnimationFrame(() =>
+        document.querySelector('.viv-face-menus')?.sync?.()));
+      document.addEventListener('click', e => {
+        if (e.target.closest?.('.vx-compact-touch')) requestAnimationFrame(() =>
+          document.querySelector('.viv-face-menus')?.sync?.());
+      });
       let pending = false;
       const observe = () => {
         if (pending || !content()) return;
@@ -201,6 +323,7 @@ struct Shell: UIViewRepresentable {
           pending = false;
           const node = content();
           if (!node) return;
+          window.vivLegacyFace?.();
           watch.disconnect();
           document.removeEventListener('transitionend', observe, true);
           document.removeEventListener('animationend', observe, true);
@@ -219,7 +342,7 @@ struct Shell: UIViewRepresentable {
 
     func updateUIView(_ web: WKWebView, context: Context) {
         context.coordinator.applyAppearance(appearance)
-        context.coordinator.showFace(scene == .active && call.phase != .idle, expanded: presenting)
+        context.coordinator.showFace(scene == .active && (call.phase == .on || call.phase == .joining))
     }
 
     /// The page's pairing cookie, copied from whichever of the Mac's names has it to the others, so one pairing holds at
@@ -268,63 +391,85 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     private var callUsesRoute = false
 
     private var meter: Task<Void, Never>?
-    private var expandedMeter = false
 
     /// Keep the same Soulface and room alive through Chat → Call → Chat.
     /// Send a coalesced level, never PCM. No sampling while hidden or in the background.
-    func showFace(_ show: Bool, expanded: Bool) {
-        guard current, let web = main else { return }
-        // Changing screens only changes layout. Keep the same audio source
-        // while chatting, without stealing focus from the text field.
-        guard show != (meter != nil) || (show && expanded != expandedMeter) else { return }
+    func showFace(_ show: Bool) {
+        guard current, let web = main, show != (meter != nil) else { return }
         meter?.cancel()
         meter = nil
-        expandedMeter = expanded
-        if !show {
+        guard show else {
             web.evaluateJavaScript("window.vivPresent?.(null)")
             return
         }
-        if expanded { web.endEditing(true) }
         meter = Task { @MainActor [weak web, weak call] in
             var last: NSDictionary?
             var ticks = 0
-            while !Task.isCancelled, let call, let web, call.phase != .idle, call.screenUp == expanded {
-                let frame = expanded ? call.faceFrame : .zero
-                if !expanded || frame.height > 0 {
-                    let live = call.mediaReady
-                    let level = live && (!call.soundOff || TestVoice.on) ? call.ears.level : 0
-                    let data: [String: Any] = [
-                        "top": frame.minY, "height": frame.height, "live": live, "mode": call.mode,
-                        "input": live && !call.micMuted && call.heSpeaks ? 0.6 : 0,
-                        "output": (level * 25).rounded() / 25
-                    ]
-                    // A slow web view can have only one update in flight. Poll once
-                    // a second at rest to notice loss or recovery of its renderer.
-                    if last?.isEqual(to: data) != true || ticks >= 12 {
-                        let visible: Bool = await withCheckedContinuation { continuation in
-                            web.callAsyncJavaScript("return window.vivPresent?.(meter) === true",
-                                arguments: ["meter": data], in: nil, in: .page) { result in
-                                continuation.resume(returning: (try? result.get()) as? Bool == true)
-                            }
-                        }
-                        guard !Task.isCancelled, call.screenUp == expanded else { return }
-                        if expanded { call.faceVisible = visible }
-                        last = data as NSDictionary
-                        ticks = 0
+            while !Task.isCancelled, let call, let web, call.phase == .on || call.phase == .joining {
+                let live = call.mediaReady
+                let level = live && (!call.soundOff || TestVoice.on) ? call.ears.level : 0
+                let data: [String: Any] = [
+                    "top": 0, "height": 0, "live": live, "mode": call.mode,
+                    "input": live && !call.micMuted && call.heSpeaks ? 0.6 : 0,
+                    "output": (level * 25).rounded() / 25
+                ]
+                if last?.isEqual(to: data) != true || ticks >= 12 {
+                    await withCheckedContinuation { continuation in
+                        web.callAsyncJavaScript("window.vivPresent?.(meter)", arguments: ["meter": data],
+                                               in: nil, in: .page) { _ in continuation.resume() }
                     }
-                    ticks += 1
+                    last = data as NSDictionary
+                    ticks = 0
                 }
-                try? await Task.sleep(for: .milliseconds(80))
+                ticks += 1
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
             }
         }
     }
 
     func closePage() {
+        main?.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(observePagePan))
         meter?.cancel()
         meter = nil
         closed = true
+        lift.reset()
         if !callUsesRoute { nearby?.stop() }
     }
+    func applySoulScale(_ choice: Paired.Scale) {
+        guard current, paired.scale == choice, let web = main, let url = web.url,
+              url.path.isEmpty || url.path == "/", Address.origin(url.absoluteString) == paired.current else { return }
+        Shell.prepareConversation(web.configuration.userContentController, paired: paired)
+        let script = """
+        if (location.pathname !== '/') return;
+        try { localStorage.setItem('viventium.conversation.size', size); } catch {}
+        window.dispatchEvent(new CustomEvent('viv:phone-size', {detail: {size}}));
+        const legacy = document.querySelector('.vx-thread-size:not(.vx-phone-body) select');
+        if (legacy && legacy.value !== size) {
+          legacy.value = size;
+          legacy.dispatchEvent(new Event('change', {bubbles: true}));
+        }
+        """
+        web.callAsyncJavaScript(script, arguments: ["size": choice.rawValue], in: nil, in: .page, completionHandler: nil)
+    }
+
+    private var sendingHeight = false
+    private var queuedHeight: CGFloat?
+    func liftThread(_ fraction: CGFloat) {
+        guard current, let web = main, let url = web.url, url.path.isEmpty || url.path == "/",
+              Address.origin(url.absoluteString) == paired.current else { return }
+        if sendingHeight { queuedHeight = fraction; return }
+        sendingHeight = true
+        web.callAsyncJavaScript("window.dispatchEvent(new CustomEvent('viv:thread-height',{ detail:{fraction,controls} }))",
+            arguments: ["fraction": fraction, "controls": lift.controls], in: nil, in: .page) { [weak self] _ in
+                guard let self else { return }
+                self.sendingHeight = false
+                if let latest = self.queuedHeight {
+                    self.queuedHeight = nil
+                    self.liftThread(latest)
+                }
+            }
+    }
+
     private var applied: PhoneAppearance?
 
     func applyAppearance(_ choice: PhoneAppearance) {
@@ -332,7 +477,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
               let web = main, let url = web.url, url.path.isEmpty || url.path == "/",
               Address.origin(url.absoluteString) == paired.current else { return }
         applied = choice
-        Shell.prepareConversation(web.configuration.userContentController, muted: paired.chatMuted, appearance: choice)
+        Shell.prepareConversation(web.configuration.userContentController, paired: paired)
         let script = """
         if (location.pathname !== '/') return;
         try { localStorage.setItem('theme', choice); } catch {}
@@ -348,7 +493,9 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
 
     @Binding private var settings: Bool
 
-    init(paired: Paired, call: CallSession, nearby: PeerRoute?, settings: Binding<Bool>) {
+    private let lift: ThreadLift
+    init(paired: Paired, call: CallSession, nearby: PeerRoute?, settings: Binding<Bool>, lift: ThreadLift) {
+        self.lift = lift
         _settings = settings
         self.nearby = nearby
         self.paired = paired
@@ -356,9 +503,30 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         attempt = paired.round
     }
 
+    // An indirect scroll (including Mirroring) can move WebKit’s outer scroll
+    // view without dispatching touchmove or wheel inside the transcript. Observe
+    // the existing recognizer. Do not replace its delegate or take touches.
+    // Like iOS scroll indicators, the divider fades a moment after the scroll ENDS, not after it began.
+    @objc private func observePagePan(_ pan: UIPanGestureRecognizer) {
+        guard current, !settings, paired.chatReady, !lift.dragging, lift.travel >= 16, let web = main else { return }
+        if lift.visible {
+            if [.changed, .ended, .cancelled].contains(pan.state) { lift.reveal() }
+            return
+        }
+        guard pan.state == .began || pan.state == .changed else { return }
+        let delta = pan.translation(in: web)
+        let start = pan.location(in: web).y - delta.y
+        guard abs(delta.y) >= 3, abs(delta.y) > abs(delta.x),
+              start >= lift.top, start < web.bounds.height - 76 else { return }
+        lift.reveal()
+    }
+
     func made(_ setup: WKWebViewConfiguration) -> WKWebView {
         let web = WKWebView(frame: .zero, configuration: setup)
-        if main == nil { main = web }
+        if main == nil {
+            main = web
+            web.scrollView.panGestureRecognizer.addTarget(self, action: #selector(observePagePan))
+        }
         web.navigationDelegate = self
         web.uiDelegate = self
         web.allowsBackForwardNavigationGestures = false
@@ -366,14 +534,51 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         web.isOpaque = false
         web.backgroundColor = .clear
         web.scrollView.backgroundColor = .clear
-        #if DEBUG
-        web.isInspectable = true
-        #endif
         return web
     }
 
-    /// Whether the Mac still answers the page shown (asked after this iPhone's network moved, or back in front): a quiet
-    /// look from the page itself; no answer within 6 s goes the other way, with nothing for the person to do.
+    private var enrolling = false
+
+    // Only after this Mac has accepted this phone and the room has actually joined.
+    // Use the isolated WebKit world and HttpOnly cookie. The document never handles
+    // the signing material. An older host simply renews its cookie with a 204.
+    private func refreshCompanion() async {
+        guard current, !enrolling, !paired.viaAway, paired.problem == nil,
+              let origin = paired.current, origin == paired.address, let web = main,
+              let page = web.url, Address.origin(page.absoluteString) == origin,
+              let pin = paired.scanned ?? paired.root.map(TrustPin.digest) else { return }
+        enrolling = true
+        defer { enrolling = false }
+        let script = """
+        if (location.origin !== new URL(expected).origin || location.pathname !== '/') return null;
+        for (const delay of [0, 400, 1200, 3200]) {
+            if (delay) await new Promise(resolve => setTimeout(resolve, delay));
+            const r = await fetch('/api/token/pair', {
+                method: 'PUT', mode: 'same-origin', credentials: 'same-origin',
+                redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3500),
+                headers: {'Content-Type': 'application/json', 'X-Viventium-Relay':'enroll'},
+                body: JSON.stringify({trusted:true})
+            });
+            if (r.status === 503) continue;
+            if (r.status !== 200 || !r.headers.get('Content-Type')?.startsWith('application/json')) return null;
+            return await r.text();
+        }
+        return null;
+        """
+        let data: String? = await withCheckedContinuation { continuation in
+            web.callAsyncJavaScript(script, arguments: ["expected":origin.absoluteString],
+                                    in: nil, in: .defaultClient) { result in
+                continuation.resume(returning: (try? result.get()) as? String)
+            }
+        }
+        guard let data, current, main === web, web.url == page, paired.current == origin,
+              (paired.scanned ?? paired.root.map(TrustPin.digest)) == pin else { return }
+        let saved = await Task.detached(priority: .utility) {
+            CompanionRelay.save(origin: origin, pin: pin, descriptor: data)
+        }.value
+        if saved, current, paired.current == origin, !paired.pendingScan { nearby?.enrollmentUpdated() }
+    }
+
     private func fetchReplies(_ body: [String: String]) async -> String? {
         guard current, paired.calling, let web = main, let mac = paired.current,
               let page = web.url, Address.origin(page.absoluteString) == mac,
@@ -398,6 +603,8 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         return text
     }
 
+    /// Whether the Mac still answers the page shown (asked after this iPhone's network moved, or back in front): a quiet
+    /// look from the page itself; no answer within 6 s goes the other way, with nothing for the person to do.
     func checkConnection() {
         guard current, let web = main else { return }
         checkNumber += 1
@@ -437,7 +644,15 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
 
     // Trust evaluation can take network time. Complete the challenge only for the
     // page and pin which requested it, even if the user scans again in the meantime.
-    private func answer(_ challenge: URLAuthenticationChallenge,
+    // Give Settings the conversation's existing WebKit store and pinned route only.
+    // It has no call bridge, app script handlers, downloads or capture permissions.
+    func settingsStore() -> WKWebsiteDataStore? {
+        guard current, paired.chatReady, let web = main,
+              let url = web.url, Address.origin(url.absoluteString) == paired.current else { return nil }
+        return web.configuration.websiteDataStore
+    }
+
+    func answer(_ challenge: URLAuthenticationChallenge,
                         _ finish: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
         guard current else { return finish(.cancelAuthenticationChallenge, nil) }
         let space = challenge.protectionSpace
@@ -514,9 +729,6 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         var said = "\(failure.domain) \(failure.code)"
         if let under = failure.userInfo[NSUnderlyingErrorKey] as? NSError { said += " / \(under.domain) \(under.code)" }
         if let path = failure.userInfo["_NSURLErrorNWPathKey"] { said += " / \(path)" }
-        #if DEBUG
-        PhoneTrial.note("load error "+failure.domain+" "+String(failure.code))
-        #endif
         paired.lastMiss = said
         if paired.problem == nil { paired.unreachable(Self.short(failure)) }
     }
@@ -577,17 +789,21 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         if let nearby, web === main, response.isForMainFrame, !attachment, response.canShowMIMEType,
            let http = response.response as? HTTPURLResponse, let url = http.url,
            Address.origin(url.absoluteString) == paired.current, (200..<300).contains(http.statusCode) {
+            if url.path == "/pair", nearby.awaitingEnrollment { return decisionHandler(.allow) }
             guard let header = http.value(forHTTPHeaderField: "X-Viventium-Nearby") else {
+                if nearby.resumeDirectPage() {
+                    web.configuration.websiteDataStore.proxyConfigurations = []
+                    decisionHandler(.allow)
+                    return
+                }
                 decisionHandler(.cancel)
                 paired.unreachable()
                 return
             }
             Task { @MainActor in
                 do {
-                    try await nearby.prepareVoice(header, udp: http.value(forHTTPHeaderField: "X-Viventium-Nearby-UDP"))
-                    #if DEBUG
-                    PhoneTrial.note("nearby page and voice ready")
-                    #endif
+                    try await nearby.prepareVoice(header, udp: http.value(forHTTPHeaderField: "X-Viventium-Nearby-UDP"),
+                                                  handoff: http.value(forHTTPHeaderField: "X-Viventium-Handoff") == "1")
                     decisionHandler(current ? .allow : .cancel)
                 } catch {
                     decisionHandler(.cancel)
@@ -688,6 +904,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         }
     }
 
+
     // -- The page hands its call over --
 
     private func callActive(_ active: Bool) {
@@ -710,6 +927,23 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 guard let path = message.body as? String, path == page.path || (path == "/" && page.path.isEmpty)
                 else { return }
                 paired.reached()
+            } else if (page.path == "/" || page.path.isEmpty),
+                      let body = message.body as? [String: Any],
+                      let y = body["threadTop"] as? CGFloat, let height = body["travel"] as? CGFloat,
+                      let scrolling = body["scrolling"] as? Bool {
+                guard let web = main, y.isFinite, y <= web.bounds.height,
+                      height.isFinite, height <= web.bounds.height else { return }
+                lift.measured(y, travel: height, scroll: scrolling)
+            } else if (page.path == "/" || page.path.isEmpty),
+                      let glass = (message.body as? [String: String])?["glass"] {
+                lift.lit(glass)
+            } else if (page.path == "/" || page.path.isEmpty),
+                      let pick = message.body as? [String: String] {
+                let face = pick["face"].flatMap(Paired.Face.init)
+                let size = pick["size"].flatMap(Paired.Scale.init)
+                if paired.remember(face: face, scale: size) {
+                    Shell.prepareConversation(controller, paired: paired)
+                }
             } else if page.path == "/pair", let event = message.body as? String {
                 if event == "retry" { paired.unreachable("connection lost") }
                 if event == "scan" { paired.startScan() }
@@ -717,26 +951,28 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 if event.hasPrefix("theme:"), let value = PhoneAppearance(rawValue: String(event.dropFirst(6))) {
                     paired.adoptAppearance(value)
                 }
-                if event == "settings", !call.screenUp, !paired.reaching, paired.problem == nil {
+                if event == "settings", !paired.reaching, paired.problem == nil {
                     main?.endEditing(true)
                     settings = true
                 }
                 if event == "muteChat" || event == "unmuteChat" {
                     paired.chatMuted = event == "muteChat"
-                    Shell.prepareConversation(controller, muted: paired.chatMuted, appearance: paired.appearance)
+                    Shell.prepareConversation(controller, paired: paired)
                 }
                 if event == "chatReady" || event == "chatWaiting" {
                     paired.chatReady = event == "chatReady"
+                    // An earlier Mac page never posts "joined"; its ready composer is the connected room
+                    // (.vx-connect gone), so a new scan is kept and survives a reopen.
+                    if event == "chatReady" && paired.pendingScan { paired.joined() }
                     if let choice = paired.appearance { applyAppearance(choice) }
                 }
                 if event == "joined" {
                     checkNumber += 1
                     paired.joined()
-                    #if DEBUG
-                    PhoneTrial.note("web room joined")
-                    #endif
+                    Task { [weak self] in await self?.refreshCompanion() }
+                    main?.evaluateJavaScript("window.vivKeepFace?.()")
                 }
-                if event == "lost" { paired.roomLost(onPeer: nearby != nil) }
+                if event == "lost" { paired.roomLost(onPeer: nearby?.usesPeerRoute == true) }
             }
             return
         }
@@ -745,14 +981,20 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
               page.path == "/" || page.path.isEmpty else { return }
         if case let .success(handOff) = HandOff.accept(message.body, from: origin.url,
                                                        mainFrame: message.frameInfo.isMainFrame, paired: mac) {
-            guard !paired.calling else { call.shown = true; return }
+            guard !paired.calling else { return }
+            let inline = (message.body as? [String: Any])?["inline"] as? Bool == true
+            let choice = inline ? handOff.mode : nil
+            guard !inline || CallSession.modes.contains(where: { $0.id == choice }) else {
+                callActive(false)
+                return
+            }
             let root = paired.root, scanned = paired.scanned
-            guard root != nil || scanned != nil else { return }
+            guard root != nil || scanned != nil else { callActive(false); return }
             checkNumber += 1
             paired.holdPage()
             callUsesRoute = nearby != nil
             callActive(true)
-            call.start(handOff, alternate: paired.alternateHost, preferAlternate: !paired.viaAway, nearby: nearby,
+            call.start(handOff, initialMode: choice, alternate: paired.alternateHost, preferAlternate: !paired.viaAway, nearby: nearby,
                        readReplies: { [weak self] body in await self?.fetchReplies(body) }, trusts: { trust, name in
                 TrustPin.decide(trust, host: name, pinned: root, scanned: scanned).isTrusted
             }, finished: { [weak self, paired, nearby] in
@@ -762,7 +1004,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 paired.releasePage()
                 self?.callActive(false)  // A replacement page joins on its own.
             })
-        }
+        } else if !paired.calling { callActive(false) }
     }
 }
 

@@ -7,46 +7,68 @@ separate Viventium account.
 ## Install and pair
 
 1. [Set up Viventium AI on your Mac](../docs/install.md). Use the Mac app
-   and the iPhone source from the same release.
-2. On the Mac, open `ios/Light.xcodeproj` in Xcode and let it resolve the
-   pinned packages. Select the app target, then choose your team in
-   **Signing & Capabilities**. Choose your iPhone with iOS 17 or later as the
-   destination. Choose **Product → Run** to install the app.
+   and the iPhone source from the same release. For a source install, use your existing folder.
+   For the Mac download or Homebrew, find your Mac app’s version in [Releases](https://github.com/ProjectViventium/viventium-ai/releases).
+   Download **Source code (zip)** and unzip it.
+2. On the Mac, open `ios/Light.xcodeproj` in Xcode 26 or later and let it resolve the
+   pinned packages. Select the app target and open **Signing & Capabilities**.
+   Choose your team, and change **Bundle Identifier** to one of your own, such as
+   `com.example.viventium`: Apple refuses the one in the project for any other team.
+   Choose your iPhone with iOS 17 or later as the destination. Choose
+   **Product → Run** to install the app.
+   For voice away from home, build it once more with the script: run
+   `bash ios/tools/build-device.sh` in the folder that holds `ios`. It uses the team and
+   identifier you chose. Then open **Window → Devices and Simulators** in Xcode, select
+   your iPhone, click **+** under **Installed Apps** and choose `Light.app` in
+   `~/Library/Developer/Xcode/DerivedData/Light-Receiver/Build/Build/Products/Debug-iphoneos`.
 3. Keep both devices on the same Wi-Fi. In Viventium on the Mac, open
-   **Settings → Channels → Phone** and select **Connect your phone**.
+   **Settings → Channels → Phone** and select **Connect your phone** if shown.
 4. Open Viventium on the iPhone and scan the code on the Mac. Allow local
-   network access when asked. Chat opens after pairing. Tap **Voice call**
-   to talk and allow microphone access when asked.
+   network access when asked. Chat opens after pairing. Tap **Talk**, **Wing** or
+   **Listen only** in the top bar to start voice. Allow microphone access when asked.
 
 ## The experience
 
-1. The pairing link contains a one-time code and the Mac’s certificate
-   fingerprint. The app checks the pin and remembers
+1. Open the Mac’s pairing code on the phone. The link contains a one-time code
+   and the Mac’s certificate fingerprint. The app checks the pin and remembers
    a successful pairing when the room connects. A failed replacement can return
    to the previous Mac.
-2. Chat opens automatically. The two [menus](https://developer.apple.com/design/human-interface-guidelines/menus)
-   at the top show the current Soulface and size. Tap the face name to change
-   its style. Tap **Auto**, **Large** or **Small** to change its size. Auto
-   adapts to the conversation. Tap a small face to expand it. These choices
-   stay on the phone for this Mac. Sound and **Voice call** sit in the same row.
-   Open **iPhone Settings** to follow the system appearance or choose a light or
-   dark theme, adjust captions, check camera and microphone access or open iOS Settings.
-   The sheet keeps the room and draft in place. Appearance and caption size
-   stay on this device. Account, model and channel administration stays on the Mac.
-   An older Mac may show **Settings** and its original controls. The new Soulface
-   menus and chat connection checks require the matching Mac code.
-3. Tap **Voice call** to join the same room. Chat starts quiet. The native
-   call owns the microphone. Switch to **Chat** to type during the call.
-   Tap the timer to return, or use the top bar to change mode, mute, silence
-   playback or end the call directly. Ending keeps a draft in the open page.
-   A recently active voice conversation resumes without another greeting,
-   even if the app reopens in a new room. This uses the same 30-minute pause
-   as Life. Native controls and a meter remain if the renderer cannot draw.
-4. Use **Talk**, **Wing**, or **Listen only**. The selected mode follows the
-   Mac’s confirmation. The phone shows words as the assistant speaks and keeps recent
-   completed replies visible even with sound off. End releases the microphone
-   and returns to the conversation. Muting the mic during a reply lets it
-   finish with its caption. The phone stays muted until you unmute it.
+2. Chat opens automatically. The top bar holds **Settings**, **Talk**, **Wing**,
+   **Listen only** and playback sound. (The narrow bar shows Listen; VoiceOver says
+   Listen only.) The typing area stays available. Scroll the
+   messages to reveal a temporary divider. Tap to expand or restore the
+   conversation, or drag to choose its height. The transcript floats over the
+   face without resizing it. On iOS 26 and later the sheet under the raised
+   transcript is native Liquid Glass, and the face glows through. On earlier
+   iOS versions WebKit blurs what is behind the text.
+   Open **Settings** once. **This iPhone** contains appearance, Soulface size
+   (**Auto**, **Small**, **Large**), captions and permissions. Mac settings
+   follow in the same sheet: scanning the Mac's code opens them too. A phone
+   paired before that, or removed on the Mac, taps **Request access**; match its
+   code under **iPhone access** on the Mac and choose **Allow settings**.
+   The sheet keeps the room and draft open. **Soulface** is in the shared settings. The phone remembers its
+   own size for each paired Mac.
+   Manage keys, sign-ins, channel setup, files, memory, prompts, installations
+   and system actions on the Mac. **Remove access** stops settings access
+   without ending chat or calls. Forgetting paired phones also ends all grants.
+   A temporary call visit does not include settings.
+3. Tap **Talk**, **Wing** or **Listen only** to start voice in chat. Tap another
+   mode to switch. Tap the selected mode again to stop, including while it
+   starts. Mute the microphone or playback in the top bar. The Mac confirms
+   the initial mode before microphone publication. An unmuted call shows
+   **On** to VoiceOver when audio is active and the Mac confirms listening.
+   A recently active voice conversation resumes without another greeting
+   within the same 30-minute window as Life.
+4. Live words and completed replies appear under the top bar. Muting the
+   microphone during an answer lets playback and the caption finish. The
+   microphone stays muted until you unmute it. Ending voice releases it and
+   keeps the open draft in place.
+
+   A matching Mac signs the chosen mode on this phone’s call leg. The app
+   checks the signed choice and the voice agent’s support before publishing.
+   Without both it asks a compatible agent to confirm the mode. A conflicting
+   signed mode stops the start. A replacement voice agent requires a fresh
+   selection so the first mode cannot overwrite a later choice.
 5. When the Mac is unreachable the phone retries automatically. Tap or drag
    the waiting field to light it up. Reduce Motion disables the effect.
    A brief connection notice waits for the conversation to be usable.
@@ -59,8 +81,8 @@ separate Viventium account.
 
 An active call uses CallKit and the system call audio route. Keep the call
 running when switching apps. The app follows [iOS route changes](https://developer.apple.com/documentation/avfaudio/responding-to-audio-route-changes)
-and rechecks media after CallKit reactivates audio. Select an available call
-device with the route picker. A connected Bluetooth device needs hands-free
+and rechecks media after CallKit reactivates audio. Select a call device in
+iOS audio controls. A connected Bluetooth device needs hands-free
 calling support for two-way voice. Verify input and output on each real device.
 A file-only test cannot establish headset audio or recovery from a cellular call.
 
@@ -79,11 +101,135 @@ and a direct connection with the same pinned origin. This can help when a router
 isolates its clients. It still requires an available route, an awake Mac and local
 network permission. The helper does not provide an internet relay.
 
+## Away from home
+
+At home the phone reaches the Mac by itself; nothing is set up for that.
+
+Away from home the phone uses Viventium's relay, whose address comes with the
+Mac app and this source. To use your own instead (see the
+[relay guide](../tools/companion-relay/README.md)), give its address with the
+command under [Set up the Mac](#set-up-the-mac). The same command with `off`
+turns this path off: the Mac then contacts no relay, also after a restart or an
+update. Pair at home once. After the room
+joins, the Mac gives the phone a private route over the existing authenticated,
+pinned connection. The phone keeps it in its device-only Keychain, uses the local
+connection when available, and can switch to the relay on cellular or an
+isolated network. What passes is encrypted between the phone and the Mac. The relay
+has a monthly limit, and one Mac can use a twentieth of it. When either is used up,
+the phone works at home only until the next month.
+
+### Moving a call to cellular
+
+An enrolled Mac on its saved network can keep a native call open across a
+Wi-Fi loss. The device build below prepares a cellular connection while a
+local call runs, including calls reached through Nearby. This uses some
+mobile data and battery even before the switch. The chat page and idle app
+do not open these standby connections. Each new call can choose Wi-Fi again.
+
+For these calls the app routes the verified LiveKit ICE TCP candidate through
+a private loopback listener. For a bridged room, the phone also restricts
+the WebRTC source to loopback when creating each peer connection. Using
+only a local destination can still leave a socket bound to the Wi-Fi
+adapter. The serialized factory restores its normal adapter settings after
+creation, including on failure. Only the bridge changes carriers.
+
+The phone and Mac keep the same local signaling and media sockets.
+Each carrier needs the Mac certificate and a new signed
+challenge tied to its role, service and random stream ID. The relay cannot
+create an upstream or select a destination. Only the Mac can attach a
+replacement to an existing stream. The device signs the previous cellular
+challenge along with the new one to replace a stale connection. Only one
+replacement can use each challenge. After losing a promoted connection the
+Mac allows up to three seconds to attach again. Media and signaling recover
+independently. Each stream resumes at the last acknowledged byte, within a
+512 KiB window in each direction. On Wi-Fi, a late acknowledgment first
+triggers a probe over the backup. Once cellular takes over, 600 ms without
+outbound progress triggers a one-byte replay. The Mac acknowledges the
+duplicate without forwarding it twice. If the same bytes remain unconfirmed
+600 ms later, the phone tries one signed replacement at that position.
+Incoming traffic alone does not prove the microphone path works.
+
+The phone checks the active subscriber after the network changes. A fresh
+packet count that stays flat for 2.5 seconds during the five-second check can
+trigger one LiveKit rejoin. Two advancing reports can end the check early.
+Missing statistics, a suspended audio session or a replaced track cannot
+trigger this recovery. A platform-suspended app cannot run these checks.
+
+While a receiver rejoins, the Mac holds the reply within its remaining
+24-second recovery budget. A rejoin does not restart the budget. The
+eight-second limit for missing playback receipts still applies to an
+attached receiver. A final caption still requires confirmed playback.
+
+If the Mac lacks this capability the app uses its existing call route.
+With no cellular service a working Wi-Fi call can continue. Losing both
+paths can still cause an ordinary LiveKit reconnect. Forgetting a device
+or disabling remote access retires the private route.
+
+The Mac must be awake, online and running Viventium on its saved home
+network. The relay only carries existing paired sessions. A new QR exchange
+still requires a local route. Mobile coverage, the carrier and recovery of
+WebRTC media can all interrupt speech. A successful signaling reconnect does
+not guarantee audio delivery. General chat can resume when iOS wakes the app.
+The background audio session is reserved for real calls.
+
+When the app wakes, returns to the foreground or ends a native call, a
+new chat reconnect gets five seconds to recover. If the page already
+observed a continuous reconnect while hidden or during the call, it
+counts that time toward the five seconds. It still allows at least 250 ms
+for queued events on wake. If the room is still reconnecting, the page
+releases it once and uses the usual join flow.
+An active call, pending send or join prevents the release. Text and
+attachments stay in the mounted composer.
+This grace period does not bound total network or join time.
+
+### Set up the Mac
+
+Viventium's relay needs no setup. To use none, or your own, run one command in
+Terminal, in the folder Viventium runs from. For the Mac download and Homebrew
+that is `~/.viventium-light`; for a source install it is your own folder.
+
+To use no relay:
+
+```sh
+cd ~/.viventium-light && .venv/bin/python -B -m call.relay.access off
+```
+
+It prints nothing when it worked. To use your own relay, give its address:
+
+```sh
+cd ~/.viventium-light && .venv/bin/python -B -m call.relay.access wss://relay.example.org
+```
+
+It prints the Mac's public key. Viventium's relay takes any Mac that proves its
+own key, so there is nothing to register. Only a relay that lists its Macs needs
+that key on its list; a Mac it does not list works at home only. `default`
+instead of an address goes back to the relay this release came with.
+Use a secure DNS origin without a path, credentials or port. See the
+[server guide](../tools/companion-relay/README.md) for setup, quotas and
+verification. The phone automatically refreshes the choice on its next
+successful local join. For a lost device, use **Forget paired phones**
+on the Mac and pair remaining phones again. A paired group shares one transport
+credential. Mac settings access still requires its own approval.
+
+### Device build
+
+From the repository root run
+`bash ios/tools/build-device.sh DEVELOPMENT_TEAM="$TEAM"`. Xcode must be
+configured for the intended device. This builds from the pinned SwiftPM
+versions in a separate APFS copy. The adapter reads current receiver
+statistics during reconnection and invokes the SDK's full rejoin if the
+quick path stalls. An ordinary Xcode build uses the slower periodic
+statistics and does not enable per-room handoff. The isolated adapter
+maps only a paired server's exact loopback ICE TCP candidate for the opted-in
+native room. Recheck the receiver and candidate adapters before changing the
+SDK pin. Run `ios/tools/test_recovery_stats.py` with the resolved and adapted
+package directories, then exercise the signed app over both interfaces.
+
 ## Boundaries
 
-- Keep the Mac awake and reachable. Pairing uses local HTTPS with a pinned
-  certificate. LiveKit carries calls. Pairing by itself does not enable
-  access over the internet.
+- The relay checks an enrolled Mac and a paired group's proof for each
+  stream. The Mac checks the proof again. Page, signaling and media have
+  fixed destinations. The original TLS pin and WebRTC protection still apply.
 - The paired page uses the existing editor and transcript. WebKit capture is
   denied. The native call accepts a handoff only from its paired main frame.
   The token route checks the page and its owner before minting the voice leg.
@@ -93,14 +239,25 @@ network permission. The helper does not provide an internet relay.
   can hold interrupted playout for up to 24 seconds per speech. Packet activity
   alone cannot prove that words reached the listener.
 - During an active sentence the Mac pauses LiveKit’s audio and synchronized text
-  together. It allows up to eight seconds within that total budget for the same
-  signed phone call to return, open a fresh receiver and confirm media readiness.
+  together. The same signed phone call can use the remaining budget to
+  return, open a fresh receiver and confirm media readiness.
   A different call, a stop or an expired wait discards the rest of the speech.
   [RoomIO](https://github.com/livekit/agents/blob/main/livekit-agents/livekit/agents/voice/room_io/_output.py)
-  may drop queued audio on pause. The Mac keeps up to 400 ms of outgoing speech in
-  memory for this gap. Only a replaced subscriber can receive this overlap. A
-  brief repetition is possible. A word already in flight at the end of playback
-  may be lost. No extra player, new model turn or stored audio file is involved.
+  may drop queued audio on pause. During speech the phone reports the
+  last voiced sample for this receiver. A changed receiver can report its
+  final position while the Mac still holds the same signed call. The Mac
+  normally holds up to 800 ms of outgoing audio in memory, or 400 ms on
+  older clients. When playback was advancing and a report is late, it can
+  temporarily retain up to 1.2 seconds to keep sending without losing the
+  unconfirmed tail. The extra time to send ends after 800 ms without an
+  update. A fresh but delayed position keeps the larger buffer until the
+  receiver catches up. An explicit wait stops delivery immediately. A late final
+  report or a queued repair keeps the same segment open until it can finish,
+  is cancelled or times out. A slow connection can still cause a gap,
+  omitted audio or repetition. This path needs no second player or additional
+  model turn.
+  The saved reply has a separate state even when the final words match
+  the last live preview exactly.
 - The phone uses [LiveKit synchronized transcriptions](https://docs.livekit.io/agents/multimodality/text/)
   for provisional words from the active agent’s audio track. A [signaling drop](https://docs.livekit.io/intro/basics/connect/#network-changes-and-reconnection)
   hides them until fresh words arrive on the same stream and audio route. A
@@ -116,79 +273,11 @@ network permission. The helper does not provide an internet relay.
 - The app obscures the conversation when inactive. Store recordings, codes,
   logs, test profiles and screenshots outside the source checkout.
 
-## Simulator verification
+## Checks
 
-Build the app with the pinned Swift packages. Run the web and agent components
-from this checkout with a dedicated test profile, test-only ports, a reachable
-local name, and local speech and model services. Never point QA at a live profile.
+The shared core has tests that need no phone and no Mac copy:
 
 ```sh
 (cd ios/LightCore && swift test)
-xcodebuild build-for-testing -project ios/Light.xcodeproj -scheme Light \
-  -destination "platform=iOS Simulator,id=$SIMULATOR_ID" CODE_SIGNING_ALLOWED=NO
 ```
 
-Use the matching xctestrun with test-without-building. Run tests serially.
-Use the Debug Simulator build for launch arguments that specify local file paths.
-The call cases use an isolated host. Set TEST_RUNNER_VIV_RETAINED=1 for a
-paired Simulator and TEST_RUNNER_VIV_SHOTS to an empty private directory.
-
-| Check | Fixture and assertion |
-| --- | --- |
-| CompanionTests/testChat | Pass TEST_RUNNER_VIV_SCAN on first use and TEST_RUNNER_VIV_TURNS for the private log. Match the fresh typed exchange and the exact visible answer before and after relaunch. |
-| CompanionTests/testPhoneSettings | With a test room and its turn log, open Settings over an unsent draft, change the caption size, reopen, restore the choice and send once. Check the answer on screen. Exercise an older toolbar and the current phone button separately. |
-| CompanionTests/testCaptionSizeAfterRelaunch | Change the caption size, close the sheet, relaunch without a scan, verify the choice and restore the original size. |
-| CompanionTests/testPhonePermissions | Check the app-specific iOS Settings destination and two-way sync. Requires a Simulator runtime with a working Settings app index. Reaching only the system root fails this check. Record a separate real-device result. |
-| CompanionTests/testPhoneToolbar | Check sound and call controls at the top, 44-point targets, appearance, relaunch and the return to System. Repeat with an older Mac. |
-| CompanionTests/testCallInChat | Supply a silent WAV in TEST_RUNNER_VIV_SILENT. Verify mode changes, mute, Home and return, hang-up from chat and the retained draft. Sample the room across the call. |
-| CompanionTests/testPhoneFaces | Open each built-in face on the paired Simulator. Inspect the captured images. Check Small, expand and restore Auto. |
-| CompanionTests/testPersonalize | Use TEST_RUNNER_VIV_RETAINED=1. Select Filament, relaunch, verify, then restore Field. Supply the silent fixture to check the same face in voice and chat during a call. |
-| CompanionTests/testFailedCall | Supply a missing test audio path. Check safe failure, both exits and the absence of stale call controls. |
-| CompanionTests/testModes | A silent mono WAV in TEST_RUNNER_VIV_SILENT enables manual rendering. Check mute in the call and in chat, both other modes, redial and Talk. |
-| CompanionTests/testDraftReconnect | Set TEST_RUNNER_VIV_DROP_HOST=1 with a controlled test host. Stop after the draft screenshot. Restart after the offline screenshot. Check disabled Send, retained text and one exchange. Repeat with TEST_RUNNER_VIV_ERASE=1. Clear and retype offline and verify recovery stays pending. |
-| CompanionTests/testWaiting | Start with the test host down. Restore it after the drag screenshot. Check automatic return. |
-| CompanionTests/testReplacement | Set TEST_RUNNER_VIV_BAD_SCAN to a non-working test link. Return to the saved Mac and relaunch. |
-| CallTests/testACallFromThePage | Set TEST_RUNNER_VIV_VOICE to mono WAV, VIV_HEARD to a new file and VIV_TURNS to the test event log, each with the TEST_RUNNER_ prefix. Set VIV_CHAT_RETURN=1 and provide VIV_QUESTION and VIV_EXPECT to match the spoken input and visible answer. Run normally, then with VIV_RECONNECT set to quick or full between turns and speaking or speakingFull for a quick or full reconnect during reply audio. |
-
-For a longer reply, set TEST_RUNNER_VIV_LIVE=1 to require a visible partial
-caption before the completed answer. During a mid-reply interruption the test waits
-for the reconnect acknowledgement before checking for fresh words. Use
-TEST_RUNNER_VIV_SPEAK_MS to interrupt later in a reply, up to 5000 ms after
-speech begins. The full reconnect case must show one question, a hold, a
-fresh subscription, a confirmed resume, and the answer in the same room.
-Verify the first and last words on the received track. Set
-TEST_RUNNER_VIV_MID_MUTE=1 for a separate long answer. The test mutes after
-the first words and checks the completed reply before unmuting. Use
-a new screenshot folder in TEST_RUNNER_VIV_SHOTS for each run.
-Verify the actual received audio independently against the answer. The
-Simulator injects a file in place of microphone input, captures the received
-track and keeps the speaker silent. A device check is still required for
-camera scanning, acoustic quality, interruptions by iOS, CallKit, locked-screen
-audio, power consumption and network changes outside the test host.
-
-For an interruption during speech, compare two elapsed times from the same
-SDK simulation. The first ends when the room reconnects and the Mac confirms
-listening. The second ends after the renderer receives 120 ms of speech above
-approximately −43 dBFS after that acknowledgement. It measures delivery at
-the app. The signal may have continued through a signaling reconnect.
-
-## Private device test
-
-An expired local build may show “No Longer Available.” Use the same signing
-team and bundle identifier to install over it. Confirm the device in
-[Device Hub](https://developer.apple.com/documentation/xcode/managing-your-simulated-and-physical-devices-in-device-hub).
-Use a separate test Mac and verify wireless transport before each device run.
-Never reuse a live profile.
-
-The physical Debug trial requires a new VIV_TEST_PROFILE UUID and
-VIV_VOICE_PROOF=1. VIV_TEST_VOICE=1 selects a file-only call and suppresses
-the web audio output. Use a synthetic PhoneTrial.wav and a fresh one-use
-PhoneTrial.png in the app cache. The trial uses its own preferences and web
-store. Confirm a second launch without an image and a real answer after
-reconnection. Verify the native caption view, the received track and the
-matching completed turn. Keep the recordings private. Use VIV_TEST_CLEANUP=1
-with the same trial UUID to clear only its test data after verification.
-
-[iPhone Mirroring](https://support.apple.com/en-mide/120421) does not supply
-camera or microphone access. This silent trial cannot certify acoustic
-quality, camera scanning, or a call over an untested network.

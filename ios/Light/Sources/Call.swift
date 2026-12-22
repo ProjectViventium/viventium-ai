@@ -3,6 +3,7 @@ import CallKit
 import LightCore
 import LiveKit
 import Observation
+import OSLog
 import Security
 
 /// The native call joins the same room as the page. The Mac issues a token for this call leg through
@@ -34,9 +35,11 @@ final class CallSession: NSObject {
     struct Mode: Identifiable {
         let id: String
         let name: String
+        /// The full name VoiceOver says, where the bar is too narrow to show it (the page's words: call-mode.tsx).
+        var spoken: String { id == "listen" ? "Listen only" : name }
     }
 
-    static let modes = [Mode(id: "talk", name: "Talk"), Mode(id: "wing", name: "Wing"), Mode(id: "listen", name: "Listen only")]
+    static let modes = [Mode(id: "talk", name: "Talk"), Mode(id: "wing", name: "Wing"), Mode(id: "listen", name: "Listen")]
     static let waiting: [String: String] = [  // (the page's own lines: view-controller.tsx)
         "talk": "Viventium AI is listening. Say hello.",
         "wing": "I’ll answer when you talk to me.",
@@ -60,7 +63,14 @@ final class CallSession: NSObject {
     /// Someone has spoken since the call began or the mode changed. The mode hint can now disappear (the page
     /// shows it only before the conversation starts, and again as a toast on a new mode).
     private(set) var talked = false
-    private var playout = CallPlayout()
+    private var playout = CallPlayout() {
+        didSet {
+            if phase == .on, playout.listening == true, oldValue.listening != true {
+                modeDeadline.cancel()
+                mark("Mac listening")
+            }
+        }
+    }
     private var captionRoute: CallPlayout.Route? {
         guard phase == .on, let callID, let leg = room.localParticipant.identity?.stringValue,
               let sid = room.localParticipant.sid?.stringValue,
@@ -69,7 +79,16 @@ final class CallSession: NSObject {
         return CallPlayout.Route(call: callID, leg: leg, sid: sid, generation: generation)
     }
 
-    var liveCaption: String? { playout.previewText(on: captionRoute) }
+    var caption: CallPlayout.Caption { playout.caption(on: captionRoute) }
+
+    @ObservationIgnored private var receiverCheck: Task<Void, Never>?
+    @ObservationIgnored private weak var localRoute: PeerRoute?
+    @ObservationIgnored private var renderedTail: (route: CallPlayout.Route, until: TimeInterval)?
+    @ObservationIgnored private var supportsFlow = false
+    @ObservationIgnored private var supportsFinalPosition = false
+    @ObservationIgnored private var previousPosition: (generation: String, ms: Int)?
+    @ObservationIgnored private var mediaEpoch: UInt32 = 0
+    @ObservationIgnored private var trimOnReceipt = false
 
     var captions: [String] {
         playout.captions(on: captionRoute, soundOff: soundOff)
@@ -84,35 +103,32 @@ final class CallSession: NSObject {
     @ObservationIgnored private var signalTask: Task<Void, Never>?
     @ObservationIgnored private var answered = ""
     @ObservationIgnored private var handlersReady = false
-    // Only geometry and normalized activity leave the native call. If the page
-    // sleeps or cannot draw, the native controls, captions and meter stay usable.
-    var faceFrame: CGRect = .zero
-    var faceVisible = false
-    private(set) var connectedAt: Date?
-    var audioActive: Bool { callID.map { readiness?.canReceive($0) == true } ?? false }
-    var mediaReady: Bool { phase == .on && audioActive && !playout.waitingForMedia }
-    var shown = true  // the call screen over the page (false: the conversation, with a bar back to the call)
-
-    /// The call screen is up: a call is on and not put aside for the conversation.
-    var screenUp: Bool {
-        get { phase != .idle && shown }
-        set {
-            guard !newValue else { return }
-            if case .failed = phase { close() }
-            else { shown = false }
-        }
+    private static let log = Logger(subsystem: "ai.viventium.light", category: "Voice")
+    @ObservationIgnored private let deadline = VoiceDeadline()
+    @ObservationIgnored private let modeDeadline = VoiceDeadline()
+    @ObservationIgnored private weak var confirmedAgent: RemoteParticipant?
+    @ObservationIgnored private var confirmedSID: String?
+    @ObservationIgnored private var signedStart = false
+    @ObservationIgnored private var connection: Task<Void, Error>?
+    private var selected: String?
+    private var initialSelection: String?
+    var selection: String? {
+        guard phase == .joining || phase == .on else { return nil }
+        return mode.isEmpty ? selected : mode
     }
 
-    #if DEBUG && !targetEnvironment(simulator)
-    @ObservationIgnored private let room = Room(roomOptions: RoomOptions(
-        reportRemoteTrackStatistics: ProcessInfo.processInfo.environment["VIV_VOICE_PROOF"] == "1"))
-    #else
+    private func mark(_ step: String) {
+        // Only fixed event names. Never log an address, token, transcript or device identifier.
+        Self.log.notice("Voice \(step, privacy: .public)")
+    }
+
+    private(set) var connectedAt: Date?
+    var audioActive: Bool { callID.map { readiness?.canReceive($0) == true } ?? false }
+    var mediaReady: Bool {
+        phase == .on && audioActive && !playout.waitingForMedia && (micMuted || playout.listening == true)
+    }
     @ObservationIgnored private let room = Room()
-    #endif
     @ObservationIgnored let ears = HerEars(keep: TestVoice.heard)
-    #if DEBUG && !targetEnvironment(simulator)
-    @ObservationIgnored fileprivate let proof = WirelessVoiceProof()
-    #endif
     @ObservationIgnored private let provider: CXProvider
     @ObservationIgnored private let controller = CXCallController()
     @ObservationIgnored private var events: RoomEvents?
@@ -147,7 +163,7 @@ final class CallSession: NSObject {
     var line: String {
         switch phase {
         case .idle, .ending: return ""
-        case .joining: return "Joining..."
+        case .joining: return ""
         case .on:
             if !audioActive { return "Call audio paused" }
             if playout.waitingForMedia { return "Reconnecting audio…" }
@@ -162,16 +178,17 @@ final class CallSession: NSObject {
     // -- Starting: the page handed its call over --
 
     /// `trusts`: the app's own check of the Mac's call door (TrustPin, with the root scanned or pinned at pairing).
-    func start(_ given: CallHandOff, alternate: String?, preferAlternate: Bool, nearby: PeerRoute? = nil,
+    func start(_ given: CallHandOff, initialMode: String? = nil, alternate: String?, preferAlternate: Bool, nearby: PeerRoute? = nil,
                readReplies: (@MainActor ([String: String]) async -> String?)? = nil,
                trusts check: @escaping @Sendable (SecTrust, String) -> Bool, finished: @escaping () -> Void) {
         switch phase {
         case .joining, .on, .ending:
-            shown = true  // (one call at a time: the page's button again shows this one)
             return
         case .idle, .failed:
             break
         }
+        initialSelection = initialMode
+        selected = initialMode ?? given.mode ?? "talk"
         handOff = given
         self.readReplies = readReplies
         openRelay = {
@@ -181,34 +198,29 @@ final class CallSession: NSObject {
         talked = false
         micMuted = Self.simulator && !TestVoice.on
         soundOff = Self.simulator
-        #if DEBUG
-        if TestVoice.quiet {
-            // The remote track renderer still measures the received samples.
-            soundOff = true
-            AudioManager.shared.mixer.outputVolume = 0
-            AudioManager.shared.mixer.micVolume = 0
-            // The mixer can create new nodes on activation. No-device mode keeps hardware
-            // input out of a recorded trial even if a new microphone node has unit gain.
-            guard let input = TestVoice.said, let file = try? AVAudioFile(forReading: input), file.length > 0,
-                  AudioManager.shared.isManualRenderingMode || (try? AudioManager.shared.setManualRenderingMode(true)) != nil,
-                  AudioManager.shared.isManualRenderingMode else {
-                PhoneTrial.note("silent test input unavailable")
-                phase = .failed("The silent test input is unavailable.")
-                shown = true
-                self.finished = nil
-                self.readReplies = nil
-                handOff = nil
-                openRelay = nil
-                finished()
-                return
-            }
-        }
-        #endif
         let id = UUID()
         readiness = CallReadiness(id)
+        #if VIV_FRESH_RTP
+        localRoute = nearby
+        let bridge = nearby?.beginContinuity(trusts: check)
+        room.setCompanionMediaPort(bridge?.remote, local: bridge?.local)
+        nearby?.onLocalCallLoss({ [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, phase == .on, callID == id,
+                      room.connectionState == .connected, audioActive else { return }
+                try? await room.reconnectStalledTransport()
+            }
+        }, checkHandoff: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, phase == .on, callID == id, audioActive,
+                      room.connectionState == .connected, captionRoute != nil else { return }
+                playout.beginHandoff(now: ProcessInfo.processInfo.systemUptime)
+            }
+        })
+        #endif
         phase = .joining
-        shown = true
-        Task {
+        mark("requested")
+        Task { [self] in
             if !Self.simulator && !TestVoice.quiet {
                 let allowed = await LiveKitSDK.ensureDeviceAccess(for: [.audio])
                 guard joining(id) else { return }
@@ -217,6 +229,23 @@ final class CallSession: NSObject {
                 }
             }
             guard joining(id) else { return }
+            // Refresh the audio-session ID in callservicesd
+            // before every outgoing transaction, including after an interruption.
+            _ = AVAudioSession.sharedInstance()
+            let configuration = provider.configuration
+            provider.configuration = configuration
+            deadline.arm(after: .seconds(20)) { [weak self] in
+                guard let self, self.joining(id) else { return }
+                let stage = self.readiness?.waitingFor ?? .room
+                self.mark("timeout " + stage.rawValue)
+                let reason: String
+                switch stage {
+                case .room: reason = "Couldn’t reach your Mac for voice."
+                case .audio: reason = "iPhone audio didn’t start."
+                case .microphone: reason = "The microphone didn’t start."
+                }
+                await self.failed(id, reason)
+            }
             let begin = CXStartCallAction(call: id, handle: CXHandle(type: .generic, value: "Viventium AI"))
             do {
                 try await controller.request(CXTransaction(action: begin))
@@ -250,6 +279,17 @@ final class CallSession: NSObject {
             Self.simulator ? AudioEngineAvailability(isInputAvailable: false, isOutputAvailable: true) : .default)
     }
 
+    // Drain only the SDK operation at End. The caller can itself be waiting for leave().
+    private func connectRoom(_ relay: Relay, token: String) async throws {
+        let address = relay.url.absoluteString
+        let attempt = Task { [room] in
+            try Task.checkCancellation()
+            try await room.connect(url: address, token: token)
+        }
+        connection = attempt
+        try await attempt.value
+    }
+
     private func join(_ id: UUID) async {
         guard let given = handOff, let openRelay, joining(id) else { return }
         do {
@@ -260,11 +300,106 @@ final class CallSession: NSObject {
             self.relay = relay
             await installHandlers()
             guard joining(id) else { return }
-            try await room.connect(url: relay.url.absoluteString, token: given.token)
+            do {
+                try await connectRoom(relay, token: given.token)
+            } catch let failure as LiveKitError where failure.type == .timedOut {
+                // Reuse the same signed invitation, pinned transport and CallKit
+                // deadline. No credential or permission failure is retried.
+                guard joining(id), !Task.isCancelled, room.connectionState == .disconnected,
+                      readiness?.retryTimedOutJoin(id) == true else { throw failure }
+                try await connectRoom(relay, token: given.token)
+            }
             guard joining(id) else { return }  // (End while joining: leave() has it)
+            mark("room connected")
+            if let initial = initialSelection {
+                // Select the requested mode on this same conversation before
+                // sharing the microphone. Never silently fall back to Talk.
+                mark("confirming mode")
+                // The SDK's RPC timer starts after the data channel opens.
+                modeDeadline.arm(after: .seconds(5)) { [weak self] in
+                    guard let self, self.joining(id) else { return }
+                    self.mark("timeout mode")
+                    await self.failed(id, "Couldn’t confirm the voice mode on your Mac.")
+                }
+                let confirmed = await confirm(initial, for: id)
+                guard joining(id) else { return }
+                modeDeadline.cancel()
+                guard confirmed else {
+                    return await failed(id, "Couldn’t confirm the voice mode on your Mac.")
+                }
+                mark("mode confirmed")
+            }
             readiness?.roomConnected(id)
             await publishWhenReady(id)
         } catch { await failed(id) }
+    }
+
+    /// An explicit Listen choice must win over a saved Talk default before
+    /// first publication. A transport send alone is not acknowledgement.
+    private func confirmation(_ mode: String, from agent: RemoteParticipant) -> VoiceAction.Start {
+        let leg = room.localParticipant.attributes
+        let other = room.remoteParticipants.values.contains { participant in
+            guard participant.kind != .agent, let page = leg["viv.leg_of"] else { return false }
+            if participant.attributes["viv.leg_of"] == page { return true }
+            return participant.identity?.stringValue == page &&
+                participant.trackPublications.values.contains { $0.source == .microphone }
+        }
+        return VoiceAction.startMode(mode, leg: leg, agent: agent.attributes, competing: other)
+    }
+
+    private var modeStillApproved: Bool {
+        guard let initialSelection else { return true }
+        guard let agent = confirmedAgent, let sid = confirmedSID, sid == agent.sid?.stringValue,
+              VoiceAction.stillPresent(agent, among: room.remoteParticipants.values.filter { $0.kind == .agent })
+        else { return false }
+        let route = confirmation(initialSelection, from: agent)
+        return route != .refuse && (!signedStart || route == .signed)
+    }
+
+    private func confirm(_ initial: String, for id: UUID) async -> Bool {
+        let limit = ContinuousClock.now.advanced(by: .seconds(5))
+        while joining(id), !Task.isCancelled, ContinuousClock.now < limit {
+            let people = room.remoteParticipants.values.filter { $0.kind == .agent }
+            guard people.count <= 1 else { return false }
+            if let agent = people.first, let identity = agent.identity, let sid = agent.sid?.stringValue {
+                // Subscriber updates can be batched until a track is published.
+                // On matching versions the immutable leg already carries the choice.
+                switch confirmation(initial, from: agent) {
+                case .refuse: return false
+                case .signed:
+                    confirmedAgent = agent
+                    confirmedSID = sid
+                    signedStart = true
+                    mark("signed mode")
+                    return true
+                case .askAgent: break
+                }
+                do {
+                    let result = try await room.localParticipant.performRpc(destinationIdentity: identity,
+                        method: "viv.mode.begin", payload: initial, responseTimeout: 2, maxRoundTripLatency: 1)
+                    guard result == initial, room.remoteParticipants[identity] === agent else {
+                        mark("mode mismatched")
+                        return false
+                    }
+                    guard joining(id) else { return false }
+                    confirmedAgent = agent
+                    confirmedSID = sid
+                    return true
+                } catch let e as RpcError where e.code == RpcError.BuiltInError.unsupportedMethod.code || e.code == 2001 {
+                    // The data channel can win the race with the Mac’s participant
+                    // roster or registration. A permission refusal is never retried.
+                    mark("mode awaiting room")
+                } catch let error as RpcError {
+                    mark("mode RPC " + String(error.code))
+                    return false
+                } catch {
+                    mark("mode transport error")
+                    return false
+                }
+            }
+            do { try await Task.sleep(for: .milliseconds(125)) } catch { return false }
+        }
+        return false
     }
 
     /// Publishing with the engine disabled skips LiveKit’s first-frame check.
@@ -272,8 +407,10 @@ final class CallSession: NSObject {
     private func publishWhenReady(_ id: UUID) async {
         guard joining(id), readiness?.beginPublishing(id) == true else { return }
         do {
-            let publish = Task { [room, micMuted] in
+            mark("publishing microphone")
+            let publish = Task { [self, micMuted] in
                 try Task.checkCancellation()
+                guard joining(id), modeStillApproved else { throw CancellationError() }
                 if TestVoice.quiet && !AudioManager.shared.isManualRenderingMode { throw CancellationError() }
                 return try await room.localParticipant.setMicrophone(enabled: !micMuted)
             }
@@ -281,6 +418,9 @@ final class CallSession: NSObject {
             let track = try await publish.value
             guard joining(id) else { return }
             publication = nil
+            guard modeStillApproved else {
+                return await failed(id, "Voice changed on your Mac. Try again.")
+            }
             if TestVoice.quiet { AudioManager.shared.mixer.micVolume = 0 }
             let published = track != nil && room.localParticipant.isMicrophoneEnabled()
             // In a recorded QA call LiveKit intentionally runs without the device engine.
@@ -291,24 +431,26 @@ final class CallSession: NSObject {
                   readiness?.connected(id, engineRunning: ready,
                                        microphonePublished: published || (Self.simulator && micMuted)) == true
             else { return await failed(id, "The microphone didn’t start. Try the call again.") }
+            deadline.cancel()
+            mark("microphone ready")
             connectedAt = Date()
             phase = .on
-            offerPlayout()
-            #if DEBUG && !targetEnvironment(simulator)
-            proof?.record("connected", room)
-            if let duration = PhoneTrial.duration {
-                Task { [weak self] in
-                    try? await Task.sleep(for: .seconds(duration))
-                    guard let self, phase == .on, callID == id else { return }
-                    PhoneTrial.note("test timer requested End")
-                    end()
+            if initialSelection != nil && !micMuted && playout.listening != true {
+                // Publication alone does not prove the Mac is taking input.
+                // Bound the first acknowledgement, never a running exchange.
+                modeDeadline.arm(after: .seconds(8)) { [weak self] in
+                    guard let self, self.callID == id, self.phase == .on,
+                          self.audioActive, !self.micMuted, self.playout.listening != true else { return }
+                    self.mark("timeout listening")
+                    await self.failed(id, "Your Mac didn’t start listening. Try again.")
                 }
             }
-            #endif
+            offerPlayout()
             if withCallKit { provider.reportOutgoingCall(with: id, connectedAt: nil) }
             if TestVoice.on { Task { await sayOnceGreeted(id) } }
         } catch { await failed(id) }
     }
+
 
     private func failed(_ id: UUID, _ why: String = "The call did not start. Try again from the conversation.") async {
         guard callID == id, phase == .joining || phase == .on else { return }
@@ -321,29 +463,6 @@ final class CallSession: NSObject {
     /// TestVoice: the synthetic voice said once her greeting is over (heard here, then quiet for a second and a
     /// half), or after twenty seconds at most.
     private func sayOnceGreeted(_ id: UUID) async {
-        #if DEBUG && !targetEnvironment(simulator)
-        if TestVoice.quiet, PhoneTrial.id != nil,
-           ProcessInfo.processInfo.environment["VIV_TEST_ON_LISTEN"] == "1" {
-            for _ in 0 ..< 200 {
-                guard phase == .on, callID == id else { return }
-                if playout.listening == true, captions.isEmpty, line == Self.waiting[mode] {
-                    PhoneTrial.note("listening cue recorded input")
-                    TestVoice.say()
-                    return
-                }
-                try? await Task.sleep(for: .milliseconds(20))
-            }
-            PhoneTrial.note("no listening cue")
-            return
-        }
-        if TestVoice.quiet, PhoneTrial.id != nil,
-           ProcessInfo.processInfo.environment["VIV_TEST_EARLY"] == "1" {
-            guard phase == .on, callID == id else { return }
-            PhoneTrial.note("early recorded input")
-            TestVoice.say()
-            return
-        }
-        #endif
         var heard = false
         var quiet = 0
         for _ in 0 ..< 200 {
@@ -352,72 +471,14 @@ final class CallSession: NSObject {
             heard = heard || ears.level > 0.15
             quiet = ears.level < 0.05 ? quiet + 1 : 0
             if heard && quiet >= 15 { break }
-            #if DEBUG
-            // A returning phone can open in listening mode without a spoken greeting.
-            if !heard, quiet >= 30, playout.listening == true { break }
-            #endif
         }
-        #if DEBUG
-        PhoneTrial.note("recorded input")
-        #endif
-        #if DEBUG && targetEnvironment(simulator)
-        if let kind = ProcessInfo.processInfo.environment["VIV_TEST_RECONNECT"],
-           ["quick", "full", "speaking", "speakingFull"].contains(kind) {
-            let duringReply = kind == "speaking" || kind == "speakingFull"
-            // Between turns or while actually receiving an answer. In the latter
-            // case wait for the greeting to have ended, then submit exactly once.
-            if duringReply {
-                guard quiet >= 15 else { return }
-                TestVoice.say()
-                for _ in 0..<700 {
-                    guard phase == .on, callID == id else { return }
-                    if ears.level > 0.15 { break }
-                    try? await Task.sleep(for: .milliseconds(50))
-                }
-                if let ms = Int(ProcessInfo.processInfo.environment["VIV_TEST_SPEAK_MS"] ?? ""),
-                   (1...5000).contains(ms) {
-                    try? await Task.sleep(for: .milliseconds(ms))
-                    // Only interrupt a live utterance, never the quiet interval after it.
-                    for _ in 0..<20 where ears.level <= 0.15 {
-                        try? await Task.sleep(for: .milliseconds(25))
-                    }
-                }
-                guard phase == .on, callID == id, ears.level > 0.15 else { return }
-            }
-            let before = reconnections
-            let interruptedAt = ProcessInfo.processInfo.systemUptime
-            do { try await room.debug_simulate(scenario: kind == "full" || kind == "speakingFull" ? .fullReconnect : .quickReconnect) }
-            catch { return }
-            for _ in 0..<240 {
-                guard phase == .on, callID == id else { return }
-                if reconnections > before && playout.listening == true { break }
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            guard reconnections > before && playout.listening == true else { return }
-            if let proof = ProcessInfo.processInfo.environment["VIV_TEST_TIMING"] {
-                // Time only the SDK recovery through the Mac's listening acknowledgement.
-                // Audio delivery and visible captions are checked independently.
-                let ready = ProcessInfo.processInfo.systemUptime - interruptedAt
-                try? Data(String(format: "%.3f", ready).utf8).write(to: URL(fileURLWithPath: proof), options: .atomic)
-            }
-            if duringReply {
-                ears.measureRecovery(since: interruptedAt)
-                return
-            }
-        }
-        #endif
         TestVoice.say()
     }
 
-    #if DEBUG && targetEnvironment(simulator)
-    private var reconnections = 0
-    #endif
+
 
     fileprivate func speaking(he: Bool, she: Bool) {
         heSpeaks = he && phase == .on
-        #if DEBUG && !targetEnvironment(simulator)
-        if heSpeaks { proof?.heardCaller() }
-        #endif
         talked = talked || (phase == .on && (he || she))
     }
 
@@ -437,8 +498,16 @@ final class CallSession: NSObject {
             guard sender == receiver, route == captionRoute,
                   playout.appendPreview(chunk, stream: id, on: captionRoute) else { return }
         }
-        // A committed snapshot can arrive just after the stream closes.
+        // Only the Mac can commit text. If the push was lost, request the
+        // current signed snapshot once before letting this preview expire.
         try? await Task.sleep(for: .milliseconds(450))
+        guard !Task.isCancelled, route == captionRoute, sender == receiver,
+              playout.isPreview(id, on: route) else { return }
+        if let data = try? await room.localParticipant.performRpc(destinationIdentity: sender,
+            method: "viv.replies.read", payload: route.generation, responseTimeout: 2, maxRoundTripLatency: 1),
+           !Task.isCancelled, route == captionRoute, sender == receiver, playout.isPreview(id, on: route) {
+            _ = playout.apply(data, from: route, current: captionRoute)
+        }
     }
 
     @ObservationIgnored private var streamsReady = false
@@ -459,14 +528,31 @@ final class CallSession: NSObject {
                 try await Task.sleep(for: .milliseconds(80))
                 return await self?.answer(request.callerIdentity, request.payload, caption: false) ?? "closed"
             }
+            try await room.registerRpcMethod("viv.playout.position") { [weak self] request in
+                await self?.position(request.callerIdentity, request.payload) ?? "closed"
+            }
             try await room.registerRpcMethod("viv.replies") { [weak self] request in
                 await self?.answer(request.callerIdentity, request.payload, caption: true) ?? "closed"
             }
             handlersReady = true
         } catch {
             await room.unregisterRpcMethod("viv.playout")
+            await room.unregisterRpcMethod("viv.playout.position")
             await room.unregisterRpcMethod("viv.replies")
         }
+    }
+
+    // A full rejoin can interrupt speech before the Mac sees a departure.
+    // Never report the position of a different receiver, even on the same call.
+    private func position(_ caller: Participant.Identity, _ payload: String) -> String {
+        guard caller == receiver, let route = captionRoute,
+              payload == route.generation, audioActive else { return "closed" }
+        guard room.connectionState == .connected, !playout.waitingForMedia else { return "wait" }
+        if trimOnReceipt {
+            ears.trimTrailingSilence()
+            trimOnReceipt = false
+        }
+        return "\(mediaEpoch):\(ears.playoutMS)"
     }
 
     private func answer(_ caller: Participant.Identity, _ payload: String, caption: Bool) -> String {
@@ -479,7 +565,15 @@ final class CallSession: NSObject {
               readiness?.canReceive(id) == true,
               TestVoice.quiet ? AudioManager.shared.isManualRenderingMode :
                 (Self.simulator || AudioManager.shared.isEngineRunning) else { return "wait" }
-        return playout.canPlay(now: ProcessInfo.processInfo.systemUptime) ? "ready" : "wait"
+        let now = ProcessInfo.processInfo.systemUptime
+        guard playout.canPlay(now: now) else { return "wait" }
+        mediaEpoch = 0
+        trimOnReceipt = false
+        ears.beginPlayout()
+        if supportsFlow, let renderedTail, renderedTail.route == route, now <= renderedTail.until {
+            return "flowing"
+        }
+        return "ready"
     }
 
     // Signaling may recover before the subscriber data channel. Reply to
@@ -496,11 +590,8 @@ final class CallSession: NSObject {
                 do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
                 guard let self, id == callID, phase == .on, track == generation,
                       room.remoteParticipants[identity]?.attributes["viv.playout"] == nonce else { return }
-                guard answer(identity, track, caption: false) == "ready" else { continue }
+                guard ["ready", "flowing"].contains(answer(identity, track, caption: false)) else { continue }
                 answered = nonce
-                #if DEBUG && !targetEnvironment(simulator)
-                if TestVoice.quiet { PhoneTrial.note("signal reply") }
-                #endif
                 _ = try? await room.localParticipant.performRpc(destinationIdentity: identity,
                     method: "viv.playout.open", payload: track + ":" + nonce,
                     responseTimeout: 2, maxRoundTripLatency: 1)
@@ -533,21 +624,31 @@ final class CallSession: NSObject {
                   participant.attributes["viv.replies"] == nonce,
                   playout.apply(text, from: route, current: captionRoute) else { return }
             lastNotice = nonce
-            #if DEBUG && !targetEnvironment(simulator)
-            if TestVoice.quiet { PhoneTrial.note("paired caption applied") }
-            #endif
             _ = try? await room.localParticipant.performRpc(destinationIdentity: identity,
                 method: "viv.playout.open", payload: route.generation + ":" + nonce,
                 responseTimeout: 2, maxRoundTripLatency: 1)
         }
     }
 
-    fileprivate func subscribed(_ track: RemoteAudioTrack, from participant: RemoteParticipant) {
+    fileprivate func subscribed(_ track: RemoteAudioTrack, from participant: RemoteParticipant, priorMS: Int) {
         guard phase == .on || phase == .joining, let identity = participant.identity,
               room.remoteParticipants[identity] === participant,
               participant.audioTracks.contains(where: { $0.track === track }),
               let events, replyTrack !== track else { return }
+        // A track can change on reconnect. A different worker cannot inherit
+        // a live mode choice or the old worker's caption sequence.
+        if let sid = confirmedSID, participant.sid?.stringValue != sid, let id = callID {
+            stopAudio()
+            if withCallKit { provider.reportCall(with: id, endedAt: nil, reason: .failed) }
+            Task { await leave(id, failure: "Voice restarted on your Mac. Tap a mode to resume.") }
+            return
+        }
         replyTrack?.remove(delegate: events)
+        receiverCheck?.cancel()
+        // The last position RPC on the previous channel can be lost. Give
+        // the Mac the final sample clock once, on this replacement's attach.
+        previousPosition = receiver == identity && supportsFinalPosition && priorMS > 0
+            ? (generation, priorMS) : nil
         if receiver != nil { playout.restartTrack() }
         receiver = identity
         replyTrack = track
@@ -555,21 +656,97 @@ final class CallSession: NSObject {
         track.add(delegate: events)
         Task { await track.set(reportStatistics: true) }
         offerPlayout()
+        verifyReplacement()
         notice(participant)
+    }
+
+    /// A full reconnect creates a new WebRTC receiver. Sample that receiver
+    /// briefly instead of waiting for two one-second delegate callbacks.
+    /// Without the adapter, or with sparse packets, the normal checks remain.
+    private func verifyReplacement(afterQuick: Bool = false) {
+        #if VIV_FRESH_RTP
+        guard room.connectionState == .connected, let track = replyTrack, let route = captionRoute, playout.needsReplacementProof else { return }
+        receiverCheck?.cancel()
+        receiverCheck = Task { [weak self, weak track] in
+            let start = ProcessInfo.processInfo.systemUptime
+            var initial: UInt64?
+            var moving = false
+            var observations = 0
+            for _ in 0..<23 {
+                guard let self, let track, !Task.isCancelled, track === replyTrack,
+                      route == captionRoute, playout.needsReplacementProof else { return }
+                let sample = await track.inboundSnapshot()?.inboundRtpStream.first
+                let now = ProcessInfo.processInfo.systemUptime
+                guard !Task.isCancelled, track === replyTrack, route == captionRoute,
+                      playout.needsReplacementProof else { return }
+                if let count = sample?.packetsReceived {
+                    if initial == nil { initial = count }
+                    if initial != count { moving = true }
+                    observations += 1
+                }
+                if afterQuick, !moving, observations >= 8, now - start > 1.1,
+                   room.connectionState == .connected, phase == .on, audioActive {
+                    // A connected signal socket can precede a failed ICE restart.
+                    // Never interrupt a progressing subscriber or a suspended call.
+                    let room = self.room
+                    Task { @MainActor [weak self, weak track] in
+                        guard let self, let track, track === replyTrack, route == captionRoute,
+                              room.connectionState == .connected, phase == .on, audioActive,
+                              playout.needsReplacementProof else { return }
+                        try? await room.reconnectStalledTransport()
+                    }
+                    return
+                }
+                if let sample, let count = sample.packetsReceived, let last = sample.lastPacketReceivedTimestamp,
+                   playout.confirmReplacement(count, stream: sample.id, now: now, lastPacketMS: last,
+                                               reportMS: sample.timestamp / 1000) {
+                    if let energy = sample.totalAudioEnergy, let seconds = sample.totalSamplesDuration,
+                       let received = sample.totalSamplesReceived, let concealed = sample.concealedSamples,
+                       received >= concealed, received - concealed >= 4800, seconds >= 0.10,
+                       energy / seconds > 0.00005 {
+                        renderedTail = (route, now + 0.35)
+                    }
+                    mediaRestored()
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(70)) } catch { return }
+            }
+        }
+        #endif
     }
 
     fileprivate func receive(_ count: UInt64?, track: Track, stream: String?, lastPacket: Double?, samples: UInt64?) {
         guard phase == .on, track === replyTrack else { return }
         let waiting = playout.waitingForMedia
-        playout.sample(count, now: ProcessInfo.processInfo.systemUptime,
-                       stream: stream, lastPacketMS: lastPacket, received: samples)
-        if waiting && !playout.waitingForMedia, let receiver, let agent = room.remoteParticipants[receiver] {
-            signal(agent)
+        let now = ProcessInfo.processInfo.systemUptime
+        playout.sample(count, now: now, stream: stream, lastPacketMS: lastPacket, received: samples)
+        if waiting && !playout.waitingForMedia { mediaRestored() }
+        #if VIV_FRESH_RTP
+        if playout.takeHandoffStall(now: now), let route = captionRoute {
+            // The SDK owns this rejoin. Its didStartReconnect callback
+            // cancels receiver probes, never the task doing the rejoin.
+            Task { @MainActor [weak self, weak track] in
+                guard let self, let track, !Task.isCancelled, track === replyTrack, route == captionRoute,
+                      room.connectionState == .connected, phase == .on, audioActive,
+                      playout.stalled(now: ProcessInfo.processInfo.systemUptime) else { return }
+                try? await room.reconnectStalledTransport()
+            }
         }
+        #endif
+    }
+
+    private func mediaRestored() {
+        if let receiver, let agent = room.remoteParticipants[receiver] { signal(agent) }
+        // A quick rejoin can leave an RPC on the old channel until its timeout.
+        // Reattach when this same subscriber actually advances. The Mac can
+        // replace that one stale query without waiting for its deadline.
+        if trimOnReceipt && supportsFinalPosition { offerPlayout() }
     }
 
     fileprivate func reconnecting(_ sender: Room) {
         guard phase == .on, room === sender else { return }
+        renderedTail = nil
+        receiverCheck?.cancel()
         playout.beginReconnect(on: captionRoute)
     }
 
@@ -581,10 +758,12 @@ final class CallSession: NSObject {
 
     fileprivate func reconnected(_ sender: Room, mode: ReconnectMode) {
         guard phase == .on, room === sender, room.connectionState == .connected else { return }
-        #if DEBUG && targetEnvironment(simulator)
-        reconnections += 1
-        #endif
+        if mode == .quick {
+            mediaEpoch &+= 1
+            trimOnReceipt = true
+        }
         playout.finishReconnect(on: captionRoute, quick: mode == .quick)
+        verifyReplacement(afterQuick: mode == .quick)
         offerPlayout()
         if let receiver, let person = room.remoteParticipants[receiver] {
             signal(person)
@@ -602,21 +781,30 @@ final class CallSession: NSObject {
                 do {
                     try await Task.sleep(for: .milliseconds(delay))
                     guard handlersReady, route == captionRoute else { return }
-                    let result = try await room.localParticipant.performRpc(
-                        destinationIdentity: receiver, method: "viv.playout.open", payload: route.generation,
-                        responseTimeout: 3, maxRoundTripLatency: 1)
+                    let result: String
+                    do {
+                        let prior = previousPosition.map { ":\($0.generation):\($0.ms)" } ?? ""
+                        result = try await room.localParticipant.performRpc(
+                            destinationIdentity: receiver, method: "viv.playout.attach",
+                            payload: route.generation + ":" + route.sid + prior, responseTimeout: 3, maxRoundTripLatency: 1)
+                        guard !Task.isCancelled, route == captionRoute else { return }
+                        supportsFlow = true
+                        previousPosition = nil
+                        supportsFinalPosition = (try? JSONSerialization.jsonObject(with: Data(result.utf8))
+                            as? [String: Any])?["finalPosition"] as? Bool == true
+                    } catch let error as RpcError where error.code == RpcError.BuiltInError.unsupportedMethod.code {
+                        // Compatibility only for Macs predating participant-bound registration.
+                        guard !Task.isCancelled, route == captionRoute else { return }
+                        result = try await room.localParticipant.performRpc(
+                            destinationIdentity: receiver, method: "viv.playout.open", payload: route.generation,
+                            responseTimeout: 3, maxRoundTripLatency: 1)
+                    }
                     guard !Task.isCancelled, route == captionRoute else { return }
                     if playout.apply(result, from: route, current: captionRoute) {
-                        #if DEBUG && !targetEnvironment(simulator)
-                        if TestVoice.quiet { PhoneTrial.note(playout.listening == true ? "call snapshot listening" : "call snapshot") }
-                        #endif
                         if playout.listening != false || micMuted { return }
                     }
                 } catch {
                     if Task.isCancelled { return }
-                    #if DEBUG && !targetEnvironment(simulator)
-                    if TestVoice.quiet { PhoneTrial.note("snapshot missing " + String(describing: type(of: error))) }
-                    #endif
                 }
             }
         }
@@ -651,7 +839,15 @@ final class CallSession: NSObject {
         AudioManager.shared.mixer.outputVolume = soundOff ? 0 : 1
     }
 
-    func choose(_ id: String) {
+    func tap(_ id: String) {
+        switch VoiceAction.tap(id, current: selection, busy: phase != .on || changingMode) {
+        case .stop: end()
+        case .change(let next): choose(next)
+        case .start, .ignore: break // The paired page opens the first leg.
+        }
+    }
+
+    private func choose(_ id: String) {
         guard phase == .on, !changingMode, let callID, Self.modes.contains(where: { $0.id == id }) else { return }
         modeIssue = nil
         guard id != mode else { return }
@@ -680,14 +876,23 @@ final class CallSession: NSObject {
     // -- Ending --
 
     private func stopAudio() {
+        deadline.cancel()
+        guard phase != .ending else { return }
         phase = .ending
         modeChange?.cancel()
         modeChange = nil
         changingMode = false
         modeIssue = nil
         readiness?.end()
+        localRoute?.onLocalCallLoss(nil)
         registerTask?.cancel()
         registerTask = nil
+        receiverCheck?.cancel()
+        receiverCheck = nil
+        renderedTail = nil
+        supportsFlow = false
+        supportsFinalPosition = false
+        previousPosition = nil
         signalTask?.cancel()
         signalTask = nil
         replyTask?.cancel()
@@ -700,6 +905,11 @@ final class CallSession: NSObject {
         replyTrack = nil
         receiver = nil
         playout = CallPlayout()
+        modeDeadline.cancel()
+        confirmedAgent = nil
+        confirmedSID = nil
+        signedStart = false
+        connection?.cancel()
         publication?.cancel()
         try? AudioManager.shared.setEngineAvailability(.none)
     }
@@ -708,12 +918,21 @@ final class CallSession: NSObject {
         guard let id = callID, phase == .joining || phase == .on else { return }
         stopAudio()
         if withCallKit {
-            controller.request(CXTransaction(action: CXEndCallAction(call: id))) { [weak self] error in
-                if error != nil { Task { @MainActor in await self?.leave(id) } }
+            let action = CXEndCallAction(call: id)
+            deadline.arm(after: .seconds(4)) { [weak self] in await self?.endLocally(id) }
+            controller.request(CXTransaction(action: action)) { [weak self] error in
+                guard error != nil else { return }
+                Task { @MainActor in await self?.endLocally(id) }
             }
         } else {
             Task { await leave(id) }
         }
+    }
+
+    private func endLocally(_ id: UUID) async {
+        guard callID == id, !leaving, phase == .ending else { return }
+        if withCallKit { provider.reportCall(with: id, endedAt: nil, reason: .failed) }
+        await leave(id)
     }
 
     /// Shut down audio immediately, before unpublishing the track or waiting for the network.
@@ -722,18 +941,22 @@ final class CallSession: NSObject {
         leaving = true
         stopAudio()
         // LiveKit takes a snapshot for unpublishAll. Include a track still being added at End.
+        _ = await connection?.result
+        connection = nil
         _ = await publication?.result
         publication = nil
         await room.localParticipant.unpublishAll()
         await room.disconnect()
+        #if VIV_FRESH_RTP
+        room.setCompanionMediaPort(nil)
+        localRoute?.endContinuity()
+        #endif
+        localRoute = nil
         relay?.stop()
         relay = nil
         if !withCallKit && Self.simulator && !TestVoice.on {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
-        #if DEBUG && !targetEnvironment(simulator)
-        proof?.finish(room)
-        #endif
         readiness = nil
         handOff = nil
         openRelay = nil
@@ -742,12 +965,28 @@ final class CallSession: NSObject {
         ears.quiet()
         leaving = false
         connectedAt = nil
-        faceVisible = false
+        selected = nil
+        initialSelection = nil
         phase = failure.map(Phase.failed) ?? .idle
-        if failure != nil { shown = true }
         let release = finished
         finished = nil
         release?()
+        mark(failure == nil ? "released" : "failed")
+    }
+
+    /// Her agent left while the call was on: it stopped or failed. Nobody else comes to this room and the page begins its
+    /// next conversation only after the call, so the call ends instead of keeping the microphone open for nobody.
+    /// Changing networks can take everyone out of the room for a moment: she has a few connected seconds to be back.
+    fileprivate func sheLeft(_ sender: Room) {
+        guard phase == .on, room === sender, let id = callID else { return }
+        Task { [weak self] in
+            repeat {
+                try? await Task.sleep(for: .seconds(4))
+                guard let self, self.callID == id, self.phase == .on else { return }
+            } while sender.connectionState != .connected
+            guard !sender.remoteParticipants.values.contains(where: { $0.kind == .agent }) else { return }
+            await self?.failed(id, "Viventium stopped, so the call ended. You can call again.")
+        }
     }
 
     /// The room closed without End here (her side ended it, or the network went for good).
@@ -777,17 +1016,24 @@ extension CallSession: CXProviderDelegate {
                 Task { await self.failed(id) }
                 return
             }
+            mark("CallKit started")
             withCallKit = true
-            #if DEBUG && !targetEnvironment(simulator)
-            proof?.begin(room)
-            #endif
             provider.reportOutgoingCall(with: id, startedConnectingAt: nil)
             action.fulfill()
             Task { await self.join(id) }
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(20))
-                guard let self, self.joining(id) else { return }
-                await self.failed(id, "The call took too long to connect. Try again.")
+        }
+    }
+
+    nonisolated func provider(_: CXProvider, timedOutPerforming action: CXAction) {
+        MainActor.assumeIsolated {
+            // CallKit owns the expired action. Never fulfill or fail it again.
+            guard let action = action as? CXCallAction, action.callUUID == callID else { return }
+            let id = action.callUUID
+            if action is CXStartCallAction, joining(id) {
+                Task { if self.joining(id) { await self.failed(id, "iPhone audio didn’t start.") } }
+            } else if action is CXEndCallAction {
+                stopAudio()
+                Task { await self.endLocally(id) }
             }
         }
     }
@@ -797,7 +1043,9 @@ extension CallSession: CXProviderDelegate {
             let id = action.callUUID, muted = action.isMuted
             guard id == callID, phase == .on else { return action.fail() }
             Task {
-                if await self.setMic(muted: muted, id: id) { action.fulfill() } else { action.fail() }
+                let applied = await self.setMic(muted: muted, id: id)
+                guard !action.isComplete, action.timeoutDate > Date() else { return }
+                if applied { action.fulfill() } else { action.fail() }
             }
         }
     }
@@ -817,11 +1065,9 @@ extension CallSession: CXProviderDelegate {
         MainActor.assumeIsolated {
             guard withCallKit, let id = callID, joining(id) || phase == .on else { return }
             do {
+                mark("audio activated")
                 try audioOn(activate: false)
                 readiness?.audioActive(true, for: id)
-                #if DEBUG && !targetEnvironment(simulator)
-                proof?.record("activate", room)
-                #endif
                 if phase == .on {
                     // CallKit has restored the existing engine after an interruption.
                     // Keep its route and mute state, refresh only the listening receipt.
@@ -838,12 +1084,10 @@ extension CallSession: CXProviderDelegate {
     nonisolated func provider(_: CXProvider, didDeactivate _: AVAudioSession) {
         MainActor.assumeIsolated {
             guard withCallKit, let id = callID else { return }
+            mark("audio deactivated")
             readiness?.audioActive(false, for: id)
             playout.invalidateInput()
             try? AudioManager.shared.setEngineAvailability(.none)
-            #if DEBUG && !targetEnvironment(simulator)
-            proof?.record("deactivate", room)
-            #endif
         }
     }
 }
@@ -860,11 +1104,9 @@ final class RoomEvents: NSObject, RoomDelegate, TrackDelegate, @unchecked Sendab
 
     func room(_: Room, participant: RemoteParticipant, didSubscribeTrack publication: RemoteTrackPublication) {
         guard participant.kind == .agent, let track = publication.track as? RemoteAudioTrack else { return }
+        let priorMS = ears.playoutMS
         track.add(audioRenderer: ears)
-        Task { @MainActor [weak self] in self?.call?.subscribed(track, from: participant) }
-        #if DEBUG && !targetEnvironment(simulator)
-        Task { @MainActor [weak self] in self?.call?.proof?.subscribe(track) }
-        #endif
+        Task { @MainActor [weak self] in self?.call?.subscribed(track, from: participant, priorMS: priorMS) }
     }
 
     func room(_: Room, participant: RemoteParticipant, didUnsubscribeTrack publication: RemoteTrackPublication) {
@@ -912,6 +1154,11 @@ final class RoomEvents: NSObject, RoomDelegate, TrackDelegate, @unchecked Sendab
 
     func room(_ room: Room, didCompleteReconnectWithMode mode: ReconnectMode) {
         DispatchQueue.main.async { [weak self] in self?.call?.reconnected(room, mode: mode) }
+    }
+
+    func room(_ room: Room, participantDidDisconnect participant: RemoteParticipant) {
+        guard participant.kind == .agent else { return }
+        DispatchQueue.main.async { [weak self] in self?.call?.sheLeft(room) }
     }
 
     func room(_: Room, didDisconnectWithError _: LiveKitError?) {

@@ -1139,7 +1139,8 @@ def core(forgets: bool = False) -> str:
         return UNREADABLE_NOTE.format(why=e) if root else ""
     text = days_shown(current(text, 0.0, changes, f"Views/{CORE_NAME}", first=1), changes).strip() if text else ""
     text = re.sub(r"^## [^\n]*\n+(?=## |\Z)", "", text, flags=re.M).strip()  # (a title with nothing under it: not shown)
-    known = learned(changes, root) if text else ""  # (after the view: its five and its days stay the start a cache keeps)
+    # An install may already have a first observation before its daily view exists.
+    known = learned(changes, root) if root else ""
     return "\n\n".join(part for part in (text, known, changes_note(changes, forgets=forgets)) if part)
 
 
@@ -2617,14 +2618,17 @@ def zone_now() -> str:
     return _ZONE["zone"]
 
 
-# -- What Getting to know you learned of them: its insights from their conversations with other AI apps, in
+# -- Getting to know you: observations from other AI conversations and permitted local sources, in
 #    their Life's Insights/Learned/ (brain/prompts/light/acquaint.md writes them: one typed line each, with its source
 #    and date). Read as the files stand now, each time the view is read: no model, no writer, nothing written anywhere
 #    (never into Self/). Shown after the view, under a title of the runtime's that says they are learned, never their
-#    words; each line with its app and date, newest first. A line not in the typed form, or from a source this Mac does
+#    words; each line with its source and date, newest first. A line outside the typed form, or from a source this Mac does
 #    not read, is not shown. Off with the routine (core/acquaint.on). --
 
 LEARNED_FROM = "Insights/Learned"
+FIRST_CONTEXT_FILE = "First_context.md"
+LOCAL_LEARNED = {"local-note": "notes on this Mac", "local-export": "message exports on this Mac",
+                 "this-mac": "their apps and files on this Mac"}  # (this-mac: what its Worker found by itself, outside its list)
 LEARNED_WORDS = "prompts/light/learned_view"  # its title, note and held-back line, and My days ahead's calendar sentence
 LEARNED_LINES = 12            # lines shown, at most (the newest)
 LEARNED_FILES = 20            # files read, at most
@@ -2681,15 +2685,17 @@ def learned(changes: list[dict], root: Path | None = None) -> str:
     if not files:
         return ""
     gone, said = skipped(changes), learned_words()
-    newest = max(p.lstat().st_mtime for p in files)
+    # A new local observation cannot release an older correction to an AI conversation.
+    newest = max((p.lstat().st_mtime for p in files if p.name != FIRST_CONTEXT_FILE), default=0)
     for c in changes:
         if c.get("kind") not in ("correct", "forget") or float(c.get("at") or 0) <= newest:
             continue
         named = {str(p.get("path", "")) for p in c.get("passages", [])} | ({str(c["file"])} if c.get("file") else set())
         if any(_learned_summary(rel, root) for rel in named):
             return f"## {said['title']}\n{said['wait']}"
-    apps = {s["id"]: s["app"].split(" (")[0] for s in acquaint.SOURCES  # (browser history's, only all on this Mac)
+    apps = {s["id"]: "their " + s["app"].split(" (")[0] + " conversations" for s in acquaint.SOURCES
             if s["id"] not in acquaint.HERE_ONLY or acquaint.all_here()}
+    apps.update(LOCAL_LEARNED)
     found, seen = [], set()
     for path in files:
         rel = str(path.relative_to(root))
@@ -2709,7 +2715,7 @@ def learned(changes: list[dict], root: Path | None = None) -> str:
             if words.casefold() in seen:
                 continue
             seen.add(words.casefold())
-            found.append((day, cut(f"- {m.group(1)}{words} (from their {apps[m.group(3)]} conversations, "
+            found.append((day, cut(f"- {m.group(1)}{words} (from {apps[m.group(3)]}, "
                                    f"{day.day} {day:%b %Y}; learned, not their words)", LINE_ROOM)))
     if not found:
         return ""
@@ -3495,6 +3501,8 @@ def _source_now(rel: str, root: Path | None) -> dict:
         return {"kind": kind, "label": "an original record, kept as it was", "date": date}
     from core import acquaint
     if rel.startswith(LEARNED_FROM + "/") and acquaint.on():  # (Getting to know you's: never their words or a dream's)
+        if rel == f"{LEARNED_FROM}/{FIRST_CONTEXT_FILE}":
+            return {"kind": kind, "label": "learned from notes or message exports on this Mac", "date": ""}
         return {"kind": kind, "label": "learned from their conversations with other AI apps, not their words", "date": ""}
     return {"kind": kind, "label": FOLDERS.get(top, "saved in Life"), "date": ""}
 
@@ -4835,6 +4843,9 @@ def _mark(call_id: str, row: int) -> None:
 
 if __name__ == "__main__":  # background jobs: python -m core.life core | days | summary <call_id>
     if sys.argv[1] in ("core", "days"):
+        if sys.argv[1] == "core" and os.environ.get("MEMORY_MODEL"):
+            from brain import first_context
+            first_context.start()
         if sys.argv[1] == "core" and core_is_stale():
             refresh_core()
         if days_ahead_is_stale():  # (after the five: a first view gets its days ahead at once)

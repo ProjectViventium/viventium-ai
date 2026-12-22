@@ -6,14 +6,27 @@ export type ConversationMind = {
   state: 'selected' | 'paused' | 'backup' | 'setup' | 'pending' | 'connection';
 };
 
+// A local settings read can fail briefly while the app starts. A denied request must stay closed.
+export async function conversationSettings(response: Response): Promise<Settings | null> {
+  if (response.status === 408 || response.status >= 500) throw new Error('Settings unavailable');
+  return response.ok ? response.json() : null;
+}
+
 // This is the configured choice. A configured model alone does not establish connectivity,
 // a signed-in account, or which model handled a previous turn.
 export function conversationMind(settings: Settings): ConversationMind | undefined {
   const id = settings?.choices?.mind?.id;
   if (!id || !settings.parts?.mind?.options) return;
+  // (set by hand, outside the choices in Brain: settings/service.py read_choice)
+  if (id === 'other')
+    return { label: 'Set by hand', detail: 'Set by hand, outside Brain', state: 'selected' };
   const mind = settings.parts.mind.options.find((option) => option.id === id);
   if (!mind) return;
-  const where = settings.where?.[mind.where]?.name;
+  const account = mind.account ? settings.accounts?.find((a) => a.id === mind.account) : undefined;
+  const plan = mind.where === 'plan' && account?.product;
+  const where = plan ? plan + ' plan' : settings.where?.[mind.where]?.name;
+  // (the line by the message box says "Local" when she runs on this Mac)
+  const shownWhere = mind.where === 'mac' ? 'Local' : where;
   const configured =
     'Selected in Brain · ' + [mind.provider, mind.model, where].filter(Boolean).join(' · ');
   const switching = settings.applying?.state;
@@ -26,7 +39,7 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
   }
   if (switching === 'failed') {
     return {
-      label: 'Check connection',
+      label: mind.where === 'mac' ? 'Could not switch' : 'Check connection',
       detail: configured + ' · Could not switch',
       state: 'connection',
     };
@@ -45,12 +58,21 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
       state: 'backup',
     };
   }
-  if (
-    mind.where === 'key' &&
-    settings.accounts?.some(
-      (account) => account.id === mind.account && account.key?.state === 'refused'
-    )
-  ) {
+  if (mind.where === 'plan' && !mind.needs && account) {
+    // Chat and background work can share a provider but use different subscriptions.
+    const row = mind.connection ? account[mind.connection] : (account.mind ?? account.plan);
+    if (row && 'checking' in row && row.checking) {
+      return { label: 'Checking plan…', detail: configured, state: 'pending' };
+    }
+    if (row && (!row.on || !row.use || (row.state && row.state !== 'connected'))) {
+      return {
+        label: row.state === 'limited' ? 'Plan limit reached' : 'Check connection',
+        detail: configured,
+        state: 'connection',
+      };
+    }
+  }
+  if (mind.where === 'key' && account?.key?.state === 'refused') {
     return {
       label: 'Check connection',
       detail: configured + ' · Key refused',
@@ -58,7 +80,7 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
     };
   }
   return {
-    label: [mind.model || mind.provider, mind.needs ? 'Needs setup' : where]
+    label: [mind.model || mind.provider, mind.needs ? 'Needs setup' : shownWhere]
       .filter(Boolean)
       .join(' · '),
     detail: configured,

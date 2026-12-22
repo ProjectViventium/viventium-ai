@@ -5,6 +5,7 @@ export type Where = 'mac' | 'key' | 'plan';
 export type PartId = 'listen' | 'talk' | 'mind' | 'manager' | 'hands';
 
 export type Option = {
+  companion?: boolean;
   id: string;
   provider: string;
   model: string;
@@ -93,6 +94,9 @@ export type Account = {
     name: string;
     on: boolean;
     installed: boolean;
+    // only where its program cannot say whether it is signed in (Grok): whether her Workers need that sign-in and do not
+    // have it (settings/service.own_sign_in_needed); there, on is never true
+    needed?: boolean;
     use: boolean;
     state: string;
     install?: Install | null;
@@ -120,6 +124,9 @@ export type Account = {
     email?: string;
     pending?: boolean;
     usage?: string;
+    transport?: string;
+    plan?: string;
+    reset?: number;
     privacy?: string;
     registrations?: { account: string; email?: string; workspace?: string }[];
     reconnect?: string; // the registration Reconnect starts from: "" (a new one) once it was revoked or refused
@@ -141,6 +148,7 @@ export type Added = {
 export type MediaKind = 'photos' | 'videos';
 
 export type Settings = {
+  companion?: boolean;
   profile: string;
   profiles: {
     id: string;
@@ -317,12 +325,16 @@ export type Saved = {
 // The settings, and how long ago they were looked at (ms). The server answers at once from its last look while nothing
 // it read has changed; fresh: a new look, waited for (app/api/settings/route.ts).
 export async function look(
-  fresh = false
+  fresh = false,
+  phone = false
 ): Promise<{ settings: Settings; age: number; changed: boolean }> {
   // (?now=1: its last look at once even after a change, told so; this page then asks afresh at once)
-  const reply = await fetch(fresh ? '/api/settings?fresh=1' : '/api/settings?now=1', {
-    cache: 'no-store',
-  });
+  const reply = await fetch(
+    phone ? '/api/token/settings' : fresh ? '/api/settings?fresh=1' : '/api/settings?now=1',
+    {
+      cache: 'no-store',
+    }
+  );
   if (!reply.ok) throw new Error('The settings could not be read.');
   return {
     settings: await reply.json(),
@@ -331,19 +343,19 @@ export async function look(
   };
 }
 
-export async function show(fresh = false): Promise<Settings> {
-  return (await look(fresh)).settings;
+export async function show(fresh = false, phone = false): Promise<Settings> {
+  return (await look(fresh, phone)).settings;
 }
 
-export async function save(change: Change): Promise<Saved> {
+export async function save(change: Change, phone = false): Promise<Saved> {
   try {
-    const reply = await fetch('/api/settings', {
+    const reply = await fetch(phone ? '/api/token/settings' : '/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(change),
+      body: JSON.stringify(phone ? { change } : change),
     });
     if (!reply.ok) return { ok: false, why: 'That could not be saved.' };
-    return reply.json();
+    return await reply.json();
   } catch {
     return { ok: false, why: 'That could not be saved.' };
   }

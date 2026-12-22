@@ -153,3 +153,30 @@ final class PeerRouteTests: XCTestCase {
         XCTAssertEqual(Set(parameters.prohibitedInterfaceTypes ?? []), [.wiredEthernet, .cellular, .loopback])
     }
 }
+
+extension PeerRouteTests {
+    func testOnlyLosingBothLocalCallPathsRequestsAFullRejoin() {
+        XCTAssertFalse(PeerRoute.replacingLocalCall([], enrolled: true))
+        XCTAssertFalse(PeerRoute.replacingLocalCall([.call, .page], enrolled: true))
+        XCTAssertFalse(PeerRoute.replacingLocalCall([.page, .media], enrolled: true))
+        XCTAssertFalse(PeerRoute.replacingLocalCall([.call, .media], enrolled: false))
+        XCTAssertTrue(PeerRoute.replacingLocalCall([.call, .media], enrolled: true))
+        XCTAssertTrue(PeerRoute.replacingLocalCall([.datagram, .call], enrolled: true))
+    }
+}
+
+extension PeerRouteTests {
+    /// A page opened on mobile data comes through the relay, without the Mac's hand-off mark and with no Mac nearby.
+    @MainActor func testACallThatBeginsAwayFromTheMacKeepsItsLoopbackBridge() async throws {
+        let origin = URL(string: "https://desk.local:4543")!
+        let id = try XCTUnwrap(PeerRoute.Identity(origin: origin, pin: Data(0..<32), enrolled: true))
+        let route = PeerRoute(id, account: "away")
+        defer { route.stop() }
+        route.enabled.withLock { $0 = true }
+        try await route.prepareVoice("47443,47881")
+        let bridge = try XCTUnwrap(route.bridge { _, _ in false })
+        XCTAssertEqual(bridge.remote, 47881)
+        XCTAssertNotEqual(bridge.local, 47881)
+        XCTAssertGreaterThan(bridge.local, 1023)
+    }
+}

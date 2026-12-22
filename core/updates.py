@@ -18,7 +18,8 @@ import urllib.request
 PYTHON = os.path.realpath(sys.executable)
 SCHEMA = 1
 LIMIT = 3
-SWITCH_SECONDS = 180
+SWITCH_SECONDS = 600  # (her parts wait one after another, her local model's first load alone up to 180 s: a slow Mac's start fits)
+OPEN = '/usr/bin/open'
 # A start that stops at a step only the person can take (vx's typed logs/blocked kinds: a sign-in, a key) is a new
 # install's normal state before that step. When the old release stood at that step or before it (not signed in yet),
 # a new one stopping there is no reason to roll back: the release's parts and page are judged instead (vx
@@ -32,6 +33,10 @@ BEFORE_SIGN_IN = frozenset({'chip', 'memory'})
 # not answer (its sign-in may be what was refused). A new release stopping at the sign-in after one of those is an
 # ordinary failure, tried again.
 PAST_SIGN_IN = frozenset({None, 'held'})
+# Her provider's own word that the account waits (a payment, a limit; vx's mark by its HTTP status). vx asks her mind last,
+# with every part and her page up: it says nothing of the release, and the one put back would stop there too. A mark that
+# goes on ("backup load": her backup on this Mac failed as well) is no such word: that model runs from the release's parts.
+AT_ITS_LIMIT = frozenset({'mind refused 402', 'mind refused 429'})
 REBUILD = {'.venv', '__pycache__', '.next', '.next-test', 'node_modules', '.build'}
 # What a release's own build writes into it at these paths: its Workers' programs (the Claude and Codex harnesses), the
 # Grok build, xPerfect's source from its pinned archive, the picture tools' source; Next.js and TypeScript write the
@@ -201,12 +206,16 @@ def size(root: Path) -> int:
 def private_paths(root: Path) -> list[str]:
     """Anything outside the release manifest or explicit rebuild outputs is a fault."""
     owned = set((root / '.vx-owned-files').read_text().splitlines())
-    allowed = {'.vx-release', '.vx-owned-files', '.vx-version', '.vx-complete'}
+    allowed = {'.vx-release', '.vx-owned-files', '.vx-version', '.vx-complete',
+               '.vx-complete.tmp'}  # (the ready mark half written at a power cut)
     found = []
     def walk(folder):
         for p in sorted(folder.iterdir()):
             rel = p.relative_to(root).as_posix()
-            if rel in allowed or rel in BUILDS or p.name in REBUILD or p.name.startswith('.next-'):
+            if (rel in allowed or rel in BUILDS or p.name in REBUILD or p.name.startswith('.next-')
+                    # (xPerfect half unpacked when the Mac lost power or was shut down: vx unpacks a new copy, and this
+                    # one goes with its release. Refused, no later try and no later update ever got past it)
+                    or rel.startswith('brain/.xperfect.')):
                 continue
             if p.is_symlink():
                 found.append(rel)
@@ -658,11 +667,14 @@ class Runtime:
         command = ['/bin/bash', str(root / 'vx'), *args]
         kwargs = dict(cwd=root, env=env, stdin=subprocess.DEVNULL, text=True)
         if held is not None:
-            timeout = min(90, max(1, getattr(self, 'deadline', time.monotonic() + SWITCH_SECONDS) - time.monotonic()))
+            # (her start may use all that is left of the switch: a busy 16 GB Mac had every part but the page up at 90 s)
+            timeout = min(SWITCH_SECONDS if args[:1] == ('up',) else 90,
+                          max(1, getattr(self, 'deadline', time.monotonic() + SWITCH_SECONDS) - time.monotonic()))
             command = [PYTHON, '-c', GUARDIAN, str(os.getpid()), str(timeout), '1', *command]
             kwargs['pass_fds'] = (held,)
-        if lock is not None:  # (a prepare: as long as it takes, its lock held until its own processes have ended)
-            command = [PYTHON, '-c', GUARDIAN, str(os.getpid()), '0', '1', *command]
+        if lock is not None:  # (a prepare: as long as it takes, its lock held until its own processes have ended, and
+            # behind any other work on this Mac; the switch is not: its stop and start have their limits)
+            command = [PYTHON, '-c', GUARDIAN, str(os.getpid()), '0', '1', '/usr/bin/nice', '-n', '15', *command]
             return space_run(self.root, command, staged=root, **{**kwargs, 'pass_fds': (lock,)})
         return subprocess.run(command, **kwargs, stdout=subprocess.PIPE if capture else None, check=True)
 
@@ -690,7 +702,8 @@ class Runtime:
 
     def assert_stopped(self, *others):
         from core.processes import groups, stop, using_release
-        deadline = min(getattr(self, 'deadline', time.monotonic() + 3), time.monotonic() + 3)
+        leaving = getattr(self, 'leaving', 3)
+        deadline = min(getattr(self, 'deadline', time.monotonic() + leaving), time.monotonic() + leaving)
         while holders := using_release(self.root, *others):
             # Only recorded sessions are ours to stop. Other holders get time to leave.
             stop(self.home / 'logs', exclude=('menubar',))
@@ -706,20 +719,24 @@ class Runtime:
         """Release-owned waits and mind_answers are the health gate. A start that stops at the step the old release
         stood at before the switch (`same_as`), or at the person's own step when the old release stood there or before
         it, is no worse than before: a new release is then judged by its parts and page (`judge`). A stop at the
-        person's own step after the old release had passed it (signed in) is SignInLost. An old release a rollback put
+        person's own step after the old release had passed it (signed in) is SignInLost. One whose mind's account is at
+        its limit has started (AT_ITS_LIMIT), whichever release it is. An old release a rollback put
         back (`judge` false) that stops at the person's own step waits for them there, whatever it stood at before, and
-        the rollback ends. Stopped at any other step it did not stand at before, it raises, and the rollback stays
+        one whose mind did not answer is up with every part: the rollback ends. Stopped at any other step it did not
+        stand at before (0.5.1's "offline" is a download it could not finish), it raises, and the rollback stays
         open."""
         # (vx clears the mark only part-way into `up`: a start that fails before that must never read the old one's)
         (self.home / 'logs/blocked').unlink(missing_ok=True)
         try:
             self.run(self.root, 'up')
         except subprocess.CalledProcessError as error:
-            kind = self.blocked()
+            kind, mark = self.blocked(), (self.mark() or '').split()
             if kind is not None and kind == same_as:
                 pass
-            elif not judge and (self.mark() or '').strip() == 'mind refused 401':
-                pass  # The restored release needs the person to sign in again or replace its key.
+            elif ' '.join(mark) in AT_ITS_LIMIT:
+                pass
+            elif not judge and kind == 'mind':
+                pass  # The restored release is up, its page with it: only its mind did not answer, asked last (vx).
             elif kind in PERSON_STEPS and (not judge or same_as in PERSON_STEPS | BEFORE_SIGN_IN):
                 pass
             elif kind in PERSON_STEPS and same_as in PAST_SIGN_IN:
@@ -857,8 +874,11 @@ def signals() -> list[str]:
         busy.append('turn')
     if any('result' not in j for j in jobs.open_jobs(strict=True)):
         busy.append('worker')  # unreachable work is still owed; never assume it stopped
-    if any(e.get('firing_at') or e.get('running') for e in schedules._load('due')):
-        busy.append('scheduled')  # includes awareness beats until schedules.done
+    if any(e.get('running') if e.get('id') in schedules.NIGHT else e.get('firing_at') for e in schedules._load('due')):
+        busy.append('scheduled')  # includes awareness beats until schedules.done; a night routine only while its run is
+        # going: one that waits (every route it may use rests) would hold an update until her night ends
+    if os.environ.get('VX_SIGNAL_OFFLINE'):
+        busy.append('offline')  # (vx update-signals: her online mind could not answer the new release's start)
     from core.paths import data
     pending = read(data('logs/settings-pending.json'), {})
     if pending.get('state') in {'waiting', 'restarting'}:
@@ -890,6 +910,32 @@ def signals() -> list[str]:
         except Exception:
             busy.append('xperfect-unknown')
     return busy
+
+
+def documents_answered() -> None:
+    """macOS holds the first read of a person's Documents until they answer its question. It is read here, before
+    anything of hers stops and before the switch's clock runs: she goes on as she is, however long they are away."""
+    try:
+        os.listdir(Path.home() / 'Documents')
+    except OSError:  # (refused, or no such folder: as at any start, she runs without it)
+        pass
+
+
+def open_new_app(root, home) -> None:
+    """The switch is whole. The app this version came in opens in place of an older program still running (its
+    --after-update says so, and leaves the mark of an update's relaunch); with none, nothing opens. Nothing here can undo
+    or fail the update."""
+    quiet = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    try:
+        app = Path((home / '.vx-app').read_text().strip())
+        if (app / 'Contents/Resources/Light/.vx-release').read_text() != (root / '.vx-release').read_text():
+            return
+        mark = subprocess.run([str(app / 'Contents/MacOS/Viventium'), str(root), '--after-update'],
+                              stdout=subprocess.PIPE, text=True, **quiet).stdout.strip()
+        if mark and subprocess.run([OPEN, '-g', '-n', str(app)], stdout=subprocess.DEVNULL, **quiet).returncode:
+            Path(mark).unlink(missing_ok=True)
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired):
+        pass
 
 
 class Update:
@@ -948,6 +994,10 @@ class Update:
             except FileNotFoundError: return None
         # Exchange is atomic: root always names one whole executable release.
         exchanged = stamp(self.root) != original
+        if exchanged:
+            # She is down until this ends, so it has its own time (a start that ran out may have used the switch's), and
+            # what is still leaving gets longer than a switch gives it, where a refusal only means later.
+            self.runtime.deadline, self.runtime.leaving = time.monotonic() + 90, 20
         try:
             self.runtime.stop()
         except Exception:
@@ -971,7 +1021,7 @@ class Update:
                 self.runtime.restore(self.record['backup'])
                 self.record['restore_done'] = True
                 atomic(self.journal, self.record)
-        self.runtime.deadline = time.monotonic() + 90
+        self.runtime.deadline = time.monotonic() + SWITCH_SECONDS
         self.step('rollback_start')
         self.runtime.start(same_as=self.record.get('blocked_before'), judge=False)
         self.step('rollback_health')
@@ -1144,6 +1194,7 @@ class Update:
             return 'waiting'
         if old.busy():
             return self.adoption_waits('Moves to this version once Viventium is not busy.')
+        documents_answered()
         with closed(self.root):
             if self._recover():
                 return 'rolled_back'
@@ -1260,7 +1311,7 @@ class Update:
             except FileNotFoundError: return None
         if stamp(self.root) != original:
             new = Runtime(self.root, home=home)
-            new.deadline = time.monotonic() + 90
+            new.deadline, new.leaving = time.monotonic() + 90, 20
             new.stop()
             old = next((p for p in (self.previous, self.staged) if stamp(p) == original), None)
             if old is None:
@@ -1285,7 +1336,7 @@ class Update:
         self.step('rollback_start')
         if adopt.get('running'):
             older_runtime = OlderRuntime(self.root)
-            older_runtime.deadline = time.monotonic() + 90
+            older_runtime.deadline = time.monotonic() + SWITCH_SECONDS
             older_runtime.start(same_as=self.record.get('blocked_before'), judge=False)
         self.step('rollback_health')
 
@@ -1307,6 +1358,7 @@ class Update:
             return 'waiting'
         if busy := self.runtime.busy():
             return 'waiting'
+        documents_answered()
         with closed(self.root):
             if self._recover():
                 return 'rolled_back'
@@ -1448,7 +1500,10 @@ def main():
     if args.action == 'recover':
         update.recover()
         return 1 if update.record.get('result') == 'unavailable' else 0
-    return 0 if update.apply() in ('updated', 'waiting', 'rolled_back') else 1
+    result = update.apply()
+    if result == 'updated':
+        open_new_app(args.root, update.home)
+    return 0 if result in ('updated', 'waiting', 'rolled_back') else 1
 
 
 if __name__ == '__main__':

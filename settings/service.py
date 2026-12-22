@@ -18,6 +18,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import asdict
 from urllib.parse import urlparse
 
@@ -383,6 +384,79 @@ def media(env: dict, saved: dict) -> dict:
     return {"parts": parts, "choices": chosen}
 
 
+def _can_check_chat(env: dict, chat: dict) -> bool:
+    """A returning online user with no chat choice, prior refusal or switch against using this Mac's plan; or her chat's
+    plan kept from its own program, asked again once a start (a sign-out or another account there shows at the next
+    open, never a stale ready)."""
+    kept = chat.get("transport") == "codex"
+    if (runtime.OFFLINE or runtime.BENCH or runtime.tests_running() or not (runtime.LOGS / ".first-ready").is_file()
+            or runtime.profile_now() == "local" or env.get("QUEEN") in (None, "", "ollama")
+            or runtime.applying().get("state") in ("waiting", "restarting")
+            or chat.get("pending") or chat.get("checking") or chat.get("codex_off")
+            or (not kept and (chat.get("state") != "signed_out" or chat.get("on") or chat.get("transport")
+                              or chat.get("last") or chat.get("registrations")))):
+        return False
+    from core import chatgpt_sign_in
+    try:
+        if not kept and chatgpt_sign_in.connection.has_chat_choice():
+            return False
+    except (OSError, ValueError):
+        return False
+    names = ("codex", "chatgpt_mind")
+    return not (set(names).intersection(env.get("KEYS_OFF", "").split()) or any(runtime.own_is_off(n) for n in names)
+                or PLAN_HARNESS["codex"] in turned_off() or PLAN_HARNESS["codex"] in removed())
+
+
+def check_chat_plan() -> None:
+    """Complete a Settings check outside its request. No turn, profile change or Worker authorization."""
+    from core import chatgpt_sign_in as sign_in, codex_plan
+
+    flag = runtime.LOGS / "settings-chat-check"
+    with runtime.locked("settings-chat-check"):
+        if flag.is_symlink() or store.read(flag) != "checking":
+            return
+        result = "retry"
+        try:
+            profile = runtime.profile_now()
+            if runtime.OFFLINE or runtime.BENCH or profile == "local":
+                return
+            paths = (*store.files(profile), runtime.LOGS / "profile", runtime.LOGS / "agent.pid",
+                     runtime.LOGS / ".first-ready", sign_in.connection.file)
+            before = [_revision(path) for path in paths]
+            env = store.values(profile, ["QUEEN", "KEYS_OFF"])
+            chat = runtime.chatgpt_status()
+            if not _can_check_chat(env, chat):
+                return
+            option = catalog.option("mind", "chatgpt-plan")
+            found = codex_plan.discover(install.tool_path("codex", for_chat=True), option["env"]["QUEEN_MODEL"], option["effort"],
+                                        kept=sign_in.connection.codex_kept())
+            if chat.get("transport") == "codex":  # (her kept plan: what its program says now is what every look says)
+                if found.get("checking") or (not found.get("on")
+                                             and found.get("state") not in ("signed_out", "not_subscription")):
+                    return  # (a temporary or tool problem changes nothing: asked again later)
+                with runtime.locked("settings-save", wait=False) as editing:
+                    if editing is None or before != [_revision(path) for path in paths]:
+                        return
+                    sign_in.connection.codex_checked(found)
+                    result = "done"
+                return
+            if not found.get("on"):
+                if not found.get("checking"):
+                    result = "done"
+                return
+            # A browser approval, account removal, permission or profile change during discovery takes precedence.
+            with runtime.locked("settings-save", wait=False) as editing:
+                if (editing is None or before != [_revision(path) for path in paths]
+                        or not _can_check_chat(env, chat)):
+                    return
+                if sign_in.connection.use_codex(found, returning=True):
+                    result = "done"
+        except (OSError, ValueError, sign_in.SignInError):
+            pass
+        finally:
+            store.write(flag, result)
+
+
 def accounts(env: dict) -> list[dict]:
     """Each provider once: its subscription on this Mac (signed in, used by her Workers or turned off), the other
     accounts you added for it (xPerfect's Connections: each its own sign-in), its key (in the Keychain and used,
@@ -445,66 +519,451 @@ def accounts(env: dict) -> list[dict]:
         if mind := account.get("mind"):  # (her mind on your subscription: Light's own sign-in, apart from the Workers')
             row["mind"] = {"id": mind, "use": mind not in env.get("KEYS_OFF", "").split() and not runtime.own_is_off(mind),
                            "state": standing(states.get(found.route(mind)), None, now), **runtime.own_sign_in(mind)}
+            if row["mind"].get("transport") == "codex":
+                row["mind"]["plan"] = plan_name(row["mind"].get("plan"))
+            # (a kept plan is asked even when its Workers' sign-in is gone: a sign-out there is what it must show)
+            if (mind == "chatgpt_mind" and (row["plan"]["on"] or row["mind"].get("transport") == "codex")
+                    and row["plan"]["use"] and not row["plan"]["removed"]
+                    and _can_check_chat(env, row["mind"]) and runtime.check_existing_plan()):
+                row["mind"]["checking"] = True
+        if plan and harness in found.ALONE:  # (its program cannot say whether it is signed in: core/harness_status)
+            row["plan"]["needed"] = own_sign_in_needed(harness, states, env, row["mind"]["on"])
+            if row["plan"]["needed"]:  # (the row says this one thing, as where a program says itself that it is signed out)
+                row["plan"]["state"] = "sign_in"
         out.append(row)
     return out
 
 
-def setup_accounts(env: dict) -> list[dict]:
+def own_sign_in_needed(harness: str, states: dict, env: dict, chat: bool) -> bool:
+    """Whether her Workers need this harness's own sign-in, apart from the chat's (core/accounts.ALONE), and do not have
+    it: a run nobody asked for found it missing and none has worked since, or a routine or cortex that is on is set to run
+    there and it was never made here (looked at once the chat's is there: that one comes first). A job the person asks for
+    runs on the chat's own, so nothing else asks for this."""
+    from core import accounts as found
+    own = states.get(found.ALONE[harness]) or {}
+    # (kept on the route itself by a version before this one)
+    if "sign_in" in (own.get("state"), (states.get(found.route(harness)) or {}).get("state")):
+        return True
+    if own.get("answered") or not chat:
+        return False
+    from brain import night, rounds
+    from core import routines
+    from settings import subconscious
+    if rounds.local(env):
+        return False
+    if any(r["on"] and r["id"] in night.NIGHT and night.place(r, env)[1] == harness for r in routines.read()):
+        return True
+    cards = subconscious.chosen()
+    return cards["coordinator"]["on"] and any(
+        rounds.cortex_place(c, env).harness == harness for c in cards["cortices"] if c["on"] and subconscious.in_round(c))
+
+
+def setup_plan_issue(status: dict, option: dict) -> str:
+    """A saved connection and a plan that can answer now are separate facts. Use local status only."""
+    if not status.get("on") or status.get("checking") or status.get("state", "connected") != "connected":
+        return "Plan unavailable"
+    models = status.get("models")
+    if models is not None and option["env"]["QUEEN_MODEL"] not in models:
+        return "Model not included in this plan"
+    return ""
+
+
+def _setup_sign_in(name, env, option, *, off=None, native_row=False):
+    """An existing grant wins. During first use only, ask the provider's app about an existing chat plan."""
+    status = runtime.own_sign_in(name)
+    if status.get("transport") == "codex" and ("codex" in env.get("KEYS_OFF", "").split()
+            or PLAN_HARNESS["codex"] in (turned_off() if off is None else off)):
+        return {**status, "on": False, "state": "off"}
+    if (name != "chatgpt_mind" or runtime.OFFLINE or runtime.BENCH or not option
+            or status.get("on") or status.get("state") != "signed_out" or status.get("registrations")
+            or status.get("checking") or status.get("pending") or status.get("last") == "denied"
+            or status.get("codex_off") or status.get("transport") == "codex"
+            or (runtime.LOGS / ".first-ready").exists()
+            # Choosing a plan clears .first-run before the app finishes opening. Keep the native rows accurate.
+            or not ((runtime.LOGS / ".first-run").is_file()
+                    or (native_row and env.get("VX_FROM_APP") and (runtime.LOGS / ".first-conversation-pending").is_file()))
+            or (env.get("PROFILE") == "local" and (runtime.LOGS / "profile").is_file())
+            or {name, "codex"}.intersection(env.get("KEYS_OFF", "").split()) or runtime.own_is_off(name)
+            or PLAN_HARNESS["codex"] in (turned_off() if off is None else off)):
+        return status
+    from core import chatgpt_sign_in as sign_in, codex_plan
+
+    found = codex_plan.discover(install.tool_path("codex", for_chat=True), option["env"]["QUEEN_MODEL"], option["effort"])
+    if not found["on"] or not (found["carriesMind"] or found["state"] == "limited"):
+        if found.get("checking"):
+            return {**status, "checking": True}
+        # Browser sign-in works without Codex. A download is not a pending account check.
+        if (found["state"] in ("not_installed", "incompatible") and (runtime.LOGS / "up.progress").is_file()
+                and not (runtime.LOGS / ".setup-done").exists()):
+            return {**status, "_preparing_tool": True}
+        return status
+    return {**status, "state": found["state"], "on": True, "transport": "codex", "privacy": sign_in.CODEX_PRIVACY,
+            "plan": found["plan"], "models": found["models"], "reset": found.get("reset"), "_found": found}
+
+
+def _keep_plan(status):
+    """Use the detected plan only when setup actually selects it. Never save a credential."""
+    if not (found := status.get("_found")):
+        return True
+    from core import chatgpt_sign_in as sign_in
+    if runtime.own_is_off(sign_in.NEEDS) or PLAN_HARNESS["codex"] in turned_off():
+        return False
+    try:
+        return sign_in.connection.use_codex(found)
+    except (OSError, ValueError, sign_in.SignInError):
+        return False
+
+
+def setup_connect(name: str) -> str:
+    """On Connect, check only the chosen Viventium sign-in again. Approval can arrive after the window's last look."""
+    option = next((o for o in PARTS["mind"]["options"] if o["where"] == "plan" and o["needs"] == name), None)
+    if (not option or name not in catalog.OWN_SIGN_INS or runtime.OFFLINE
+            or name in os.environ.get("KEYS_OFF", "").split() or runtime.own_is_off(name)):
+        return "off"
+    status = _setup_sign_in(name, os.environ, option)
+    if status.get("pending") or status.get("setup"):
+        return "busy"
+    if status.get("checking"):
+        return "unavailable"
+    if not setup_plan_issue(status, option):
+        return "connected" if _keep_plan(status) else "unavailable"
+    state = status.get("state", "connected" if status.get("on") else "signed_out")
+    if state not in ("signed_out", "account_changed", "session_expired", "scope_missing", "sign_in", "unauthorized", "refused",
+                     "revoked", "revocation_unconfirmed"):
+        return "unavailable"
+
+    from core import accounts, chatgpt_sign_in, grok_sign_in
+
+    if name == chatgpt_sign_in.NEEDS:
+        try:
+            # Only Settings knows which registration can be reused. Never pass identity hints to the browser.
+            chatgpt_sign_in.browser_login(status.get("reconnect") or None, consent=state == "scope_missing",
+                                         consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") or None)
+            current = chatgpt_sign_in.connection.status()
+        except (OSError, ValueError, chatgpt_sign_in.SignInError):
+            return "failed"
+        if current["state"] != "connected":
+            return current["state"]
+        if setup_plan_issue({**current, "on": True}, option):
+            return "unavailable"
+    elif name == grok_sign_in.NEEDS:
+        result = grok_sign_in.login(browser_only=True)
+        if result != "signed_in":
+            return result
+        runtime.own_known(name)
+    else:
+        return "off"
+    accounts.up(name)
+    return "connected"
+
+
+def _ended_chat(status: dict) -> bool:
+    """A connection that failed or was withdrawn is not a fresh key-only installation."""
+    return not status.get("on") and bool(status.get("state") not in (None, "signed_out") or status.get("last")
+                                         or status.get("registrations") or status.get("codex_off"))
+
+
+def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
     """Status for the native rows, without installing, starting or refreshing a provider. Every row is found side by side,
     each tool asked with the setup window's short wait (runtime.signed_in setup); a subscription found on this Mac says
     its plan ("Max") and carries its switch as Settings has it ("use": the account line; "disabled": turned off there)."""
     off = set(turned_off())
-    carries = {o.get("needs") for o in PARTS["mind"]["options"] if o["where"] == "plan"}  # (a sign-in her mind can run on)
+    muted = set(env.get("KEYS_OFF", "").split())
+    carries = {o["needs"]: o for o in PARTS["mind"]["options"] if o["where"] == "plan"}  # (a sign-in her mind can run on)
 
     def resolve(row: dict) -> dict:
         connect = row["connect"]
         own = connect in catalog.OWN_SIGN_INS
-        status = runtime.own_sign_in(connect) if own else {}
-        chatgpt_roles = {"limited": "Plan limit reached", "unavailable": "Not responding", "sign_in": "Log in again",
-                         "refresh_unavailable": "Sign-in could not refresh", "unauthorized": "Sign-in rejected",
-                         "scope_missing": "Plan access missing", "revoked": "Disconnected"}.get(status.get("state"))
-        signed = runtime.own_signed_in(connect) if own else runtime.signed_in(connect, setup=True)
+        status = _setup_sign_in(connect, env, carries.get(connect), off=off, native_row=not chat_only) if own else {}
+        role = {"limited": "Plan limit reached", "unavailable": "Not responding", "down": "Not responding",
+                "sign_in": "Log in again", "refresh_unavailable": "Sign-in could not refresh",
+                "unauthorized": "Sign-in rejected", "refused": "Sign-in rejected",
+                "scope_missing": "Plan access missing", "revoked": "Disconnected"}.get(status.get("state"))
+        signed = status["on"] if own else runtime.signed_in(connect, setup=True)
+        issue = setup_plan_issue(status, carries[connect]) if own and signed and connect in carries else ""
+        needs_login = signed and status.get("state") in ("sign_in", "refused", "unauthorized")
         entry = None if own else next((a for a in catalog.ACCOUNTS if a.get("plan") == connect), None)
-        plan = plan_name(runtime.plan_of(connect)) if signed and entry else ""
+        plan = plan_name(runtime.plan_of(connect)) if signed and entry and not chat_only else ""
+        chat_switch = (own and not chat_only and connect not in muted and status.get("state") != "off"
+                       and (runtime.setup_off(connect) if runtime.own_is_off(connect) else signed and not issue))
+        if status.get("transport") == "codex":
+            plan = " · ".join(filter(None, (plan_name(status.get("plan")), "via Codex")))
+            if status.get("state") == "limited" and status.get("reset"):
+                role = time.strftime("Plan limit · resets %b %-d at %-I:%M %p", time.localtime(status["reset"]))
         return {
-            **row, "installed": own or runtime.installed(connect), "signedIn": signed, "carriesMind": connect in carries,
-            "keySaved": bool(row["key"]) and runtime.has_key(row["key"], env),
-            "signingIn": bool(status.get("setup") or status.get("pending")), "outcome": status.get("last") or "",
-            **({"roles": chatgpt_roles or "Conversation mind",
-                "privacy": status["privacy"]} if connect == "chatgpt_mind" else {}),
-            **({"use": {"id": entry["id"], "line": "plan"}, "disabled": PLAN_HARNESS.get(connect) in off,
-                "checking": not signed and runtime.sign_in_unavailable(connect)} if entry else {}),
+            **row, "installed": own or runtime.installed(connect), "signedIn": signed and not needs_login,
+            "needsLogin": needs_login, "carriesMind": connect in carries and not issue,
+            "keySaved": not chat_only and bool(row["key"]) and runtime.has_key(row["key"], env),
+            "signingIn": (not signed and runtime.signing_in(connect)) if entry else bool(status.get("setup") or status.get("pending")),
+            "outcome": status.get("last") or ("disconnected" if _ended_chat(status) else ""),
+            **({"unavailable": role or issue} if chat_only and issue and not needs_login else {}),
+            **({"roles": role or issue} if role or issue else {}),
+            **({"privacy": status["privacy"]} if connect == "chatgpt_mind" else {}),
+            # A cached connection can still be waiting for confirmation.
+            "checking": (bool(status.get("checking") or status.get("state") in ("down", "unavailable")) if own else
+                         (not signed or connect in carries) and runtime.sign_in_unavailable(connect)),
+            "disabled": connect in muted or status.get("state") == "off"
+                        or (runtime.own_is_off(connect) if own else PLAN_HARNESS.get(connect) in off),
+            **({"use": {"id": entry["id"], "line": "plan"}} if entry and connect not in muted else {}),
+            **({"use": {"id": row["id"], "line": "mind"}} if chat_switch else {}),
             **({"planName": plan} if plan else {}),
+            **({"via": "codex"} if status.get("transport") == "codex" else {}),
         }
 
-    return runtime.side_by_side(*[lambda row=row: resolve(row) for row in catalog.setup_accounts()])
+    rows = catalog.setup_accounts()
+    if chat_only:
+        # Starting from Terminal needs only chat plans. Do not ask about keys or Worker accounts.
+        rows = [r for r in rows if (id_ := r["connect"]) in carries and id_ not in muted
+                and PLAN_HARNESS.get(id_) not in off and (id_ not in catalog.OWN_SIGN_INS or not runtime.own_is_off(id_))]
+    return runtime.side_by_side(*[lambda row=row: resolve(row) for row in rows]) if rows else []
 
 
-def setup_mind(env: dict) -> bool:
+def _revision(path) -> list[int]:
+    """File identity for the app's first choice. Settings and the answer check replace their files atomically."""
+    try:
+        held = path.lstat()
+    except FileNotFoundError:
+        return []
+    return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns]
+
+
+def _first_workers(env, statuses, block, failed):
+    """Keep the profile's priority, but only for enabled subscription accounts available at setup."""
+    from core import accounts as found
+
+    if env.get("WORKERS") != "signed-in" or runtime.BENCH or runtime.OFFLINE:
+        return {}
+    keys = ["WORKERS", "WORKER_PROFILE", "WORKER_FALLBACK", "WORKERS_LOCAL", "MANAGER_PROFILE"]
+    if set(keys).intersection(block) or set(keys).intersection(store.machine_block()) or store.assigned(env["PROFILE"], keys):
+        return {}  # Explicit choices, including empty values, always win.
+    options = {o["needs"]: o for o in PARTS["mind"]["options"] if o["where"] == "plan"}
+    muted = set(env.get("KEYS_OFF", "").split())
+    off = set(turned_off()) | set(removed())
+
+    def ready(account):
+        plan = account["plan"]
+        route = PLAN_HARNESS[plan]
+        name = account.get("mind") or plan
+        if (route in off or name in muted or plan in muted or found.resting(route)
+                or options[name]["env"]["QUEEN"] == failed):
+            return ""
+        if name in catalog.OWN_SIGN_INS:
+            status = statuses.get(name) or runtime.own_sign_in(name)
+            if runtime.own_is_off(name) or setup_plan_issue(status, options[name]):
+                return ""
+            if plan == "codex" and status.get("transport") != "codex":
+                return ""  # A separate ChatGPT chat grant cannot authorize Codex.
+            if plan == "grok":
+                return route  # Managed Grok Build uses this same grant, never a CLI credential.
+        return route if runtime.signed_in(plan, setup=True) and not runtime.sign_in_unavailable(plan) else ""
+
+    available = runtime.side_by_side(*(lambda a=a: ready(a) for a in catalog.ACCOUNTS if a.get("plan")))
+    order = [env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(","), *available]
+    picked = [route for route in dict.fromkeys(order) if route and route in available]
+    if not picked and env.get("WORKERS_OPTIONAL") != "1" and env["PROFILE"] != "hybrid":
+        return {}
+    # An empty manager inherits the first Worker in vx and in Settings.
+    return {"WORKER_PROFILE": picked[0] if picked else "", "WORKER_FALLBACK": ",".join(picked[1:]),
+            "MANAGER_PROFILE": "", "WORKERS_LISTED_ONLY": "1"}
+
+
+def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
     """Select the first available online mind once during setup, using the regular profile choices: every plan he has
-    before any key (a key is paid for each call; a plan's quota is his already), each in the page's order."""
+    before any key (a key is paid for each call; a plan's quota is his already), each in the page's order. Until her
+    first answer one note holds what the person last finished in the setup window (.first-key: the name of a key typed or
+    pressed again, or of a plan whose sign-in completed, with the key typed before it on a second line). A key named first
+    is the only account used, once no sign-in is open; a plan goes first, and no key follows it by itself: a press takes
+    the one typed here. One cancelled, refused or expired leaves the note as it is."""
     profile = env["PROFILE"]
     fields = ["QUEEN", "QUEEN_MODEL", "QUEEN_URL", "QUEEN_EFFORT"]
+    receipt = runtime.LOGS / ".first-plan"
+    answer = runtime.LOGS / "mind-answer"
+    path = store.files(profile)[2]
+    first = bool(env.get("VX_FROM_APP") and not (runtime.LOGS / ".first-ready").exists()
+                 and ((runtime.LOGS / ".first-run").is_file() or receipt.is_file()))
+    paid_retry = first and env.get("VX_SETUP_WINDOW") == "1" and env.get("VX_SETUP_PAID_KEY") == "1"
+    options = PARTS["mind"]["options"]
+    kept = store.read(runtime.LOGS / ".first-key").split() if first else []
+    kept = [n for n in kept if n in {o.get("needs") for o in options}] or [""]
+    wanted = kept[0]
+    typed = kept[-1] if kept[-1] in catalog.KEY_NAMES and runtime.has_key(kept[-1], env) else ""  # (a key since deleted is none)
+    chosen = typed if typed == wanted else ""
+    revision = _revision(path) if first else []
     block = store.block(profile)
-    if set(fields).intersection(block) or store.assigned(profile, fields):
+    current, failed, automatic_backup = "", False, False
+    statuses = {}
+    if store.assigned(profile, fields):
         return env.get("QUEEN") not in ("", "ollama")
-    for option in sorted(PARTS["mind"]["options"], key=lambda option: option["where"] != "plan"):
-        if option["where"] == "mac" or needs("mind", option, env):
+    if set(fields).intersection(block):
+        # A manual choice, even a new save of the same settings, is final.
+        try:
+            saved = json.loads(store.read(receipt)) if revision and not receipt.is_symlink() else None
+        except (ValueError, OSError):
+            saved = None
+        if not isinstance(saved, dict) or saved.get("profile") != profile or saved.get("file") != revision:
+            return env.get("QUEEN") not in ("", "ollama")
+        current = block.get("QUEEN", "")
+        automatic_backup = saved.get("backup") is True
+        if saved.get("workers") is True:
+            for field in ("WORKER_PROFILE", "WORKER_FALLBACK", "MANAGER_PROFILE", "WORKERS_LISTED_ONLY"):
+                block.pop(field, None)
+        if saved.get("answer") != _revision(answer):
+            verdict = store.read(answer).splitlines() if not answer.is_symlink() else []
+            failed = verdict[1:] == [profile] and verdict[0].partition(" ")[0] in ("refused", "failed", "silent")
+    # Native approval may open or finish while a plan is being checked.
+    with runtime.locked("setup-approval", wait=False) as approval:
+        held = approval is None
+        observed = os.fstat(approval.fileno()).st_mtime_ns if approval else None
+
+    def order(option):
+        # After a failed first answer try another approved plan before the same one. Never move to a paid key.
+        same = option["env"].get("QUEEN") == current
+        return option["where"] != "plan", option.get("needs") != wanted or (failed and same), bool(current) and (same if failed else not same)
+
+    # The one key setup may take: chosen, or typed here and pressed again, else the one it took before any choice.
+    took = next((o["needs"] for o in options if o["where"] == "key" and o["env"].get("QUEEN") == current
+                 and runtime.has_key(o["needs"], env)), "") if current else ""
+    only = chosen or (paid_retry and typed) or (took if wanted in ("", took) else "")
+    for option in sorted(options, key=order):
+        if option["where"] != "plan" and (held or (not only and not paid_retry and (current or wanted))):
+            return False  # A temporary plan problem must not trigger setup with a metered key.
+        if plans is not None and (option["where"] != "plan" or option["needs"] not in plans):
             continue
-        # Prefer the subscription over the same provider's key when both are present.
-        if option["where"] == "key" and any(
-            plan["where"] == "plan" and plan["mark"] == option["mark"] and not needs("mind", plan, env)
-            for plan in PARTS["mind"]["options"]
-        ):
+        if option["where"] == "mac":
+            continue
+        name = option.get("needs", "")
+        if option["where"] == "key" and only and name != only:
+            continue
+        if name in catalog.OWN_SIGN_INS:
+            if name in env.get("KEYS_OFF", "").split() or runtime.own_is_off(name):
+                continue
+            status = statuses[name] = _setup_sign_in(name, env, option, native_row=True)  # (as the window's own row)
+            # Keep automatic fallback to a paid key on hold while a plan tool could still arrive.
+            if status.get("pending") or status.get("setup"):
+                held = True
+                continue
+            if status.get("checking") or status.get("_preparing_tool") or status.get("state") == "unavailable":
+                held = held or not only
+                continue
+            if chosen:
+                continue
+            if not status.get("on"):
+                if first and not paid_retry and _ended_chat(status):
+                    held = True
+                continue
+            if setup_plan_issue(status, option) or (not status.get("_found") and not runtime.own_signed_in(name)):
+                held = True
+                continue
+        elif option["where"] == "plan":
+            if name in env.get("KEYS_OFF", "").split() or PLAN_HARNESS.get(name) in turned_off():
+                continue
+            signed = runtime.signed_in(name, setup=True)
+            if plans is None and not held and not signed and not runtime.signing_in(name) and not runtime.sign_in_unavailable(name):
+                # A cached negative can predate the end of browser approval. Keep known plans through slow checks.
+                runtime.recheck(name)
+                signed = runtime.signed_in(name, setup=True)
+            if not only and runtime.sign_in_unavailable(name) or (not signed and runtime.signing_in(name)):
+                held = True
+                continue
+            if chosen or not signed:
+                continue
+        elif needs("mind", option, env):
             continue
         if profile == "hybrid":
             block.setdefault("WORKERS_OPTIONAL", "1")
         picked = lines("mind", {"id": option["id"]})
-        if env.get("SMALL_MAC_TIER") and picked.get("QUEEN") == "chatgpt_plan":
-            picked["QUEEN_FALLBACK"] = ""  # (no backup this Mac can run; setup never chooses a paid key for the user)
-        store.save_block(store.files(profile)[2], {**block, **picked})
+        if env.get("SMALL_MAC_TIER") and picked.get("QUEEN_FALLBACK") == "local":
+            picked["QUEEN_FALLBACK"] = ""  # A small Mac cannot run the full local backup.
+        key = option["where"] == "key"
+        workers = {}
+        if option["where"] == "plan" and (first or ((runtime.LOGS / ".first-run").is_file()
+                                                    and not (runtime.LOGS / ".first-ready").exists())):
+            workers = _first_workers(env, statuses, block, current if failed else "")
+        with runtime.locked("setup-approval", wait=False) if key else nullcontext() as approval:
+            if key and (approval is None or os.fstat(approval.fileno()).st_mtime_ns != observed):
+                return False
+            with runtime.locked("settings-save", wait=False) if first else nullcontext() as editing:
+                if first and (editing is None or _revision(path) != revision or store.assigned(profile, fields)
+                              or (runtime.LOGS / ".first-ready").exists()):
+                    return False
+                # The user can turn off chat while discovery is in flight. Respect it before committing a choice.
+                if first and key and not chosen and not paid_retry and (any(runtime.setup_off(n) for n in catalog.OWN_SIGN_INS)
+                                                                        or PLAN_HARNESS["claude"] in turned_off()):
+                    return False
+                if first and option["where"] == "plan" and PLAN_HARNESS.get(name) in turned_off():
+                    return False
+                if name in catalog.OWN_SIGN_INS and (runtime.own_is_off(name) or not _keep_plan(status)):
+                    return False
+                if key and paid_retry or not key and failed and wanted and name != wanted:  # (the note follows the plan taken)
+                    store.write(runtime.LOGS / ".first-key", name if key or not typed else f"{name}\n{typed}")
+                if current and picked.get("QUEEN") == current:
+                    return True
+                if current:
+                    for field in fields:
+                        block.pop(field, None)
+                if automatic_backup:
+                    block.pop("QUEEN_FALLBACK", None)
+                if "QUEEN_FALLBACK" in block or store.assigned(profile, ["QUEEN_FALLBACK"]):
+                    picked.pop("QUEEN_FALLBACK", None)
+                store.save_block(path, {**block, **picked, **workers})
+                if first:
+                    note = dict(profile=profile, file=_revision(path), answer=_revision(answer), backup="QUEEN_FALLBACK" in picked)
+                    if workers:
+                        note["workers"] = True
+                    store.write(receipt, json.dumps(note))
         return True
     return False
+
+
+def setup_terminal(env: dict, selected: str | None, reader, terminal) -> str:
+    """First start from source. Only vx opens a browser, once, for the plan the person picks."""
+    if not env.get("SMALL_MAC_TIER"):
+        return ""
+    rows = [r for r in setup_accounts(env, chat_only=True) if r["installed"]]
+    ready = {r["connect"] for r in rows if r["signedIn"] and not r["checking"] and not r.get("unavailable")}
+    if selected is not None:
+        # The previous connection can still work during approval of another account.
+        confirmed = selected in ready and not any(r["connect"] == selected and r["signingIn"] for r in rows)
+        return "ready" if confirmed and setup_mind(env, plans={selected}) else ""
+    if setup_mind(env, plans=ready):
+        return "ready"
+    if any(r["signingIn"] for r in rows):
+        print("Finish the sign-in already open in your browser.", file=terminal)
+        return ""
+    if ready or not rows or all(r["checking"] or r.get("unavailable") for r in rows):
+        print("Viventium could not confirm a chat connection.", file=terminal)
+        return ""
+
+    print("Choose a chat plan to connect in your browser.", file=terminal)
+    choices = {}
+    for row in rows:
+        if row["checking"]:
+            print(f'  {row["product"]} is still checking.', file=terminal)
+            continue
+        if row.get("unavailable"):
+            print(f'  {row["product"]} · {row["unavailable"]}', file=terminal)
+            continue
+        key = str(len(choices) + 1)
+        choices[key] = row["connect"]
+        print(f'  {key}. {row["product"]}', file=terminal)
+        if row.get("privacy"):
+            print(f'     {row["privacy"]}', file=terminal)
+    print("Enter a number, or press Return to cancel. ", end="", file=terminal, flush=True)
+    chosen = choices.get(reader.readline().strip())
+    if not chosen:
+        return ""
+    # A connection can finish, start or be switched off while the question is on screen.
+    if chosen in catalog.OWN_SIGN_INS:
+        runtime.own_known(chosen)
+    else:
+        runtime.recheck(chosen)
+    latest = setup_accounts(env, chat_only=True)
+    current = next((r for r in latest if r["connect"] == chosen and r["installed"]), None)
+    if not current or current["checking"] or current.get("unavailable") or any(r["signingIn"] for r in latest):
+        return ""
+    if current["signedIn"]:
+        return "ready" if setup_mind(env, plans={chosen}) else ""
+    return chosen
 
 
 PLAN_WORDS = {"max": "Max", "pro": "Pro", "plus": "Plus", "team": "Team", "enterprise": "Enterprise",
@@ -1157,6 +1616,20 @@ def menu() -> dict:
     }
 
 
+def _setup_chat_switch(asked: dict) -> dict:
+    """Change only chat. Startup owns the first profile choice and Worker permissions stay independent."""
+    name = next((a.get("mind") for a in catalog.ACCOUNTS if a["id"] == asked.get("id")), None)
+    with runtime.saving():
+        if (name not in catalog.OWN_SIGN_INS or type(asked.get("use")) is not bool or not os.environ.get("VX_FROM_APP")
+                or (runtime.LOGS / ".first-ready").exists()
+                or not any((runtime.LOGS / f).is_file() for f in (".first-run", ".first-plan", ".first-conversation-pending"))
+                or name in os.environ.get("KEYS_OFF", "").split()
+                or (runtime.own_is_off(name) and not runtime.setup_off(name))):
+            return {"ok": False, "why": "Change this in Settings once Viventium is on."}
+        runtime.own_off(name, not asked["use"], setup=True)
+    return {"ok": True}
+
+
 def menu_apply(want: dict) -> dict:
     """One change from the menu bar's panel, then the panel as it is now ({"ok", "why"?, "menu"}). Her ears and the
     mode at once (the open conversation follows them: core/live.py); a place the way the settings page applies it
@@ -1182,6 +1655,8 @@ def menu_apply(want: dict) -> dict:
         # its Workers' use of it off or on at once; a change that would also move who manages them waits for Settings,
         # so nothing restarts her while she starts)
         asked = want["account"] if isinstance(want["account"], dict) else {}
+        if asked.get("line") == "mind":
+            return _setup_chat_switch(asked)
         made = account(asked, store.values(runtime.profile_now(), KEYS), dict(show()["choices"])) \
             if asked.get("line") == "plan" else "That is not something the menu bar can change."
         if isinstance(made, str):
@@ -1391,7 +1866,7 @@ def _apply(want: dict) -> dict:
             return no("Calling from away is off.")
         runtime.open_tailscale(want["away_step"])
         return {"ok": True, "state": show()}
-    if want.get("forget_phones"):  # every paired phone unpaired at once: a new round of pairings, no restart
+    if want.get("forget_phones"):  # every paired phone unpaired at once, no restart
         why = runtime.forget_phones()
         return no(why) if why else {"ok": True, "state": show()}
     if "remove_file" in want:  # a file you sent, removed now (only from her inbox: settings/files.py)
@@ -1503,6 +1978,12 @@ def _apply(want: dict) -> dict:
                 return {"ok": True, "state": show()}
         want = {**{k: v for k, v in want.items() if k != "account"}, **made}
 
+    # Nothing she runs on was asked (the mode, a sentence, this Mac's own switches): it is kept already, and her files stay.
+    # (Written anew here, the lines setup had chosen left them, and the first tap on Talk restarted her.)
+    asked_of = {"profile", "telegram", "phone", *PARTS, *(() if hers["module"] else ("feelings",))}
+    if keys_off is None and not restart and not asked_of.intersection(want):
+        return {"ok": True, "state": show()}
+
     # What she runs on: checked first, then applied when she is free.
     target = want.get("profile", profile)
     if target not in [p["id"] for p in now["profiles"]]:
@@ -1545,6 +2026,11 @@ def _apply(want: dict) -> dict:
         target = profile if profile in fits or not fits else fits[0]
 
     plain, block = plains[target], {}
+    # Rebuilding this profile for another setting must not reopen its Worker list or require a Worker for chat.
+    if (previous := store.block(target)).get("WORKERS_LISTED_ONLY") == "1":
+        block["WORKERS_LISTED_ONLY"] = "1"
+        if previous.get("WORKERS_OPTIONAL") == "1":
+            block["WORKERS_OPTIONAL"] = "1"
     # (each profile as it runs now, and what its tracked file alone says: where an option's private lines are)
     running = {p["id"]: store.values(p["id"], KEYS) for p in now["profiles"]}
     tracked = {p["id"]: store.shell_values([store.read(store.files(p["id"])[0])], KEYS) for p in now["profiles"]}

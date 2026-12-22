@@ -1,3 +1,4 @@
+import { RoomServiceClient } from 'livekit-server-sdk';
 import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { promises as fs, readFileSync } from 'node:fs';
 import path from 'node:path';
@@ -15,9 +16,9 @@ const CODE_LIFE = 5 * 60_000; // ms a code may be typed in
 const TRIES = 5; // wrong codes before it is void
 const LETTERS = '23456789ABCDEFGHJKMNPQRSTVWXYZ'; // (no 0 O 1 I L U: easy to read out and type)
 const PENDING = path.join(STATE, 'core', 'phone-pairing.json'); // the code waiting to be typed: its hash only
-// Which round of pairings a cookie must belong to (not a secret): made with the first pairing, and made new by Forget
+// Which round of pairings a cookie must belong to (not a secret): made with the first pairing, and ended by Forget
 // paired phones (settings/runtime.py forget_phones()), so every phone paired before stops at its next request, with no
-// restart. Read at every check; none (never paired): no phone is paired.
+// restart. Read at every check; none (never paired, or forgotten since): no phone is paired.
 const ROUND = path.join(STATE, 'core', 'phone', 'paired');
 const ROOT_CRT = path.join(STATE, 'core', 'phone', 'root.crt'); // (call/phone.py: the root the phone trusts)
 // Which root each paired phone trusts, by its cookie's id (not a secret): this Mac's Phone tile says when one needs the
@@ -50,7 +51,7 @@ function rootNow(): { mark: string; fingerprint: string } {
     return { mark: '-', fingerprint: '' };
   }
 }
-function round(): string | null {
+export function round(): string | null {
   try {
     const now = readFileSync(ROUND, 'utf8').trim();
     return now.length >= 16 ? now : null;
@@ -58,6 +59,13 @@ function round(): string | null {
     return null;
   }
 }
+
+// What a phone's pass to LiveKit says of its round (call/phone.py round_mark: the call's door carries no other round's).
+export const roundMark = () =>
+  createHash('sha256')
+    .update(round() ?? '')
+    .digest('hex')
+    .slice(0, 32);
 
 function same(a: string, b: string): boolean {
   const [x, y] = [Buffer.from(a), Buffer.from(b)];
@@ -89,20 +97,49 @@ export function paired(req: Request): boolean {
 // Bind the signed page and caption receipt to the same paired phone.
 export function phoneTag(
   req: Request,
-  purpose: 'page' | 'replies',
+  purpose: 'page' | 'replies' | 'settings',
   identity: string
 ): string | null {
   const phone = shown(req);
   const key = secret();
-  if (!phone || !key) return null;
-  return createHmac('sha256', key)
-    .update(JSON.stringify([purpose, phone.id, identity]))
-    .digest('hex');
+  return phone && key ? tagOf(key, purpose, phone.id, identity) : null;
 }
+
+const tagOf = (key: string, purpose: string, id: string, identity: string) =>
+  createHmac('sha256', key)
+    .update(JSON.stringify([purpose, id, identity]))
+    .digest('hex');
 
 function cookie(key: string, origin: string, turn: string, id: string): string {
   const root = rootNow().mark;
   return `${COOKIE}=${id}.${root}.${sign(key, origin, turn, id, root)}; Path=/api/token; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`;
+}
+
+// After Forget paired phones: what a phone still has open ends now, its chat and its call (the names are the ones
+// ./route.ts gives a phone's page and its call). It cannot come back on the pass it holds, which LiveKit would still
+// take: the call's door carries only a pass of the present round (call/phone.py). False: something may still be open.
+export async function endPhones(): Promise<boolean> {
+  const { LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET } = process.env;
+  if (!LIVEKIT_URL) return true;
+  const rooms = new RoomServiceClient(LIVEKIT_URL, LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+    failover: false,
+    requestTimeout: 5,
+  });
+  try {
+    let ended = true;
+    // (one that left by itself meanwhile is gone too; whatever else goes wrong with one, the next is still ended)
+    const next = (e: { status?: number }) => {
+      if (e.status !== 404) ended = false;
+    };
+    for (const { name } of await rooms.listRooms())
+      for (const { identity } of (await rooms.listParticipants(name).catch(next)) ?? [])
+        if (/^voice_assistant_(user_phone|leg)_/.test(identity))
+          await rooms.removeParticipant(name, identity).catch(next);
+    return ended;
+  } catch (e) {
+    // (LiveKit is not running: nothing is open)
+    return (e as { cause?: { code?: string } }).cause?.code === 'ECONNREFUSED';
+  }
 }
 
 // For a paired phone: Viventium's root made new since it was paired (null when not), with its new fingerprint.
@@ -135,7 +172,9 @@ export async function newCode(): Promise<{ code: string; until: number } | null>
 // The phone typed a code: right, in time and within its tries, the code is spent and the phone gets its cookie
 // (the Set-Cookie value); otherwise null. A try takes the waiting code whole first (a rename: one at a time), so two
 // at once can never both spend it; a wrong one puts it back with one try less, unless a new code came meanwhile.
-export async function redeem(req: Request, code: unknown): Promise<string | null> {
+// With the cookie: this pairing's own mark for Settings, and the mark the same phone had before, if it was paired.
+type Phone = { cookie: string; settings: string; before: string | null };
+export async function redeem(req: Request, code: unknown): Promise<Phone | null> {
   const key = secret();
   const lan = arrivedAt(req)?.origin; // (the cookie is bound to the address the phone typed the code at)
   if (!key || !lan || typeof code !== 'string') return null;
@@ -169,5 +208,9 @@ export async function redeem(req: Request, code: unknown): Promise<string | null
   if (!now) return null;
   const id = randomBytes(16).toString('base64url');
   await keepTrusted(id, rootNow().mark);
-  return cookie(key, lan.origin, now, id);
+  return {
+    cookie: cookie(key, lan.origin, now, id),
+    settings: tagOf(key, 'settings', id, 'v1'),
+    before: phoneTag(req, 'settings', 'v1'),
+  };
 }

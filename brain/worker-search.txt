@@ -1,0 +1,4 @@
+# How a Worker's ripgrep searches a home folder: not into other apps' data. macOS asks the person before anything reads
+# there, in the middle of a job. (Claude Code leaves both out by itself; the format is ripgrep's: one option per line.)
+--glob=!**/Library/Containers/**
+--glob=!**/Library/Group Containers/**

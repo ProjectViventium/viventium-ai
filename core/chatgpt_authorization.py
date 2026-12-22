@@ -38,6 +38,8 @@ class Admission:
     session: str = ""
     revision: str = ""
     denied: str = ""
+    transport: str = "direct"
+    plan: str = ""  # (the plan type the account was named with: codex_plan._account)
 
 
 def capture(purpose, *, attended=False):
@@ -45,6 +47,16 @@ def capture(purpose, *, attended=False):
     can admit work. Helpers borrow the turn."""
     if not attended or purpose not in ATTENDED:
         return Admission(purpose, denied="authorization_required")
+    try:
+        if plan := sign_in.connection.codex():
+            if plan.get("state", "connected") != "connected":
+                sign_in.connection.codex_again()  # (signed in again, on a higher plan or another account by now?)
+                return Admission(purpose, denied=plan["state"])
+            return Admission(purpose, plan["identity"], plan["session"], transport="codex", plan=plan.get("plan", ""))
+    except sign_in.SignInError as error:
+        return Admission(purpose, denied=sign_in.stop_state(error))
+    except (OSError, ValueError):
+        return Admission(purpose, denied="unavailable")
     # (the person switched this Mac's Codex to another ChatGPT account she already holds a sign-in for: her chat follows,
     # here, before this admission binds; only a change moves it: chatgpt_sign_in Connection.follow)
     try:
@@ -67,6 +79,13 @@ def require(approval, purposes):
     if approval.denied:
         raise sign_in.NotSignedIn(approval.denied)
     try:
+        if approval.transport == "codex":
+            plan = sign_in.connection.codex()
+            if not plan or plan["session"] != approval.session:  # (another person's or a new sign-in is another session)
+                raise sign_in.NotSignedIn("stale_session")
+            if plan.get("state", "connected") != "connected":
+                raise sign_in.NotSignedIn(plan["state"])
+            return approval
         account, kept = sign_in.connection._selected(sign_in.connection._read())
     except (OSError, ValueError):
         raise sign_in.NotSignedIn("unavailable") from None

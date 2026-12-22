@@ -3,8 +3,10 @@
 
 Three ways to run it:
   (default)    a Developer ID release: notarized and stapled, the app before its disk image, Gatekeeper asked of both
-  --ad-hoc     a release signed ad-hoc, with no Developer ID (Apple's steps are left out; macOS asks for Open Anyway)
+  --own-certificate   a release with no Developer ID, signed with the one certificate of signing.sh (Apple's steps are
+               left out; macOS asks for Open Anyway at the first open, and keeps what a person allowed over updates)
   --stand-in   every local step for real, signed ad-hoc with hardened runtime, with no account, key or release
+A release is never signed ad-hoc: macOS would take every update for a new app and ask all its questions again.
 
 Tags: vX.Y.Z equal to the app version. The disk image is
 Viventium-AI-VERSION-BUILD.dmg (the feed's file), and Viventium-AI.dmg beside it is the same bytes under the fixed name
@@ -13,6 +15,7 @@ file, and must be the key the built app carries.
 """
 import argparse
 import base64
+import json
 import os
 from pathlib import Path
 import plistlib
@@ -101,8 +104,7 @@ def plan(args):
         ('notarize app', 'apple', ['xcrun', 'notarytool', 'submit', str(app_zip), *profile]),
         ('staple app', 'apple', ['xcrun', 'stapler', 'staple', str(app)]),
         ('validate app', 'apple', ['xcrun', 'stapler', 'validate', str(app)]),
-        ('make disk image', 'local', ['hdiutil', 'create', '-volname', 'Viventium AI', '-srcfolder', str(layout),
-                                      '-fs', 'HFS+', '-format', 'UDZO', str(dmg)]),
+        ('make disk image', 'local', ['bash', 'tools/package/dmg.sh', str(layout), str(dmg)]),
         ('sign disk image', 'local', ['codesign', '--timestamp', '--sign', '${DEVELOPER_ID_APPLICATION}', str(dmg)]),
         ('notarize disk image', 'apple', ['xcrun', 'notarytool', 'submit', str(dmg), *profile]),
         ('staple disk image', 'apple', ['xcrun', 'stapler', 'staple', str(dmg)]),
@@ -136,11 +138,16 @@ def assets(steps):
 def shaped(name, cmd, way, env):
     """One step's command for this way of running: values from the environment; ad-hoc signing in place of the
     Developer ID; the check's own rules; and, in a stand-in built with no updater, no feed or key to compare."""
-    rules = {'release': '--release', 'ad-hoc': '--ad-hoc', 'stand-in': '--stand-in'}[way]
-    if way != 'release':
+    rules = {'release': '--release', 'certificate': '--certificate', 'stand-in': '--stand-in'}[way]
+    if way == 'stand-in':
         cmd = ['-' if s == '${DEVELOPER_ID_APPLICATION}' else s for s in cmd]
         if name == 'sign disk image':
             cmd = [s for s in cmd if s != '--timestamp']
+    elif way == 'certificate' and name == 'sign disk image':
+        stamp = '--timestamp' if env.get('VX_SIGN_TIMESTAMP') != 'no' else '--timestamp=none'
+        cmd = ['codesign', stamp, '--keychain', '${VX_SIGN_KEYCHAIN}', '--sign', '${VX_SIGN_IDENTITY}', cmd[-1]]
+    if way == 'certificate' and name in ('build', 'sign disk image'):
+        cmd = ['bash', 'tools/package/signing.sh', 'use', *cmd]
     if name == 'check app':
         cmd = [rules if s == '--release' else s for s in cmd]
         if way == 'stand-in' and not env.get('VX_UPDATE_FEED'):
@@ -182,7 +189,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--dry-run', action='store_true')
     way = parser.add_mutually_exclusive_group()
-    way.add_argument('--ad-hoc', action='store_true', help='a release signed ad-hoc, with no Developer ID')
+    way.add_argument('--own-certificate', action='store_true', help='a release signed with our one certificate, with no Developer ID')
     way.add_argument('--stand-in', action='store_true', help='run the local steps for real, signed ad-hoc')
     parser.add_argument('tag'); parser.add_argument('version'); parser.add_argument('build')
     parser.add_argument('--output', type=Path, required=True)
@@ -194,16 +201,18 @@ def main():
     steps = plan(args)
     if args.stand_in:
         return stand_in(args, steps)
-    way = 'ad-hoc' if args.ad_hoc else 'release'
+    way = 'certificate' if args.own_certificate else 'release'
     if args.dry_run:
         print('Environment: VX_UPDATE_FEED, VX_UPDATE_PUBLIC_KEY, UPDATE_KEY_ACCOUNT, PUBLIC_RELEASE_REPOSITORY'
-              + ('' if args.ad_hoc else ', NOTARY_PROFILE, VX_SIGN_IDENTITY=$DEVELOPER_ID_APPLICATION'))
+              + (', VX_SIGN_KEYCHAIN, VX_SIGN_TIMESTAMP, VX_SIGN_LIBRARY; VX_SIGN_IDENTITY=$(tools/package/signing.sh id)'
+                 if args.own_certificate else ', NOTARY_PROFILE, VX_SIGN_IDENTITY=$DEVELOPER_ID_APPLICATION'))
         for name, kind, cmd in steps:
-            left_out = args.ad_hoc and kind in ('apple', 'notary')
+            left_out = args.own_certificate and kind in ('apple', 'notary')
             print(f'# {name}' + (' (left out: no Developer ID)' if left_out else ''))
             if not left_out:
                 print(shlex.join(shaped(name, cmd, way, {})))
-        print(('After each notarization: require Accepted. Gatekeeper must accept both. ' if not args.ad_hoc else '')
+        print(('After each notarization: require Accepted. Gatekeeper must accept both. ' if not args.own_certificate else
+               'Before the build: tools/package/signing.sh open. After it: tools/package/signing.sh lock. ')
               + "Before the draft: the Keychain's key equals the app's, feed signatures and tag-pinned URLs.")
         print('Draft assets: ' + ', '.join(assets(steps)))
         print('Publishing the draft is the rollout. No publication is done by this tool.')
@@ -220,13 +229,18 @@ def main():
     if tag != args.tag or subprocess.check_output(['git', 'status', '--porcelain'], text=True).strip():
         raise ValueError('Build only the clean source commit named by the release tag')
     required = ['UPDATE_KEY_ACCOUNT', 'PUBLIC_RELEASE_REPOSITORY', 'VX_UPDATE_FEED', 'VX_UPDATE_PUBLIC_KEY']
-    required += [] if args.ad_hoc else ['DEVELOPER_ID_APPLICATION', 'NOTARY_PROFILE']
+    required += (['VX_SIGN_KEYCHAIN', 'VX_SIGN_TIMESTAMP', 'VX_SIGN_LIBRARY'] if args.own_certificate else
+                 ['DEVELOPER_ID_APPLICATION', 'NOTARY_PROFILE'])
     for key in required:
         if not os.environ.get(key):
             raise ValueError('Missing release input: ' + key)
-    if args.ad_hoc:
-        if os.environ.get('DEVELOPER_ID_APPLICATION') or os.environ.get('VX_SIGN_IDENTITY'):
-            raise ValueError('An ad-hoc release signs with no identity: unset DEVELOPER_ID_APPLICATION')
+    if args.own_certificate:
+        if os.environ.get('DEVELOPER_ID_APPLICATION'):
+            raise ValueError('A Developer ID replaces our own certificate: leave out --own-certificate')
+        pin = Path('tools/package/release-signing.json')
+        if not pin.is_file():
+            raise ValueError('There is no release certificate yet: the maintainer makes it once (tools/package/signing.sh make)')
+        os.environ['VX_SIGN_IDENTITY'] = json.loads(pin.read_text())['sha1']
     elif not os.environ['DEVELOPER_ID_APPLICATION'].startswith('Developer ID Application:'):
         raise ValueError('Developer ID is required')
     else:
@@ -234,7 +248,7 @@ def main():
     args.output.mkdir()
     (args.output / 'updates').mkdir()
     for name, kind, cmd in steps:
-        if args.ad_hoc and kind in ('apple', 'notary'):
+        if args.own_certificate and kind in ('apple', 'notary'):
             continue
         cmd = shaped(name, cmd, way, os.environ)
         result = subprocess.run(cmd, check=True, text=True,

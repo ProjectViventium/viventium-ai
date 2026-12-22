@@ -85,6 +85,42 @@ extension TrustPinTests {
         XCTAssertEqual(door.received, "firstsecond".utf8.count)
     }
 
+    /// Ending a call sends one last message and closes at once. The Mac must hear it: without it the old call stays in the
+    /// room for its whole grace time, and the next Talk, Wing or Listen is refused.
+    func testTheLastWordsReachTheMacWhenTheCallEnds() async throws {
+        let his = try root("goodbye")
+        let door = try Door(folder: work.appendingPathComponent("goodbye"))
+        defer { door.stop() }
+        let bye = String(repeating: "bye", count: 100)
+        for call in 1...10 {
+            let relay = try await Relay.start(to: URL(string: "wss://\(Self.host):\(door.port)/rtc")!, reach: "127.0.0.1") { trust in
+                TrustPin.decide(trust, host: Self.host, pinned: nil, scanned: TrustPin.digest(self.der(his.root))).isTrusted
+            }
+            await Client.sayAndLeave("hello", then: bye, to: relay.url) { relay.stop() }
+            let whole = call * ("hello".utf8.count + bye.utf8.count)
+            for _ in 0..<100 where door.received < whole { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(door.received, whole, "call \(call)")
+            guard door.received == whole else { return }
+        }
+    }
+
+    /// A Mac that never answers the goodbye does not keep the relay's connections open.
+    func testAnEndedCallClosesEvenWhenNobodyHangsUp() async throws {
+        let his = try root("silent")
+        let door = try Door(folder: work.appendingPathComponent("silent"))
+        defer { door.stop() }
+        let relay = try await Relay.start(to: URL(string: "wss://\(Self.host):\(door.port)/rtc")!, reach: "127.0.0.1") { trust in
+            TrustPin.decide(trust, host: Self.host, pinned: nil, scanned: TrustPin.digest(self.der(his.root))).isTrusted
+        }
+        let url = relay.url
+        let one = await Client.stay("hello", to: url)
+        relay.stop()
+        let late = await Client.say("late", to: url)
+        XCTAssertNotEqual(late, "late")  // (nothing new is taken after the end)
+        let closed = await Client.closes(one, within: 3)
+        XCTAssertTrue(closed)
+    }
+
     func testTheRelayGivesUpWhenHisMacIsOutOfReach() async throws {
         let his = try root("his")
         // (192.0.2.1, kept for documentation: nothing ever answers, so the way to the Mac hangs while it tries; LiveKit's
@@ -167,6 +203,38 @@ private final class Door: @unchecked Sendable {
 /// LiveKit's side, played plainly: a TCP connection to the loopback door, one message, what comes back within 5 s
 /// ("" when it closed with nothing, nil when nothing happened at all).
 private enum Client {
+    /// Say `text`, hear it back, then say `last` and end the call the moment it is handed over, as the app does.
+    static func sayAndLeave(_ text: String, then last: String, to url: URL, end: @escaping @Sendable () -> Void) async {
+        let one = await stay(text, to: url)
+        await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+            one.send(content: Data(last.utf8), completion: .contentProcessed { _ in
+                end()
+                next.resume()
+            })
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { one.cancel() }  // (the voice library's own wait)
+    }
+
+    /// Say `text`, hear it back, and keep the connection.
+    static func stay(_ text: String, to url: URL) async -> NWConnection {
+        let one = NWConnection(host: .init(url.host!), port: .init(integerLiteral: UInt16(url.port!)), using: .tcp)
+        one.start(queue: DispatchQueue(label: "test.stay"))
+        one.send(content: Data(text.utf8), completion: .idempotent)
+        await withCheckedContinuation { (next: CheckedContinuation<Void, Never>) in
+            one.receive(minimumIncompleteLength: text.utf8.count, maximumLength: 1024) { _, _, _, _ in next.resume() }
+        }
+        return one
+    }
+
+    static func closes(_ one: NWConnection, within seconds: Double) async -> Bool {
+        let opened = Relay.Opened()
+        one.receive(minimumIncompleteLength: 1, maximumLength: 1024) { data, _, complete, error in
+            if data?.isEmpty ?? true, complete || error != nil { opened.resume(.success(1)) }
+        }
+        DispatchQueue.global().asyncAfter(deadline: .now() + seconds) { opened.resume(.success(nil)) }
+        return (try? await opened.value) != nil
+    }
+
     static func say(_ text: String, to url: URL) async -> String? {
         let one = NWConnection(host: .init(url.host!), port: .init(integerLiteral: UInt16(url.port!)), using: .tcp)
         let queue = DispatchQueue(label: "test.client")

@@ -28,7 +28,7 @@ function macWindow() {
 }
 
 const macMicrophone =
-  'Allow Viventium AI to use the microphone in System Settings → Privacy & Security → Microphone, then try again. You can still type.';
+  'Allow Viventium AI in System Settings → Privacy & Security → Microphone, then try again. You can still type.';
 
 // What a refused microphone means, in the user's words (the browser's own error names); anything else: the call failed.
 export function microphoneSentence(error: unknown): string {

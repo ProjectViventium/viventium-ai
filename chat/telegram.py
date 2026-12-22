@@ -1954,7 +1954,7 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     token = os.environ.get("TELEGRAM_BOT_TOKEN")
     if not token:
-        sys.exit("No TELEGRAM_BOT_TOKEN (Keychain item viventium-light/telegram_bot_token, see README).")
+        sys.exit("No TELEGRAM_BOT_TOKEN (Keychain item viventium-light/telegram_bot_token): add the bot in Settings, Channels.")
     if sys.argv[1:] == ["--resting"]:
         sys.exit(0 if asyncio.run(resting(Bot(token))) else 1)
     asyncio.run(Telegram(Bot(token)).run())

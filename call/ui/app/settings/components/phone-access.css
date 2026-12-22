@@ -1,0 +1,108 @@
+.vs .vs-access {
+  max-width: 26rem;
+  justify-content: flex-start;
+  align-items: center;
+  text-align: center;
+  padding: 20px 24px 32px;
+  gap: 12px;
+  text-wrap: balance;
+}
+.vs-access p {
+  line-height: 1.45;
+}
+.vs-access h2 {
+  font-size: 1.42rem;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+.vs-access strong {
+  font:
+    600 1.5rem ui-monospace,
+    monospace;
+  letter-spacing: 0.1em;
+}
+.vs-grant {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 14px;
+  flex-wrap: wrap;
+}
+.vs-grant strong {
+  font-family: ui-monospace, monospace;
+  margin-right: auto;
+}
+.vs .vs-grant button,
+.vs .vs-access button {
+  background: var(--text);
+  color: var(--bg);
+  padding: 10px 19px;
+  border-radius: 50px;
+  font-weight: 600;
+  min-height: 44px;
+  cursor: pointer;
+}
+.vs .vs-grant button:last-child {
+  background: var(--tone);
+  color: var(--text);
+}
+.vs-account-status {
+  margin: 12px 0;
+}
+.vs-account-status > div {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 0;
+  gap: 12px;
+  border-bottom: 1px solid var(--tone);
+}
+.vs-account-status > div > span:last-child {
+  font-size: 0.86em;
+}
+.vs .vs-companion .vs-hint + .vs-hint {
+  margin-top: 8px;
+}
+.vs .vs-companion {
+  padding-top: 0;
+  padding-bottom: calc(32px + env(safe-area-inset-bottom));
+}
+.vs .vs-companion .vs-top {
+  padding-top: 16px;
+}
+.vs .vs-companion .vs-foot {
+  flex-wrap: wrap;
+}
+.vs .vs-companion .vs-routing {
+  min-height: 0;
+}
+.vs .vs-companion .vs-soulface .vs-hint {
+  max-width: 32ch;
+}
+.vs .vs-companion .vs-phone-jump {
+  width: 100%;
+  align-self: stretch;
+  position: sticky;
+  top: 0;
+  z-index: 9;
+  display: flex;
+  justify-content: space-evenly;
+  border-bottom: 1px solid var(--tone);
+  background: color-mix(in srgb, var(--bg) 90%, transparent);
+  backdrop-filter: blur(18px);
+  margin-bottom: -14px;
+}
+.vs-phone-jump button {
+  font-size: clamp(12px, 3.4vw, 15px);
+  font-weight: 550;
+  min-height: 44px;
+  flex: 1;
+  color: var(--text);
+}
+.vs-phone-jump button:active {
+  background: var(--tone);
+  border-radius: 24px;
+}
+.vs .vs-companion :is(#voice, #brain, #soulface, #accounts) {
+  scroll-margin-top: 50px;
+}

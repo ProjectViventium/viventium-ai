@@ -7,9 +7,9 @@ The package contains source and locks; it does not contain a model.
 | --- | --- | --- |
 | Native app payload | The package builder exports selected source, records its release digest, then signs the app and checks the installed copy. | Developer ID signing and notarization are not done yet. The launcher's copy check is a release stamp, not a fresh hash of every product file. |
 | Apple's developer tools | The Mac download includes the menu bar app and the nearby iPhone helper. A source install builds them with Apple's Command Line Tools. | Without those tools the conversation can run in the browser. Building the iPhone app requires Xcode. |
-| System programs, Mac with Homebrew | `brewed`: uv, pnpm, node/npm, Python, LiveKit server, whisper.cpp when used, ffmpeg, ripgrep, git. Homebrew verifies bottles/source against formula checksums. Existing programs are reused. | Formula versions and their transitive dependencies are selected by Homebrew, not a Viventium AI lock. No shared program is upgraded. |
+| System programs, Mac with Homebrew | `brewed`: uv, pnpm, node/npm, Python, LiveKit server, whisper.cpp when used, ffmpeg, ripgrep, git. Homebrew verifies bottles/source against formula checksums. After Homebrew runs, the installer checks for each required command again. If tools are missing on Apple silicon, it installs the pinned set below in Viventium's own folder. | Formula versions and their transitive dependencies are selected by Homebrew, not a Viventium AI lock. No shared program is upgraded. |
 | System programs, Apple silicon Mac without Homebrew | `user_tools`, with no administrator or password. pixi 0.86.0 (archive SHA-256 in `vx`) installs `tools/system/pixi.lock` with `--frozen`: conda-forge, every package pinned by SHA-256, one environment with whisper.cpp. It goes into `system-tools/sets/ID` of the data folder, ID from the lock's SHA-256. LiveKit server is Homebrew's macOS 15 bottle, SHA-256 in `tools/system/livekit-server.sha256.txt`. Only a whole set becomes `current`. `system-tools/bin` holds a link per named tool and LiveKit server, and goes first on the PATH; the rest of the set (its own curl, openssl) never does. A changed lock or pin installs again; pixi's download cache is removed after a whole install. An update installs the new release's set and LiveKit server beside the ones in use before its switch, with no time limit (`update-prepare`, only when a set of hers is current), so the first start after it only swaps them; the set and LiveKit server used before stay until the next swap, so an update rolled back swaps back with no download. | Package versions change only with a release's lock. A failed or offline try keeps the set in use, its tools and pixi's cache, and the next try goes on from there. |
-| Claude Code / Codex | New Viventium AI-owned installs: official npm native archives, Claude 2.1.331 and Codex 0.172.0, Darwin arm64/x64 SHA-512 values in `core/downloads.json`. No npm lifecycle script executes. Extract to a private stage, then publish the entry point. Verify installed files in full on startup. | Existing shared CLIs are reused; their reported version and path go to private `state/downloads/shared-NAME.json`. Their bytes are outside Viventium AI's control. Settings uses the last verified file stats, and rejects changed files. |
+| Claude Code / Codex | New Viventium AI-owned installs use official npm native archives for Claude 2.1.331 and Codex 0.179.0. Darwin arm64/x64 SHA-512 values are in `core/downloads.json`. No npm lifecycle script executes. Extract to a private stage, then publish the entry point. Verify installed files in full on startup. | Working shared CLIs are reused. If a CLI cannot report its version, the installer uses a verified private copy of the same CLI. The shared version and path go to private `state/downloads/shared-NAME.json`. Their bytes are outside Viventium AI's control. Settings uses the last verified file stats and rejects changed files. |
 | Grok Build | npm `@xai-official/grok` 1.0.50, scripts disabled, native binary SHA-256 per Mac architecture in `tools/grok-build-pin.json`. A stage replaces the entry point only after verification. Settings uses this same installer. | npm transport uses registry integrity; only the checked native binary is executed. |
 | xPerfect | Gitlink `07dac785b8d5398dc5722b16e7d89784fe43a07e`; exports carry `brain/xperfect.pin`. Archive SHA-256 in `brain/xperfect.archive.sha256.txt`. Full ordered patch proof precedes application. `brain/xperfect.files.json` records each resulting source file, execute bits, the base pin and every patch digest. Startup and status check those bytes, including files outside patch hunks. A Git install also retains the existing HEAD/index verdict. | Drift stops startup. It is preserved for review, not overwritten. Install a fresh copy to repair it. |
 | Root Python packages | `uv.lock`, distribution URLs and hashes; `uv sync --locked --group test`. Includes LiveKit, Silero's packaged ONNX VAD, and Transformers/HF code. | Python `3.12` selects a patch release. uv's own Python catalogue supplies and verifies a managed interpreter if needed. Package build scripts are trusted code from these locked inputs. |
@@ -24,7 +24,7 @@ The package contains source and locks; it does not contain a model.
 | Ollama model pulls | Selected profile names: Qwen 3.6, Qwen 3 1.7B, embedding models, or the person's selected model. Ollama checks content-addressed blobs before it publishes its model manifest. | Tags, including `latest`, remain mutable. Viventium AI adds no model-digest pins to Ollama. |
 | Optional picture/video tools | Settings has immutable HF media revisions and file verification; MFLUX has its own requirements, stable-diffusion.cpp its qualified source commit. `tools/media/make` builds it. | Optional runtimes and their transitive dependencies are not frozen. See `settings/install.py` and `tools/media`. |
 | Optional add-ons | Settings checks the supplied package digest when configured and every declared file digest before readiness. | A locally supplied package is trusted by whoever supplies it. No add-on is required by startup. |
-| Optional audio classifier | `vx sound_check`: `tools/soundcheck/requirements.txt`, uv environment, classifier's own model loader. | On-demand test tool; its requirements and model downloads are outside the required install path. |
+| Optional audio classifier | Only the project's own sound tests fetch it, and they are not in the public source: a uv environment and the classifier's own model loader. | Its requirements and model downloads are outside the required install path. |
 | Browser | A person's installed Chrome; no browser executable is downloaded by the normal app installer. | Playwright browser downloads belong to developer QA, not first use. |
 
 The detailed Python/UI dependency list remains in `docs/dependencies.csv` and the locks above.
@@ -33,11 +33,19 @@ integrities were read from the official npm registry version metadata.
 
 ## Repair and updates
 
-- A dropped or changed managed download: reopen Viventium AI, or run `./vx up` again. Known bad bytes are replaced only by
-  bytes with the expected digest. Interrupted transfers remain `.part`; they never publish an executable or model
-  reference. Voice/hearing files live in `state/downloads/hub` (or `VX_STATE/downloads/hub`), separate from shared HF caches.
-- The native setup window says **Download paused. Retrying…** and retries. Settings never counts a failed harness
-  install as installed. The voice launcher checks both snapshots before it imports the server.
+- An older shared Codex can continue to run Worker tasks. Chat needs the isolated tools in version 0.179 or later.
+  Setup can install a verified private copy for chat without replacing the shared command.
+
+- A partial download stays in a private staging file. Setup checks completed bytes before it installs them.
+  It resumes a valid transfer and starts that file over if the server rejects the offset or returns the wrong range.
+  If the connection drops, the Mac app retries automatically. In Terminal, run `./vx up` again if setup exits.
+- The Mac app keeps the current screen during the first one-second retry. Later retries show **Try again**
+  and the next attempt time. Setup resumes on reconnect and backs off to one retry every 30 seconds
+  during a longer interruption. A service can ask it to wait for up to one hour.
+  A longer wait, missing file, denied download or verification failure gives a specific next step.
+- Low disk space has its own message. Setup continues once there is enough room.
+  Voice and hearing files use `state/downloads/hub` or `VX_STATE/downloads/hub`, separate from shared caches.
+  Settings checks the installed tools. The voice launcher verifies both snapshots before loading the server.
 - xPerfect drift: keep the changed checkout; install a fresh copy of the matching release. Startup does not discard
   edits. A developer changing the pin or patch series must review the new source and regenerate the file list with
   `python3 tools/package/xperfect_files.py VERIFIED_UPSTREAM_ARCHIVE.tgz`. This command checks the archive's recorded
@@ -57,6 +65,11 @@ HF files. The agent and conversation do not wait for these downloads or for voic
 the optional local inference runners out of agent startup; that worker uses the existing turn fallback until its
 next restart. The voice reports preparation, downloading or failure in the conversation. It uses its configured
 backup, or the existing macOS voice, then changes back in the same call when the verified download completes.
+
+On smaller Macs using online chat, a private model used only for Deep Memory can download and
+warm up while you type. The memory refresh starts when the model answers. `vx status` shows preparation
+or a pending retry. The keeper retries an interrupted transfer without restarting chat. Models needed
+for local chat, its backup or local Workers still finish setup before the conversation opens.
 
 Read-only first-restart plan: `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python core/downloads.py upgrade-report`.
 

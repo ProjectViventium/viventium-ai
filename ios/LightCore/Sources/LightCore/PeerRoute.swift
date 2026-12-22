@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import Security
 import os
 
 /// An existing app QR already identifies the Mac. Discovery selects a path, never a trust anchor.
@@ -12,9 +13,9 @@ public final class PeerRoute: @unchecked Sendable {
         let page: UInt16
         let prefix: String
 
-        init?(origin: URL, pin: Data) {
+        init?(origin: URL, pin: Data, enrolled: Bool = false) {
             guard origin == Address.origin(origin.absoluteString), let host = origin.host,
-                  host.hasSuffix(".local"), pin.count == 32,
+                  (enrolled || host.hasSuffix(".local")), pin.count == 32,
                   let port = UInt16(exactly: origin.port ?? 443), port > 0 else { return nil }
             self.host = host
             page = port
@@ -107,9 +108,84 @@ public final class PeerRoute: @unchecked Sendable {
     private var probes = [NWEndpoint: NWConnection]()
     private var window = ProbeWindow()
     private var listeners = [NWListener]()
-    private var streams = [ObjectIdentifier: (local: NWConnection, peer: NWConnection?)]()
+    private var streams = [ObjectIdentifier: (local: NWConnection, peer: NWConnection?, established: Service?)]()
+    private var localCallLost: (@Sendable () -> Void)?
+    private var checkHandoff: (@Sendable () -> Void)?
+
+    /// This is a physical transport change, distinct from a transient signaling failure.
+    public func onLocalCallLoss(_ callback: (@Sendable () -> Void)?, checkHandoff: (@Sendable () -> Void)? = nil) {
+        queue.async { [weak self] in
+            self?.localCallLost = callback
+            self?.checkHandoff = checkHandoff
+        }
+    }
+
+    static func replacingLocalCall(_ established: [Service], enrolled: Bool) -> Bool {
+        enrolled && established.contains(.call) && (established.contains(.media) || established.contains(.datagram))
+    }
     private var stopped = false
-    private init(_ id: Identity) { self.id = id }
+    init(_ id: Identity, account: String? = nil) {
+        self.id = id
+        self.account = account
+    }
+
+    // A pinned page keeps its loopback proxy when it enrolls and across network changes.
+    // Ordinary streams use a new path only before their first byte. An opted-in native
+    // stream keeps its authenticated upstream and acknowledges positions on both carriers.
+    private let account: String?
+    private let localOnly = OSAllocatedUnfairLock(initialState: false)
+    private var directPage = false
+    let enabled = OSAllocatedUnfairLock(initialState: false)
+    private var startMonitoring: (() -> Void)?
+    public var usesCompanion: Bool { account != nil && !localOnly.withLock { $0 } }
+    var canRelay: Bool { usesCompanion && enabled.withLock { $0 } }
+    public var awaitingEnrollment: Bool { usesCompanion && !canRelay }
+
+    // Preserve the ordinary direct-page retry through Nearby on a Mac without relay support.
+    @MainActor public var usesPeerRoute: Bool {
+        queue.sync { account == nil || canRelay || localChoice?.direct == false }
+    }
+    private let callPort = OSAllocatedUnfairLock<NWEndpoint.Port?>(initialState: nil)
+    private var direct = false
+    private var monitor: NWPathMonitor?
+    private var revokeObserver: NSObjectProtocol?
+    private var generation = 0
+    private var probeTask: Task<Void, Never>?
+    private var localChoice: PeerRoute?
+    private var checkingLocal = true
+    private var retryProbe: (() -> Void)?
+    private var retryAt = DispatchTime.distantFuture
+    private var opening = [ObjectIdentifier: (service: Service, proxy: Bool)]()
+    private var pipes = [ObjectIdentifier: WirePipe]()
+    private var handoffs = [ObjectIdentifier: HandoffFlow]()
+    private var privateMedia: UInt16?
+    private var handsOff = false  // (the Mac says so only on a page loaded at home, never through the relay)
+    private var verifyHandoff: (@Sendable (SecTrust, String) -> Bool)?
+
+    /// Scope the candidate to the native Room. The web page keeps its own ICE choices.
+    /// A call that begins away from the Mac needs it as well: ordinary WebRTC leaves the loopback interface out,
+    /// and the listener need not be within reach of a mobile address.
+    @MainActor public func beginContinuity(trusts: @escaping @Sendable (SecTrust, String) -> Bool)
+        -> (remote: UInt16, local: UInt16)? {
+        guard let account, CompanionRelay.credential(account) != nil else { return nil }
+        return bridge(trusts)
+    }
+
+    func bridge(_ trusts: @escaping @Sendable (SecTrust, String) -> Bool) -> (remote: UInt16, local: UInt16)? {
+        queue.sync {
+            guard !stopped, canRelay, handsOff || localChoice == nil,
+                  let port = privateMedia, let media = ports.withLock({ $0?.media }) else { return nil }
+            verifyHandoff = trusts
+            return (media, port)
+        }
+    }
+
+    @MainActor public func endContinuity() {
+        queue.sync {
+            verifyHandoff = nil
+            Array(handoffs.keys).forEach(close)
+        }
+    }
 
     static func enableWiFi(_ parameters: NWParameters) {
         parameters.includePeerToPeer = true
@@ -128,12 +204,78 @@ public final class PeerRoute: @unchecked Sendable {
         return Identity(origin: origin, pin: pin)?.isPage(endpoint) == true
     }
 
-    /// An idle peer interface needs active Bonjour discovery, even if we already know the
-    /// expected service name. Only race TLS handshakes. Never race pairing requests.
+    enum Start: Equatable {
+        case local, enrolled, refuse
+        init(stored: Bool, pairing: Bool, forced: Bool) {
+            // A fresh QR must reach the Mac locally, even if this same Mac was enrolled before.
+            if stored && !pairing { self = .enrolled }
+            else { self = forced ? .refuse : .local }
+        }
+    }
+
     public static func find(origin: URL, scanned: Data?, root: Data?,
-                            preferNearby: Bool = false, observe: @escaping @Sendable (String) -> Void = { _ in }) async throws -> PeerRoute? {
-        guard let pin = scanned ?? root.map(TrustPin.digest), let id = Identity(origin: origin, pin: pin),
-              let page = NWEndpoint.Port(rawValue: id.page) else { observe("not a paired local origin"); return nil }
+                            preferNearby: Bool = false, pairing: Bool = false,
+                            observe: @escaping @Sendable (String) -> Void = { _ in }) async throws -> PeerRoute? {
+        let pin = scanned ?? root.map(TrustPin.digest)
+        let account = pin.flatMap { CompanionRelay.account(origin: origin, pin: $0) }
+        let stored = !pairing && account.flatMap(CompanionRelay.credential) != nil
+        let start = Start(stored: stored, pairing: pairing, forced: CompanionRelay.forced)
+        if start == .refuse {
+            CompanionRelay.note("enrollment-unavailable")
+            throw RelayError.notTheDoor
+        }
+        guard let pin, let account, let id = Identity(origin: origin, pin: pin, enrolled: start == .enrolled)
+        else { observe("not a paired local origin"); return nil }
+
+        // Keep the full cold discovery window before enrollment. A nil result here still passes
+        // the original direct certificate challenge to WebKit, including a refused certificate.
+        let first: PeerRoute?
+        if start == .local {
+            guard let selected = try await findLocal(id: id, scanned: scanned, root: root,
+                                                     preferNearby: preferNearby, observe: observe) else { return nil }
+            first = selected
+        } else { first = nil }
+        let route = PeerRoute(id, account: account)
+        do {
+            let call = try await route.listen(.any, web: false, fixed: .call)
+            route.callPort.withLock { $0 = call }
+            try Task.checkCancellation()
+            route.queue.async { [route] in
+                if let first {
+                    route.localChoice = first
+                    route.checkingLocal = false
+                    route.startMonitoring = { [weak route] in
+                        route?.watch(scanned: scanned, root: root, preferNearby: preferNearby)
+                    }
+                } else {
+                    route.watch(scanned: scanned, root: root, preferNearby: preferNearby)
+                }
+            }
+            observe(first == nil ? "companion proxy ready" : "local proxy ready")
+            return route
+        } catch {
+            first?.stop()
+            route.stop()
+            throw error
+        }
+    }
+
+    /// The same page calls this after its local room joined and its authenticated enrollment completed.
+    /// A fresh pairing cannot activate a stale credential before that point.
+    public func enrollmentUpdated() {
+        queue.async { [weak self] in
+            guard let self, !stopped, usesCompanion, let account, ports.withLock({ $0 != nil }),
+                  CompanionRelay.credential(account) != nil else { return }
+            enabled.withLock { $0 = true }
+            startMonitoring?()
+            startMonitoring = nil
+        }
+    }
+
+    /// Only race pinned TLS handshakes. Never race pairing requests.
+    private static func findLocal(id: Identity, scanned: Data?, root: Data?, preferNearby: Bool,
+                                  observe: @escaping @Sendable (String) -> Void) async throws -> PeerRoute? {
+        guard let page = NWEndpoint.Port(rawValue: id.page) else { throw RelayError.notTheDoor }
         let route = PeerRoute(id)
         let result = Relay.Opened()
         route.queue.async { [route] in
@@ -162,7 +304,8 @@ public final class PeerRoute: @unchecked Sendable {
                         observe(path + "ready")
                         route.finishProbes()
                         if !peer { route.finishDiscovery() }
-                        result.resume(.success(peer ? page : nil))
+                        route.direct = !peer
+                        result.resume(.success(page))
                     case .failed(let error):
                         observe(path + "failed " + String(error.errorCode))
                         guard peer || !preferNearby,
@@ -229,6 +372,161 @@ public final class PeerRoute: @unchecked Sendable {
         return route
     }
 
+    /// Only a verified local page can win the initial head start. A cellular path skips discovery.
+    /// Keep the same page and its draft mounted when WebKit or LiveKit reconnects later.
+    private func watch(scanned: Data?, root: Data?, preferNearby: Bool) {
+        guard let account, !stopped else { return }
+        enabled.withLock { $0 = true }
+        revokeObserver = NotificationCenter.default.addObserver(forName: CompanionRelay.revoked,
+                                                               object: nil, queue: nil) { [weak self] notice in
+            guard notice.object as? String == account else { return }
+            self?.queue.async { [weak self] in
+                guard let self else { return }
+                enabled.withLock { $0 = false }
+                Array(pipes.keys).forEach(close)
+                verifyHandoff = nil
+                Array(handoffs.keys).forEach(close)
+            }
+        }
+        if CompanionRelay.forced {
+            CompanionRelay.note("require-cellular")
+            finishCheck()
+            return
+        }
+        let paths = NWPathMonitor()
+        monitor = paths
+        paths.pathUpdateHandler = { [weak self] path in
+            guard let self, !stopped, usesCompanion else { return }
+            let cellular = path.usesInterfaceType(.cellular) && !path.usesInterfaceType(.wifi)
+            generation += 1
+            // Enrollment need not disturb an already working local connection. A peer Wi-Fi
+            // session can be live even while the default internet path is cellular.
+            if generation == 1, let choice = localChoice, !cellular || !choice.direct { return }
+            directPage = false
+            probeTask?.cancel()
+            probeTask = nil
+            localChoice?.stop()
+            localChoice = nil
+            retryProbe = nil
+            if cellular {
+                // If both the native signal socket and the old media path
+                // are being retired, start the SDK's replacement immediately.
+                // The web page, a lone socket and an existing relay stay independent.
+                for flow in Array(handoffs.values) { flow.cellularBecamePrimary() }
+                var paths = streams.values.compactMap { $0.established }
+                if handoffs.values.contains(where: { $0.isSignal }) { paths.append(.call) }
+                if handoffs.values.contains(where: { $0.isMedia }) {
+                    // A surviving ICE socket can be a spare. Let the actual
+                    // subscriber verify this one-way move, once per call.
+                    checkHandoff?()
+                    checkHandoff = nil
+                } else if Self.replacingLocalCall(paths, enrolled: canRelay) {
+                    localCallLost?()
+                }
+                for key in Array(streams.keys) where streams[key]?.peer != nil {
+                    if opening[key] != nil { openWire(key) } else { close(key) }
+                }
+                finishCheck()
+                return
+            }
+            if path.usesInterfaceType(.wifi) {
+                for flow in handoffs.values { flow.wifiReturned() }
+            }
+            retryProbe = { [weak self] in
+                self?.checkLocal(scanned: scanned, root: root, preferNearby: preferNearby)
+            }
+            retryProbe?()
+        }
+        paths.start(queue: queue)
+    }
+
+    private func checkLocal(scanned: Data?, root: Data?, preferNearby: Bool) {
+        guard !stopped, probeTask == nil else { return }
+        let epoch = generation
+        checkingLocal = true
+        retryAt = .now() + 30
+        // One shared grace interval per network. Never add this delay to each page resource.
+        queue.asyncAfter(deadline: .now() + .milliseconds(550)) { [weak self] in
+            guard let self, generation == epoch else { return }
+            finishCheck()
+        }
+        probeTask = Task { [weak self, id] in
+            let result = try? await PeerRoute.findLocal(id: id, scanned: scanned, root: root,
+                                                        preferNearby: preferNearby, observe: { _ in })
+            guard let self, !Task.isCancelled else { result?.stop(); return }
+            queue.async { [weak self] in
+                guard let self, !stopped, generation == epoch else { result?.stop(); return }
+                probeTask = nil
+                localChoice = result
+                finishCheck()
+            }
+        }
+    }
+
+    private func finishCheck() {
+        checkingLocal = false
+        for key in Array(opening.keys) where streams[key]?.peer == nil { routeStream(key) }
+    }
+
+    private func routeStream(_ key: ObjectIdentifier) {
+        guard let request = opening[key] else { return }
+        guard let choice = localChoice else {
+            if !checkingLocal { openWire(key) }
+            return
+        }
+        let endpoint: NWEndpoint
+        if choice.direct {
+            let ports = self.ports.withLock { $0 }
+            let number: UInt16?
+            switch request.service {
+            case .page: number = id.page
+            case .call: number = ports?.call
+            case .media: number = ports?.media
+            case .datagram: number = ports?.udp
+            }
+            guard let number, let port = NWEndpoint.Port(rawValue: number) else { return close(key) }
+            endpoint = .hostPort(host: NWEndpoint.Host(id.host), port: port)
+        } else {
+            endpoint = choice.destination(request.service)
+        }
+        openLocal(key, request.service, proxy: request.proxy, endpoint: endpoint)
+    }
+
+    private func openWire(_ key: ObjectIdentifier) {
+        guard let request = opening.removeValue(forKey: key), let local = streams[key]?.local else { return }
+        streams[key]?.peer?.cancel()
+        streams[key]?.peer = nil
+        // Look it up for each new stream. A removed or rotated key cannot be used for a later reconnect.
+        if request.service == .page { directPage = false }
+        guard canRelay, request.service != .datagram, let account, let credential = CompanionRelay.credential(account)
+        else { return close(key) }
+        let pipe = WirePipe(request.service, local: local, proxy: request.proxy, config: credential, queue: queue) {
+            [weak self, weak local] in
+            guard let self, let local, streams[key]?.local === local else { return }
+            close(key)
+        }
+        pipes[key] = pipe
+        pipe.start()
+    }
+
+    /// A Mac which turned off relay access may stop sending the voice header. Only a pinned
+    /// direct page may return to ordinary LAN handling. The caller must clear the WebKit proxy.
+    /// Missing data never authorizes a new port or credential and never relaxes a forced test.
+    @MainActor public func resumeDirectPage() -> Bool {
+        guard !CompanionRelay.forced, account != nil else { return false }
+        if !usesCompanion { return true }
+        guard ports.withLock({ $0 == nil }) else { return false }
+        return queue.sync {
+            guard !stopped, directPage, localChoice?.direct == true, pipes.isEmpty else { return false }
+            localOnly.withLock { $0 = true }
+            startMonitoring = nil
+            monitor?.cancel()
+            monitor = nil
+            retryProbe = nil
+            return true
+        }
+    }
+
     private func finishProbes() {
         probes.values.forEach { $0.cancel() }
         probes.removeAll()
@@ -246,23 +544,28 @@ public final class PeerRoute: @unchecked Sendable {
     public func configuration() async throws -> ProxyConfiguration {
         let port = try await listen(.any, web: true)
         var config = ProxyConfiguration(httpCONNECTProxy: .hostPort(host: .ipv4(.loopback), port: port))
-        config.matchDomains = [id.host]
+        if !CompanionRelay.forced { config.matchDomains = [id.host] }
         config.allowFailover = false
         return config
     }
 
     /// Only an authenticated main-page response can supply ports. Open the ICE TCP listener before
     /// WebKit starts a room. Keep normal UDP and any already working local path available to LiveKit.
-    @MainActor public func prepareVoice(_ header: String, udp: String? = nil) async throws {
+    @MainActor public func prepareVoice(_ header: String, udp: String? = nil, handoff: Bool = false) async throws {
         guard let current = Ports(header, page: id.page, udp: udp),
               let media = NWEndpoint.Port(rawValue: current.media) else { throw RelayError.notTheDoor }
+        if handoff { queue.sync { handsOff = true } }
+        if usesCompanion, queue.sync(execute: { privateMedia == nil }),
+           let bound = try? await listen(.any, web: false, fixed: .media) {
+            queue.sync { privateMedia = bound.rawValue }
+        }
         if let opened = ports.withLock({ $0 }) {
             // The optional service can leave without invalidating the paired TCP route.
             guard opened.call == current.call, opened.media == current.media else { throw RelayError.notTheDoor }
             return
         }
         // Keep older Macs on their existing transport. A local UDP bind failure must not disable TCP.
-        if let raw = current.udp, let port = NWEndpoint.Port(rawValue: raw) {
+        if !CompanionRelay.forced, let raw = current.udp, let port = NWEndpoint.Port(rawValue: raw) {
             _ = try? await listen(port, web: false, udp: true)
         }
         _ = try await listen(media, web: false)
@@ -272,10 +575,14 @@ public final class PeerRoute: @unchecked Sendable {
     func signaling(for door: URL) -> NWEndpoint? {
         guard door.scheme == "wss", door.host?.lowercased() == id.host,
               let call = ports.withLock({ $0?.call }), door.port ?? 443 == Int(call) else { return nil }
+        if usesCompanion {
+            return callPort.withLock { $0.map { .hostPort(host: .ipv4(.loopback), port: $0) } }
+        }
         return destination(.call)
     }
 
-    private func listen(_ port: NWEndpoint.Port, web: Bool, udp: Bool = false) async throws -> NWEndpoint.Port {
+    private func listen(_ port: NWEndpoint.Port, web: Bool, udp: Bool = false,
+                        fixed: Service? = nil) async throws -> NWEndpoint.Port {
         let loopback = udp ? NWParameters.udp : NWParameters.tcp
         loopback.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
         let listener = try NWListener(using: loopback)
@@ -293,7 +600,7 @@ public final class PeerRoute: @unchecked Sendable {
             listener.newConnectionHandler = { [weak self] local in
                 guard let self, !stopped, streams.count < (udp ? 16 : 32) else { local.cancel(); return }
                 let key = ObjectIdentifier(local)
-                streams[key] = (local, nil)
+                streams[key] = (local, nil, nil)
                 local.stateUpdateHandler = { [weak self] state in
                     switch state {
                     case .failed, .cancelled: self?.close(key)
@@ -301,18 +608,40 @@ public final class PeerRoute: @unchecked Sendable {
                     }
                 }
                 local.start(queue: queue)
-                queue.asyncAfter(deadline: .now() + 8) { [weak self, weak local] in
+                queue.asyncAfter(deadline: .now() + (canRelay ? 15 : 8)) { [weak self, weak local] in
                     guard let self, let local, let stream = streams[key], stream.local === local,
-                          stream.peer?.state != .ready else { return }
+                          stream.peer?.state != .ready, pipes[key]?.opened != true,
+                          handoffs[key]?.established != true else { return }
                     close(key)
                 }
-                if web { readHeader(key, Data()) } else { connect(key, udp ? .datagram : .media) }
+                if web { readHeader(key, Data()) }
+                else if let fixed { connectNative(key, fixed) }
+                else { connect(key, udp ? .datagram : .media) }
             }
             listener.start(queue: queue)
             queue.asyncAfter(deadline: .now() + 3) { opened.resume(.failure(RelayError.closed)) }
         }
         guard let bound = try await opened.value else { throw RelayError.closed }
         return bound
+    }
+
+    private func connectNative(_ key: ObjectIdentifier, _ service: Service) {
+        guard let local = streams[key]?.local else { return }
+        if service == .media, verifyHandoff == nil { return close(key) }
+        guard let verifyHandoff, canRelay, let account, let choice = localChoice,
+              handoffs.count < 6, let raw = ports.withLock({ $0?.call }),
+              let port = NWEndpoint.Port(rawValue: raw), let config = CompanionRelay.credential(account)
+        else { return connect(key, service) }
+        let flow = HandoffFlow(service, local: local, name: id.host, config: config, queue: queue,
+                               trusts: verifyHandoff) { [weak self, weak local] established in
+            guard let self, let local, streams[key]?.local === local else { return }
+            handoffs.removeValue(forKey: key)
+            // Only pre-auth failures leave the local stream untouched.
+            if established { close(key) } else { connect(key, service) }
+        }
+        handoffs[key] = flow
+        let endpoint = choice.direct ? NWEndpoint.hostPort(host: .init(id.host), port: port) : choice.destination(.call)
+        flow.start(endpoint: endpoint)
     }
 
     private func readHeader(_ key: ObjectIdentifier, _ prefix: Data) {
@@ -324,22 +653,39 @@ public final class PeerRoute: @unchecked Sendable {
             if data.range(of: Data([13, 10, 13, 10])) == nil, data.count < 8192 {
                 readHeader(key, data)
             } else if let service = id.service(data, signal: ports.withLock({ $0?.call })) {
-                connect(key, service)
+                connect(key, service, proxy: true)
             } else { close(key) }
         }
     }
 
-    private func connect(_ key: ObjectIdentifier, _ service: Service) {
+    private func connect(_ key: ObjectIdentifier, _ service: Service, proxy: Bool = false) {
+        if localOnly.withLock({ $0 }) {
+            guard proxy, service == .page, let port = NWEndpoint.Port(rawValue: id.page) else { return close(key) }
+            return openLocal(key, service, proxy: true, endpoint: .hostPort(host: .init(id.host), port: port))
+        }
+        guard usesCompanion else { return openLocal(key, service, proxy: proxy, endpoint: destination(service)) }
+        if localChoice == nil, .now() >= retryAt { retryProbe?() }
+        opening[key] = (service, proxy)
+        routeStream(key)
+    }
+
+    private func openLocal(_ key: ObjectIdentifier, _ service: Service, proxy: Bool, endpoint: NWEndpoint) {
         guard let local = streams[key]?.local else { return }
         let options = service == .datagram ? NWParameters.udp : NWParameters.tcp
-        Self.enableWiFi(options)
-        let peer = NWConnection(to: destination(service), using: options)
+        if case .service = endpoint { Self.enableWiFi(options) }
+        else {
+            options.prohibitedInterfaceTypes = [.cellular, .loopback]
+        }
+        let peer = NWConnection(to: endpoint, using: options)
         streams[key]?.peer = peer
         peer.stateUpdateHandler = { [weak self, weak peer] state in
             guard let self, let peer, streams[key]?.peer === peer else { return }
             switch state {
             case .ready:
-                if service == .page || service == .call {
+                opening.removeValue(forKey: key)
+                if !proxy { streams[key]?.established = service }
+                if service == .page, case .hostPort = endpoint { directPage = true }
+                if proxy {
                     local.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8), completion: .idempotent)
                 }
                 let done: @Sendable () -> Void = { [weak self, weak peer] in
@@ -356,8 +702,16 @@ public final class PeerRoute: @unchecked Sendable {
                     Relay.pump(from: peer, to: local, close: done)
                     Relay.pump(from: local, to: peer, close: done)
                 }
-            case .failed, .cancelled: close(key)
+            case .failed, .cancelled:
+                if opening[key] != nil { openWire(key) } else { close(key) }
             default: break
+            }
+        }
+        if canRelay {
+            // Fall back only before the first byte. TLS, ICE and reconnects remain owned by the caller.
+            queue.asyncAfter(deadline: .now() + .milliseconds(700)) { [weak self, weak peer] in
+                guard let self, let peer, streams[key]?.peer === peer, opening[key] != nil else { return }
+                openWire(key)
             }
         }
         peer.start(queue: queue)
@@ -387,6 +741,9 @@ public final class PeerRoute: @unchecked Sendable {
     private func close(_ key: ObjectIdentifier) {
         datagrams.removeValue(forKey: key)
         guard let stream = streams.removeValue(forKey: key) else { return }
+        opening.removeValue(forKey: key)
+        pipes.removeValue(forKey: key)?.stop()
+        handoffs.removeValue(forKey: key)?.stop()
         stream.peer?.cancel()
         stream.local.cancel()
     }
@@ -394,12 +751,25 @@ public final class PeerRoute: @unchecked Sendable {
     public func stop() {
         queue.async { [self] in
             stopped = true
+            localCallLost = nil
+            checkHandoff = nil
+            verifyHandoff = nil
+            startMonitoring = nil
             finishProbes()
             finishDiscovery()
             listeners.forEach { $0.cancel() }
             listeners.removeAll()
             Array(streams.keys).forEach(close)
             ports.withLock { $0 = nil }
+            callPort.withLock { $0 = nil }
+            probeTask?.cancel()
+            probeTask = nil
+            localChoice?.stop()
+            localChoice = nil
+            monitor?.cancel()
+            monitor = nil
+            if let revokeObserver { NotificationCenter.default.removeObserver(revokeObserver) }
+            revokeObserver = nil
         }
     }
 }

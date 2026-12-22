@@ -1,6 +1,7 @@
 /* The toolbar is in flow. Everything below it is one live room, including notices,
    mode changes and the composer. The thread always owns its own scroll viewport. */
-.vx-chat {
+.vx-chat,
+.vx-toolbar .vx-call-controls {
   --chat-ink: #202228;
   --chat-soft: #525762;
   --chat-line: rgb(34 40 56 / 13%);
@@ -14,6 +15,8 @@
   --chat-edge-focus: rgb(20 24 34 / 30%);
   --chat-good: #2c7a57;
   --chat-width: 780px;
+}
+.vx-chat {
   position: relative;
   isolation: isolate;
   display: flex;
@@ -25,7 +28,8 @@
     var(--chat-ground);
   color: var(--chat-ink);
 }
-.dark .vx-chat {
+.dark .vx-chat,
+.dark .vx-toolbar .vx-call-controls {
   --chat-ink: #f0f1f4;
   --chat-soft: #c2c6cf;
   --chat-line: rgb(232 240 255 / 16%);
@@ -39,6 +43,7 @@
   --chat-edge-focus: rgb(255 255 255 / 26%);
   --chat-good: #9fd4b4;
 }
+.vx-call-controls a:focus-visible,
 .vx-chat :is(button, a):focus-visible {
   outline: 2px solid var(--chat-ink);
   outline-offset: 1px;
@@ -172,7 +177,9 @@
   border-radius: 50%;
 }
 .vx-orbit :is(button:hover, button[aria-expanded='true'], a:hover),
-.vx-chat :is(.vx-thread-size:hover, .vx-compose-foot a:hover, .vx-audio-unlock button:hover) {
+.vx-call-controls a:hover,
+.vx-mind:hover,
+.vx-chat :is(.vx-thread-size:hover, .vx-audio-unlock button:hover) {
   background: var(--chat-hover);
   color: var(--chat-ink);
 }
@@ -316,12 +323,13 @@
   max-height: min(19dvh, 162px);
   overflow-y: auto;
 }
-.vx-compose-foot {
+.vx-call-controls {
   color: var(--chat-soft);
+  min-width: 0;
   font-size: 13px;
   justify-content: end;
 }
-.vx-compose-foot a {
+.vx-call-controls a {
   padding: 8px;
   border-radius: 14px;
 }
@@ -329,13 +337,19 @@
   display: flex;
   align-items: center;
   min-width: 0;
-  margin-right: auto;
   gap: 8px;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto 3px;
+  padding: 4px 8px;
+  border-radius: 14px;
+  color: var(--chat-soft);
+  font-size: 12px;
+  line-height: 16px;
 }
 .vx-mind span {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+  text-align: center;
+  overflow-wrap: anywhere;
 }
 .vx-mind[data-state='selected']::before {
   width: 7px;
@@ -347,19 +361,60 @@
 .vx-mind[data-state='setup']::before {
   background: var(--destructive);
 }
+/* The modes keep their place when the microphone's meter and input arrow join the bar, so a second tap in the same place
+   is a tap on the lit one: their room is kept free on the right until they come, and as much on the left. */
+.vx-call-controls:has(.vx-mode) {
+  --meter: 16px;
+  --arrow: 34px;
+  padding-left: calc(var(--meter) + var(--arrow));
+  padding-right: calc(var(--meter-free, 0px) + var(--arrow-free, 0px));
+}
+.vx-call-controls:not(:has(.audiovisualizer)) {
+  --meter-free: var(--meter);
+}
+.vx-call-controls:not(:has([role='combobox'])) {
+  --arrow-free: var(--arrow);
+}
 .vx-mode {
+  display: flex;
+  align-items: center;
+  gap: 1px;
   flex-shrink: 0;
 }
-.vx-compose-foot button[data-state] {
+.vx-mode > span {
+  padding-inline: 2px 6px;
+  font-size: 12px;
+  opacity: 0.72;
+}
+.vx-mode-choices {
+  display: flex;
+  padding: 2px;
+  border-radius: 16px;
+  background: var(--chat-hover);
+}
+.vx-mode-choices button {
+  border-radius: 14px;
+  color: var(--chat-soft);
+}
+.vx-mode-choices button:hover:not(:disabled) {
+  color: var(--chat-ink);
+}
+.vx-mode-choices button[aria-pressed='true'] {
+  color: var(--chat-ink);
+  background: var(--chat-glass);
+  box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
+  font-weight: 600;
+}
+.vx-call-controls button[data-state] {
   color: var(--chat-soft);
   background: transparent;
   border-color: transparent;
 }
-.vx-compose-foot button[data-state]:hover {
+.vx-call-controls button[data-state]:hover {
   color: var(--chat-ink);
   background: var(--chat-hover);
 }
-.vx-compose-foot button[data-state='on'][aria-label='Toggle microphone'] {
+.vx-call-controls button[data-state='on'][aria-label='Toggle microphone'] {
   background: var(--chat-hover);
   color: var(--chat-ink);
 }
@@ -449,10 +504,10 @@
     padding: 9px 10px;
     border-radius: 24px;
   }
-  .vx-compose-foot {
+  .vx-call-controls {
     gap: 1px;
   }
-  .vx-compose-foot a {
+  .vx-call-controls a {
     padding-inline: 5px;
   }
   .vx-composer textarea {
@@ -607,7 +662,7 @@ html[data-viv-phone] .vx-phone-tools {
   gap: 4px;
   color: var(--chat-ink);
 }
-.vx-phone-tools .vx-compose-foot,
+.vx-phone-tools .vx-call-controls,
 .vx-phone-tools .vx-input-devices {
   display: contents;
 }
@@ -716,12 +771,6 @@ html[data-viv-phone] .vx-phone-tools .vx-thread-size {
     font-size: 13px;
   }
 }
-html[data-viv-phone] .vx-composer > div:first-child {
-  border-bottom: none;
-}
-html[data-viv-phone] .vx-composer .vx-draft {
-  margin-bottom: 0;
-}
 html[data-viv-phone] .vx-chat .vx-composer {
   padding-block: 7px;
 }
@@ -741,6 +790,121 @@ html[data-viv-phone] .vx-chat .vx-composer button {
 }
 .vx-phone-start:disabled {
   opacity: 0.5;
+}
+
+/* The native and idle bars share the same 58px. Only the transcript moves
+   over the face. Keep the composer in its row even with the keyboard up. */
+html[data-viv-inline] .vx-chat {
+  overflow: clip;
+  overscroll-behavior: none;
+}
+html[data-viv-inline] .vx-conversation {
+  min-height: 0;
+}
+html[data-viv-inline] .vx-thread {
+  z-index: 1;
+  margin-top: calc(0px - var(--thread-lift, 0px));
+}
+/* One material behind the reading surface. Keep body text, user
+   bubbles and their hit targets unfiltered, even over a high-contrast face. */
+html[data-viv-inline] .vx-thread[data-expanded] {
+  isolation: isolate;
+  border-radius: 24px 24px 0 0;
+}
+html[data-viv-inline] .vx-thread[data-expanded]::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--chat-ground) 58%, transparent);
+  box-shadow: inset 0 1px 0 var(--chat-shine);
+  -webkit-backdrop-filter: saturate(135%) blur(14px);
+  backdrop-filter: saturate(135%) blur(14px);
+  mask-image: linear-gradient(black calc(100% - 36px), transparent);
+}
+/* The app's own glass lies under the page here (lib/phone-glass.ts). The face ends where it begins; the ground
+   fades out just above, so the glass's soft shadow is not cut off. */
+html[data-viv-phone][data-glass],
+html[data-viv-phone][data-glass] body,
+html[data-viv-phone][data-glass] .vx-chat {
+  background: none;
+}
+html[data-glass] .vx-chat::before {
+  content: '';
+  pointer-events: none;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse 66% 43% at 50% 29%, var(--chat-haze), transparent), var(--chat-ground);
+  mask-image: linear-gradient(black calc(var(--thread-top) - 40px), transparent var(--thread-top));
+}
+html[data-glass] .vx-stage {
+  clip-path: inset(0 0 var(--thread-lift) 0);
+}
+html[data-viv-inline][data-glass] .vx-thread[data-expanded]::before {
+  display: none;
+}
+@media (prefers-reduced-transparency: reduce) {
+  html[data-viv-inline] .vx-thread[data-expanded]::before {
+    background: var(--chat-ground);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    mask-image: none;
+  }
+}
+@media (max-height: 540px) {
+  html[data-viv-inline] .vx-conversation[data-thread='true'] {
+    grid-template-rows: minmax(0, 1.2fr) minmax(0, 1fr) auto;
+  }
+  html[data-viv-inline] .vx-conversation[data-compact='true'] {
+    grid-template-rows: min(72px, 19%) minmax(0, 1fr) auto;
+  }
+}
+.vx-phone-tools .vx-phone-modes {
+  display: flex;
+  flex: 1 1 0;
+  /* (room for the microphone the app's own bar adds with voice on: the capsule is the same on both and never moves;
+     never narrower than its three buttons, each 44 wide) */
+  max-width: clamp(136px, calc(100% - 192px), 252px);
+  margin-inline: auto;
+  padding: 2px;
+  border-radius: 24px;
+  background: var(--chat-glass);
+  box-shadow:
+    inset 0 0 0 1px var(--chat-edge),
+    0 3px 10px -6px var(--chat-shadow);
+}
+.vx-phone-tools .vx-phone-modes button {
+  position: relative;
+  flex: 1;
+  min-width: 44px;
+  gap: 4px;
+  border-radius: 22px;
+  font-size: 14px;
+  font-weight: 590;
+}
+.vx-phone-modes button[aria-busy='false'] + button[aria-busy='false']::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 1px;
+  height: 16px;
+  background: var(--chat-line);
+}
+.vx-phone-modes button:disabled {
+  opacity: 0.55;
+}
+.vx-phone-modes button[aria-busy='true'] {
+  background: var(--chat-ink);
+  color: var(--chat-ground);
+  opacity: 1;
+}
+.vx-phone-modes button[aria-busy='true'] svg {
+  width: 13px;
+  height: 13px;
 }
 html[data-viv-phone] .vx-conversation:has(textarea:focus) {
   grid-template-rows: min(88px, 22%) minmax(0, 1fr) auto;
@@ -769,7 +933,7 @@ html[data-viv-call]
   :is(.vx-thread-size, .vx-soul-label, .vx-active-work, .vx-compact-touch) {
   visibility: hidden;
 }
-html[data-viv-phone] .vx-chat[data-on-call] :is(.vx-compose-foot, .vx-starter) {
+html[data-viv-phone] .vx-chat[data-on-call] :is(.vx-call-controls, .vx-starter) {
   display: none;
 }
 html[data-viv-phone] .vx-chat[data-on-call] .vx-phone-tools,

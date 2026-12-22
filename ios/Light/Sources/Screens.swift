@@ -6,8 +6,8 @@ import SwiftUI
 import UIKit
 import VisionKit
 
-/// Graphite controls use plain words and no outlines. Active controls use dark text on white.
-/// Every control uses the same spring and a touch target of at least 44 pt.
+/// The design language of the Mac app: graphite, plain words, no outlines, nothing warm on a control;
+/// what is on is white with ink on it; 44 pt touch targets at least; one spring for every control.
 enum Look {
     static let page = Color(red: 0x0d / 255, green: 0x0e / 255, blue: 0x11 / 255)
     static let pearl = Color(red: 0xee / 255, green: 0xf0 / 255, blue: 0xf3 / 255)  // (the page in light appearance)
@@ -17,6 +17,23 @@ enum Look {
     static let ink = Color(red: 0x15 / 255, green: 0x17 / 255, blue: 0x1c / 255)
     static let low = Color(red: 0xed / 255, green: 0x91 / 255, blue: 0x87 / 255)
     static let surface = Color.white.opacity(0.07)
+
+    // The conversation's own colours, light and dark, as its style sheet has them (call/ui conversation.css, --chat-*).
+    static let chatGround = pair((0xee, 0xf0, 0xf3, 1), (0x0e, 0x0f, 0x12, 1))
+    static let chatInk = pair((0x20, 0x22, 0x28, 1), (0xf0, 0xf1, 0xf4, 1))
+    static let chatSoft = pair((0x52, 0x57, 0x62, 1), (0xc2, 0xc6, 0xcf, 1))
+    static let chatLine = pair((34, 40, 56, 0.13), (232, 240, 255, 0.16))
+    static let chatGlass = pair((255, 255, 255, 0.69), (26, 27, 30, 0.77))
+    static let chatEdge = pair((20, 24, 34, 0.11), (255, 255, 255, 0.10))
+    static let chatShadow = pair((3, 11, 30, 0.16), (0, 0, 0, 0.58))
+
+    private typealias Shade = (CGFloat, CGFloat, CGFloat, CGFloat)
+    private static func pair(_ light: Shade, _ dark: Shade) -> Color {
+        Color(uiColor: UIColor { now in
+            let (r, g, b, a) = now.userInterfaceStyle == .dark ? dark : light
+            return UIColor(red: r / 255, green: g / 255, blue: b / 255, alpha: a)
+        })
+    }
     static let spring = Animation.spring(duration: 0.22, bounce: 0.22)
     /// The settle curve, cubic-bezier(.16, 1, .3, 1): how a screen and its words arrive.
     static let settle = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.7)
@@ -81,8 +98,10 @@ enum PhoneAppearance: String, CaseIterable {
 
 /// Device choices stay on the phone. Reading system permissions never asks for access.
 struct PhoneSettings: View {
+    let paired: Paired
     @Environment(\.dismiss) private var close
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var scheme
     @AppStorage("largeCallCaptions") private var largeCaptions = false
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
     @State private var microphone = access(.audio)
@@ -100,36 +119,14 @@ struct PhoneSettings: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Appearance") {
-                    Picker("Appearance", selection: $appearance) {
-                        ForEach(PhoneAppearance.allCases, id: \.self) { value in
-                            Text(value.rawValue.capitalized).tag(value)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                Section("Voice calls") {
-                    Toggle("Larger captions", isOn: $largeCaptions)
-                    Text("This is how call captions look.")
-                        .modifier(CaptionStyle())
-                }
-                Section {
-                    LabeledContent("Microphone", value: microphone)
-                    LabeledContent("Camera", value: camera)
-                    Button("Open iOS Settings") {
-                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                    }
-                } header: {
-                    Text("Permissions")
-                } footer: {
-                    Text("Manage accounts, models and channels in Viventium on your Mac.")
-                }
-            }
-            .navigationTitle("iPhone Settings")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { close() } } }
+            MacSettings(paired: paired, phone: controls)
+                .background((scheme == .dark ? Look.page : Look.pearl).ignoresSafeArea())
+                .navigationTitle("Settings")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { close() } } }
+                .tint(scheme == .dark ? Look.on : Look.ink)
         }
+        .preferredColorScheme(appearance.scheme)
         .onChange(of: phase) { _, value in
             if value == .active {
                 microphone = Self.access(.audio)
@@ -137,335 +134,245 @@ struct PhoneSettings: View {
             }
         }
     }
-}
 
-// -- The call screen --
-
-struct CallScreen: View {
-    let call: CallSession
-    @Environment(\.scenePhase) private var scenePhase
-
-    var body: some View {
-        GeometryReader { screen in
-            VStack(spacing: 0) {
-                HStack {
-                    Button { call.screenUp = false } label: {
-                        Label("Chat", systemImage: "chevron.down")
-                            .font(Look.type(15, 560))
-                            .padding(.horizontal, 16)
-                            .frame(minHeight: 44)
-                            .background(Look.surface, in: Capsule())
-                    }
-                    .accessibilityLabel("Back to the conversation")
-                    Spacer()
-                    if let since = call.connectedAt, call.phase == .on {
-                        HStack(spacing: 7) {
-                            Image(systemName: call.micMuted ? "mic.slash" : "phone.fill")
-                                .font(.system(size: 13))
-                            Text(since, style: .timer)
-                                .monospacedDigit()
-                                .fixedSize()
-                        }
-                        .font(Look.type(15, 560))
-                        .foregroundStyle(Look.soft)
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 6)
-
-                Color.clear
-                    .overlay {
-                        if !call.faceVisible {
-                            HerBars(ears: call.ears, heSpeaks: call.heSpeaks)
-                                .scaleEffect(min(1, screen.size.height / 740))
-                        }
-                    }
-                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("Companion")) } action: {
-                        call.faceFrame = $0
-                    }
-                    .accessibilityElement()
-                    .accessibilityLabel("Soulface")
-                    .accessibilityValue(call.faceVisible ? "Active" : "Voice meter")
-                Text("Viventium AI")
-                    .font(Look.type(27, 620))
-                    .tracking(-0.8)
-                    .padding(.bottom, 12)
-
-                let preview = call.liveCaption
-                let captions = preview.map { [$0] } ?? call.captions
-                let showLine = !call.line.isEmpty && (captions.isEmpty || !call.mediaReady || call.mode != "talk")
-                VStack(spacing: 6) {
-                    if showLine {
-                        Text(call.line).font(Look.type(16)).foregroundStyle(Look.soft)
-                            .accessibilityIdentifier("Call status")
-                    }
-                    if scenePhase == .active && !captions.isEmpty {
-                        ScrollView {
-                            VStack(spacing: 9) {
-                                ForEach(captions.indices, id: \.self) { index in
-                                    Text(verbatim: captions[index])
-                                        .modifier(CaptionStyle())
-                                        .foregroundStyle(index == captions.indices.last ? Look.text : Look.soft)
-                                        .accessibilityIdentifier(preview != nil ? "Live reply" :
-                                            (index == captions.indices.last ? "Current reply" : "Previous reply"))
-                                }
-                            }.frame(maxWidth: .infinity, minHeight: min(144, screen.size.height * 0.18) - (showLine ? 36 : 0))
-                        }
-                        #if DEBUG && !targetEnvironment(simulator)
-                        // A trial can confirm that the visible native view updated, without saving any words.
-                        .onChange(of: captions.last, initial: true) { _, text in
-                            guard PhoneTrial.id != nil, TestVoice.quiet, let text, !text.isEmpty else { return }
-                            PhoneTrial.note((preview == nil ? "caption final " : "caption live ") + String(text.count))
-                        }
-                        #endif
-                        .defaultScrollAnchor(.bottom)
-                        .scrollBounceBehavior(.basedOnSize)
-                        .privacySensitive()
-                    }
-                }
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 24)
-                .frame(height: min(144, screen.size.height * 0.18), alignment: .top)
-
-                if case .failed = call.phase {
-                    Button("Close") { call.close() }.buttonStyle(Pill()).padding(.vertical, 48)
-                } else {
-                    if let why = call.modeIssue {
-                        Text(why).font(Look.type(14)).foregroundStyle(Look.low)
-                    }
-                    Modes(mode: call.mode, choose: call.choose)
-                        .disabled(call.phase != .on || call.changingMode || call.mode.isEmpty)
-                        .opacity(call.phase == .on ? 1 : 0.5)
-                        .padding(.top, 18)
-                    HStack(alignment: .top, spacing: 0) {
-                        Group {
-                            Control(name: "Mute", icon: "mic.slash.fill", on: call.micMuted, action: call.toggleMic)
-                                .frame(maxWidth: .infinity)
-                            Control(name: "Sound off", icon: "speaker.slash.fill", on: call.soundOff, action: call.toggleSound)
-                                .frame(maxWidth: .infinity)
-                            VStack(spacing: 8) {
-                                RoutePicker()
-                                    .frame(width: 62, height: 62)
-                                    .background(Look.surface, in: Circle())
-                                    .accessibilityLabel("Where the sound plays")
-                                Text("Audio").font(Look.type(13)).foregroundStyle(Look.soft)
-                            }.frame(maxWidth: .infinity)
-                        }
-                        .disabled(call.phase != .on)
-                        .opacity(call.phase == .on ? 1 : 0.5)
-                        VStack(spacing: 8) {
-                            Button(action: call.end) {
-                                Image(systemName: "phone.down.fill")
-                                    .font(.system(size: 24, weight: .semibold))
-                                    .foregroundStyle(Look.low)
-                                    .frame(width: 62, height: 62)
-                                    .background(Look.low.opacity(0.16), in: Circle())
-                            }
-                            .accessibilityLabel("End the call")
-                            Text("End").font(Look.type(13)).foregroundStyle(Look.soft)
-                        }.frame(maxWidth: .infinity)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, min(34, screen.size.height * 0.04))
-                    .padding(.bottom, 20)
+    private var controls: some View {
+        let dark = scheme == .dark
+        let ink = dark ? Look.text : Look.ink
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("This iPhone")
+                .font(Look.type(25, 620))
+                .accessibilityAddTraits(.isHeader)
+            choices("Appearance", PhoneAppearance.allCases, selected: appearance) { appearance = $0 }
+            if !paired.pendingScan {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Soulface size")
+                    choices("Soulface size", Paired.Scale.allCases, selected: paired.scale ?? .auto,
+                            idPrefix: "Soulface size ", choose: paired.chooseSoulScale)
                 }
             }
-            .foregroundStyle(Look.text)
-            .environment(\.colorScheme, .dark)
-        }
-        .onDisappear { call.faceVisible = false }
-    }
-}
 
-/// Her voice as the page shows it: bars that rest as dots and rise while she talks (the sound that reaches this phone),
-/// and under them a thin line that lights when the caller speaks.
-struct HerBars: View {
-    let ears: HerEars
-    let heSpeaks: Bool
-    private static let shape: [CGFloat] = [0.5, 0.78, 1, 0.78, 0.5]
-
-    var body: some View {
-        VStack(spacing: 22) {
-            TimelineView(.animation) { time in
-                let level = CGFloat(ears.level)
-                let now = time.date.timeIntervalSinceReferenceDate
-                HStack(spacing: 12) {
-                    ForEach(0 ..< 5, id: \.self) { i in
-                        let alive = 0.72 + 0.28 * sin(now * 8 + Double(i) * 1.4)
-                        Capsule()
-                            .fill(Look.text)
-                            .frame(width: 16, height: 16 + 124 * level * Self.shape[i] * alive)
-                    }
-                }
-                .frame(height: 150)
+            VStack(alignment: .leading, spacing: 0) {
+                Toggle("Larger captions", isOn: $largeCaptions)
+                    .frame(minHeight: 44)
+                Text("This is how call captions look.")
+                    .font(Look.type(largeCaptions ? 24 : 18, 500))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .foregroundStyle(.secondary)
             }
-            Capsule()
-                .fill(Look.text.opacity(heSpeaks ? 0.85 : 0.14))
-                .frame(width: heSpeaks ? 132 : 56, height: 2)
-                .animation(Look.spring, value: heSpeaks)
-        }
-        .accessibilityElement()
-        .accessibilityLabel(heSpeaks ? "Viventium AI hears you" : "Viventium AI's voice")
-    }
-}
-
-/// One control: round, a tonal fill; lit white with ink on it while it is on. Its word and icon never change.
-struct Control: View {
-    let name: String
-    let icon: String
-    let on: Bool
-    let action: @MainActor () -> Void
-
-    var body: some View {
-        VStack(spacing: 8) {
-            Button(action: action) {
-                Image(systemName: icon)
-                    .font(.system(size: 24, weight: .semibold))
-                    .foregroundStyle(on ? Look.ink : Look.text)
-                    .frame(width: 62, height: 62)
-                    .background(on ? Look.on : Look.surface, in: Circle())
-            }
-            .accessibilityLabel(name)
-            .accessibilityAddTraits(on ? [.isSelected] : [])
-            Text(name).font(Look.type(13)).foregroundStyle(Look.soft)
-        }
-        .animation(Look.spring, value: on)
-    }
-}
-
-/// Talk, Wing, Listen only: the chosen one lit, the others plain.
-struct Modes: View {
-    let mode: String
-    let choose: @MainActor (String) -> Void
-    @Namespace private var lit
-
-    var body: some View {
-        HStack(spacing: 4) {
-            ForEach(CallSession.modes) { one in
+            Divider()
+            VStack(alignment: .leading, spacing: 9) {
+                LabeledContent("Microphone", value: microphone)
+                LabeledContent("Camera", value: camera)
                 Button {
-                    withAnimation(Look.spring) { choose(one.id) }
+                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 } label: {
-                    Text(one.name)
-                        .font(Look.type(14, 560))
-                        .foregroundStyle(one.id == mode ? Look.ink : Look.soft)
-                        .padding(.horizontal, 16)
-                        .frame(minHeight: 44)
-                        .background {
-                            if one.id == mode { Capsule().fill(Look.on).matchedGeometryEffect(id: "lit", in: lit) }
-                        }
+                    Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
+                        .font(Look.type(16, 560))
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15))
                 }
-                .accessibilityAddTraits(one.id == mode ? [.isSelected] : [])
+                .buttonStyle(.plain)
             }
         }
-        .padding(4)
-        .background(Look.surface, in: Capsule())
+        .foregroundStyle(ink)
+        .font(Look.type(16, 500))
+        .padding(18)
+        .background(Color.white.opacity(dark ? 0.055 : 0.68), in: RoundedRectangle(cornerRadius: 24))
+        .padding(.horizontal, 14)
+        .padding(.vertical, 16)
+    }
+
+    private func choices<Choice: RawRepresentable & Hashable>(
+        _ title: String, _ values: [Choice], selected: Choice,
+        idPrefix: String = "", choose: @escaping (Choice) -> Void
+    ) -> some View where Choice.RawValue == String {
+        let ink = scheme == .dark ? Look.on : Look.ink
+        let inverse = scheme == .dark ? Look.ink : Look.on
+        let buttons = ForEach(values, id: \.self) { value in
+            let active = value == selected
+            let label = value.rawValue.capitalized
+            Button { choose(value) } label: {
+                Text(label)
+                    .font(Look.type(16, 560))
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(active ? inverse : ink)
+                    .background(active ? ink : .clear, in: RoundedRectangle(cornerRadius: 15))
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier(idPrefix + label)
+            .accessibilityAddTraits(active ? .isSelected : [])
+        }
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 0) { buttons }
+            VStack(spacing: 0) { buttons }
+        }
+        .padding(3)
+        .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 18))
         .accessibilityElement(children: .contain)
-        .accessibilityLabel("How Viventium AI is on this call")
+        .accessibilityLabel(title)
     }
 }
 
-/// Apple's own route picker: speaker, receiver, Bluetooth, AirPlay.
-struct RoutePicker: UIViewRepresentable {
-    func makeUIView(context _: Context) -> AVRoutePickerView {
-        let picker = AVRoutePickerView()
-        picker.tintColor = UIColor(Look.text)
-        picker.activeTintColor = UIColor(Look.on)
-        picker.prioritizesVideoDevices = false
-        return picker
-    }
-
-    func updateUIView(_: AVRoutePickerView, context _: Context) {}
-}
-
-/// The native call replaces the top controls while chat stays mounted.
+// Voice stays in the conversation. There is no navigation, focus change, duplicated canvas or second chat. While it is on,
+// the page hides its own bar and this one stands in the same 58 points, on the page itself, with the same capsule, icons
+// and type (conversation.css .vx-phone-tools). Nothing moves: the capsule leaves the microphone's place free on both bars,
+// so only the lit mode and the microphone tell the two apart.
 struct CallBar: View {
     let call: CallSession
+    @Binding var settings: Bool
+    @Environment(\.scenePhase) private var scene
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var highlight
 
     private var status: String {
-        if call.phase == .joining { return "Connecting" }
-        if call.phase == .ending { return "Ending" }
-        if !call.audioActive { return "Audio paused" }
-        if !call.mediaReady { return "Reconnecting" }
-        return call.micMuted ? "Muted" : "Mic on"
+        if let issue = call.modeIssue { return issue }
+        if case .failed(let why) = call.phase { return why }
+        if call.phase == .on && !call.mediaReady { return call.line }
+        return ""
     }
 
-    private var mode: String {
-        CallSession.modes.first { $0.id == call.mode }?.name ?? "Mode"
+    private var modes: some View {
+        HStack(spacing: 0) {
+            ForEach(Array(CallSession.modes.enumerated()), id: \.element.id) { place, item in
+                let current = item.id == call.selection
+                let ready = call.mediaReady && !call.mode.isEmpty && !call.changingMode
+                Button { call.tap(item.id) } label: {
+                    HStack(spacing: 4) {
+                        if current && !ready { Waiting() }
+                        Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.75)
+                    }
+                    .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
+                    .foregroundStyle(current ? Look.chatGround : Look.chatInk)
+                    .background {
+                        if current { Capsule(style: .circular).fill(Look.chatInk).matchedGeometryEffect(id: "mode", in: highlight) }
+                    }
+                    .overlay(alignment: .leading) {
+                        if place > 0 && !current && CallSession.modes[place - 1].id != call.selection {
+                            Look.chatLine.frame(width: 1, height: 16)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("voice-" + item.id)
+                .accessibilityLabel(item.spoken)
+                .accessibilityValue(current ? (ready ? "On" : "Connecting") : "Off")
+                .accessibilityHint(current ? "Tap again to turn off voice" : "Change voice mode")
+                .accessibilityAddTraits(current && ready ? [.isSelected] : [])
+                .disabled(call.phase == .ending || (!current && (call.phase != .on || call.changingMode)))
+            }
+        }
+        .padding(2)
+        .background { PageGlass() }
+        .frame(maxWidth: 252)
+        .frame(maxWidth: .infinity)
+        .animation(reduceMotion ? nil : Look.spring, value: call.selection)
+        .animation(reduceMotion ? nil : Look.spring, value: call.mediaReady)
     }
 
     var body: some View {
-        VStack(spacing: 2) {
-            HStack(spacing: 4) {
-                Button { call.shown = true } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "phone.fill").font(.system(size: 14))
-                        if let since = call.connectedAt, call.mediaReady {
-                            Text(since, style: .timer).monospacedDigit().fixedSize()
-                        } else { Text(status).lineLimit(1).minimumScaleFactor(0.76) }
+        VStack(spacing: 3) {
+            if case .failed = call.phase {
+                // The original mode controls are already available for another attempt.
+                Color.clear.frame(height: 58).allowsHitTesting(false)
+            } else {
+                HStack(spacing: 4) {
+                    Button { settings = true } label: { PageIcon.settings.shown }
+                        .accessibilityLabel("Settings")
+                    Color.clear.frame(width: 44, height: 44)  // (as wide as the microphone, so the capsule stays in the middle)
+                    modes
+                    Button(action: call.toggleMic) {
+                        (call.micMuted ? PageIcon.microphoneOff : .microphone).shown
+                            .background(Look.chatInk.opacity(call.heSpeaks && !call.micMuted ? 0.12 : 0), in: Circle())
                     }
-                    .font(Look.type(15, 600))
-                    .padding(.horizontal, 12).frame(minWidth: 44, minHeight: 44)
-                    .foregroundStyle(.primary)
-                    .background(Color.mint.opacity(0.19), in: Capsule())
+                    .foregroundStyle(call.micMuted ? Look.chatSoft : Look.chatInk)
+                    .disabled(call.phase != .on)
+                    .accessibilityIdentifier("Mute")
+                    .accessibilityAddTraits(call.micMuted ? [.isSelected] : [])
+                    .accessibilityLabel(call.micMuted ? "Unmute microphone" : "Mute microphone")
+                    Button(action: call.toggleSound) { (call.soundOff ? PageIcon.speakerOff : .speaker).shown }
+                        .foregroundStyle(Look.chatSoft)
+                        .disabled(call.phase == .ending || TestVoice.quiet || CallSession.simulator)
+                        .accessibilityIdentifier("Sound off")
+                        .accessibilityAddTraits(call.soundOff ? [.isSelected] : [])
+                        .accessibilityLabel(call.soundOff ? "Unmute speaker" : "Mute speaker")
                 }
-                .accessibilityIdentifier("Return to call")
-                .accessibilityLabel("Back to call")
-                .accessibilityValue(status)
-                Menu {
-                    ForEach(CallSession.modes) { item in
-                        Button { call.choose(item.id) } label: {
-                            if item.id == call.mode { Label(item.name, systemImage: "checkmark") }
-                            else { Text(item.name) }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 5) {
-                        Text(mode).lineLimit(1).minimumScaleFactor(0.78)
-                        if call.changingMode { ProgressView().controlSize(.small) }
-                        else { Image(systemName: "chevron.down").font(.system(size: 10, weight: .bold)) }
-                    }
-                    .font(Look.type(15, 560)).padding(.horizontal, 6)
-                    .frame(minWidth: 44, minHeight: 44)
-                }
-                .accessibilityLabel("Call mode").accessibilityValue(mode)
-                .disabled(call.phase != .on || call.changingMode || call.mode.isEmpty)
-                Spacer(minLength: 0)
-                Button(action: call.toggleMic) {
-                    Image(systemName: call.micMuted ? "mic.slash.fill" : "mic.fill")
-                        .frame(width: 44, height: 44)
-                        .background(.primary.opacity(call.micMuted ? 0.12 : 0), in: Circle())
-                        .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("Mute")
-                .accessibilityLabel("Mute").accessibilityAddTraits(call.micMuted ? [.isSelected] : [])
-                .disabled(call.phase != .on)
-                Button(action: call.toggleSound) {
-                    Image(systemName: call.soundOff ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .accessibilityIdentifier("Sound off")
-                .accessibilityLabel("Sound off").accessibilityAddTraits(call.soundOff ? [.isSelected] : [])
-                .disabled(call.phase != .on)
-                Button(action: call.end) {
-                    Image(systemName: "phone.down.fill")
-                        .foregroundStyle(.white).frame(width: 44, height: 44)
-                        .background(Color(red: 0.84, green: 0.16, blue: 0.21), in: Circle())
-                }
-                .disabled(call.phase == .ending)
-                .accessibilityLabel("End the call")
+                .buttonStyle(PagePress())
+                .foregroundStyle(Look.chatInk)
+                .padding(.horizontal, 10)
+                .frame(height: 58)
             }
-            .font(.system(size: 18, weight: .medium))
-            .buttonStyle(.plain)
-            .padding(.horizontal, 10)
-            .frame(height: 58)
-            if let issue = call.modeIssue {
-                Text(issue).font(.footnote.weight(.medium)).padding(8).background(.regularMaterial, in: Capsule())
+            if !status.isEmpty {
+                HStack(spacing: 4) {
+                    Text(status).font(Look.type(15, 500))
+                        .accessibilityIdentifier("Call status")
+                    if case .failed = call.phase {
+                        Button(action: call.close) {
+                            Image(systemName: "xmark").frame(width: 44, height: 44).contentShape(Rectangle())
+                        }
+                        .foregroundStyle(Look.chatInk)
+                        .accessibilityLabel("Dismiss")
+                    }
+                }.padding(.horizontal, 14).frame(minHeight: 40)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+            }
+            let caption = call.caption
+            if scene == .active, let words = caption.lines.last, !words.isEmpty {
+                ScrollView {
+                    Text(verbatim: words)
+                        .modifier(CaptionStyle())
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 14).padding(.vertical, 9)
+                        .accessibilityIdentifier(caption.live ? "Live reply" : "Current reply")
+                }
+                .defaultScrollAnchor(.bottom)
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: 116).fixedSize(horizontal: false, vertical: true)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .padding(.horizontal, 14)
+                .privacySensitive()
             }
         }
-        .foregroundStyle(.primary)
     }
 }
+
+
+/// The capsule of the page's bar: its glass, its hairline and the shadow that shows only outside it.
+private struct PageGlass: View {
+    var body: some View {
+        ZStack {
+            Capsule(style: .circular).inset(by: 6).fill(Look.chatShadow).blur(radius: 5).offset(y: 3)
+                .mask { Capsule(style: .circular).inset(by: -16).subtracting(Capsule(style: .circular)) }
+            Capsule(style: .circular).fill(Look.chatGlass)
+            Capsule(style: .circular).strokeBorder(Look.chatEdge, lineWidth: 1)
+        }
+    }
+}
+
+/// A control that cannot be used keeps its place and its colour, a little fainter; no press changes its shape.
+private struct PagePress: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.opacity(configuration.isPressed ? 0.55 : enabled ? 1 : 0.55)
+    }
+}
+
+/// The small turning mark beside a mode on its way on, one turn a second, as on the page.
+private struct Waiting: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { time in
+            PageIcon.waiting.drawn(13)
+                .rotationEffect(.degrees(time.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1) * 360))
+        }
+        .accessibilityHidden(true)
+    }
+}
+
 
 // -- Pairing with a single scan of the code on the Mac --
 
@@ -479,16 +386,9 @@ struct PairScreen: View {
     @State private var camera = Camera.now()
     @State private var code: CGRect?  // (where the code was found: the window wraps it, the ripple breaks from it)
     @State private var seen: [CGPoint] = []  // (what the camera picks out now: the field leans toward each)
-    #if DEBUG && targetEnvironment(simulator)
-    @State private var typed = ""  // (the Simulator has no camera: its UI test types the test copy's address)
-    private let backdrop = TestVoice.backdrop.flatMap(UIImage.init(contentsOfFile:))
-    #endif
 
     /// The camera is on screen (or, on the Simulator, the picture standing in for it).
     private var looking: Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        if backdrop != nil { return true }
-        #endif
         return camera == .ready
     }
 
@@ -533,9 +433,6 @@ struct PairScreen: View {
                     .buttonStyle(Pill())
                     .padding(.top, 22)
                 }
-                #if DEBUG && targetEnvironment(simulator)
-                if camera != .ready && TestVoice.typed { typeIt.padding(.top, 22) }
-                #endif
                 Spacer().frame(height: 52)
             }
         }
@@ -550,13 +447,7 @@ struct PairScreen: View {
 
     /// What the camera sees: Apple's own live scanner.
     @ViewBuilder private var lens: some View {
-        #if DEBUG && targetEnvironment(simulator)
-        if let backdrop {
-            Image(uiImage: backdrop).resizable().scaledToFill()
-        }
-        #else
         Scanner(found: take, saw: { seen = $0 }, failed: { camera = .off })
-        #endif
     }
 
     // Start discovery on the first valid frame, without waiting for the view transition.
@@ -570,40 +461,9 @@ struct PairScreen: View {
     /// in for the camera, found in it after a moment, as the camera would.
     private func standIn() {
         guard let link = TestVoice.scanned else { return }
-        #if DEBUG && targetEnvironment(simulator)
-        if backdrop != nil {
-            Task {
-                try? await Task.sleep(for: .milliseconds(600))
-                let screen = UIScreen.main.bounds.size
-                let middle = CGPoint(x: screen.width / 2, y: screen.height * 0.45)
-                seen = [CGPoint(x: middle.x - 120, y: middle.y - 170), CGPoint(x: middle.x + 90, y: middle.y + 160), middle]
-                try? await Task.sleep(for: .milliseconds(2400))
-                take(link, at: CGRect(x: middle.x - 80, y: middle.y - 80, width: 160, height: 160))
-            }
-            return
-        }
-        #endif
         paired.take(link)
     }
 
-    #if DEBUG && targetEnvironment(simulator)
-    private var typeIt: some View {
-        HStack(spacing: 10) {
-            TextField("", text: $typed, prompt: Text("Address").foregroundStyle(Look.soft))
-                .keyboardType(.URL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .onSubmit { paired.take(typed) }
-                .foregroundStyle(Look.text)
-                .padding(.horizontal, 18)
-                .frame(minHeight: 50)
-                .background(Look.surface, in: Capsule())
-            Button("Open") { paired.take(typed) }
-                .buttonStyle(Pill())
-        }
-        .padding(.horizontal, 24)
-    }
-    #endif
 }
 
 /// The mark and the name, as on the Mac's page: the glass V as rendered.

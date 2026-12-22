@@ -54,7 +54,7 @@ export function usePhonePresence(invalidate: () => void) {
       }
       latest.current = meter;
       invalidate();
-      return !!document.querySelector('.vx-soul canvas');
+      return !!document.querySelector('.vx-soul canvas[data-body][data-activity]');
     };
     return () => {
       delete window.vivPresent;
