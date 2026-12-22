@@ -264,6 +264,9 @@ def livekit(where: dict | None = None) -> Path:
     config = yaml.safe_load((ROOT / "call" / "livekit.yaml").read_text())
     rtc = config.setdefault("rtc", {})
     rtc["tcp_port"] = 7881
+    # The app's sound goes through one local TCP way (call/relay/handoff.py). There the server's own ICE waits a full
+    # second before it takes the phone's second connection; as the "lite" side it leaves the choice to the phone.
+    rtc["use_ice_lite"] = True
     rtc["ips"] = {"includes": ["127.0.0.1/32", *_offered(where.get("ip", ""), where.get("tailnet_ip", ""))]}
     path = private_dir(HOME) / "livekit.yaml"
     # A running call checks this file against the media server's launch receipt.

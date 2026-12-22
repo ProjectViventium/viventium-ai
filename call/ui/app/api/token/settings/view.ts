@@ -86,6 +86,7 @@ const option = (o: Option) => ({
     'backup_name',
     'alone',
     'pick',
+    'instead',
     'decides',
     'tried',
     'needs',

@@ -32,6 +32,7 @@ from settings.store import ROOT, clean_env, private_open, private_write, state_f
 CODE = Path(__file__).resolve().parents[1]
 OFFLINE = os.environ.get("VX_SETTINGS_OFFLINE") == "1"  # tests: nothing is downloaded, nothing is run
 MARGIN = 20e9  # bytes left free after an install (a full disk can corrupt things)
+TOOL_MARGIN = 11e9  # a Worker's program is small: a little more than its own download keeps free (10 GiB, core/downloads.py)
 PASSED_ON = ("VX_UPDATE_ROOT", "PYTHONDONTWRITEBYTECODE", "VX_SETTINGS_ROOT", "VX_SETTINGS_OFFLINE", "VX_STATE", "VX_MEDIA_HOME", "VX_SETTINGS_MEDIA", "VX_SETTINGS_MODELS",
              "VX_SETTINGS_NOT_INSTALLED", "VX_SETTINGS_FREE_GB", "VX_SOULFACE_PACKAGE", "VX_SOULFACE_SHA256", "VX_SETTINGS_INSTALL_FAILS", "VX_SETTINGS_INSTALL_STEP", "OLLAMA_MODELS")
 
@@ -530,10 +531,11 @@ def refuse(item: str) -> str:
     if item in MEDIA and not OFFLINE:
         folder = media_home() / "models" / catalog.MEDIA_WEIGHTS[item]
         present = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) if folder.is_dir() else 0
-    more, free = max(0, size(item) - present), free_bytes()
-    if more + MARGIN > free:
-        return (f"Not enough free space: {name(item)} is {more / 1e9:.0f} GB, and Viventium keeps {MARGIN / 1e9:.0f} GB free so this "
-                f"Mac stays healthy. It has {free / 1e9:.0f} GB free.")
+    more, free, margin = max(0, size(item) - present), free_bytes(), TOOL_MARGIN if kind(item) == "tool" else MARGIN
+    if more + margin > free:
+        big = f"{name(item)} is {more / 1e9:.0f} GB, and " if more else ""
+        return (f"Not enough free space: {big}Viventium keeps {margin / 1e9:.0f} GB free so this "
+                f"Mac stays healthy. It has {int(free / 1e9)} GB free.")
     return ""
 
 

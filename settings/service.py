@@ -23,7 +23,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 from core import resources, telegram_approvals
-from settings import catalog, files, install, limits, probe, runtime, store
+from settings import catalog, files, install, limits, models, probe, runtime, store
 from settings.catalog import PARTS
 
 # _TAILNET_HERE: call/tailnet.py is imported inside the three functions that use it (away, phone_off, apply), never at
@@ -34,7 +34,8 @@ from settings.catalog import PARTS
 NATURES = [p["id"] for p in catalog.PERSONALITIES]
 ON_MAC = next(o["id"] for o in PARTS["hands"]["options"] if o["where"] == "mac")  # the Worker on this Mac
 PRIVATE = ("QUEEN_URL", "OPENAI_API_KEY_ITEM", "ANTHROPIC_API_KEY_ITEM", "XAI_API_KEY_ITEM", "ASSEMBLYAI_API_KEY_ITEM", "STT_MODEL")
-HANDS_KEYS = ["WORKERS", "WORKERS_LOCAL", "WORKER_PROFILE", "WORKER_FALLBACK", "XPERFECT_STATE", "WORKER_MODEL_GROK_BUILD"] \
+HANDS_KEYS = ["WORKERS", "WORKERS_LOCAL", "WORKER_PROFILE", "WORKER_FALLBACK", "XPERFECT_STATE", "WORKER_MODEL_GROK_BUILD",
+              "WORKER_MODEL_CLAUDE_CODE"] \
     + [f"WORKER_EFFORT_{name}" for name in catalog.HARNESS_ENV.values()]
 MANAGER_KEYS = ["MANAGER_PROFILE", "MANAGER_EFFORT"]
 KEYS = sorted({k for part in PARTS.values() for o in part["options"] for k in o.get("env", {})} | set(HANDS_KEYS) | set(PRIVATE)
@@ -118,7 +119,7 @@ def read_choice(part: str, env: dict) -> dict:
     if part == "hands":
         if env.get("WORKERS") == "local":
             return {"use": [ON_MAC], "effort": {}}
-        by_harness = {o["harness"]: o for o in PARTS["hands"]["options"] if o["where"] != "mac"}
+        by_harness = {o["harness"]: models.running(o, env) for o in PARTS["hands"]["options"] if o["where"] != "mac" and "instead" not in o}
         named = [env.get("WORKER_PROFILE", "")] + [h for h in env.get("WORKER_FALLBACK", "").split(",") if h]
         use = [by_harness[h]["id"] for h in dict.fromkeys(named) if h in by_harness]
         effort = {by_harness[h]["id"]: env.get(f"WORKER_EFFORT_{catalog.HARNESS_ENV[h]}") or by_harness[h].get("effort", "")
@@ -180,6 +181,8 @@ def lines(part: str, choice: dict) -> dict:
         for option in options:
             level = choice.get("effort", {}).get(option["id"]) or option.get("effort", "")
             out[f"WORKER_EFFORT_{catalog.HARNESS_ENV[option['harness']]}"] = level if level != option.get("effort") else ""
+            if any(o.get("instead") == models.program(option["id"]) for o in PARTS["hands"]["options"]):  # (it has more than one)
+                out[f"WORKER_MODEL_{catalog.HARNESS_ENV[option['harness']]}"] = option["exact"] if "instead" in option else ""
         return out
     option = catalog.option(part, choice["id"])
     if part == "manager":
@@ -278,8 +281,10 @@ def needs(part: str, option: dict, env: dict) -> str:
 
 
 def describe(part: str, option: dict, env: dict) -> dict:
+    if part == "manager":  # (it manages on the model its program runs, chosen under Workers)
+        option = {**option, **{k: v for k, v in models.running(option, env).items() if k in ("model", "tried")}}
     out = {k: option[k] for k in ("id", "provider", "model", "title", "detail", "mark", "where", "words", "speed", "smart",
-                                  "timed", "efforts", "effort", "sample", "backup", "pick") if k in option}
+                                  "timed", "efforts", "effort", "sample", "backup", "pick", "instead") if k in option}
     out["tried"] = option.get("tried", True)
     if part == "mind":  # (it decides itself when work goes to a Worker, or a quick check beside it does: brain/queen)
         out["decides"] = bool(option.get("decides"))
@@ -1182,7 +1187,7 @@ def account(want: dict, env: dict, chosen: dict) -> str | dict:
     if want["line"] == "plan" and not use and manager and manager.get("harness") == harness:
         left = [w for w in chosen["hands"]["use"] if (o := catalog.option("hands", w)) and o["where"] != "mac" and o["harness"] not in off]
         if left:  # (the manager ran on this Mac's sign-in of it: the first Worker whose own sign-in is on manages)
-            out["manager"] = {"id": left[0]}
+            out["manager"] = {"id": models.program(left[0])}
     del added
     return out
 
@@ -1694,6 +1699,8 @@ def check(part: str, choice: dict, env: dict) -> str:
     ids = choice.get("use") if part == "hands" else [choice.get("id")]
     if not ids or len(set(ids)) != len(ids):
         return "Choose at least one."
+    if part == "hands" and len({models.program(i) for i in ids}) != len(ids):
+        return "Your Workers run one Claude model at a time. Choose one of them."
     for option_id in ids:
         option = catalog.option(part, option_id)
         if option is None:
@@ -2018,7 +2025,7 @@ def _apply(want: dict) -> dict:
             chosen["hands"] = {"use": [chosen["manager"]["id"]], "effort": {}}
         else:  # (the first online Worker; with none, the one on this Mac)
             online = [i for i in chosen["hands"]["use"] if catalog.option("hands", i)["where"] != "mac"]
-            chosen["manager"] = {"id": (online or chosen["hands"]["use"])[0]}
+            chosen["manager"] = {"id": models.program((online or chosen["hands"]["use"])[0])}
     # Parts that now sit where another profile puts them: she is on that profile (one name for one truth).
     if "profile" not in want:
         places = {part: place(part, chosen[part]) for part in PARTS}
@@ -2042,6 +2049,9 @@ def _apply(want: dict) -> dict:
             block.update({k: v for k, v in store.block(target).items() if k in keys})
             continue
         own = lines(part, choice)
+        for key in [k for k in own if k.startswith("WORKER_MODEL_") and not own[k]]:
+            if plain.get(key) and not any(o.get("exact") == plain[key] for o in PARTS["hands"]["options"]):
+                del own[key]  # (a model named by hand that no row has: it stays, as your own lines do)
         if part == "talk" and own.get("TTS") in ("xai", "xai_plan") and env.get("SMALL_MAC_TIER") in ("8", "16"):
             own["TTS_FALLBACK"] = "mac_say"
         automatic_voice = part == "talk" and tracked[target].get("TTS") == "auto"
@@ -2060,7 +2070,8 @@ def _apply(want: dict) -> dict:
             # Unset, the manager is the first Worker's harness at that Worker's effort: a choice equal to that says nothing.
             if wanted["MANAGER_PROFILE"] == lines("hands", chosen["hands"])["WORKER_PROFILE"]:
                 wanted["MANAGER_PROFILE"] = ""
-            follows = chosen["hands"].get("effort", {}).get(choice["id"]) or (catalog.option("manager", choice["id"]) or {}).get("effort", "")
+            levels = {models.program(i): level for i, level in chosen["hands"].get("effort", {}).items() if i in chosen["hands"]["use"]}
+            follows = levels.get(choice["id"]) or (catalog.option("manager", choice["id"]) or {}).get("effort", "")
             if wanted["MANAGER_EFFORT"] == follows:
                 wanted["MANAGER_EFFORT"] = ""
         block.update({k: v for k, v in wanted.items() if plain.get(k, "") != v})

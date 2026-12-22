@@ -76,14 +76,6 @@ struct Pill: ButtonStyle {
     }
 }
 
-private struct CaptionStyle: ViewModifier {
-    @AppStorage("largeCallCaptions") private var large = false
-
-    func body(content: Content) -> some View {
-        content.font(Look.type(large ? 24 : 18, 500))
-    }
-}
-
 /// A single phone preference for the native chrome, Settings and the paired page.
 enum PhoneAppearance: String, CaseIterable {
     case system, light, dark
@@ -102,7 +94,6 @@ struct PhoneSettings: View {
     @Environment(\.dismiss) private var close
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var scheme
-    @AppStorage("largeCallCaptions") private var largeCaptions = false
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
     @State private var microphone = access(.audio)
     @State private var camera = access(.video)
@@ -151,14 +142,6 @@ struct PhoneSettings: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: 0) {
-                Toggle("Larger captions", isOn: $largeCaptions)
-                    .frame(minHeight: 44)
-                Text("This is how call captions look.")
-                    .font(Look.type(largeCaptions ? 24 : 18, 500))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .foregroundStyle(.secondary)
-            }
             Divider()
             VStack(alignment: .leading, spacing: 9) {
                 LabeledContent("Microphone", value: microphone)
@@ -215,15 +198,72 @@ struct PhoneSettings: View {
     }
 }
 
+/// Where her voice plays now, drawn as that device. A tap opens Apple's own list over it: this iPhone, its speaker,
+/// headphones, a car, and any Bluetooth device near it.
+private struct SoundPlace: View {
+    let call: CallSession
+    @Environment(\.isEnabled) private var enabled
+
+    var body: some View {
+        PageIcon(call.output.place).shown
+            .opacity(enabled ? 1 : 0.55)  // (as PagePress shows its neighbours)
+            .overlay { AppleList(call: call, enabled: enabled) }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isButton)
+            .accessibilityLabel("Where the sound plays")
+            .accessibilityValue(call.output.name)
+            .accessibilityIdentifier("Sound place")
+    }
+
+    private struct AppleList: UIViewRepresentable {
+        let call: CallSession
+        let enabled: Bool
+
+        func makeCoordinator() -> Opened { Opened(call) }
+
+        func makeUIView(context: Context) -> AVRoutePickerView {
+            let picker = AVRoutePickerView()
+            picker.delegate = context.coordinator
+            picker.prioritizesVideoDevices = false
+            picker.tintColor = .clear  // (the page's own icon under it is the one that shows)
+            picker.activeTintColor = .clear
+            return picker
+        }
+
+        func updateUIView(_ picker: AVRoutePickerView, context _: Context) { picker.isUserInteractionEnabled = enabled }
+
+        @MainActor final class Opened: NSObject, AVRoutePickerViewDelegate {
+            private let call: CallSession
+            private var closing: Task<Void, Never>?
+
+            init(_ call: CallSession) { self.call = call }
+
+            func routePickerViewWillBeginPresentingRoutes(_: AVRoutePickerView) {
+                closing?.cancel()
+                call.listOpen = true
+            }
+
+            func routePickerViewDidEndPresentingRoutes(_: AVRoutePickerView) {
+                closing = Task { [call] in
+                    guard (try? await Task.sleep(for: .seconds(2))) != nil else { return }
+                    call.listOpen = false
+                }
+            }
+        }
+    }
+}
+
+
 // Voice stays in the conversation. There is no navigation, focus change, duplicated canvas or second chat. While it is on,
 // the page hides its own bar and this one stands in the same 58 points, on the page itself, with the same capsule, icons
-// and type (conversation.css .vx-phone-tools). Nothing moves: the capsule leaves the microphone's place free on both bars,
-// so only the lit mode and the microphone tell the two apart.
+// and type (conversation.css .vx-phone-tools). Nothing moves: the capsule leaves the microphone's place free on both bars, and
+// one more on its left, where this bar shows where her voice plays. Her words stand once, in the conversation under it. Only
+// words the page missed while it was cut off stand here (LightCore/WordsOnce).
 struct CallBar: View {
     let call: CallSession
     @Binding var settings: Bool
-    @Environment(\.scenePhase) private var scene
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scene
     @Namespace private var highlight
 
     private var status: String {
@@ -280,7 +320,8 @@ struct CallBar: View {
                 HStack(spacing: 4) {
                     Button { settings = true } label: { PageIcon.settings.shown }
                         .accessibilityLabel("Settings")
-                    Color.clear.frame(width: 44, height: 44)  // (as wide as the microphone, so the capsule stays in the middle)
+                    SoundPlace(call: call)  // (as wide as the microphone, so the capsule stays in the middle)
+                        .disabled(call.phase != .on)
                     modes
                     Button(action: call.toggleMic) {
                         (call.micMuted ? PageIcon.microphoneOff : .microphone).shown
@@ -317,15 +358,14 @@ struct CallBar: View {
                 }.padding(.horizontal, 14).frame(minHeight: 40)
                     .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
             }
-            let caption = call.caption
-            if scene == .active, let words = caption.lines.last, !words.isEmpty {
+            if scene == .active, call.words.standHere, let words = call.caption.lines.last, !words.isEmpty {
                 ScrollView {
                     Text(verbatim: words)
-                        .modifier(CaptionStyle())
+                        .font(Look.type(18, 500))
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: .infinity)
                         .padding(.horizontal, 14).padding(.vertical, 9)
-                        .accessibilityIdentifier(caption.live ? "Live reply" : "Current reply")
+                        .accessibilityIdentifier("Words the page missed")
                 }
                 .defaultScrollAnchor(.bottom)
                 .scrollBounceBehavior(.basedOnSize)

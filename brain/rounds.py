@@ -61,7 +61,7 @@ from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 
 from core import chatgpt_authorization as plan_auth
-from settings import catalog
+from settings import catalog, models
 from settings import subconscious as page
 
 log = logging.getLogger("rounds")
@@ -248,6 +248,7 @@ def place(runs_on: str, effort: str = "", env=None) -> Place:
     option = catalog.option("hands", runs_on)
     if option is None:  # (never quietly somewhere else: configured is not executed)
         return Place("none", runs_on, "", name=runs_on or "nothing", note="That Worker type does not exist.")
+    runs_on, option = models.program(runs_on), models.running(option, os.environ if env is None else env)  # (named by the model it runs)
     if option["where"] == "mac" or local(env):
         mac, notes = mac_effort(effort), []
         if option["where"] != "mac":
@@ -726,7 +727,7 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
                    tried=[list(step) for step in answer.tried])
         if answer.route:
             effort = (card or "none") if exact else _own_level(answer.route, think)
-            if answer.route == "claude" and answer.model == helpers.CLAUDE_OPUS:
+            if answer.route == "claude" and answer.model in helpers.CLAUDE_REASONS:
                 effort = helpers.claude_effort(think, kwargs.get("effort", ""))
             elif answer.route == "openai":
                 effort = helpers.openai_effort(answer.model, think, kwargs.get("effort", ""))
@@ -757,8 +758,9 @@ def _xp():
     return _thinking
 
 
-def _plan_option(harness: str) -> dict | None:
-    return next((o for o in catalog.PARTS["hands"]["options"] if o.get("harness") == harness and o["where"] == "plan"), None)
+def _plan_option(harness: str) -> dict | None:  # (as the model it runs now)
+    option = next((o for o in catalog.PARTS["hands"]["options"] if o.get("harness") == harness and o["where"] == "plan"), None)
+    return option and models.running(option, os.environ)
 
 
 def _effort_on(harness: str, effort: str) -> str:

@@ -1,6 +1,7 @@
 """Her settings: a small application of its own.
 
     catalog.py   what can be chosen (data: parts, providers, models, plain words)
+    models.py    newer models of its rows, beside it
     store.py     where a choice is kept (a marked block in the private profile files; her own small memory)
     runtime.py   the adapter to what runs (vx, Keychain, sign-ins, a restart that waits for a calm moment)
     service.py   the two calls the page makes: show() and apply()
@@ -16,3 +17,6 @@ def setup_catalog():
 
     plans = {item["needs"] for item in PARTS["mind"]["options"] if item["where"] == "plan"}
     return [dict(row, carriesMind=row["connect"] in plans) for row in setup_accounts()]
+
+
+from settings import models  # noqa: E402,F401  (its rows join the catalog's before anyone reads them)

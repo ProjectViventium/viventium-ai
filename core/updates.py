@@ -1434,7 +1434,7 @@ def developer(root: Path) -> int:
     git('fetch', '--tags', '--no-recurse-submodules')
     tags = git('tag', '--list', 'v[0-9]*', '--sort=-version:refname', capture_output=True).stdout.splitlines()
     import re
-    tags = [t for t in tags if re.fullmatch(r'v\d+\.\d+\.\d+', t)]
+    tags = [t for t in tags if re.fullmatch(r'v\d+\.\d+\.\d+(-\d+)?', t)]  # (the newest build of a version comes first)
     if not tags:
         print('There is no release tag yet.')
         return 1

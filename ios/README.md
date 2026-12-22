@@ -42,7 +42,7 @@ separate Viventium account.
    transcript is native Liquid Glass, and the face glows through. On earlier
    iOS versions WebKit blurs what is behind the text.
    Open **Settings** once. **This iPhone** contains appearance, Soulface size
-   (**Auto**, **Small**, **Large**), captions and permissions. Mac settings
+   (**Auto**, **Small**, **Large**) and permissions. Mac settings
    follow in the same sheet: scanning the Mac's code opens them too. A phone
    paired before that, or removed on the Mac, taps **Request access**; match its
    code under **iPhone access** on the Mac and choose **Allow settings**.
@@ -54,13 +54,19 @@ separate Viventium account.
    A temporary call visit does not include settings.
 3. Tap **Talk**, **Wing** or **Listen only** to start voice in chat. Tap another
    mode to switch. Tap the selected mode again to stop, including while it
-   starts. Mute the microphone or playback in the top bar. The Mac confirms
+   starts. Mute the microphone or playback in the top bar. The voice plays from
+   the iPhone's loud speaker, or in the headphones or car that are connected. The
+   icon beside Settings shows which one. Tap it and pick another in Apple's own
+   list. If you pick the iPhone, at the ear, the next call starts there too. The Mac confirms
    the initial mode before microphone publication. An unmuted call shows
    **On** to VoiceOver when audio is active and the Mac confirms listening.
    A recently active voice conversation resumes without another greeting
    within the same 30-minute window as Life.
-4. Live words and completed replies appear under the top bar. Muting the
-   microphone during an answer lets playback and the caption finish. The
+4. Live words and completed replies appear in the conversation. If its page
+   loses the connection during a call, for example behind a lock, the words it
+   missed stand under the top bar until the next reply (an
+   older Viventium on the Mac does not tell the phone of this). Muting the
+   microphone during an answer lets playback and the words finish. The
    microphone stays muted until you unmute it. Ending voice releases it and
    keeps the open draft in place.
 
@@ -81,8 +87,8 @@ separate Viventium account.
 
 An active call uses CallKit and the system call audio route. Keep the call
 running when switching apps. The app follows [iOS route changes](https://developer.apple.com/documentation/avfaudio/responding-to-audio-route-changes)
-and rechecks media after CallKit reactivates audio. Select a call device in
-iOS audio controls. A connected Bluetooth device needs hands-free
+and rechecks media after CallKit reactivates audio. Select a call device with
+the icon beside Settings or on the iPhone's own call screen. A connected Bluetooth device needs hands-free
 calling support for two-way voice. Verify input and output on each real device.
 A file-only test cannot establish headset audio or recovery from a cellular call.
 
@@ -158,7 +164,7 @@ trigger this recovery. A platform-suspended app cannot run these checks.
 While a receiver rejoins, the Mac holds the reply within its remaining
 24-second recovery budget. A rejoin does not restart the budget. The
 eight-second limit for missing playback receipts still applies to an
-attached receiver. A final caption still requires confirmed playback.
+attached receiver. The final words still require confirmed playback.
 
 If the Mac lacks this capability the app uses its existing call route.
 With no cellular service a working Wi-Fi call can continue. Losing both

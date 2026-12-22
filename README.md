@@ -42,7 +42,8 @@
 <table>
   <tr>
     <td width="54%" valign="middle">
-      <b>1. Download it</b> and drag it into Applications.<br><br>
+      <b>1. Download it</b> and drag it into Applications. macOS stops the disk image or the app
+      the first time: go to <b>System Settings › Privacy &amp; Security</b> and click <b>Open Anyway</b>.<br><br>
       <b>2. Connect one AI account</b> you already have. One is enough.<br><br>
       <b>3. Say hello.</b> The conversation opens by itself.<br><br>
       <a href="docs/install.md">Each step, with a picture</a>
@@ -117,7 +118,7 @@ Viventium uses the tools already on your Mac and downloads what it needs.
 brew install --cask projectviventium/tap/viventium-ai
 ```
 
-The first open needs **Open Anyway** here too.
+macOS stops the app the first time here too: go to **System Settings › Privacy & Security** and click **Open Anyway**.
 
 ### From the source
 

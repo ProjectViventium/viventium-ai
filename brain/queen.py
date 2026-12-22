@@ -3793,7 +3793,7 @@ class Workers(Toolset):
                     made["offered"] = await self._prepare(xp, job, instruction, profile, account)
                     kept()
                 if not made.get("conversation"):
-                    created(coordinator.handle(await one.conversation(), job), "")
+                    created(coordinator.handle(await one.ready(), job), "")
                 receipt = await one.put(job, request, offered=made["offered"], conversation=xperfect.split(
                     made["conversation"])[0], open_jobs=[j for j in jobs.open_jobs() if j["job_id"] != job
                                                          and jobs.working(j)])

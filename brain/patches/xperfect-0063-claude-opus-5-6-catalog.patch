@@ -1,0 +1,50 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+index 57bcf99..e3af74f 100644
+--- a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
++++ b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+@@ -627,6 +627,15 @@ GLASSHIVE_MODELS: dict[str, HarnessModel] = {
+         recommended_effort="high",
+         context_window=1_000_000,
+     ),
++    "claude-code:claude-opus-5-6": HarnessModel(
++        id="claude-code:claude-opus-5-6",
++        display_name="Claude / Opus 5.6",
++        harness_profile="claude-code",
++        native_model="claude-opus-5-6",
++        effort_choices=CLAUDE_CODE_EFFORT_LEVELS,
++        recommended_effort="high",
++        context_window=1_000_000,
++    ),
+     "codex-cli:gpt-5.4": HarnessModel(
+         id="codex-cli:gpt-5.4",
+         display_name="Codex / GPT-5.4",
+diff --git a/runtime_phase1/tests/test_conversation_provider.py b/runtime_phase1/tests/test_conversation_provider.py
+index dead89c..1135281 100644
+--- a/runtime_phase1/tests/test_conversation_provider.py
++++ b/runtime_phase1/tests/test_conversation_provider.py
+@@ -788,7 +788,7 @@ def test_models_expose_exact_harness_registry(tmp_path, monkeypatch):
+         "codex-cli:gpt-6-astra", "codex-cli:gpt-6-sol", "codex-cli:gpt-6-luna",
+         "codex-cli:gpt-5.6-sol", "codex-cli:gpt-5.6-luna", "codex-cli:gpt-5.6-terra",
+         "codex-cli:gpt-5.4", "codex-cli:native-default",
+-        "claude-code:claude-opus-5-5", "claude-code:claude-opus-5", "claude-code:opus",
++        "claude-code:claude-opus-5-6", "claude-code:claude-opus-5-5", "claude-code:claude-opus-5", "claude-code:opus",
+         "direct-openai:gpt-6.1-sol", "direct-openai:gpt-6.2-sol", "direct-anthropic:claude-opus-5-5", "direct-xai:grok-4.7",
+     }
+     assert models["codex-cli:gpt-5.6-sol"]["display_name"] == "Codex / GPT-5.6 Sol"
+@@ -7629,6 +7629,7 @@ def test_standalone_conversation_render_uses_neutral_product_language():
+         ("codex-cli:gpt-6-sol", "gpt-6-sol", 1_050_000),
+         ("codex-cli:gpt-6-luna", "gpt-6-luna", 1_050_000),
+         ("claude-code:claude-opus-5-5", "claude-opus-5-5", 1_000_000),
++        ("claude-code:claude-opus-5-6", "claude-opus-5-6", 1_000_000),
+         ("codex-cli:gpt-5.4", "gpt-5.4", 1_050_000),
+     ],
+ )
+@@ -7638,7 +7639,7 @@ def test_current_catalog_models_keep_exact_native_identity(
+     model = GLASSHIVE_MODELS[model_id]
+     assert model.native_model == native_model
+     assert model.context_window == context_window
+-    assert model.recommended_effort == ("high" if native_model == "claude-opus-5-5" else "medium")
++    assert model.recommended_effort == ("high" if native_model in ("claude-opus-5-5", "claude-opus-5-6") else "medium")
+     assert {"low", "medium", "high", "xhigh"} <= set(model.effort_choices)
+     assert model.api_payload()["native_model"] == native_model
+ 

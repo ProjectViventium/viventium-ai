@@ -4,7 +4,7 @@ cask "viventium-ai" do
   version "VERSION"
   sha256 "SHA256"
 
-  url "https://github.com/ProjectViventium/viventium-ai/releases/download/v#{version.csv.first}/Viventium-AI-#{version.csv.first}-#{version.csv.second}.dmg"
+  url "https://github.com/ProjectViventium/viventium-ai/releases/download/v#{version.csv.first}-#{version.csv.second}/Viventium-AI-#{version.csv.first}-#{version.csv.second}.dmg"
   name "Viventium AI"
   desc "Personal AI that remembers you and gets long work done while you talk"
   homepage "https://viventium.ai/"

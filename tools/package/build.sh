@@ -14,13 +14,17 @@ if [ -n "${VX_SIGN_STANDIN:-}" ] && [ "${VX_SIGN_IDENTITY:--}" != - ]; then
 fi
 # The release certificate (signing.sh) is not Apple's, so two things a Developer ID settles are said by the release:
 # VX_SIGN_TIMESTAMP=yes|no, whether Apple's time service signs for it, and VX_SIGN_LIBRARY=yes|no, whether the launcher
-# needs leave to load Sparkle, which carries the same certificate but no team.
+# needs leave to load Sparkle, which carries the same certificate but no team. With the updater in, only yes makes an app
+# that opens.
 own=$(bash "$root/tools/package/signing.sh" id 2>/dev/null || true)
 if [ -n "$own" ] && [ "${VX_SIGN_IDENTITY:--}" = "$own" ]; then
   for said in "${VX_SIGN_TIMESTAMP:-}" "${VX_SIGN_LIBRARY:-}"; do
     case "$said" in yes|no) ;; *) echo "The release certificate needs VX_SIGN_TIMESTAMP and VX_SIGN_LIBRARY, yes or no" >&2; exit 1 ;; esac
   done
   : "${VX_SIGN_KEYCHAIN:?The release certificate needs VX_SIGN_KEYCHAIN, the file that holds its key}"
+  if [ "$VX_SIGN_LIBRARY" = no ] && [ -n "${VX_UPDATE_FEED:-}${VX_UPDATE_PUBLIC_KEY:-}" ]; then
+    echo "VX_SIGN_LIBRARY=no with the updater in: macOS would not load Sparkle, and the app stops at launch. Say yes" >&2; exit 1
+  fi
 else
   own=
 fi

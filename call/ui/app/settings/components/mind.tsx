@@ -22,7 +22,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Mark } from '@/components/app/mark';
-import type { Option, Settings } from '../lib/api';
+import { type Option, type Settings, program } from '../lib/api';
 import { goToAccount } from './choices';
 import { Field } from './field';
 import { Disc, Expand, Segmented, useChoiceKeys } from './glass';
@@ -120,13 +120,17 @@ export function Sheet({
 
 // The Worker types ticked in Brain (and the one already chosen here, should it no longer be ticked).
 export function workers(settings: Settings, chosen?: string): Option[] {
-  const use = settings.choices.hands.use;
-  return settings.parts.hands.options.filter((o) => use.includes(o.id) || o.id === chosen);
+  const use = settings.choices.hands.use.map((id) => program(settings, id));
+  return allWorkers(settings).filter((o) => use.includes(o.id) || o.id === chosen);
 }
 
 // A cortex can use any Worker. An option that needs a login links to it.
+// (one line a program, under the name of the model it runs: a program runs one at a time, chosen in Brain)
 export function allWorkers(settings: Settings): Option[] {
-  return settings.parts.hands.options;
+  const { options } = settings.parts.hands;
+  const other = (o: Option) =>
+    options.find((n) => n.instead === o.id && settings.choices.hands.use.includes(n.id));
+  return options.filter((o) => !o.instead).map((o) => ({ ...o, model: (other(o) ?? o).model }));
 }
 const label = (o: Option) => (o.where === 'mac' ? `${o.model} · this Mac` : o.model);
 

@@ -2,6 +2,25 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 153 · 22 December 2026
+
+The same 0.5.3, with the problems of its first day fixed.
+
+- Claude Opus 5.6 can be chosen in Settings, for chat and for the Workers.
+- From now on the window comes back by itself after an update; one you left open shows the new version once it is idle.
+- If you come from 0.5.1: Mode, at the top, turns voice on and off, and Viventium opens when you log in unless you had
+  switched that off; macOS asks once more about microphone, calendar and folders, then keeps your answers.
+
+### Also in this release
+
+- The iPhone app shows each answer once, plays the voice aloud unless headphones or a car are connected, and has a button
+  for where it plays: speaker, iPhone or Bluetooth. Install the app again to get this.
+- On a smaller Mac the first reply after setup comes sooner: what it does not need is downloaded after it.
+- A call from the iPhone app at home connects about a second sooner.
+- The updater of the version you have brings this one in. If Viventium is closed afterwards, open it once.
+- The README says in its first step what to click when macOS stops the first open: Open Anyway.
+- If you cloned the source with Git, run `git pull` on the main branch once, then `./vx up`.
+
 ## 0.5.3 · release 150 · 22 December 2026
 
 Setup retries interrupted downloads and resumes when your Mac is back online.

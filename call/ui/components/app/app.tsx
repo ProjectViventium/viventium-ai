@@ -173,6 +173,12 @@ export function App({
   }, []);
   useEffect(() => {
     if (connectionState === 'connected') nativePair()?.postMessage('joined');
+    // (cut off while a call on the phone goes on: the app shows what this page misses. A resumed line loses nothing.)
+    else if (
+      window.vivCallActive &&
+      (connectionState === 'reconnecting' || connectionState === 'disconnected')
+    )
+      nativePair()?.postMessage('apart');
   }, [connectionState]);
   useEffect(() => {
     if (!nativePair()) return;

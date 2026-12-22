@@ -1374,7 +1374,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/conversation_provider.py": {
       "executable": false,
-      "sha256": "cd1fe142d7dc8ef22bbc392fd507d1d97cfe7c7e44df4a71983fdaf197eea80e"
+      "sha256": "473378650c41b6d3dfb7f51d2b657ed9fa1f2cc3d7b19ebd7c81371bc565d89f"
     },
     "runtime_phase1/src/workers_projects_runtime/coordination_toolset.py": {
       "executable": false,
@@ -2458,7 +2458,7 @@
     },
     "runtime_phase1/tests/test_conversation_provider.py": {
       "executable": false,
-      "sha256": "ddc43079fe71d1b4828d03cd30ecdfd244a87023b6ae37afe55ac3207b4a56bd"
+      "sha256": "68784dd5e5ac4280017e7070aae324a206bb4c1560e0c0482b12b56175b2eac7"
     },
     "runtime_phase1/tests/test_conversation_provider_active_poll.py": {
       "executable": false,
@@ -3580,6 +3580,9 @@
     },
     "xperfect-0062-a-conversation-at-its-accounts-limit-ends-at-once-with-its-reason.patch": {
       "sha256": "4e909f37c0f55acf6cd8c578523d9d59818152546e53090e520c41215ad3e1ab"
+    },
+    "xperfect-0063-claude-opus-5-6-catalog.patch": {
+      "sha256": "a1bdfc0e63ce8fb252d68f54018592d6c23b75b22cef3eb284d6a9232ba06c98"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

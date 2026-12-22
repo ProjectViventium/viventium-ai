@@ -70,7 +70,7 @@ case "${1:-}" in
 esac
 # Only lifecycle operations take the stable kernel lock. Data stays outside releases.
 case "${1:-}" in
-  up|down|keep|restart|restore|doors-off|agent-again|telegram|setup|setup-hearing|setup-memory|setup-deep-memory)
+  up|down|keep|restart|restore|doors-off|agent-again|telegram|setup|setup-hearing|setup-later|setup-memory|setup-deep-memory)
     if [ "${BASH_SOURCE[0]}" = "$0" ] && [ "${VX_START_ADMITTED:-}" != 1 ]; then
       if [ -x "$ROOT/.venv/bin/python" ]; then
         export PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$ROOT" VX_UPDATE_ROOT="$ROOT"
@@ -483,6 +483,7 @@ blocked() {  # blocked KIND [AMOUNT]: why this start stopped, for the app to sho
   local marker="$LOGS/blocked" tmp
   if [ "${preparing_whisper:-}" = 1 ]; then marker="$marker-whisper"; fi
   if [ "${preparing_memory:-}" = 1 ]; then marker="$marker-deep-memory"; fi
+  if [ "${preparing_later:-}" = 1 ]; then marker="$marker-later"; fi
   tmp=$(mktemp "$LOGS/.blocked.XXXXXX" 2>/dev/null) || return 0
   { echo "$*" >"$tmp" && mv -f "$tmp" "$marker"; } 2>/dev/null || rm -f "$tmp" || true
 }
@@ -1234,6 +1235,7 @@ stop() {  # stop NAME [PORT...]: the recorded process (its group with it), then 
 serve_embed() {  # Light's own small server for the embedding model (memory by meaning, core/memory.py): its own
   # port and process, like her other models, so she never leans on another program's Ollama (main Viventium's :11434).
   local model="${EMBED_MODEL:-qwen3-embedding:0.6b}"
+  if server_later; then return 1; fi  # (it is on its way: setup_later starts this again)
   # Keep this long-lived service out of the short setup job's process session.
   VX_PROCESS_SESSION= start embed-model 11437 env OLLAMA_HOST=127.0.0.1:11437 OLLAMA_KEEP_ALIVE=-1 OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_NOPRUNE=1 OLLAMA_CONTEXT_LENGTH=8192 "$OLLAMA_BIN" serve || return 1
   wait_port embed-model 11437 30 || return 1
@@ -1356,7 +1358,9 @@ serve_model() {  # serve_model NAME PORT MODEL [KEEP] [SLOTS]: a private Ollama 
     auxiliary=yes
     # A slow bind must not lose the refresh, even when the weights are already cached.
     [ -e "$LOGS/blocked-deep-memory" ] || preparing_memory=1 blocked preparing
+    if server_later; then return 0; fi  # (setup_later starts it once its server is here)
   fi
+  if [ ! -x "$OLLAMA_BIN" ]; then stop setup-later; install_ollama; fi  # (chosen before the background had it: needed now)
   start "$1" "$2" env OLLAMA_HOST="127.0.0.1:$2" OLLAMA_KEEP_ALIVE="${4:--1}" OLLAMA_MAX_LOADED_MODELS=1 OLLAMA_FLASH_ATTENTION=1 \
     OLLAMA_CONTEXT_LENGTH="${LOCAL_CONTEXT:-65536}" OLLAMA_NUM_PARALLEL="${5:-1}" OLLAMA_NOPRUNE=1 "$OLLAMA_BIN" serve
   # (a server that never listens could not start its model: kept as that answer, and the start goes on to her page and
@@ -1690,7 +1694,12 @@ env.pop("WPR_CODEX_EXTERNAL_PLAN_WORKERS", None)
 if workers != "local":
     if manager == "grok-build" and "WPR_GROK_AUTH_PROVIDER_COMMAND" not in env:
         manager = "claude-code"  # signed out: xPerfect still serves the clock
+    # xPerfect makes no conversation on a model its own catalog has no row for, so every hand-off would be refused: a
+    # Worker model named by hand (WORKER_MODEL_<HARNESS>) that has none stays the Workers', and the one vx names manages.
     model = f"{manager}:{models[manager]}"
+    known = os.path.join(root, "brain", "xperfect", "runtime_phase1", "src", "workers_projects_runtime", "conversation_provider.py")
+    if os.path.exists(known) and f'"{model}"' not in open(known, encoding="utf-8").read():
+        model = f"{manager}:{json.loads(os.environ['ONLINE_MODELS']).get(manager, models[manager])}"
 effort = (workers != "local" and os.environ.get("MANAGER_EFFORT")) or (env[names[manager][1]] if manager in names else "high")
 # An attended Grok job reports through its own Worker. A second Grok run could ask outside its approval path.
 wake = workers != "local" and os.environ.get("WORKER_PROFILE") != "" and not (
@@ -1943,7 +1952,7 @@ take_up_lock() {  # Display only. The command's parent already owns the kernel l
 
 progress() {  # progress WHAT: what is downloading (and how far), for the app's window and any start waiting on this one
   echo "  download: $*"
-  [ "${preparing_whisper:-}" != 1 ] || return 0
+  [ "${preparing_whisper:-}${preparing_later:-}" = "" ] || return 0
   echo "download: $*" >"$LOGS/up.progress" 2>/dev/null || true
 }
 
@@ -2214,6 +2223,7 @@ up() {
       start life-index - "$ROOT/.venv/bin/python" -m core.memory refresh --words
     fi
   fi
+  if codex_later || server_later; then start setup-later - env VX_START_ADMITTED=1 "$ROOT/vx" setup-later "$PROFILE"; fi
   # Photo and video models already on this Mac and whole, never proved (weights from before proofs were kept):
   # proved now, in the background, read exactly as Install reads them. Nothing is downloaded, removed or chosen.
   start media-check - "$ROOT/vx" settings recognize
@@ -2565,7 +2575,7 @@ down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, t
   # Other lifecycle commands cannot overlap: they wait on the same kernel lock.
   rm -rf "$LOGS/up.lock"
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
-  stop hearing-setup; stop media-check
+  stop hearing-setup; stop setup-later; stop media-check
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
   stop hearing-files; stop setup-deep-memory
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
@@ -2779,6 +2789,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
         ours) [ ! -f "$LOGS/meaning-pending" ] && model_present "${EMBED_MODEL:-qwen3-embedding:0.6b}" || memory=" embed-model" ;;
         *) memory=" embed-model" ;;
       esac
+    elif server_later; then memory=" embed-model"
     else on_port embed-model 11437; fi
   fi
   if [ "$QUEEN" = ollama ]; then on_port model 11435; fi
@@ -2803,7 +2814,10 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
     if [ -n "$deep" ] && ! running setup-deep-memory && download_wait deep-memory; then
       serve_model worker-model 11436 "$MEMORY_MODEL" 10m
     fi
-    if [ -n "$memory" ] && ! running setup-memory && ! running life-index; then
+    if { codex_later || server_later; } && ! running setup-later; then
+      start setup-later - env VX_START_ADMITTED=1 "$ROOT/vx" setup-later "$PROFILE"
+    fi
+    if [ -n "$memory" ] && ! server_later && ! running setup-memory && ! running life-index; then
       start setup-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-memory "$PROFILE"
     fi
     return 0
@@ -3502,6 +3516,48 @@ voice_files() {
   python3 "$ROOT/core/downloads.py" voice 2>>"$LOGS/setup.log" || download_failed "Her voice" "$?"
 }
 
+codex_later() {  # The second Worker program serves no first reply (ChatGPT's own sign-in needs none of it): it comes after
+  # her start (setup_later). Unless it is what does the work here, or this Mac has it or has used it: then an account may
+  # be found with it, and it comes first, as before.
+  local dir="$ROOT/tools/harnesses"
+  [ "${WORKER_PROFILE:-}" != codex-cli ] && [ "${MANAGER_PROFILE:-}" != codex-cli ] && [ ! -d "${CODEX_HOME:-$HOME/.codex}" ] &&
+    [ ! -e "$dir/codex" ] && [ ! -L "$dir/bin/codex" ] && ! command -v codex >/dev/null 2>&1
+}
+
+server_later() {  # The model server too, where only her memory runs on it (a small Mac with her mind and Workers online).
+  [ ! -x "$OLLAMA_BIN" ] && [ -n "${SMALL_MAC_TIER:-}" ] && [ "${QUEEN:-}" != ollama ] && [ "${QUEEN_FALLBACK:-}" != local ] &&
+    [ "${WORKERS:-}" != local ] && [ -z "${WORKERS_LOCAL:-}" ] && { [ "${MEMORY_EMBED:-}" != off ] || auxiliary_memory; }
+}
+
+setup_later() {  # What her first reply does not wait for, got in the background once she is up. Each download goes on from
+  # where it stopped; one that fails keeps the other going and is tried again by itself. The program's download is the
+  # Settings page's own (its account row says how it goes, or why not); the server's reason stands in this job's log.
+  local wait=30 pause codex="" kind seconds first; if codex_later; then codex=yes; fi
+  # At the app's first start her first line comes before both (three minutes at most): neither a download nor a model it
+  # starts then runs beside it.
+  if [ -s "$LOGS/.first-conversation-pending" ]; then
+    for first in $(seq 180); do [ ! -s "$(data_path state/core/conversation.jsonl)" ] || break; sleep 1; done
+  fi
+  while :; do
+    if [ -n "$codex" ] && (cd "$ROOT" && env -u VX_FROM_APP "$ROOT/.venv/bin/python" -c 'import sys
+from settings import install
+now = install.status("codex")
+sys.exit(75 if now and now["state"] == "running" else install.run("codex"))'); then codex=""; fi  # (75: asked for on the page just now)
+    rm -f "$LOGS/blocked-later"
+    if server_later && preparing_later=1 install_ollama && [ -x "$OLLAMA_BIN" ]; then
+      if [ "${MEMORY_EMBED:-}" != off ]; then VX_PROCESS_SESSION= start setup-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-memory "$PROFILE"; fi
+      if auxiliary_memory; then VX_PROCESS_SESSION= serve_model worker-model 11436 "$MEMORY_MODEL" 10m; fi
+    fi
+    if [ -z "$codex" ] && ! server_later; then return 0; fi
+    pause=$wait; kind=""; seconds=""
+    read -r kind seconds 2>/dev/null <"$LOGS/blocked-later" || :
+    if [ "$kind" = download ] && [[ "$seconds" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$seconds" -gt "$pause" ]; then pause=$seconds; fi
+    echo "Not everything arrived. Trying again in $pause seconds."
+    sleep "$pause"
+    wait=$(( wait < 900 ? wait * 2 : 900 ))
+  done
+}
+
 harnesses() {  # her Workers' harnesses, when this Mac has none: into Light's own tools/, never globally (main uses the
   # global ones). Light's PATH finds them there. (Before a first sign-in can be asked: sign_in.)
   local part=harnesses other="" dir="$ROOT/tools/harnesses" path chosen="" python folder
@@ -3512,6 +3568,7 @@ harnesses() {  # her Workers' harnesses, when this Mac has none: into Light's ow
       claude-code) part=claude; other=codex ;;
       codex-cli) part=codex; other=claude ;;
     esac
+  elif codex_later; then part=claude
   fi
   python3 "$ROOT/core/downloads.py" "$part" 2>>"$LOGS/setup.log" || download_failed "The Workers' tools" "$?"
   if [ -n "$other" ] && { [ -e "$dir/$other" ] || [ -L "$dir/bin/$other" ] || [ -e "$dir/bin/$other" ] || [ -L "$dir/preferred/$other" ]; }; then
@@ -3690,7 +3747,7 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   brewed
   harnesses
   [ -d "/Applications/Google Chrome.app" ] || echo "  note: her Workers browse the web in your Google Chrome; install it (google.com/chrome) for web tasks."
-  if [ ! -x "$OLLAMA_BIN" ] && [ "${MEMORY_EMBED:-}" != off ]; then install_ollama; fi
+  if [ ! -x "$OLLAMA_BIN" ] && [ "${MEMORY_EMBED:-}" != off ] && ! server_later; then install_ollama; fi
   echo "Setting up (a few minutes the first time)…"
   progress "Viventium's parts"
   # (compiled at install, --compile-bytecode in every uv sync here: vx runs her with PYTHONDONTWRITEBYTECODE=1, so a
@@ -3826,6 +3883,7 @@ case "${1:-}" in
     esac ;;
   setup-catalog) PYTHONDONTWRITEBYTECODE=1 "$ROOT/.venv/bin/python" -c 'import json; from settings import setup_catalog; print(json.dumps(setup_catalog()))' ;;
   setup-hearing) load_profile "${2:?}" check running; prepare_hearing ;;
+  setup-later) load_profile "${2:?}" check running; setup_later ;;
   setup-deep-memory) load_profile "${2:?}" check running
     auxiliary_memory && [ "$PROFILE" = "$2" ] && [ "$MEMORY_MODEL" = "${3:?}" ] || exit 1
     prepare_deep_memory work ;;

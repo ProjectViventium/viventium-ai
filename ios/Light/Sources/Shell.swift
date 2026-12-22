@@ -717,7 +717,10 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     }
 
     func webViewWebContentProcessDidTerminate(_ web: WKWebView) {
-        if current, web === main { paired.again() }
+        if current, web === main {
+            call.words.page(away: true)
+            paired.again()
+        }
     }
 
     private func missed(_ error: Error) {
@@ -966,7 +969,9 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                     if event == "chatReady" && paired.pendingScan { paired.joined() }
                     if let choice = paired.appearance { applyAppearance(choice) }
                 }
+                if event == "apart" { call.words.page(away: true) }
                 if event == "joined" {
+                    call.words.page(away: false)
                     checkNumber += 1
                     paired.joined()
                     Task { [weak self] in await self?.refreshCompanion() }

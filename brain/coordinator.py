@@ -40,6 +40,8 @@ import os
 import time
 from urllib.parse import quote
 
+import httpx
+
 from brain import xperfect
 from core import accounts, jobs
 from core.state import STATE_ROOT
@@ -411,13 +413,55 @@ class One:
                         given="" if isinstance(kept.get("words"), str) else str(kept.get("text") or ""))
         log.warning("her coordinator: goal %s put again in %s", gid, to)
 
+    def _other_model(self, snap: dict) -> bool:
+        """Whether another model of the same AI was chosen since this conversation was made: xPerfect keeps a conversation
+        on the model it began with, so the Settings page would name one and another manage. Read from what this xPerfect
+        is set to, never from the choice itself (a model it has no row for is not set: vx coordinator)."""
+        try:
+            env = json.loads((self.xp.state / "config.json").read_text())["env"]
+            chosen = str(json.loads(env["GLASSHIVE_COORDINATOR_CONFIG_JSON"])["model"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+        kept = str(snap.get("model") or "")
+        return kept != chosen and kept.partition(":")[0] == chosen.partition(":")[0]
+
+    async def ready(self) -> str:
+        """Her conversation for a new message, chosen before its handle is kept: a new one first when hers is of another
+        project, full, or on a model no longer chosen (_renewed), so a try again goes to the same one, never to two.
+        xPerfect away: the one she has, so the job has its handle and is put there once it is back."""
+        async with _one_at_a_time():
+            conversation = await self.conversation()
+            try:
+                snap = await self.xp._call("GET", f"/v1/coordinator/conversations/{conversation}")
+                return (await self._renewed(conversation, snap))[0]
+            except (xperfect.Unreachable, httpx.TransportError):
+                if kept := saved().get("conversation_id"):
+                    return kept
+                raise
+
+    async def _renewed(self, conversation: str, snap: dict) -> tuple[str, dict]:
+        if (project := (snap.get("scope") or {}).get("project_id")) and project != await self.xp._project():
+            # (its Workers are prepared in her project now: kept in another, from before, it could start none)
+            conversation = await self._fresh(f"its project {project} is not the one her Workers are made in")
+            snap = await self.xp._call("GET", f"/v1/coordinator/conversations/{conversation}")
+        return await self._roll_if_full(conversation, snap)
+
     async def _roll_if_full(self, conversation: str, snap: dict) -> tuple[str, dict]:
         goals = snap.get("goals") or []
         busy = any(not _ended(t) for t in snap.get("turns") or []) or any(
             g.get("state") not in xperfect.DONE and placed(g) not in ("", "joined") for g in goals)
-        if len(goals) < ROLL_AT or busy:
+        other = self._other_model(snap)
+        if busy or (len(goals) < ROLL_AT and not other):
             return conversation, snap
-        conversation = await self._fresh(f"{len(goals)} goals, nothing in flight")
+        had = saved()
+        try:
+            conversation = await self._fresh(f"{len(goals)} goals, nothing in flight" + (", another model chosen" if other else ""))
+        except (RuntimeError, httpx.TransportError) as e:  # (not made: hers still works, on the model it began with)
+            log.warning("her coordinator: no new conversation (%s): %s stays", str(e)[:160], conversation)
+            with jobs._locked(FILE) as record:
+                if not record.get("conversation_id"):
+                    record.update(conversation_id=conversation, before=had.get("before", []), told_open=had.get("told_open", []))
+            return conversation, snap
         return conversation, await self.xp._call("GET", f"/v1/coordinator/conversations/{conversation}")
 
     @staticmethod
@@ -537,11 +581,7 @@ class One:
             xperfect.keep_text(goal, "way", json.dumps(way))
             return {"conversation": conversation, "goal": goal, "message_id": mid, **way}
         if not forced and not any(g.get("goal_id") == goal for g in snap.get("goals") or []):
-            if (project := (snap.get("scope") or {}).get("project_id")) and project != await self.xp._project():
-                # (its Workers are prepared in her project now: kept in another, from before, it could start none)
-                conversation = await self._fresh(f"its project {project} is not the one her Workers are made in")
-                snap = await self.xp._call("GET", f"/v1/coordinator/conversations/{conversation}")
-            conversation, snap = await self._roll_if_full(conversation, snap)
+            conversation, snap = await self._renewed(conversation, snap)
         snap = await self._until_running(conversation, snap)
         receipt = {"conversation": conversation, "goal": goal, "message_id": mid, "handle": handle(conversation, goal)}
         turns = snap.get("turns") or []

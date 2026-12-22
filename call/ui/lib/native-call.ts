@@ -29,6 +29,7 @@ type PairBridge = Bridge<
   | 'scan'
   | 'lost'
   | 'joined'
+  | 'apart'
   | 'muteChat'
   | 'unmuteChat'
   | ThreadPosition

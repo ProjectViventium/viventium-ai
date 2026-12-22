@@ -8,10 +8,10 @@ Three ways to run it:
   --stand-in   every local step for real, signed ad-hoc with hardened runtime, with no account, key or release
 A release is never signed ad-hoc: macOS would take every update for a new app and ask all its questions again.
 
-Tags: vX.Y.Z equal to the app version. The disk image is
-Viventium-AI-VERSION-BUILD.dmg (the feed's file), and Viventium-AI.dmg beside it is the same bytes under the fixed name
-the front page's "latest" link asks for. The update key is read from the maintainer's Keychain (UPDATE_KEY_ACCOUNT), never a
-file, and must be the key the built app carries.
+Tags: vX.Y.Z-BUILD, the app version and the build number, so a second build of a version has a tag and a page of its own
+and the first one's stay as they are. The disk image is Viventium-AI-VERSION-BUILD.dmg (the feed's file), and
+Viventium-AI.dmg beside it is the same bytes under the fixed name the front page's "latest" link asks for. The update key
+is read from the maintainer's Keychain (UPDATE_KEY_ACCOUNT), never a file, and must be the key the built app carries.
 """
 import argparse
 import base64
@@ -55,10 +55,10 @@ def gate_feed(file, tag, prefix, *, prune=False):
 
 
 def plan(args):
-    if not re.fullmatch(r'v\d+\.\d+\.\d+', args.tag):
-        raise ValueError('The release tag must be vX.Y.Z')
-    if args.tag[1:] != args.version:
-        raise ValueError('The release tag must equal the app version')
+    if not re.fullmatch(r'v\d+\.\d+\.\d+-\d+', args.tag):
+        raise ValueError('The release tag must be vX.Y.Z-BUILD')
+    if args.tag[1:] != f'{args.version}-{args.build}':
+        raise ValueError('The release tag must equal the app version and the build number')
     if urlparse(args.url_prefix).scheme != 'https':
         raise ValueError('Release downloads need a public HTTPS URL')
     if args.app:
@@ -124,7 +124,8 @@ def plan(args):
         ('verify feed', 'key', [str(sparkle / 'sign_update'), *account, '--verify', str(feed)]),
         ('draft release', 'publish', ['gh', 'release', 'create', args.tag, str(dmg), str(fixed), str(feed), '--draft',
                                       '--verify-tag', '--latest',
-                                      '--repo', '${PUBLIC_RELEASE_REPOSITORY}', '--title', args.tag,
+                                      '--repo', '${PUBLIC_RELEASE_REPOSITORY}',
+                                      '--title', f'Viventium AI {args.version} (build {args.build})',
                                       '--notes-file', 'brain/whats-new.md']),
     ]
 

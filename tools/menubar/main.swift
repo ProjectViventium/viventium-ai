@@ -276,6 +276,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     private(set) var turningOff = false
     private var starter: Process?
     private var pending: String?
+    private var loadedOn: String?  // (the version in place when her page was last asked for)
     var visible: Bool { win?.isVisible == true }
     private let defaults = UserDefaults.standard
 
@@ -367,6 +368,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     private func load() {
         guard let target else { return }
         ready = false
+        loadedOn = releaseStamp()
         view?.load(URLRequest(url: target, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 14))
     }
     @objc private func reload() {
@@ -376,6 +378,22 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         startProblem = false
         clearRecovery()
         load()
+    }
+    /// A page open through a whole switch is still the version before's. It is loaded once more, where it stands. While its
+    /// microphone is on, or words or files in it are not sent, it stays as it is until a later look (each 2 minutes).
+    func renew() {
+        let now = releaseStamp()
+        guard ready, !turningOff, now != nil, loadedOn != nil, loadedOn != now, let view,
+              view.microphoneCaptureState == .none else { return }
+        view.evaluateJavaScript("""
+            [...document.querySelectorAll('textarea,input')].some(e => e.value.trim()
+                && !['checkbox', 'radio', 'range', 'file', 'hidden'].includes(e.type))
+                || !!document.querySelector('[aria-label="Files to send"]')
+            """) { [weak self] held, _ in
+            guard let self, held as? Bool == false, self.ready, self.view === view else { return }
+            note("window: her page is loaded again, an update moved in while it was open")
+            self.reload()
+        }
     }
     // A window app of its own (ViventiumLocalUI, tools/menubar/local_workspace.py) may name a starter for its page.
     private var launcher: URL? {
@@ -697,7 +715,11 @@ final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     var updater: SPUUpdater?
     var lock: Int32 = -1
     var finished: (() -> Void)?
+    var coming = false           // an update is downloaded and not ready yet: the updater's installer already works on it
     var held: ((Bool) -> Void)?  // an update this copy has ready, put in as soon as it is free
+    /// This copy brings an update in: if it left now, the installer would ask every other copy to quit, with no mark to
+    /// read, and nobody would open the new app.
+    var atWork: Bool { coming || held != nil || installingApp }
     var leaving: (() -> Void)?   // what the copy that opened her still does if that update does not go in
     var leavingLimit = 30.0      // s
     func start(onFinished: (() -> Void)? = nil) {
@@ -738,8 +760,9 @@ final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     }
     /// An update that is ready waits here until this copy is free, and is put in once.
     func hold(_ go: @escaping (Bool) -> Void) {
+        coming = false
         held = go
-        whenFree { self.putIn(opening: false) }
+        whenFree { self.putIn(opening: self.leaving != nil) }
     }
     func putIn(opening: Bool) {
         guard let go = held else { return }
@@ -748,22 +771,27 @@ final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     }
     /// The copy that opened her is about to give her window to another copy and leave. An update it holds would then go
     /// in as it leaves, with nobody to start the new app: her window ran on in the old program, with no mark in the
-    /// menu bar. It is put in now instead, and its relaunch brings her window back. True: the caller stays until then;
-    /// if the update stops, or nothing came of it in 30 s, `leave` runs and she opens as usual.
+    /// menu bar. It is put in now instead, and its relaunch brings her window back. One that is downloaded and not ready
+    /// yet is waited for the same way: this copy left, the installer asked the next one to quit, and she stayed closed.
+    /// True: the caller stays until then; if the update stops, or nothing came of it in 30 s, `leave` runs and she opens
+    /// as usual.
     func installsBeforeLeaving(_ leave: @escaping () -> Void) -> Bool {
         putIn(opening: true)
-        guard installingApp else { return false }
+        guard installingApp || coming else { return false }
+        if coming { note("an update is just coming in: her window waits for it") }
         leaving = leave
         DispatchQueue.main.asyncAfter(deadline: .now() + leavingLimit) { if self.leaving != nil { self.stopped() } }
         return true
     }
     func stopped() {
+        coming = false
         installingApp = false
         try? FileManager.default.removeItem(at: updateMarker)
         let go = leaving
         leaving = nil
         go?()
     }
+    func updater(_ updater: SPUUpdater, didDownloadUpdate item: SUAppcastItem) { coming = true }
     func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
                  immediateInstallationBlock block: @escaping () -> Void) -> Bool {
         install(block)
@@ -771,6 +799,7 @@ final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     }
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         if error != nil { stopped() }
+        coming = false
         if !installingApp { finished?(); finished = nil }
     }
     func show(_ request: SPUUpdatePermissionRequest, reply: @escaping (SUUpdatePermissionResponse) -> Void) {
@@ -994,7 +1023,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "d591e52017dac22ddd272c506c91ed4f369c0401999f4999a498f71ee01da4bf packaged",  // release 65
                                  "da2f7b786b9f32732e87313e7ccba763476970f83c4648d2c54edfad367a1ac2 packaged",  // release 66
                                  "a4112f43e40b3de297f82c062f6582ebbd74adf50175d74d3f7a78e9b865ebd2 packaged",  // build 67, a test
-                                 "aaf5f40ac792363abb5104060c51e0fdd1c1ce70825a55ead75cfc0bf413f842 packaged"  // build 68, a test
+                                 "aaf5f40ac792363abb5104060c51e0fdd1c1ce70825a55ead75cfc0bf413f842 packaged",  // build 68, a test
+                                 "675e2f061f0338fe0ce344e3acf610fcb074d1762495b3bd25a54fddf78e4875 packaged"  // release 150
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -3504,6 +3534,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 } else if case .moving = self.moment, self.window?.isVisible == true {
                     if olderInstall(at: installed) { self.say(.moving(said: movingNote())) } else { self.opening() }
                 }
+                // (no switch at work, here or in another copy: the version in place is the one that stays)
+                if !FileManager.default.fileExists(atPath: installed.path + "-update.json") { MacWorkspace.shared.renew() }
             }
         }
     }
@@ -3543,7 +3575,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             prepareInstalledApp(openAfter: adoptingOpen)
             Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in self.prepareInstalledApp(openAfter: false) }
         }
-        windowShown = { [weak self] in self?.window?.isVisible == true || MacWorkspace.shared.visible }
+        windowShown = { [weak self] in
+            // (just opened by a person, no window of hers made yet: it is what they wait for, so the relaunch brings it)
+            self?.window?.isVisible == true || MacWorkspace.shared.visible || (personOpen && self?.window == nil)
+        }
         // (a copy an open started only for her window, her mark switched off: nothing of it is left to show once the
         // window closes, so it goes, as the open itself would have; never her Quit, which stops her)
         workspaceClosed = { [weak self] in if pageOnOpen && !keeping && self?.markWanted == false { exit(0) } }
@@ -4914,8 +4949,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     /// The keeper runs for this folder now: one mark, its. This copy goes, without stopping her (never Quit's work),
-    /// once no start or setup window of its own is open.
+    /// once no start or setup window of its own is open and no update is on its way in through it.
     func handOver() {
+        #if canImport(Sparkle)
+        guard !silentUpdates.atWork else { return }
+        #endif
         guard !attendingOpen, !waitingForAccess,
               handsOver(keeping: keeping, busy: starter != nil || window?.isVisible == true, others: otherCopies()) else { return }
         handOverNow()

@@ -148,13 +148,14 @@ from the public source, never from a working copy that holds anything private.
 With the release certificate, name three things: `VX_SIGN_KEYCHAIN`, the file that holds its key;
 `VX_SIGN_TIMESTAMP`, whether Apple's time service signs for it (yes: tried on 21 December 2026); and `VX_SIGN_LIBRARY`,
 whether the launcher needs macOS's exception to load Sparkle (yes: both carry the same certificate, but without an Apple
-team macOS refuses to load one into the other, and the app stops at launch). The exception has a price until a Developer ID
+team macOS refuses to load one into the other, and the app stops at launch; with the updater in, the build refuses `no`
+before it makes anything). The exception has a price until a Developer ID
 is there: macOS no longer checks who signed a library the launcher loads, so a program that can change the app's files
 could run inside it with what the person allowed. Run
 `tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.3 0.5.3 150 \
+tools/package/release.sh --dry-run v0.5.3-153 0.5.3 153 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 
@@ -163,7 +164,9 @@ GitHub. The real chain builds with the version and Developer ID identity, signs 
 checks, notarizes and staples the app (Accepted only), makes, signs, notarizes and staples the disk image, has
 Gatekeeper assess both, checks the Keychain's key against the app's, runs `sign_update` and `generate_appcast`, verifies the signed feed and creates a **draft**
 in the named public release repository. The sanitized source must have its own clean Git history,
-with HEAD tagged exactly `vX.Y.Z`, the app version; the remote tag must already exist. The disk image is `Viventium-AI-VERSION-BUILD.dmg`, the feed's file; `Viventium-AI.dmg`, the same bytes copied and
+with HEAD tagged exactly `vX.Y.Z-BUILD`, the app version and the build number; the remote tag must already exist. A
+second build of a version so has its own tag and page, and the first one's stay as they are. The disk image is
+`Viventium-AI-VERSION-BUILD.dmg`, the feed's file; `Viventium-AI.dmg`, the same bytes copied and
 compared once the image is final, is uploaded beside it for the fixed `releases/latest/download/` link. Every enclosure must be signed, and every download URL
 must contain the release tag. Publishing that draft is the rollout; the script never publishes it.
 

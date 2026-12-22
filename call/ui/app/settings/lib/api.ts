@@ -23,6 +23,7 @@ export type Option = {
   backup_name?: string;
   alone?: boolean;
   pick?: boolean;
+  instead?: string; // (a Worker) another model of that row's program: chosen in its place, never beside it
   decides?: boolean; // (a mind) it decides itself when work goes to a Worker; false: a quick check beside it does
   tried: boolean;
   needs: string; // "" | "key:NAME" | "signin:NAME" | "model"
@@ -321,6 +322,10 @@ export type Saved = {
   state?: Settings;
   telegram_approval_link?: string;
 };
+
+// The Worker row that stands for this one's program (Option.instead).
+export const program = (settings: Settings, id: string) =>
+  settings.parts.hands.options.find((o) => o.id === id)?.instead ?? id;
 
 // The settings, and how long ago they were looked at (ms). The server answers at once from its last look while nothing
 // it read has changed; fresh: a new look, waited for (app/api/settings/route.ts).

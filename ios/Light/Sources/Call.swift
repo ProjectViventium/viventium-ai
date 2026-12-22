@@ -5,6 +5,7 @@ import LiveKit
 import Observation
 import OSLog
 import Security
+import UIKit
 
 /// The native call joins the same room as the page. The Mac issues a token for this call leg through
 /// call/ui/app/api/token (`leg`). The agent follows the phone microphone while the page keeps chat, files,
@@ -12,8 +13,9 @@ import Security
 ///
 /// - CallKit shows it as a real call (lock screen, Dynamic Island, Bluetooth buttons, interruptions); with the audio
 ///   and VoIP background modes it goes on with the phone locked or in another app. No push notification is needed.
-/// - The controls: Mute, Sound off (her voice not played here), Audio (Apple's route picker), and the page's three
-///   modes, told on the room exactly as the page tells them (topic "viv.mode", call/ui/components/app/call-mode.tsx).
+/// - The controls: Mute, Sound off (her voice not played here), where it plays (Apple's own list of this phone's speaker,
+///   the iPhone at the ear and Bluetooth: LightCore/SoundOutput), and the page's three modes, told on the room exactly as
+///   the page tells them (topic "viv.mode", call/ui/components/app/call-mode.tsx).
 /// - End: the microphone track unpublished and stopped (not only muted), the room left and the audio engine off, so
 ///   the phone shows no microphone in use afterwards.
 /// - On the Simulator (whose microphone and speaker are the Mac's) the microphone never opens and her sound never
@@ -54,6 +56,12 @@ final class CallSession: NSObject {
     private(set) var phase: Phase = .idle
     private(set) var micMuted = false
     private(set) var soundOff = false
+    @ObservationIgnored private let kept = UserDefaults.standard
+    private(set) var output = SoundOutput()
+    /// Apple's list is open, or was a moment ago: a move of the sound is the person's then, whatever reason iOS gives.
+    @ObservationIgnored var listOpen = false
+    @ObservationIgnored private var soundOn = false  // (CallKit handed the phone's sound to this call)
+    var words = WordsOnce()
     // Only the active agent knows which setting took effect, including after a redial.
     var mode: String { playout.mode ?? "" }
     private(set) var changingMode = false
@@ -69,6 +77,11 @@ final class CallSession: NSObject {
                 modeDeadline.cancel()
                 mark("Mac listening")
             }
+            // (here, not in a view: a locked phone draws none)
+            let now = caption
+            var next = words
+            next.reply(now.lines.isEmpty ? nil : now.id, live: now.live, inFront: UIApplication.shared.applicationState != .background)
+            if next != words { words = next }
         }
     }
     private var captionRoute: CallPlayout.Route? {
@@ -158,6 +171,33 @@ final class CallSession: NSObject {
         let events = RoomEvents(self, ears: ears)
         room.add(delegate: events)
         self.events = events
+        output = SoundOutput(atEar: kept.bool(forKey: "callAtTheEar"))
+        NotificationCenter.default.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) {
+            [weak self] note in
+            let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).flatMap(AVAudioSession.RouteChangeReason.init)
+            MainActor.assumeIsolated { self?.soundMoved(reason) }
+        }
+    }
+
+    /// Her voice's place on this phone, when the call gets the sound and when it is on (nil), and at each move after it. Only
+    /// a pick is a choice: in Apple's list, or on the system's own call screen, which iOS tells as an override.
+    private func soundMoved(_ reason: AVAudioSession.RouteChangeReason?) {
+        guard withCallKit, soundOn, let port = AVAudioSession.sharedInstance().currentRoute.outputs.first else { return }
+        let place: SoundOutput.Place = switch port.portType {
+        case .builtInReceiver: .ear
+        case .builtInSpeaker: .loud
+        case .headphones, .bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .usbAudio: .headphones
+        case .carAudio: .car
+        default: .other
+        }
+        // (while a call joins, iOS and the call's own setup move it)
+        let chosen = phase == .on && reason != nil && (reason == .override || listOpen)
+        let aloud = output.moved(to: place, name: port.portName, chosen: chosen)
+        mark("sound \(place.rawValue) \(reason.map { String($0.rawValue) } ?? "start")")
+        kept.set(output.atEar, forKey: "callAtTheEar")
+        // (a headset that is there gets its moment while the call joins: asking for the speaker would take the call from it)
+        let headset = AVAudioSession.sharedInstance().availableInputs?.contains { $0.portType != .builtInMic } ?? false
+        if aloud, phase == .on || !headset { try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker) }
     }
 
     var line: String {
@@ -195,6 +235,7 @@ final class CallSession: NSObject {
             try await Relay.start(to: given.serverURL, alternate: alternate, preferAlternate: preferAlternate, nearby: nearby, trusts: check)
         }
         self.finished = finished
+        words = WordsOnce()  // (a page that never says it is back, an older Mac's, leaves nothing over from before)
         talked = false
         micMuted = Self.simulator && !TestVoice.on
         soundOff = Self.simulator
@@ -435,6 +476,7 @@ final class CallSession: NSObject {
             mark("microphone ready")
             connectedAt = Date()
             phase = .on
+            soundMoved(nil)  // (opening the microphone can move it back to the ear)
             if initialSelection != nil && !micMuted && playout.listening != true {
                 // Publication alone does not prove the Mac is taking input.
                 // Bound the first acknowledgement, never a running exchange.
@@ -486,7 +528,7 @@ final class CallSession: NSObject {
     // A fresh request traverses the subscriber link just before the Mac sends sound.
     // Only the subscribed agent's current audio track may supply provisional
     // words. Text streams from other participants (including the caller's
-    // transcript) never populate the assistant's caption area.
+    // transcript) never count as her words.
     private func captionStream(_ reader: TextStreamReader, from sender: Participant.Identity) async throws {
         guard sender == receiver, let route = captionRoute,
               let track = replyTrack?.sid?.stringValue,
@@ -961,6 +1003,9 @@ final class CallSession: NSObject {
         handOff = nil
         openRelay = nil
         withCallKit = false
+        soundOn = false
+        listOpen = false  // (the bar goes with Apple's list still open: its closing is never told)
+        words = WordsOnce()
         heSpeaks = false
         ears.quiet()
         leaving = false
@@ -1068,6 +1113,8 @@ extension CallSession: CXProviderDelegate {
                 mark("audio activated")
                 try audioOn(activate: false)
                 readiness?.audioActive(true, for: id)
+                soundOn = true
+                soundMoved(nil)
                 if phase == .on {
                     // CallKit has restored the existing engine after an interruption.
                     // Keep its route and mute state, refresh only the listening receipt.
@@ -1085,6 +1132,7 @@ extension CallSession: CXProviderDelegate {
         MainActor.assumeIsolated {
             guard withCallKit, let id = callID else { return }
             mark("audio deactivated")
+            soundOn = false
             readiness?.audioActive(false, for: id)
             playout.invalidateInput()
             try? AudioManager.shared.setEngineAvailability(.none)

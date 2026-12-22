@@ -12,7 +12,7 @@ import {
   Gauge,
   Star,
 } from 'lucide-react';
-import type { Many, One, Option, Settings, Where } from '../lib/api';
+import { type Many, type One, type Option, type Settings, type Where, program } from '../lib/api';
 import './brain.css';
 import { Bench, Missing, type Save, refusedKey } from './choices';
 import { Check, Disc, Expand, GroupHead, Pane, Segmented, Words, useChoiceKeys } from './glass';
@@ -77,7 +77,12 @@ function together(settings: Settings, next: { manager?: One; hands?: Many }) {
     return { manager, hands };
   return next.manager
     ? { manager, hands: { use: [manager.id], effort: {} } }
-    : { manager: { id: hands.use.find((id) => !local('hands', id)) ?? hands.use[0] }, hands };
+    : {
+        manager: {
+          id: program(settings, hands.use.find((id) => !local('hands', id)) ?? hands.use[0]),
+        },
+        hands,
+      };
 }
 
 // Thinking, under the AI it is for.
@@ -154,9 +159,14 @@ function Choice({
       if (on) {
         if (many) set({ ...hands, use: hands.use.filter((id) => id !== option.id) }); // (never the last one)
       } else {
+        // (another model of a program that is on takes that one's place and its level: a program runs one model at a time)
+        const same = hands.use.find((id) => program(settings, id) === program(settings, option.id));
+        const level = (same && hands.effort[same]) || effort;
         set({
-          use: [...hands.use, option.id],
-          effort: effort ? { ...hands.effort, [option.id]: effort } : hands.effort,
+          use: same
+            ? hands.use.map((id) => (id === same ? option.id : id))
+            : [...hands.use, option.id],
+          effort: level ? { ...hands.effort, [option.id]: level } : hands.effort,
         });
       }
     };

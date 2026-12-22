@@ -28,7 +28,8 @@ HELPER_EFFORTS = ("none", "low")  # thinking off, or on (each helper thinks its 
 # of it has none to set (its harness sets its own), but a cortex or the coordinator asked there directly does: before,
 # the coordinator thought at low while its card said "This model has one".
 MAC_EFFORTS = ("none", "low", "medium", "high")
-PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "MEMORY_CORTEX", "MEMORY_URL"]
+PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "MEMORY_CORTEX", "MEMORY_URL",
+                "WORKER_MODEL_CLAUDE_CODE"]
 # Working Memory: a card that hands back neither a thought nor a change to Feelings but writes what she keeps in mind of
 # where they are and their coming days (her view's My days ahead, core/life.refresh_days, on core/clock.py's upkeep). It
 # writes itself: the coordinator never reads its "When" (that says its real trigger) and a round never runs it.

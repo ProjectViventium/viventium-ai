@@ -135,8 +135,9 @@ On the Mac, open **Settings → Channels → Phone**. Click **Connect your phone
 On the iPhone, open Viventium, scan the code and allow local network access if asked.
 
 Chat opens by itself. Tap **Talk**, **Wing** or **Listen** at the top to start voice, another to change it, and the
-lit one to turn it off. **Listen** is **Listen only** on the Mac. Live words show under the bar.
-Tap the sliders to open **Settings** for the appearance, the face's size, larger captions and permissions.
+lit one to turn it off. **Listen** is **Listen only** on the Mac. Live words show in the conversation.
+The icon beside the sliders shows where the voice plays: tap it for the speaker, the iPhone or your Bluetooth headphones.
+Tap the sliders to open **Settings** for the appearance, the face's size and permissions.
 
 | Chat | Voice, with **Talk** on |
 |---|---|

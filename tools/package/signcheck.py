@@ -8,6 +8,7 @@
   signcheck.py APP --certificate  A release with no Developer ID: every Mach-O signed by the one certificate that
                                   release-signing.json names, with hardened runtime, and none may be debugged. Asked of
                                   codesign, not read: an app can claim any requirement it likes, or our identifier.
+                                  With Sparkle in the app, its launcher must have leave to load it.
   ... --feed URL --update-key KEY The app carries exactly this update feed and EdDSA public key (a wrong key strands
                                   every install: no later update could be accepted).
   ... --previous OLD_APP          Sparkle's own update policy (Sparkle 2.10.1, SUUpdateValidator.m) from the installed
@@ -160,6 +161,8 @@ def check(app: Path, mode: str, pin: dict | None = None) -> list[str]:
                     fails.append(f'{rel}: not signed by the release certificate')
             elif 'adhoc' not in flags:
                 fails.append(f'{rel}: a {mode} build is signed ad-hoc only (flags {flags})')
+            if mode == 'certificate' and rel == LAUNCHER and sparkle and library is not True:
+                fails.append(f'{rel}: no {NO_LIBRARY_CHECK}: macOS would not load Sparkle, and the app stops at launch')
             if library and not (rel == LAUNCHER and sparkle):
                 fails.append(f'{rel}: {NO_LIBRARY_CHECK} only on the launcher, and only with Sparkle in the app')
     if mode == 'certificate':

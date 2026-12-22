@@ -1,9 +1,21 @@
+import LightCore
 import SwiftUI
 
 /// The icons of the page's own bar, drawn from the same set's 24-point outlines (Lucide, ISC licence, as the page's:
 /// docs/dependencies.csv), so nothing changes shape when the native bar takes the page bar's place.
 enum PageIcon: Shape {
     case settings, microphone, microphoneOff, speaker, speakerOff, waiting
+    case iphone, loudspeaker, headphones, car, elsewhere  // (where her voice plays)
+
+    init(_ place: SoundOutput.Place) {
+        self = switch place {
+        case .ear: .iphone
+        case .loud: .loudspeaker
+        case .headphones: .headphones
+        case .car: .car
+        case .other: .elsewhere
+        }
+    }
 
     @MainActor var shown: some View {
         drawn(20).frame(width: 44, height: 44).contentShape(Rectangle())
@@ -79,6 +91,49 @@ enum PageIcon: Shape {
             line(4.9, 19.1, 7.8, 16.2)
             line(2, 12, 6, 12)
             line(4.9, 4.9, 7.8, 7.8)
+        case .iphone:
+            p.addRoundedRect(in: CGRect(x: 5, y: 2, width: 14, height: 20), cornerSize: CGSize(width: 2, height: 2))
+            line(12, 18, 12.01, 18)
+        case .loudspeaker:
+            p.addRoundedRect(in: CGRect(x: 4, y: 2, width: 16, height: 20), cornerSize: CGSize(width: 2, height: 2))
+            line(12, 6, 12.01, 6)
+            p.addEllipse(in: CGRect(x: 8, y: 10, width: 8, height: 8))
+            line(12, 14, 12.01, 14)
+        case .headphones:
+            p.move(to: CGPoint(x: 3, y: 14))
+            corner(8, 14, 8, 21, 2)
+            corner(8, 21, 3, 21, 2)
+            corner(3, 21, 3, 12, 2)
+            p.addLine(to: CGPoint(x: 3, y: 12))
+            turn(12, 12, 9, 180, 360)
+            corner(21, 21, 16, 21, 2)
+            corner(16, 21, 16, 14, 2)
+            corner(16, 14, 21, 14, 2)
+            p.addLine(to: CGPoint(x: 21, y: 14))
+        case .car:
+            p.move(to: CGPoint(x: 19, y: 17))
+            corner(22, 17, 22, 13, 1)
+            corner(22, 11.3, 18.5, 10, 2)
+            p.addLine(to: CGPoint(x: 16, y: 10))
+            corner(13.4, 6, 11, 6, 2.2)
+            corner(5.6, 6, 3.4, 10, 2)
+            corner(2, 12, 2, 17, 3)
+            corner(2, 17, 5, 17, 1)
+            p.addLine(to: CGPoint(x: 5, y: 17))
+            p.addEllipse(in: CGRect(x: 5, y: 15, width: 4, height: 4))
+            line(9, 17, 15, 17)
+            p.addEllipse(in: CGRect(x: 15, y: 15, width: 4, height: 4))
+        case .elsewhere:
+            p.move(to: CGPoint(x: 5, y: 17))
+            corner(2, 17, 2, 3, 2)
+            corner(2, 3, 22, 3, 2)
+            corner(22, 3, 22, 17, 2)
+            corner(22, 17, 19, 17, 2)
+            p.addLine(to: CGPoint(x: 19, y: 17))
+            p.move(to: CGPoint(x: 12, y: 15))
+            p.addLine(to: CGPoint(x: 17, y: 21))
+            p.addLine(to: CGPoint(x: 7, y: 21))
+            p.closeSubpath()
         }
         return p.applying(CGAffineTransform(scaleX: rect.width / 24, y: rect.height / 24).concatenating(.init(translationX: rect.minX, y: rect.minY)))
     }

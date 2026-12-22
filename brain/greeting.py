@@ -28,7 +28,7 @@ from typing import NamedTuple
 from livekit.agents import APIConnectOptions, function_tool
 from livekit.agents.llm import ChatContext
 
-from core import jobs, relationship
+from core import helpers, jobs, relationship
 from core.state import STATE_ROOT, closed_dir, logs, setting
 
 FILE = STATE_ROOT / "core" / "next-greeting.json"
@@ -306,8 +306,10 @@ async def _drafted(mind, system: str, user: str, tool, read, options: APIConnect
     chat.add_message(role="system", content=system)
     chat.add_message(role="user", content=user)
     name = tool.info.name
+    # (a Claude model that always reasons refuses a forced tool: asked by the words alone, as LiveKit does for those it knows)
+    choice = "auto" if getattr(mind, "model", "") in helpers.CLAUDE_REASONS else "required"
     async with asyncio.timeout(options.timeout), mind.chat(
-            chat_ctx=chat, tools=[tool], tool_choice="required", parallel_tool_calls=False,
+            chat_ctx=chat, tools=[tool], tool_choice=choice, parallel_tool_calls=False,
             conn_options=dataclasses.replace(options, max_retry=0)) as stream:
         async for chunk in stream:
             for call in chunk.delta.tool_calls if chunk.delta else ():
