@@ -126,7 +126,7 @@
     },
     "docs/02_Architecture_and_Components.md": {
       "executable": false,
-      "sha256": "0f88e8d9063679bfea3c3085f8dff7a41d2adcadab6c10e5be747f086a0e724e"
+      "sha256": "6f8a5d91c20f5c4bab5ae71966735420bda4add291edf11ded5173076d715997"
     },
     "docs/03_Bootstrap_Auth_and_Identity_Projection.md": {
       "executable": false,
@@ -1460,13 +1460,17 @@
       "executable": false,
       "sha256": "d7cdab977ea7597d3ac6353c8fa477fd653a2ba168c2f6aa04c39e5c730e1c42"
     },
+    "runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py": {
+      "executable": false,
+      "sha256": "68ea435f3f48975549845a0a1aae5c693cafce69c4c923984977cacdb3ae3e9e"
+    },
     "runtime_phase1/src/workers_projects_runtime/grok_auth.py": {
       "executable": false,
       "sha256": "5433be45bbfd94cc119b0b90317849bbe9fc93949358057b3b69824a61a6d4a0"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_control.py": {
       "executable": false,
-      "sha256": "058a98c3f47540162afad300efa3fa9bd79b23d573899a3e84d24434a102dae3"
+      "sha256": "d4613bb9b222aba9fc409308e0329f5f633434caeda071ab6ba2d09751420d2f"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_native_warm.py": {
       "executable": false,
@@ -1478,7 +1482,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_runtime.py": {
       "executable": false,
-      "sha256": "03f3be673a71a944b3b2d08276313998fff13a7e0c4ab20dccbb15843dae74f1"
+      "sha256": "24f804c2b1bb1eb1d1d5139134ccad770155a818a26204f9d8b1fe9d8b82a4f3"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_websocket.py": {
       "executable": false,
@@ -2686,7 +2690,7 @@
     },
     "runtime_phase1/tests/test_grok_external_auth.py": {
       "executable": false,
-      "sha256": "68b557cf42d048aa16630ceaaf155c6878f3ec2f59776193931ac2e994e04284"
+      "sha256": "40b7eca36b4414ae5b827a36815c007a3c535b7a664d20e8a01294106fd8a75f"
     },
     "runtime_phase1/tests/test_grok_mission_input.py": {
       "executable": false,
@@ -3616,6 +3620,9 @@
     },
     "xperfect-0067-workers-report-no-usage.patch": {
       "sha256": "2da350d3b77974381724108738049c05637f9c89ab0855cbb79a08657e1e490e"
+    },
+    "xperfect-0068-a-grok-worker-asks-before-more-commands.patch": {
+      "sha256": "6bcec79cfb6b16c2a38df2ec9186e2eac84c848f9d979594275d845c935e344b"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

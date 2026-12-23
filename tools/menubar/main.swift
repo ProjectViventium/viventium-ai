@@ -1208,7 +1208,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "aaf5f40ac792363abb5104060c51e0fdd1c1ce70825a55ead75cfc0bf413f842 packaged",  // build 68, a test
                                  "675e2f061f0338fe0ce344e3acf610fcb074d1762495b3bd25a54fddf78e4875 packaged",  // release 150
                                  "45cf0055dabb0b33d1209e845386c39cfa77b5ee38e5eae25c98a5542a02ffee packaged",  // release 153
-                                 "8efd2f2009b843de18b1965c8cbec64a14656cef3f63cd3950afb87983d26966 packaged"  // release 154
+                                 "8efd2f2009b843de18b1965c8cbec64a14656cef3f63cd3950afb87983d26966 packaged",  // release 154
+                                 "62e9c029cb7158ccc30eb664dfc77e61b868f81760b6fb48572746a2f8471a92 packaged"  // release 155
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()

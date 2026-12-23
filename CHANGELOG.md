@@ -2,6 +2,21 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 156 · 23 December 2026
+
+Still 0.5.3. Workers that run on Grok now ask for your OK in some cases where they did not before.
+
+- Do you use Grok for Workers? Then this update is worth having.
+- Also new since release 154: Soulface laughs, sighs and looks sad or surprised along with the conversation.
+- You hear a Claude or Codex Worker's result sooner, and pressing Allow no longer cuts Viventium AI off.
+- Grok as your only account? "On it" now gets the job going. Before, it could stay at those words.
+
+### Also in this release
+
+- Everything from release 155 is in it.
+- Known limits: the ones listed under release 155. And a Grok Worker may now ask a little more often than before, even
+  just to look something up.
+
 ## 0.5.3 · release 155 · 22 December 2026
 
 Still 0.5.3. Now Soulface shows feelings, and results reach you sooner.

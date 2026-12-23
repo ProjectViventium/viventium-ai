@@ -1,0 +1,399 @@
+diff --git a/docs/02_Architecture_and_Components.md b/docs/02_Architecture_and_Components.md
+index 447de7b..40c71ac 100644
+--- a/docs/02_Architecture_and_Components.md
++++ b/docs/02_Architecture_and_Components.md
+@@ -637,7 +637,12 @@ again when the session opens. The run always starts a fresh process. Each questi
+ With deny rules set, Grok's always-approve still asks about a shell command it cannot split into simple segments;
+ under a grant such a request is refused at once with Grok's own reject option and never published, so no one,
+ the Worker included (its home holds the mailbox), can approve it.
+-An ungranted run or a coordinator keeps its config as it is. The native Grok gate is unchanged, so
++Grok runs some commands without a question, by a list of its own. An attended run therefore starts with a check of
++xPerfect's in its private home, put there at every start: Grok's own hook before a shell line (`grok_ask_hook.py`).
++It leaves a line to that list only when it is written plainly; for every other line it answers "ask", so the person
++decides. Grok's own ask rules and `GROK_REMEMBER_TOOL_APPROVALS=false` stand beside it. All three only add questions.
++A home they cannot be put into does not start. What the check writes into the question itself is taken off again
++before anyone sees it. Any other ungranted run or a coordinator keeps its config as it is. The native Grok gate is unchanged, so
+ restricted/zero-tool mode still wins.
+ 
+ The host owns internal lifecycle bookkeeping. Its work log and native journal preserve run
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py b/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py
+new file mode 100644
+index 0000000..9f015a3
+--- /dev/null
++++ b/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py
+@@ -0,0 +1,118 @@
++"""Grok's check before a shell line runs (its PreToolUse hook, written by grok_runtime._prepare_asks).
++
++Grok runs some commands without a question, by a list of its own. This leaves a line to that list only when it is written
++plainly. Every other line is answered with "ask", so a person decides. It can only ever add a question. Standard library
++only, run with -I: nothing beside it loads.
++
++RULES are Grok's own ask rules, beside it.
++"""
++import json
++import re
++import sys
++
++_TOKEN = re.compile(r'''
++    (?P<quiet> (?: [12&]?>>?\ ?/dev/null | 2>&1 ) (?=[\ |&;\n]|$) )
++  | (?P<word> (?: [^\s'"\\$`!\#<>|&;(){}^] | '[^'\n]*' | "(?:[^"\\$`!\n]|\\[^"\\$`!\n]|\$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_\[]))*"
++        | \$[A-Za-z_][A-Za-z0-9_]*(?![A-Za-z0-9_\[]) )+ )
++  | (?P<end> \|\|? | &&? | ; | \n )
++  | (?P<gap> \ + )''', re.X)
++# No option of these runs a program or writes into a file somebody has
++_LOOKS = frozenset('ls cat pwd cd whoami uptime head tail wc tr cut echo grep sleep touch mkdir true false'.split())
++# Of these, only with options that are named here
++_SORT = re.compile(r'-[bdfgiMhnRrsuVz]*(?:k[0-9.,bdfgiMhnRr]*)?|-t(?:[^\'"*?\[]|\'[^\']\'|"[^"]")?')
++# (more than a plain list asks)
++_PS = re.compile(r'(?: -?[aAcfhjlmMrSTuvwxX]+)?(?: -[aAcfhjlmMrSTuvwxX]+| -[optU] [A-Za-z0-9_%=.:,]+)*')
++_GIT = frozenset('status log diff show rev-parse ls-files'.split())
++_GIT_BRANCH = frozenset('-a -r -v -vv --all --remotes --verbose --list --show-current'.split())
++
++_NAMES = ('ls cat pwd date whoami hostname uptime grep rg ps head tail wc sort uniq tr cut echo printf cd pushd popd sleep '
++          'timeout touch mkdir set git kubectl').split()
++_IN_FRONT = 'env nice timeout ionice chrt stdbuf exec command builtin'.split()
++_REST = '[!|&;<>0-9\n]'
++RULES = tuple('Bash(' + rule.replace('\\', '\\\\') + ')' for rule in (
++    '*#*', '*<*', '*[\r\v\f]*', '*[! \t]\\\n*',
++    *(f'*{name}\\[ \t]*' for name in _NAMES),
++    *(f'*{sign}{name} *' for name in _IN_FRONT for sign in ('/', '\\')),
++    *(f'{name} *{{*' for name in _IN_FRONT[:6]),
++    'set *', 'printf -*', 'printf \\-*', 'printf ""*', "printf ''*", """printf ["']-["']*""", 'printf [*?{[]*',
++    f'*/dev/null[ \t]{_REST}*', '*/dev/null[ \t][0-9]', '*/dev/null[ \t][0-9][!>]*', """*/dev/null["'\\]*""", '*/dev/std*',
++    '*>& *', '*>&-*', f'*>&[0-9][ \t]{_REST}*', '*>&[0-9][ \t][0-9]', '*>&[0-9][ \t][0-9][!>]*',
++    *(f'{name} *{part}*' for name in ('git', 'sort', 'uniq', 'rg', 'ps', 'kubectl') for part in (
++        """[A-Za-z-]["'\\][A-Za-z=./-]""", '""', "''", '\\-', '{*,*}', '{*..*}')),
++    *(f'git *grep *-{part}*' for part in ('[a-zA-Z0-9]*O[a-z0-9./~]', '[a-zA-Z0-9]O', '[a-zA-Z0-9][a-zA-Z0-9]O')),
++    'git *branch *-[dDmMCf]*', 'git *branch *--e*',
++    'ps *[?*[]*', *(f"ps {start}{'[A-Za-z]' * n}[eE]*" for start in ('', '*-') for n in range(5))))
++
++
++def _known(words):
++    name, *rest = words
++    if name in _LOOKS:
++        return True
++    if name == 'git' and rest[:1] == ['--no-pager']:
++        del rest[0]
++    if name == 'printf':  # (only what stands first could be an option)
++        rest = rest[:1]
++    # A word that may be an option
++    if any(word[0] != '-' and re.match(r'''["']*-|(?:""|\'\')*[*?\[]''', word) or '$' in word for word in rest):
++        return False
++    options = [word for word in rest if word.startswith('-') and word != '--']
++    if any(re.search(r'''["'*?\[]''', option.split('=')[0]) for option in options) and name != 'sort':
++        return False
++    if name == 'sort':
++        return all(_SORT.fullmatch(option) for option in options)
++    if name == 'uniq':
++        return all(re.fullmatch('-[cdui]+', option) for option in options) and len(rest) - len(options) < 2 \
++            and not re.search(r'[*?\[]', ''.join(rest))
++    if name == 'ps':
++        return bool(_PS.fullmatch(''.join(' ' + word for word in rest)))
++    if name == 'date':
++        return all(re.match(r'''-u$|["']?\+''', word) for word in rest)
++    if name == 'hostname':
++        return not rest
++    if name == 'printf':
++        return bool(rest) and not options
++    if name == 'rg':
++        return not any(re.match(r'--(?:pre|host|search-zip)|-[A-Za-z0-9]*z', option) for option in options)
++    if name == 'git' and rest and rest[0] == 'branch':
++        return all(word in _GIT_BRANCH for word in rest[1:])
++    if name == 'git' and rest and rest[0] in _GIT:
++        return not any(re.match(r'--o(?!neline$)|--ext|-O', option) for option in options)
++    return False
++
++
++def plain(line):
++    """Whether a shell line is written plainly, of programs that are left to Grok's own list."""
++    if any(sign != '\n' and not sign.isprintable() for sign in line):
++        return False
++    at, words, closed = 0, [], False
++    while at < len(line):
++        token = _TOKEN.match(line, at)
++        if token is None:
++            return False
++        at, kind = token.end(), token.lastgroup
++        if kind == 'word':
++            if closed:
++                return False
++            words.append(token[0])
++        elif kind == 'quiet':
++            closed = True
++        elif kind == 'end':
++            if words and not _known(words):
++                return False
++            words, closed = [], False
++    return not words or _known(words)
++
++
++def answer(event):
++    if event.get('toolInputTruncated'):
++        return False
++    return plain(event['toolInput']['command'])
++
++
++if __name__ == '__main__':
++    try:
++        quiet = answer(json.load(sys.stdin))
++    except Exception:  # (what it cannot read, a person decides)
++        quiet = False
++    print(json.dumps({'decision': 'allow'} if quiet else
++                     {'decision': 'ask', 'reason': 'This command is not one of the plain looks that run without a question.'}))
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_control.py b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+index 5858b7c..4063969 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_control.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+@@ -36,6 +36,23 @@ def write_private(path, value, *, managed_acl=False, first_writer=False):
+         temporary.unlink(missing_ok=True)
+ 
+ 
++def without_own_ask(params):
++    """Grok's question as it asks it by itself. When the check of ours (grok_ask_hook) asked for it, Grok names the check
++    in the title and in a field of its own; neither is part of the operation a person decides on."""
++    meta = params.get('_meta') if isinstance(params, dict) else None
++    asked = meta.get('hookAsk') if isinstance(meta, dict) else None
++    name = asked.get('hookName') if isinstance(asked, dict) else None
++    if not isinstance(name, str) or not name.startswith('global/xperfect-asks:'):
++        return params
++    params = {**params, '_meta': {key: value for key, value in meta.items() if key != 'hookAsk'}}
++    if not params['_meta']:
++        del params['_meta']
++    call, note = params.get('toolCall'), f" \u2014 hook '{name}' asks: {asked.get('reason')}"
++    if isinstance(call, dict) and isinstance(call.get('title'), str) and call['title'].endswith(note):
++        params['toolCall'] = {**call, 'title': call['title'][:-len(note)]}
++    return params
++
++
+ def read_message(path):
+     if path.is_symlink() or path.stat().st_size > 256 * 1024:
+         raise ValueError('Invalid Grok control message')
+@@ -155,6 +172,7 @@ class ControlMailbox:
+         # An exact run-bound internal transport grant already authorizes these
+         # internal tools. Select only this turn's allow-once option. Every other
+         # native tool or MCP server keeps the ordinary owner prompt.
++        params = without_own_ask(params)
+         call = params.get('toolCall') if isinstance(params, dict) else None
+         raw = call.get('rawInput') if isinstance(call, dict) else None
+         tool_name = raw.get('tool_name') if isinstance(raw, dict) else None
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+index 0aed886..8a52631 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+@@ -7,6 +7,7 @@ import fcntl
+ import math
+ import os
+ from pathlib import Path
++import shlex
+ import shutil
+ import stat
+ import sys
+@@ -18,6 +19,7 @@ from .application_boundary import launch_authority_for
+ from .bootstrap import bootstrap_env_for, bootstrap_bundle_for, native_profile_tool_access_instructions, native_instruction_before_tail, worker_prompt_layer_producer
+ from .agent_builder_control import conversation_output_schema, conversation_output_contract_instructions, conversation_controls_from_schema
+ from .mission_provider_accounts import apply_bound_provider_account_environment, native_current_account_allowed
++from . import grok_ask_hook
+ from .auth import _env_bool, multi_user_security_enabled, native_installed_owner_id
+ from .grok_acp import EXTERNAL_AUTH_MEMORY_PATH, validated_session_model
+ from .grok_native_warm import GrokNativeWarmMixin
+@@ -86,29 +88,30 @@ def _grok_conversation_skill_config(text):
+     raise ValueError('Grok skill policy could not preserve the existing TOML document')
+ 
+ 
+-def _grok_config_with_deny(text, rule):
+-    """Add one rule to [permission].deny without rewriting unrelated TOML bytes (as the skill policy does)."""
++def _grok_config_with_rules(text, added, kind):
++    """Add rules to [permission].deny or .ask without rewriting unrelated TOML bytes (as the skill policy does)."""
+     original = tomllib.loads(text)
+     permission = original.get('permission', {})
+     if not isinstance(permission, dict):
+         raise ValueError('Grok permission configuration must be a table')
+-    deny = permission.get('deny', [])
+-    if not isinstance(deny, list) or any(not isinstance(item, str) for item in deny):
+-        raise ValueError('Grok deny rules must be a list of rule strings')
+-    if rule in deny:
++    rules = permission.get(kind, [])
++    if not isinstance(rules, list) or any(not isinstance(item, str) for item in rules):
++        raise ValueError(f'Grok {kind} rules must be a list of rule strings')
++    added = [rule for rule in dict.fromkeys(added) if rule not in rules]
++    if not added:
+         return text
+-    expected = {**original, 'permission': {**permission, 'deny': [*deny, rule]}}
+-    value = json.dumps(rule, ensure_ascii=False)
++    expected = {**original, 'permission': {**permission, kind: [*rules, *added]}}
++    value = ', '.join(json.dumps(rule, ensure_ascii=False) for rule in added)
+     # Accept an insertion only when its parsed document changes this one list.
+     candidates = []
+     if 'permission' not in original:
+-        candidates.append((len(text), '\n[permission]\ndeny = [' + value + ']\n'))
+-    elif 'deny' not in permission:
+-        candidates.append((0, 'permission.deny = [' + value + ']\n'))
+-        candidates.append((len(text), '\ndeny = [' + value + ']\n'))
+-        candidates.extend((i + 1, 'deny = [' + value + ']\n')
++        candidates.append((len(text), f'\n[permission]\n{kind} = [' + value + ']\n'))
++    elif kind not in permission:
++        candidates.append((0, f'permission.{kind} = [' + value + ']\n'))
++        candidates.append((len(text), f'\n{kind} = [' + value + ']\n'))
++        candidates.extend((i + 1, f'{kind} = [' + value + ']\n')
+                           for i, char in enumerate(text) if char == '\n')
+-        candidates.extend((i, prefix + 'deny = [' + value + ']')
++        candidates.extend((i, prefix + f'{kind} = [' + value + ']')
+                           for i, char in enumerate(text) if char == '}' for prefix in ('', ', '))
+     else:
+         candidates.extend((i, addition) for i, char in enumerate(text) if char == ']'
+@@ -120,7 +123,7 @@ def _grok_config_with_deny(text, rule):
+                 return candidate
+         except tomllib.TOMLDecodeError:
+             continue
+-    raise ValueError('Grok deny rules could not preserve the existing TOML document')
++    raise ValueError(f'Grok {kind} rules could not preserve the existing TOML document')
+ 
+ 
+ def _grok_conversation_output_schema(schema):
+@@ -274,6 +277,25 @@ class GrokBuildRuntime(BaseCliWorkerRuntime):
+         except (OSError, ValueError) as exc:
+             raise ProviderAuthenticationMissingError('Grok Worker sign-in could not be configured.') from exc
+ 
++    def _prepare_asks(self, home):
++        """Give an attended Worker's private home the check before a shell line (grok_ask_hook), at every start: a home
++        made before it gets it too. It has no part in a run without a person: such a home runs attended or not at all."""
++        path, hooks, check = home / 'config.toml', home / 'hooks', str(Path(__file__).with_name('grok_ask_hook.py'))
++        try:
++            before = path.read_text()
++            after = _grok_config_with_rules(before, grok_ask_hook.RULES, 'ask')
++            if after != before:
++                _atomic_write_private_text(path, after)
++            if hooks.is_symlink():
++                raise ValueError('Native worker hooks must not be a symlink')
++            hooks.mkdir(exist_ok=True, mode=0o700)
++            # (a release that is gone says nothing: Python's own "no such file" would refuse every command)
++            _atomic_write_private_text(hooks / 'xperfect-asks.json', json.dumps({'hooks': {'PreToolUse': [{
++                'matcher': 'Bash|monitor', 'hooks': [{'type': 'command', 'timeout': 60, 'command':
++                    f'[ ! -f {shlex.quote(check)} ] || {shlex.join([sys.executable, "-I", "-S", check])}'}]}]}}))
++        except (OSError, ValueError) as exc:
++            raise RuntimeErrorBase('Grok could not be told in this Worker\'s home which commands always ask') from exc
++
+     def _prepare_conversation_skills(self, worker, home):
+         # This is the persisted worker lane, not a run-local bootstrap option.
+         # Mission homes and the shared native account home are never changed.
+@@ -337,9 +359,8 @@ class GrokBuildRuntime(BaseCliWorkerRuntime):
+                 if path.is_symlink():
+                     raise ValueError('Native worker config changed to a symlink')
+                 before = path.read_bytes().decode('utf-8') if path.exists() else ''
+-                after = before
+-                for rule in (*rules, f'Edit({native_home}/config.toml)'):  # (and the file itself unedited)
+-                    after = _grok_config_with_deny(after, rule)
++                # (and the file itself unedited)
++                after = _grok_config_with_rules(before, (*rules, f'Edit({native_home}/config.toml)'), 'deny')
+                 if after != before:
+                     _atomic_write_private_text(path, after)
+         except (OSError, UnicodeError, ValueError) as exc:
+@@ -430,6 +451,8 @@ class GrokBuildRuntime(BaseCliWorkerRuntime):
+             if env.get('GROK_AUTH_PATH') or env.get('XAI_API_KEY'):
+                 raise ProviderAuthenticationMissingError('Grok Worker has conflicting account authority.')
+             self._prepare_external_auth(home, command)
++            self._prepare_asks(home)
++            env['GROK_REMEMBER_TOOL_APPROVALS'] = 'false'
+             _atomic_write_private_text(marker, '1\n')
+             env['WPR_GROK_ATTENDED'] = '1'
+             env['WPR_GROK_AUTH_OFF_PATH'] = settings
+diff --git a/runtime_phase1/tests/test_grok_external_auth.py b/runtime_phase1/tests/test_grok_external_auth.py
+index 0f4ab11..436b61f 100644
+--- a/runtime_phase1/tests/test_grok_external_auth.py
++++ b/runtime_phase1/tests/test_grok_external_auth.py
+@@ -1,14 +1,16 @@
+ import json
+ import os
++import subprocess
+ import sys
++import tomllib
+ from io import StringIO
+ 
+ import pytest
+ 
+-from workers_projects_runtime import grok_acp, grok_acp_runner
++from workers_projects_runtime import grok_acp, grok_acp_runner, grok_ask_hook, grok_control
+ from workers_projects_runtime.failure_classification import classify_cli_failure, classify_runtime_error
+ from workers_projects_runtime.grok_runtime import GrokWorkerAuthDisabledError, HostGrokBuildRuntime
+-from workers_projects_runtime.openclaw_runtime import ProviderAuthenticationMissingError
++from workers_projects_runtime.openclaw_runtime import ProviderAuthenticationMissingError, RuntimeErrorBase
+ 
+ 
+ def test_local_provider_declares_auth_in_a_fresh_private_worker_home(tmp_path, monkeypatch):
+@@ -31,7 +33,8 @@ def test_local_provider_declares_auth_in_a_fresh_private_worker_home(tmp_path, m
+     env = runtime._native_environment(worker, host=True)
+ 
+     config = home / 'config.toml'
+-    assert config.read_text() == f'\n[auth]\nauth_provider_command = {json.dumps(command)}\n'
++    written = f'\n[auth]\nauth_provider_command = {json.dumps(command)}\n'
++    assert config.read_text() == written + '\n[permission]\nask = ' + json.dumps(list(grok_ask_hook.RULES), ensure_ascii=False) + '\n'
+     assert config.stat().st_mode & 0o777 == 0o600
+     assert home.stat().st_mode & 0o777 == 0o700
+     assert env['GROK_AUTH_PATH'] == '/dev/null/auth.json'
+@@ -47,7 +50,65 @@ def test_local_provider_declares_auth_in_a_fresh_private_worker_home(tmp_path, m
+     monkeypatch.delenv('WPR_GROK_AUTH_PROVIDER_COMMAND')
+     with pytest.raises(ProviderAuthenticationMissingError):
+         runtime._native_environment(worker, host=True)
+-    assert config.read_text() == f'\n[auth]\nauth_provider_command = {json.dumps(command)}\n'
++    assert config.read_text().startswith(written)
++    monkeypatch.setenv('WPR_GROK_AUTH_PROVIDER_COMMAND', command)
++
++    # The check before a shell line starts from this home, says "ask" for what it cannot read or does not know as a look,
++    # and nothing at all once its release is gone.
++    assert env['GROK_REMEMBER_TOOL_APPROVALS'] == 'false'
++    group, = json.loads((home / 'hooks' / 'xperfect-asks.json').read_text())['hooks']['PreToolUse']
++    assert group['matcher'] == 'Bash|monitor'
++    check = group['hooks'][0]['command']
++    for told, decision in (('{"toolInput": {"command": "ls -la"}}', 'allow'), ('{"toolInput": {"command": "rm x"}}', 'ask'),
++                           ('{"toolInput": {"command": "ls"}, "toolInputTruncated": true}', 'ask'),
++                           ('{"toolInput": "ls -la"}', 'ask'), ('not JSON', 'ask')):
++        said = subprocess.run(['/bin/sh', '-c', check], input=told, capture_output=True, text=True, cwd=tmp_path)
++        assert (said.returncode, json.loads(said.stdout)['decision']) == (0, decision), told
++    gone = subprocess.run(['/bin/sh', '-c', check.replace('grok_ask_hook.py', 'gone.py')], capture_output=True, text=True)
++    assert (gone.returncode, gone.stdout) == (0, '')
++
++    # A home made before these rules, with rules of its own, gets them beside those and only once; one they cannot be
++    # put into does not start.
++    config.write_text(written + '[permission]\nallow = ["Bash(npm test)"]\nask = [\n  "Bash(git push*)", # theirs\n]\n')
++    for _ in range(2):
++        runtime._native_environment(worker, host=True)
++        assert tomllib.loads(config.read_text())['permission'] == {
++            'allow': ['Bash(npm test)'], 'ask': ['Bash(git push*)', *grok_ask_hook.RULES]}
++    config.write_text(written + '[permission]\nask = "Bash(git push*)"\n')
++    with pytest.raises(RuntimeErrorBase, match='which commands always ask'):
++        runtime._native_environment(worker, host=True)
++
++
++@pytest.mark.parametrize('line', [
++    'ls -la "My Folder" | grep x', "grep -n 'def f(' a.py 2>/dev/null", 'cd src && git --no-pager log --oneline -5 | head -3',
++    'sort -t, -k2,2n a.csv | uniq -c | sort -rn', 'date "+%F %H:%M"', "printf '%s\\n' \"$HOME\"", 'ls\npwd', 'git diff HEAD~1 -- a.py',
++    "rg -n --glob '*.py' foo", 'wc -l *.csv 2>&1; echo ---', 'mkdir -p a/b && touch a/b/c',
++    'ps', 'ps aux | grep node', 'ps -ax -o pid,command', 'ps -p 12 -o rss='])
++def test_a_plain_look_is_left_to_groks_own_list(line):
++    assert grok_ask_hook.plain(line)
++
++
++@pytest.mark.parametrize('line', [
++    'ls # a', 'ls > a', 'ls < a', 'ls a\\ b', 'ls $(pwd)', 'ls `pwd`', 'ls {a,b}', 'ls\ta', 'ls\ra', 'ls\u00a0a', '(ls)', '! ls', './ls', 'a/env ls',
++    'env ls', 'A=1 ls', 'set -e', 'export A=1', 'l""s', "'ls' a", '"$A" a', '$A a', 'sort -o a b', 'sort -T a b', 'uniq a b', 'uniq a*',
++    'printf -v a b', "printf ''-v a b", 'date 0101', 'hostname a', 'git -c a=b log', 'git log --output=a', 'git diff --ou"t"=a', 'git grep a',
++    'git branch a', 'rg --pre a b', 'rg "--pre" a b', 'rg --p"re" a b', 'rg * b', 'rg ""* b', 'rg $A b', 'rg -nz a', 'ls 2>/dev/null a',
++    'ls 2>/dev/null/a', 'ls >&2', 'ls "a', "ls 'a\nb'", 'ls "$A[1]"', 'ls $A[1]', 'ls ${A}', 'find .', 'python3 -c 1', 'if', 'ls; rm a',
++    'ps -E', 'ps e', 'ps auxe', 'ps aux e', 'ps aux -E', 'ps -wwE', 'ps -?', 'ps a*', 'ps -[E]', "ps -'E'", 'ps -o pid E', 'ps -ef', 'ps -u E'])
++def test_every_other_line_is_asked_about(line):
++    assert not grok_ask_hook.plain(line)
++
++
++def test_a_question_our_check_asked_for_looks_like_groks_own():
++    own = {'sessionId': 's', 'toolCall': {'toolCallId': 'c', 'kind': 'execute', 'title': 'Execute `rm x`'}, 'options': []}
++    name = 'global/xperfect-asks:pre_tool_use[0].hooks[0]'
++    asked = {**own, 'toolCall': {**own['toolCall'], 'title': f"Execute `rm x` \u2014 hook '{name}' asks: Why."},
++             '_meta': {'hookAsk': {'hookName': name, 'reason': 'Why.'}}}
++    assert grok_control.without_own_ask(asked) == own
++    assert grok_control.without_own_ask({**asked, '_meta': {**asked['_meta'], 'other': 1}}) == {**own, '_meta': {'other': 1}}
++    theirs = {**asked, '_meta': {'hookAsk': {'hookName': 'global/theirs:0', 'reason': 'Why.'}}}
++    for untouched in (own, theirs, None):
++        assert grok_control.without_own_ask(untouched) is untouched
+ 
+ 
+ @pytest.mark.parametrize('section', ['auth', 'grok_com_config'])
