@@ -168,7 +168,10 @@ def in_keychain(item: str) -> bool:
 
 
 def signed_in(harness: str, run=subprocess.run) -> bool:
-    """Whether the native status contract proves this harness is signed in."""
+    """Whether the native status contract proves this harness is signed in. One without a sign-in status to tell (Grok) is not
+    asked: its answer could only be no, and it was its list of models, thrown away (as settings/runtime.signed_in)."""
+    if connection(harness, 0) != Connection.CONNECTED:
+        return False
     name, command = SIGN_INS[harness]
     try:
         done = run(command, capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)

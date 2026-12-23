@@ -390,6 +390,8 @@ def _apply(root: Path, folder: Path) -> None:
         target = place(root, rel)
         target.unlink(missing_ok=True)
         _sync(target.parent)
+    # What comes back was chosen: a model its files do not name is the one Settings showed (settings/service.undecided).
+    _path(_base(root, "logs"), ".models-first").unlink(missing_ok=True)
 
 
 def _roots(root: Path) -> dict:

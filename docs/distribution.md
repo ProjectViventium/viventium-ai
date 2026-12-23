@@ -141,8 +141,9 @@ the release's feed. A wrong key would strand every install: no later update coul
 Releases and their signed feed need a **public, ungated host**; a private repository cannot serve
 Sparkle. The feed is the website's own `updates/appcast.xml`: each release replaces it, and after the deploy a GET of
 the feed URL must return the release's file byte for byte. A release is Developer ID signed and notarized, or, with
-`--own-certificate`, signed with the release certificate and Apple's steps left out (macOS then asks for Open Anyway at the
-first open). It is never signed ad-hoc. Build it
+`--own-certificate`, the app signed with the release certificate and Apple's steps left out (macOS then asks for Open Anyway at
+the first open). Its disk image carries no signature of its own: macOS would stop a signed one that Apple does not know
+before the installer's window is seen; the feed's signature covers its bytes. A release is never signed ad-hoc. Build it
 from the public source, never from a working copy that holds anything private.
 
 With the release certificate, name three things: `VX_SIGN_KEYCHAIN`, the file that holds its key;
@@ -155,7 +156,7 @@ could run inside it with what the person allowed. Run
 `tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.3-156 0.5.3 156 \
+tools/package/release.sh --dry-run v0.5.3-157 0.5.3 157 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 

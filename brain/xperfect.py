@@ -151,6 +151,35 @@ def refusal(status: int, text: str = "", typed: bool = False) -> RuntimeError:
     return error
 
 
+async def stop_turn(xp, conversation: str, turn: str) -> None:
+    """Have a coordinator's own turn that has nothing to do stopped. A 409 says it had moved on: nothing left to stop. A
+    turn that ends by itself in the same moment has xPerfect answer 500 ("Run stop ownership changed before
+    finalization", 1 of 10 recorded); its stop is made to be asked again (its provider's cancel: "Repeated Stop must
+    finish that interrupted handoff"), so it is, STOP_TRIES times at most. Raises what it was last refused with."""
+    for left in reversed(range(STOP_TRIES)):
+        try:
+            await xp._call("POST", f"/v1/coordinator/conversations/{conversation}/turns/{turn}/stop", {})
+            return
+        except RuntimeError as e:
+            if "409" in str(e):
+                return
+            if status_of(e) < 500 or not left:
+                raise
+        await asyncio.sleep(STOP_PAUSE)
+
+
+async def stop_turn_of(xp, conversation: str, turn: str) -> None:
+    """stop_turn for a job already given to its Worker: a refused stop is never the job's own ("could not start" had
+    been told of a job that ran); its goal says how it goes. xPerfect away is raised as it is: the admission is taken up
+    again (Workers._admit)."""
+    try:
+        await stop_turn(xp, conversation, turn)
+    except Unreachable:
+        raise
+    except RuntimeError as e:
+        log.warning("%s: its coordinator's own turn was not stopped (%s); the job is with its Worker", conversation, e)
+
+
 def code_of(error: BaseException) -> str:
     """xPerfect's typed code of its own refusal (goal_budget_exceeded: her conversation is full), or "" for any other
     error or a refusal without one. A caller decides by it, never by the words."""
@@ -200,6 +229,7 @@ EFFORT_ENV = {"claude-code": "WPR_CLAUDE_CODE_EFFORT", "codex-cli": "WPR_CODEX_C
 OWNER_SETUP = {"WPR_CLAUDE_CODE_OWNER_SETUP": "1"}
 # The other Workers' search of a whole home folder stays out of other apps' data, where macOS would stop the job to ask.
 SEARCH = {"RIPGREP_CONFIG_PATH": str(Path(__file__).resolve().parent / "worker-search.txt")}
+STOP_TRIES, STOP_PAUSE = 4, 0.5  # a coordinator's own turn: how often its stop is asked, s between (stop_turn)
 THINK_GOAL = "think"  # an owned run's one goal (think(owned=True))
 # The held Grok grant path remains available to stand-in tests. The proof
 # binds the Worker, expiry and deny list to xPerfect's private grant key.
@@ -1003,6 +1033,12 @@ def _facts(run: dict) -> dict:
             "required": parsed("capacity_required_json"), "retry_after": 0.0}
 
 
+ROOM_WHY = {"family_lane": "every Worker place here is in use", "mutation_scope": "another project is running on this "
+            "computer, and projects here run one at a time", "account": "this account's runs are all in use",
+            "tenant": "every run allowed here is in use", "resource_pressure": "this Mac is short of memory or disk",
+            "host_capacity": "this Mac is busy", "host_worker_busy": "this Worker is busy"}  # by xPerfect's class
+
+
 def reason(facts: dict) -> str:
     """Why there is no room, in plain words, from xPerfect's own facts: "this Mac is low on disk: 3.1 GB free, xPerfect
     needs 4.0 GB" (its resource guard), "every Worker place here is in use", "another project is running"."""
@@ -1016,10 +1052,7 @@ def reason(facts: dict) -> str:
     for key, what in (("childProcesses", "programs running"), ("threads", "threads")):
         if short.get(key):
             return f"this Mac has too many {what} for xPerfect to start another"
-    return {"family_lane": "every Worker place here is in use", "mutation_scope": "another project is running on this "
-            "computer, and projects here run one at a time", "account": "this account's runs are all in use",
-            "tenant": "every run allowed here is in use", "resource_pressure": "this Mac is short of memory or disk",
-            "host_capacity": "this Mac is busy", "host_worker_busy": "this Worker is busy"}.get(kind, f"no room ({kind or 'busy'})")
+    return ROOM_WHY.get(kind, f"no room ({kind or 'busy'})")
 
 
 def _refuse_live_for_tests(api: str, state: Path) -> None:
@@ -1427,11 +1460,7 @@ class XPerfect:
         if not self.reporting or again:  # local: one GPU; the coordinator's runtime owns the job, its model sits out
             # (it redid the work in its sandbox, held the one session slot, and its results came after the
             # call)
-            try:
-                await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns/{turn}/stop", {})
-            except RuntimeError as e:  # its run had moved on (409): nothing of the coordinator's left to stop, and
-                if "409" not in str(e):  # the work already runs on its Worker ("could not start" for a job that ran)
-                    raise
+            await stop_turn_of(self, conversation, turn)
         return conversation, worker
 
     async def _refused(self, conversation: str, refusal: str) -> None:
@@ -1689,11 +1718,7 @@ class XPerfect:
             "message": f"Goal {THINK_GOAL} runs on Worker {worker}, its own. Do nothing yourself."})
         if admitted.get("state") == "blocked":
             raise RuntimeError(f"xPerfect did not accept it ({admitted.get('blocker')})")
-        try:
-            await self._call("POST", f"/v1/coordinator/conversations/{conversation}/turns/{turn}/stop", {})
-        except RuntimeError as e:
-            if "409" not in str(e):
-                raise
+        await stop_turn(self, conversation, turn)
         got = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/dispatch",
                                {"goal_id": THINK_GOAL, "worker_id": worker,
                                 "instruction": exact(instruction, MESSAGE_LIMIT, worker, "instruction")})

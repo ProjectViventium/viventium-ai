@@ -76,7 +76,8 @@ export function createSwarm(THREE, { count = 260 } = {}) {
 /**
  * Love's little heart for a body that does not make one from its own material (meta.heart 'layer'): a little heart
  * shape with slow pulses in a romantic, maroon red. It condenses from the soul's light at the
- * body's own heart (meta.heartAt, meta.heartSize), beats with light from within, then spirals back out.
+ * body's own heart (meta.heartAt, meta.heartSize), beats with light from within, then spirals back out. A heart held near
+ * the edge of the stage gathers from nearer by (meta.heartFrom, 1 when not said), so no speck is cut off there.
  */
 export function createHeartLayer(THREE, { count = 1400 } = {}) {
   const random = rng(41);
@@ -88,6 +89,7 @@ export function createHeartLayer(THREE, { count = 1400 } = {}) {
   geometry.setAttribute('aHeart', new THREE.BufferAttribute(heartSamples(count, 23), 3));
   const uniforms = makeUniforms(THREE);
   uniforms.uHeartAt = { value: new THREE.Vector4(0, 0.02, 0.45, 0.42) };
+  uniforms.uHeartFrom = { value: 1 };
   const material = new THREE.ShaderMaterial({
     uniforms,
     transparent: true,
@@ -99,6 +101,7 @@ export function createHeartLayer(THREE, { count = 1400 } = {}) {
       ${NOISE}
       ${HEART}
       uniform vec4 uHeartAt;
+      uniform float uHeartFrom;
       attribute vec3 aHeart;
       varying float vCore;
       void main(){
@@ -106,7 +109,7 @@ export function createHeartLayer(THREE, { count = 1400 } = {}) {
         vec3 h = aHeart * uHeartAt.w * (1.0 + uBeat * 0.07);
         h.xy = rot2(h.xy, uSpiral * 3.4 * (0.7 + core * 0.5));
         // it gathers from the soul's own light round its heart, and spirals back out into it
-        vec3 from = normalize(vec3(aSeed.x - 0.5, aSeed.y - 0.5, aSeed.z - 0.5)) * (0.55 + aSeed.w * 0.5);
+        vec3 from = normalize(vec3(aSeed.x - 0.5, aSeed.y - 0.5, aSeed.z - 0.5)) * (0.55 + aSeed.w * 0.5) * uHeartFrom;
         from.xy = rot2(from.xy, -1.2 + uSpiral * 2.0);
         vec3 p = mix(from, h, uHeart) + uHeartAt.xyz;
         vec4 mv = modelViewMatrix * vec4(p, 1.0);
@@ -138,6 +141,7 @@ export function createHeartLayer(THREE, { count = 1400 } = {}) {
       applyFrame(uniforms, frame, env);
       const [x, y, z] = at.heartAt ?? [0, 0.02, 0.45];
       uniforms.uHeartAt.value.set(x, y, z, at.heartSize ?? 0.42);
+      uniforms.uHeartFrom.value = at.heartFrom ?? 1;
       // normal blending in both themes keeps the wine a wine (adding light would push it to pink)
       material.blending = THREE.NormalBlending;
       object.visible = show && frame.heart > 0.002 && !at.formsHeart?.(frame);

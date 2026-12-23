@@ -10,6 +10,24 @@ const STILL = 500;
 /** A pointer that has rested this long on a request lets the page follow again, in ms. */
 const RESTED = 5000;
 
+/** The command a request would run, as a person reads it: "" for any other request. A sign that shows nothing, only
+ * looks like a space or turns the text around is written out, so what stands here is what runs. */
+function commandOf(request: string): string {
+  try {
+    const call = JSON.parse(request)?.request?.toolCall;
+    const tool = call?._meta?.['x.ai/tool'];
+    const command = { ...call?.rawInput, ...tool?.input }.command;
+    return typeof command === 'string'
+      ? command.replace(
+          /[^\P{C}\n]|[^\P{Z} ]|[\p{DI}\u2800]/gu,
+          (sign) => `\\u{${sign.codePointAt(0)!.toString(16)}}`
+        )
+      : '';
+  } catch {
+    return '';
+  }
+}
+
 /** Presentation only. The agent checks the exact reply, page, request, preview and expiry. */
 export function WorkerApproval({
   message,
@@ -53,6 +71,7 @@ export function WorkerApproval({
       // Malformed requests offer no action.
     }
   }
+  const command = fullRequest && commandOf(fullRequest);
   const [now, setNow] = useState(Date.now());
   const [sending, setSending] = useState(false);
   const locked = useRef(false);
@@ -195,6 +214,14 @@ export function WorkerApproval({
           }}
         >
           <summary className="cursor-pointer text-sm">Details</summary>
+          {command && (
+            <pre
+              data-command
+              className="text-foreground mt-2 text-sm [overflow-wrap:anywhere] whitespace-pre-wrap"
+            >
+              {command}
+            </pre>
+          )}
           <pre className="mt-2 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap">
             {fullRequest}
           </pre>

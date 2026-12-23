@@ -35,12 +35,14 @@ def __getattr__(name):
     if name in ("httpx", "jwt"):
         import importlib
         return importlib.import_module(name)
+    if name == "MODEL":  # (her chat's first row on this plan, as Settings has it: named there alone, for while Codex has not
+        from settings import models  # said what it offers; whether the plan carries a chat is asked with no name of ours)
+        return models.first_mind("chatgpt_plan")
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 NAME = "Viventium AI"
 ITEM = "viventium-light/chatgpt_sign_in"
 NEEDS = "chatgpt_mind"
-MODEL = "gpt-6.1-sol"
 ISSUER = "https://auth.openai.com"
 API = "https://api.openai.com/v1"
 AUTHORIZE = ISSUER + "/api/accounts/authorize"
@@ -503,7 +505,7 @@ class Connection:
                    and type(reset) is int and (reset == 0 or time.time() < reset < 253402300800))
         ready = found.get("carriesMind") is True and found.get("state") == "connected"
         if not (found.get("on") is True and (ready or limited)
-                and not found.get("checking") and MODEL in (found.get("models") or [])
+                and not found.get("checking") and found.get("models")
                 and re.fullmatch("[a-f0-9]{64}", found.get("identity") or "")):
             return False
         with self._locked() as data:
@@ -548,7 +550,7 @@ class Connection:
                     return False
                 selected.update(identity=identity, plan=found.get("plan") or selected.get("plan", ""))
             else:
-                if not re.fullmatch("[a-f0-9]{64}", identity) or MODEL not in (found.get("models") or []):
+                if not re.fullmatch("[a-f0-9]{64}", identity) or not found.get("models"):
                     selected.update(state="account_changed", session=uuid.uuid4().hex)
                     return True
                 selected = data["codex"] = dict(identity=identity, session=uuid.uuid4().hex, plan=found.get("plan", ""))
@@ -583,16 +585,18 @@ class Connection:
             from settings.install import tool_path
             with suppress(OSError, ValueError, SignInError):
                 kept = self.codex_kept() or {}
-                found = codex_plan.discover(tool_path("codex", for_chat=True), MODEL, kept=kept)
+                found = codex_plan.discover(tool_path("codex", for_chat=True), kept=kept)
                 self.codex_checked(found, kept.get("session"))
         self.reading = threading.Thread(target=read, name="codex-again", daemon=True)
         self.reading.start()
 
     @staticmethod
     def _codex_models():
-        """What the program offers on this plan, by its own list (core/offered), with the model this sign-in was tried with."""
+        """What the program offers on this plan, by its own list (core/offered), with the first row of Settings: a choice of
+        it stays one, said to be gone where it is (settings/models.said)."""
         from core import offered
-        return list(dict.fromkeys([MODEL, *(m["id"] for m in (offered.programs().get("codex-cli") or {}).get("models") or ())]))
+        from settings import models
+        return list(dict.fromkeys([models.first_mind("chatgpt_plan"), *(m["id"] for m in (offered.programs().get("codex-cli") or {}).get("models") or ())]))
 
     def status(self):
         data = self._read()
@@ -762,7 +766,7 @@ class Connection:
         if selected := self.codex(off_too=off_too):
             from core import codex_plan
             from settings.install import tool_path
-            result = codex_plan.discover(tool_path("codex", for_chat=True), MODEL, kept=selected)
+            result = codex_plan.discover(tool_path("codex", for_chat=True), kept=selected)
             if not result["on"]:
                 if result["state"] == "signed_out":
                     raise NotSignedIn("signed_out")

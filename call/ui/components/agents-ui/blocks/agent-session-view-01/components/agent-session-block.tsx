@@ -25,7 +25,7 @@ import { usePresence } from '@/components/app/presence';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
 import { offeredOnce, shownInHistory } from '@/lib/offered-once';
-import { phoneGlass } from '@/lib/phone-glass';
+import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
 import { cn } from '@/lib/shadcn/utils';
 import { speechStatus } from '@/lib/speech-status';
@@ -250,12 +250,18 @@ export function AgentSessionView_01({
   useLayoutEffect(() => {
     const phone = inline && nativePair();
     if (!phone || !thread.current) return;
-    return watchPhoneThread(
+    const box = thread.current.parentElement?.querySelector<HTMLElement>('.vx-composer');
+    const unbox = box && boxGlass(box, thread.current, (message) => phone.postMessage(message));
+    const unwatch = watchPhoneThread(
       thread.current,
       (message) => phone.postMessage(message),
       chooseSize,
       phoneGlass
     );
+    return () => {
+      unwatch?.();
+      unbox?.();
+    };
   }, [inline, chooseSize]);
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   const compact = preferThread(turns, talking || onCall, agentState === 'thinking', size);

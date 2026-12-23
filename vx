@@ -1765,6 +1765,17 @@ if env != c["env"] or models != c["models"] or ports != c["ports"] or c.get("man
 EOF
 }
 
+keep_models() {  # the model each subscription runs, written down once by its exact name (settings/service.keep_models): on a new
+  # Mac what its program puts first, on any other the row that is ticked. Everything named: nothing to do, nothing asked.
+  # (on Local, Hybrid's own: what is ticked there is named too, before a later version could mean another model by it)
+  if [ ! -e "$LOGS/.models-first" ]; then
+    if [ "${WORKERS:-}" = local ]; then
+      if grep -q '^WORKER_MODEL_CODEX_CLI=.' "$(data_path "profiles/hybrid.local.env")" 2>/dev/null; then return 0; fi
+    elif [ -n "${WORKER_MODEL_CLAUDE_CODE:-}" ] && [ -n "${WORKER_MODEL_CODEX_CLI:-}" ]; then return 0; fi
+  fi
+  if (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models); then load_profile "$PROFILE"; fi
+}
+
 first_choice() {  # the first run, no place chosen yet: Hybrid when one of your subscriptions is signed in by now (made in
   # the app's window while she set up), else Local. Decided once, after the downloads both need, before anything differs.
   [ -f "$LOGS/.first-run" ] || return 0
@@ -1773,7 +1784,7 @@ first_choice() {  # the first run, no place chosen yet: Hybrid when one of your 
   ( load_profile hybrid check >/dev/null; fallback="${WORKER_FALLBACK:-}"
     if have_key grok_mind; then exit 0; fi
     for harness in $WORKER_PROFILE ${fallback//,/ }; do if signed_in_now "$harness"; then exit 0; fi; done; exit 1 ) || return 0
-  load_profile hybrid; ask_keys; sign_in
+  load_profile hybrid; keep_models; ask_keys; sign_in
   if [ "${WORKER_GROK_SIGN_IN:-}" = 1 ]; then grok_at_start; fi
   [ "${WORKER_GROK_SIGN_IN:-}" = 0 ] || echo "  hybrid: your subscription does the work"
 }
@@ -2094,6 +2105,8 @@ up() {
   # No place chosen yet, ever: the first run. She starts on Local, or on Hybrid when one of your subscriptions is signed in
   # by the time she starts (first_choice, after the downloads); kept until then, through a run that stops part-way.
   if [ -z "${1:-}" ] && [ -z "$was" ]; then touch "$LOGS/.first-run"; fi
+  # ...and a Mac where nobody has chosen a model yet (a restored backup brings the profile it last ran: that is no new one)
+  if [ -z "$was" ] && [ ! -e "$LOGS/.first-ready" ]; then (umask 077; touch "$LOGS/.models-first"); fi
   load_profile "${1:-${was:-local}}"
   # On a smaller Mac the requested profile may resolve to the same tier as last time.
   [ ! -f "$LOGS/blocked" ] || download_wait "$PROFILE" "$was"
@@ -2139,6 +2152,7 @@ up() {
   VX_SCHEMA_WRITE=1 update_python -m core.updates schema || return 1
   local previous_mind="${QUEEN:-}"
   app_first_choice "${1:-}" || return 1
+  keep_models
   require_small_mac_sign_in
   small_voice
   ask_keys; sign_in

@@ -126,7 +126,7 @@
     },
     "docs/02_Architecture_and_Components.md": {
       "executable": false,
-      "sha256": "6f8a5d91c20f5c4bab5ae71966735420bda4add291edf11ded5173076d715997"
+      "sha256": "1037c6d23c0f635164bcf42e467eea6050e4a87bf6ecab86789f77c32c15c161"
     },
     "docs/03_Bootstrap_Auth_and_Identity_Projection.md": {
       "executable": false,
@@ -1450,11 +1450,11 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp.py": {
       "executable": false,
-      "sha256": "585d5a514aaaa95af8f1b30df8eb6f3ece178cfaeb7aec81e7fb2f90f48d6d3d"
+      "sha256": "985d86c7fbfb130ec5c0302a98eb204ae888de2920ce6c10b28dd231492c7ad6"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py": {
       "executable": false,
-      "sha256": "1ab16c560f0e61bfba649bfc8a36c544cdcdc73800d597206496e40d5c7ea4be"
+      "sha256": "69da9f3d15fabf0b2567bb6625cd01fc3684e6d1aca9d4f2e93819c04967f63b"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_artifact.py": {
       "executable": false,
@@ -1462,7 +1462,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py": {
       "executable": false,
-      "sha256": "68ea435f3f48975549845a0a1aae5c693cafce69c4c923984977cacdb3ae3e9e"
+      "sha256": "933235114e5bc9089690ee6b5f5c02b24561c8e7ca05dcd99b71ae13809352b7"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_auth.py": {
       "executable": false,
@@ -1470,7 +1470,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_control.py": {
       "executable": false,
-      "sha256": "d4613bb9b222aba9fc409308e0329f5f633434caeda071ab6ba2d09751420d2f"
+      "sha256": "97311b5cfb5e10ee64ff1f07ee2a78879126b3a3cd9c8ea11b3eb8b11e9817be"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_native_warm.py": {
       "executable": false,
@@ -1482,7 +1482,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_runtime.py": {
       "executable": false,
-      "sha256": "24f804c2b1bb1eb1d1d5139134ccad770155a818a26204f9d8b1fe9d8b82a4f3"
+      "sha256": "9839e813ee655427294408655278367d50405b2ed549c008a3e2f1fcd38f249b"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_websocket.py": {
       "executable": false,
@@ -1594,7 +1594,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_warm_pool.py": {
       "executable": false,
-      "sha256": "eef06bd8b22194646b18dc89e2dfad25732d620587dbede0709fb955597980b3"
+      "sha256": "009e213b56ed8cd551e519170cfb21c78592abb9273c3239f26efc2377aa6c7a"
     },
     "runtime_phase1/src/workers_projects_runtime/openclaw_release.py": {
       "executable": false,
@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "de1fa06df0f6d4b9c9ada76025bad94ca8b13b597c65fba1b596f8d982efef16"
+      "sha256": "1520496f9270ecb826057a92d93ccaf93b0be4321d5ca73e1e2d9da08a42e600"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -2682,7 +2682,7 @@
     },
     "runtime_phase1/tests/test_grok_control.py": {
       "executable": false,
-      "sha256": "035b28ea3d4005357885d822653d3ada8af184f44e9317138831368e34c6d6ee"
+      "sha256": "ca74da36eb8d3fd39e996146944cff636c48325b1ba3cfc1f633137f34d0c5f2"
     },
     "runtime_phase1/tests/test_grok_conversation_skills.py": {
       "executable": false,
@@ -2690,7 +2690,7 @@
     },
     "runtime_phase1/tests/test_grok_external_auth.py": {
       "executable": false,
-      "sha256": "40b7eca36b4414ae5b827a36815c007a3c535b7a664d20e8a01294106fd8a75f"
+      "sha256": "d902afc03f93c119d20826e6ece357daad05b7f965bc06b26eb3de11a68f4684"
     },
     "runtime_phase1/tests/test_grok_mission_input.py": {
       "executable": false,
@@ -2710,7 +2710,7 @@
     },
     "runtime_phase1/tests/test_grok_runtime.py": {
       "executable": false,
-      "sha256": "ae4e3b5687860acbdee399074aaaff67d6c2ffa208aa5e6bcd26b4a14106b89a"
+      "sha256": "c4132f66db9b14f87201d76fea5fad8f0aa4320197e2ea94704c578772b4ec1c"
     },
     "runtime_phase1/tests/test_grok_websocket.py": {
       "executable": false,
@@ -2739,6 +2739,10 @@
     "runtime_phase1/tests/test_host_generation_preservation.py": {
       "executable": false,
       "sha256": "2e725a7564ed556933333ea4ad090be3fe76185eb13b0a10a7583a9027bb61c2"
+    },
+    "runtime_phase1/tests/test_host_login_shell_path.py": {
+      "executable": false,
+      "sha256": "83b14eac68ae4aa7903a0fd289c70e5af4d42d6e78be01b91242d73768a0a20a"
     },
     "runtime_phase1/tests/test_host_run_leases.py": {
       "executable": false,
@@ -3170,7 +3174,7 @@
     },
     "runtime_phase1/tests/test_run_output_files.py": {
       "executable": false,
-      "sha256": "a256fbcc30a02be35e1d7fc63c57b675eb7407c26886c00a84265a46f60d4f10"
+      "sha256": "e94db6481ee319ca2d15d35bab0566ae396f078d618adb6acad9fa6f1a4d5ddd"
     },
     "runtime_phase1/tests/test_runtime_consumer_reliability.py": {
       "executable": false,
@@ -3623,6 +3627,15 @@
     },
     "xperfect-0068-a-grok-worker-asks-before-more-commands.patch": {
       "sha256": "6bcec79cfb6b16c2a38df2ec9186e2eac84c848f9d979594275d845c935e344b"
+    },
+    "xperfect-0069-one-no-is-not-the-end-and-looks-by-file-tools.patch": {
+      "sha256": "5886a3f4a68735f64c3be30ade9210ebd767f0a863dcd3b763175e31ac90c4ef"
+    },
+    "xperfect-0070-a-login-shell-keeps-the-path.patch": {
+      "sha256": "5a0b0332d5b6ad5edce5ae373a313f57882467b9e8e82d341ddb94a793ad8124"
+    },
+    "xperfect-0071-a-file-handed-over-by-a-copy-is-listed-too.patch": {
+      "sha256": "39d2bb4232a172654904897323e16f7d61af85f859a0d6374953393c3688eff7"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

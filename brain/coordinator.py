@@ -226,6 +226,7 @@ _PUTS: dict = {}
 _WAITS: dict = {}  # (a turn's or a run's start is waited for once: every message after it shares that deadline)
 _OUT: dict = {}  # (a refused conversation with every account out: when to look for one back)
 _AGAIN: dict = {}  # (a refused conversation: where its messages were put again, and which)
+_PUT_AGAIN: dict = {}  # (a later message given up for room: when its turn was last put again)
 _WAITING: dict = {}  # (per event loop: the messages in put() now, by goal, in the order they came)
 
 
@@ -753,12 +754,23 @@ class One:
                 part.pop("blocked", None)
                 return {**part, **({"moved": handle(to, goal)} if to else {"accounts_out": why})}
         unplaced = []
+        # (while its own turn is held for room, given up or waiting its next try, a change to it waits behind it: put again
+        # first, it would start first)
+        waits = view(snap, goal).get("held")
         for g in [g for g in snap.get("goals") or [] if xperfect.job_text(str(g.get("goal_id")), "message").exists()]:
             if placed(g) or g.get("state") not in (None, "accepted"):
                 continue
             mid = message_id(g["goal_id"])
             carrying = [t for t in snap.get("turns") or []
                         if t.get("turn_id") in {g.get("source_turn_id"), f"msg-{mid}", f"net-{mid}"}]
+            if (carrying and not waits and g["goal_id"].startswith(goal + "-") and (cls := _held(carrying[-1]))
+                    and not carrying[-1].get("retry_after_at")
+                    and time.monotonic() - _PUT_AGAIN.get(carrying[-1]["turn_id"], -OUT_LOOK) >= OUT_LOOK):
+                # (a later message of this job that xPerfect gave up for room: the same turn again, as the job's own)
+                _PUT_AGAIN[carrying[-1]["turn_id"]] = time.monotonic()
+                await start_again(self.xp, conversation, {"class": cls, "turn_id": carrying[-1]["turn_id"],
+                                                          "message": carrying[-1].get("message") or ""})
+                continue
             if not carrying or not all(_ended(t) for t in carrying) or _blocked(carrying[-1]):
                 continue  # (still going, or blocked: its own class is told, never put again here)
             if any(t.get("turn_id") == f"net-{mid}" for t in carrying):

@@ -243,9 +243,9 @@ def woken(queen, item: dict) -> asyncio.Task:
                 + ".") if behind > 120 else ""
         speech = None
         try:
-            speech = queen._reply(instructions=(
+            speech = queen._own(queen._reply(instructions=(
                 f"It is {_now_text()}. A moment you scheduled has come: \"{item['what']}\" (set for {item['when']}).{late} "
-                "Act on it now: tell the user, start a Worker if it needs work, or call no_reply."))
+                "Act on it now: tell the user, start a Worker if it needs work, or call no_reply.")))
             await speech  # (a failed model reply also ends here: it produced nothing)
         except Exception:  # noqa: BLE001
             log.exception("woken")

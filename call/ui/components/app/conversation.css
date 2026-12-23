@@ -244,7 +244,8 @@
   position: relative;
   min-height: 0;
   overflow: hidden;
-  width: min(var(--chat-width), 100%);
+  /* As the message box: in half a screen's window it touched both edges. */
+  width: min(var(--chat-width), calc(100% - 32px));
   margin-inline: auto;
 }
 .vx-prompt {
@@ -282,6 +283,12 @@
   /* The transcript already owns follow mode and preserves a reader on prepend. */
   overflow-anchor: none;
   mask-image: linear-gradient(transparent, black 12px, black calc(100% - 9px), transparent);
+}
+/* While the page follows her words the bar is not seen but keeps its place: gone, every line gets wider and wraps anew, and
+   what you are about to press moves away under the pointer (with a mouse, where a bar takes room). */
+.vx-thread [data-slot='message-scroller-viewport'][data-autoscrolling] {
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
 }
 .vx-compose-wrap {
   align-self: end;
@@ -535,6 +542,9 @@
   .vx-composer textarea {
     font-size: 16px;
   }
+  .vx-thread {
+    width: min(var(--chat-width), 100%);
+  }
   .vx-thread [data-slot='message-scroller-content'] {
     padding-inline: 16px;
     gap: 16px;
@@ -592,6 +602,11 @@
 }
 .vx-mind[data-state='connection']::before {
   background: var(--destructive);
+}
+/* (the notice at the top says her mind does not answer: a green dot beside its name would say the opposite) */
+:root:has([data-mind-down]) .vx-mind[data-state='selected']::before {
+  background: var(--destructive);
+  box-shadow: none;
 }
 @media (max-height: 540px) {
   .vx-starter {
@@ -866,6 +881,17 @@ html[data-glass] .vx-stage {
 }
 html[data-viv-inline][data-glass] .vx-thread[data-expanded]::before {
   display: none;
+}
+/* The message box on the app's own glass (lib/phone-glass.ts): the plain ground under it is the app's then. */
+html[data-viv-phone][data-box-glass],
+html[data-viv-phone][data-box-glass] body,
+html[data-viv-phone][data-box-glass] .vx-chat {
+  background-color: transparent;
+}
+html[data-box-glass] .vx-chat .vx-composer {
+  background: none;
+  box-shadow: none;
+  backdrop-filter: none;
 }
 @media (prefers-reduced-transparency: reduce) {
   html[data-viv-inline] .vx-thread[data-expanded]::before {

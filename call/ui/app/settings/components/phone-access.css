@@ -36,7 +36,9 @@
   border-bottom: 1px solid var(--tone);
 }
 .vs-account-status > div > span:last-child {
+  margin-left: auto;
   font-size: 0.86em;
+  color: var(--soft);
 }
 .vs .vs-companion .vs-hint + .vs-hint {
   margin-top: 8px;
@@ -55,8 +57,9 @@
   min-height: 0;
 }
 .vs .vs-companion .vs-phone-jump {
-  width: 100%;
-  align-self: stretch;
+  width: 100vw; /* from edge to edge, under the app's own bar */
+  margin-inline: calc(50% - 50vw);
+  padding-inline: 10px;
   position: sticky;
   top: 0;
   z-index: 9;

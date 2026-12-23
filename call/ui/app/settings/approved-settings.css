@@ -100,6 +100,14 @@
 .vs-routing b {
   color: var(--text);
 }
+.vs-routing i {
+  font-style: normal;
+}
+.vs-routing a svg {
+  display: inline;
+  vertical-align: -2px;
+  margin-left: 5px;
+}
 .vs-routing a:hover,
 .vs-choose-model:hover {
   color: var(--accent);
@@ -368,6 +376,13 @@
   .vs-routing a {
     box-shadow: none;
     padding-left: 0;
+  }
+  .vs-routing .vs-warn {
+    flex-basis: 100%;
+    text-align: center;
+  }
+  .vs-routing .vs-warn i {
+    display: none;
   }
   .vs-plan-copy .vs-kv {
     min-width: 58%;

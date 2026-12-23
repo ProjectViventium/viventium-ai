@@ -1,0 +1,547 @@
+diff --git a/docs/02_Architecture_and_Components.md b/docs/02_Architecture_and_Components.md
+index 40c71ac..4354fa5 100644
+--- a/docs/02_Architecture_and_Components.md
++++ b/docs/02_Architecture_and_Components.md
+@@ -642,7 +642,16 @@ xPerfect's in its private home, put there at every start: Grok's own hook before
+ It leaves a line to that list only when it is written plainly; for every other line it answers "ask", so the person
+ decides. Grok's own ask rules and `GROK_REMEMBER_TOOL_APPROVALS=false` stand beside it. All three only add questions.
+ A home they cannot be put into does not start. What the check writes into the question itself is taken off again
+-before anyone sees it. Any other ungranted run or a coordinator keeps its config as it is. The native Grok gate is unchanged, so
++before anyone sees it.
++Such a Worker is told to look with Grok's own file tools, which never ask, and to run a command only when the task needs
++it (`OWN_TOOLS_FIRST`).
++Grok ends its turn when a request is declined. In an attended run a decline is an answer to that one request: the
++runner takes back every request of the turn that ended, also one that only comes to register after it, and prompts the
++same session once more with that said, so the rest of the task is still done (`continued_after_decline`). What the
++Worker was told during that turn is said again, since its acknowledgement is no proof that it was read. The fifth
++decline ends the run, and so does a request that cannot be taken back. A turn that ends cancelled with no new decline, a cancel of the turn, a
++dismissed or an expired request, and a grant's own refusal end the run as before.
++Any other ungranted run or a coordinator keeps its config as it is. The native Grok gate is unchanged, so
+ restricted/zero-tool mode still wins.
+ 
+ The host owns internal lifecycle bookkeeping. Its work log and native journal preserve run
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp.py b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+index 78f49d7..ee2285b 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+@@ -79,6 +79,7 @@ class AcpClient:
+         self._next_id = 0
+         self._failure = None
+         self._reverse_slots = Semaphore(4)
++        self._reverse_open = 0  # requests of Grok's read and not yet answered
+         self._reader = Thread(target=self._read, daemon=True, name='grok-acp-reader')
+         self._reader.start()
+ 
+@@ -149,6 +150,10 @@ class AcpClient:
+                 if not future.done():
+                     future.set_exception(error)
+ 
++    def unanswered_requests(self):
++        with self._lock:
++            return self._reverse_open
++
+     def _reverse(self, message):
+         request_id, method = message['id'], message['method'].removeprefix('_')
+         cancellations = {
+@@ -167,6 +172,8 @@ class AcpClient:
+         if not callback or not self._reverse_slots.acquire(blocking=False):
+             self._send({'jsonrpc':'2.0','id':request_id,'result':cancelled})
+             return
++        with self._lock:  # (here, in the reader: a turn's requests are all counted before its end is read)
++            self._reverse_open += 1
+         # A slow UI callback must never block the ACP reader, including cancellation.
+         future = Future()
+         def decide():
+@@ -202,6 +209,9 @@ class AcpClient:
+                 self._send({'jsonrpc':'2.0','id':request_id,'result':result})
+             except AcpError:
+                 pass
++            finally:
++                with self._lock:
++                    self._reverse_open -= 1
+         Thread(target=decide, daemon=True).start()
+         Thread(target=respond, daemon=True).start()
+ 
+@@ -321,6 +331,7 @@ class GrokSession:
+         self._output_error = None
+         self._conversation_parts = NativeConversationParts(None, None)
+         self._interject_schema_supported = True
++        self.interjected = []
+         self.cancel_requested = False
+         self._native_tools_disabled = False
+         self._required_mcp_servers = ()
+@@ -743,7 +754,7 @@ class GrokSession:
+         """Return native-derived delivery choices for the completed authored result."""
+         return self._conversation_parts.delivery_disposition_ranges()
+ 
+-    def prompt(self, instruction, *, timeout=None, output_schema=None, minimal_wire_output=False):
++    def prompt(self, instruction, *, timeout=None, output_schema=None, minimal_wire_output=False, again=False):
+         if type(minimal_wire_output) is not bool:
+             raise AcpError('Grok output constraint mode must be a boolean')
+         if minimal_wire_output and (self._native_tools_disabled or not isinstance(output_schema, dict)
+@@ -765,6 +776,7 @@ class GrokSession:
+                 raise AcpError('Restricted Grok exposed native tools')
+             self._chars, self._output_error = 0, None
+             self._conversation_parts = NativeConversationParts(*conversation_controls_from_schema(output_schema))
++            self.interjected = []  # what this turn was told while it ran: acknowledged, which is no proof it was read
+             self._interject_schema_supported = conversation_interjection_supported(output_schema)
+             self.native_usage = None
+             self._native_response_usage_seen = False
+@@ -775,7 +787,12 @@ class GrokSession:
+                     raise AcpError('Grok output schema must be an object')
+                 params['_meta'] = {'outputSchema': (minimal_conversation_output_schema(output_schema)
+                     if minimal_wire_output else output_schema)}
+-            result = self.client.request('session/prompt', params, timeout=timeout)
++            def not_stopped():
++                if self.cancel_requested:
++                    raise AcpError('Grok turn was cancelled before prompting', stop_reason='cancelled')
++            # (a run that goes on by itself is asked as its prompt goes out: a Stop in that instant finds no turn to end)
++            result = self.client.request('session/prompt', params, timeout=timeout,
++                                         **({'send_guard': not_stopped} if again else {}))
+             if self._model_changed:
+                 raise AcpError('Grok session changed the exact configured model')
+             if self._native_tools_disabled and self._native_tools_invalid:
+@@ -840,4 +857,5 @@ class GrokSession:
+             raise AcpError('Grok rejected the interjection')
+         if not isinstance(payload, dict) or payload.get('status') != 'queued':
+             raise AcpError('Grok did not acknowledge a queued interjection')
++        self.interjected.append(text)
+         return {'status':'queued', 'message_id':message_id}
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+index 8115c2b..3897fe5 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+@@ -123,6 +123,20 @@ def _owner_ceiling_problem(ceiling):
+     return None
+ 
+ 
++# One refused request ends Grok's turn, not the run. A run that is refused this often ends: a Worker that only asks for
++# the next thing would else ask for ever, with nobody there.
++MOST_DECLINES = 5
++AFTER_A_DECLINE = (
++    'That request was refused, so it was not run. Do not ask for it again, and do not reach the same thing another way. '
++    'Do everything else of the task now, without it. At the end say what is done, and what is missing because of this.')
++TOLD_MEANWHILE = 'You were told this while you worked. If you have not done it yet, do it now too:\n'
++
++
++def _after_a_decline(told):
++    # (the refusal last: what was told before it never asks for the refused thing again)
++    return '\n\n'.join([*([TOLD_MEANWHILE + '\n'.join(told)] if told else []), AFTER_A_DECLINE])
++
++
+ def _stopped_turn(exc, session, mailbox):
+     # A cancelled turn is explained from typed state, never from Grok's text.
+     if isinstance(exc, ExternalAuthError):
+@@ -471,7 +485,25 @@ def run(args):
+             if owner_grant and time.time() >= deadline_at:
+                 hard_stop()
+             emit({'type':'grok.runtime.phase','phase':'prompt_started'})
+-            output = session.prompt(instruction, output_schema=output_schema, minimal_wire_output=minimal_wire)
++            answered_no = 0
++            while True:
++                try:
++                    output = session.prompt(instruction, output_schema=output_schema, minimal_wire_output=minimal_wire,
++                                            **({'again': True} if answered_no else {}))
++                    break
++                except AcpError as exc:
++                    # Grok ends its turn at a decline. One No is an answer to one request, not the end of the
++                    # run: the same session goes on with the rest. Any other end stays the end.
++                    declines = mailbox.declines() if attended and mailbox and not mailbox.refuse_permissions else 0
++                    if (exc.stop_reason != 'cancelled' or not answered_no < declines < MOST_DECLINES
++                            or session.cancel_requested or mailbox.turn_cancelled()
++                            or _stopped_turn(exc, session, mailbox)[0] != 'native_input_declined'):
++                        raise
++                    answered_no = declines
++                    if not mailbox.turn_over(client.unanswered_requests):
++                        raise
++                    emit({'type':'grok.runtime.phase','phase':'continued_after_decline'})
++                    instruction = _after_a_decline(session.interjected)
+             if owner_grant and time.time() >= deadline_at:
+                 hard_stop()
+             unanswered_question = mailbox and mailbox.finish_unanswered_question()
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py b/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py
+index 9f015a3..0df7ee9 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_ask_hook.py
+@@ -21,7 +21,8 @@ _LOOKS = frozenset('ls cat pwd cd whoami uptime head tail wc tr cut echo grep sl
+ # Of these, only with options that are named here
+ _SORT = re.compile(r'-[bdfgiMhnRrsuVz]*(?:k[0-9.,bdfgiMhnRr]*)?|-t(?:[^\'"*?\[]|\'[^\']\'|"[^"]")?')
+ # (more than a plain list asks)
+-_PS = re.compile(r'(?: -?[aAcfhjlmMrSTuvwxX]+)?(?: -[aAcfhjlmMrSTuvwxX]+| -[optU] [A-Za-z0-9_%=.:,]+)*')
++_PS = re.compile(r' -efw*|(?: -?[aAcfhjlmMrSTuvwxX]+| [aAcfhjlmMrSTvwxX]*o [A-Za-z0-9_%=.:,]+)?'
++                 r'(?: -[aAcfhjlmMrSTuvwxX]+| -[aAcfhjlmMrSTvwxX]*[optuU] [A-Za-z0-9_%=.:,]+)*')
+ _GIT = frozenset('status log diff show rev-parse ls-files'.split())
+ _GIT_BRANCH = frozenset('-a -r -v -vv --all --remotes --verbose --list --show-current'.split())
+ 
+@@ -41,7 +42,14 @@ RULES = tuple('Bash(' + rule.replace('\\', '\\\\') + ')' for rule in (
+         """[A-Za-z-]["'\\][A-Za-z=./-]""", '""', "''", '\\-', '{*,*}', '{*..*}')),
+     *(f'git *grep *-{part}*' for part in ('[a-zA-Z0-9]*O[a-z0-9./~]', '[a-zA-Z0-9]O', '[a-zA-Z0-9][a-zA-Z0-9]O')),
+     'git *branch *-[dDmMCf]*', 'git *branch *--e*',
+-    'ps *[?*[]*', *(f"ps {start}{'[A-Za-z]' * n}[eE]*" for start in ('', '*-') for n in range(5))))
++    # (a rule reads the whole line, and 'ps aux | grep -E x' is a plain look: only what stands behind '| grep' is left alone)
++    'ps -e', 'ps -e[!f]*', 'ps -E*', 'ps [ \t]*', 'ps\t*', 'ps *\\\n*', 'ps *\\[;|&]grep[ \t]-*', 'ps *>|*', 'ps *>&[!0-9]*',
++    """ps *["'\\]-[]A-Za-z?*["'\\$]*""", """ps *-["'\\][]A-Za-z?*["'\\$]*""",
++    *(f"ps {'[A-Za-z-]' * n}[?*[]*" for n in range(8)),
++    *(f"ps {start}{'[A-Za-z]' * n}[eE]*" for start in ('', '-') for n in range(1 if start else 0, 8)),
++    *(f'ps *{before}[ \t]{word}*' for before in (
++        '[!p]', '[!e]p', '[!r]ep', '[!g]rep', '[! \t|;&\n]grep', '[!|;&\n][ \t]grep') for word in (
++        '[?*[]', *(f"-{'[A-Za-z]' * n}[eE?*[]" for n in range(8))))))
+ 
+ 
+ def _known(words):
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_control.py b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+index 4063969..08ebacd 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_control.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+@@ -163,6 +163,8 @@ class ControlMailbox:
+         self.last_outcome = None
+         # Monotonic: once the turn is cancelled no request may register again.
+         self._turn_cancelled = False
++        # Between a turn that ended and the next prompt of the same run: nothing it still asks registers.
++        self._between_turns = False
+         self._thread = Thread(target=self._loop, daemon=True, name='grok-control-mailbox')
+ 
+     def start(self):
+@@ -188,7 +190,7 @@ class ControlMailbox:
+                         'title': str(call.get('title') or '')[:200] if isinstance(call, dict) else ''})
+             return option
+         with self._lock:
+-            can_allow = (not self._turn_cancelled and not self.stopped.is_set()
++            can_allow = (not self._turn_cancelled and not self._between_turns and not self.stopped.is_set()
+                          and (self._permission_deadline is None or time.monotonic() < self._permission_deadline))
+         if (can_allow and isinstance(params, dict) and params.get('sessionId') == self.session.session_id
+                 and isinstance(tool_name, str) and tool_name in self.auto_allow_tools
+@@ -210,7 +212,7 @@ class ControlMailbox:
+         request_id = uuid.uuid4().hex
+         result = {'resolved':Event(), 'option':None, 'reason':None, 'method':method}
+         with self._lock:
+-            fenced = self._turn_cancelled
++            fenced, over = self._turn_cancelled, self._between_turns
+             stopped = self.stopped.is_set()
+             wall_now, mono_now = time.time(), time.monotonic()
+             wait = (self.approval_timeout if self.approval_timeout is not None and method == 'session/request_permission'
+@@ -223,13 +225,13 @@ class ControlMailbox:
+             packet = {'request_id':request_id, 'method':method, 'request':params, 'expires_at':expires_at}
+             result.update(expires_at=expires_at, deadline=deadline, fingerprint=control_digest(packet))
+             expired = self._request_expired(result)
+-            if not fenced and not stopped and not expired:
++            if not fenced and not over and not stopped and not expired:
+                 self._permissions[request_id] = result
+-        if fenced or stopped or expired:
++        if fenced or over or stopped or expired:
+             # A callback received before Stop but scheduled after it gets the
+             # typed cancelled answer and never publishes a pending request.
+-            reason = 'turn_cancelled' if fenced else 'stopped' if stopped else 'expired'
+-            if expired and not fenced and not stopped:
++            reason = 'turn_cancelled' if fenced else 'stopped' if stopped else 'turn_ended' if over else 'expired'
++            if reason == 'expired':
+                 self.unanswered.append(reason)
+             self._record(reason)
+             self.event({'type':'grok.permission.response_submitted', 'session_id':self.session.session_id,
+@@ -273,7 +275,7 @@ class ControlMailbox:
+     def _record(self, outcome):
+         with self._lock:
+             self.last_outcome = outcome
+-            if outcome != 'selected':
++            if outcome not in ('selected', 'turn_ended'):  # (a request its ended turn left behind: nobody's answer)
+                 self.negative_outcomes.append(outcome)
+ 
+     def terminal_cause(self):
+@@ -285,6 +287,29 @@ class ControlMailbox:
+         with self._lock:
+             return self._turn_cancelled
+ 
++    def declines(self):
++        """How many requests their owner has declined in this run."""
++        with self._lock:
++            return self.negative_outcomes.count('declined')
++
++    def turn_over(self, unanswered_requests, wait=2):
++        """Take back everything a turn that ended still asks, also what was read before its end and comes to register
++        only now. False when something stays open: then this run must not prompt again."""
++        with self._lock:
++            self._between_turns = True
++        until = time.monotonic() + wait
++        while True:
++            with self._lock:
++                pending = list(self._permissions.values())
++            self._resolve_unanswered(pending, 'turn_ended')
++            if not pending and not unanswered_requests():
++                with self._lock:
++                    self._between_turns = False
++                return True
++            if time.monotonic() >= until:
++                return False
++            time.sleep(.02)
++
+     def finish_unanswered_question(self):
+         """Fence a provider-ended question only if no owner answer won the lock."""
+         with self._lock:
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+index 8a52631..b10edcc 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+@@ -155,6 +155,13 @@ def _grok_minimal_wire_output_contract(worker, bundle, output_schema):
+                 and not _native_tools_disabled(bundle))
+ 
+ 
++# What the check before a shell line (grok_ask_hook) means for a Worker whose person answers its questions.
++OWN_TOOLS_FIRST = (
++    'To read, list, find or check files, use your own file tools, not the shell: they never ask the person. Any shell '
++    'command beyond a plain look stops your work until the person answers it, so run one only when the task needs '
++    'it, such as a build or a test, never to count or look again at what a file tool already showed you.')
++
++
+ @worker_prompt_layer_producer("developer_instructions")
+ def grok_native_authority_instructions(worker, bundle, servers, output_schema):
+     """Compose the registered native facts and declared protocol before the pinned tail."""
+@@ -169,6 +176,8 @@ def grok_native_authority_instructions(worker, bundle, servers, output_schema):
+             )
+         except ValueError as exc:
+             raise RuntimeErrorBase(str(exc)) from exc
++    if worker.get('_run_local_attended_external_auth') is True and worker.get('trusted_run_lane') != 'conversation':
++        return native_instruction_before_tail(bundle, instructions, OWN_TOOLS_FIRST)
+     return instructions
+ 
+ 
+diff --git a/runtime_phase1/tests/test_grok_control.py b/runtime_phase1/tests/test_grok_control.py
+index fb91eaf..1b4b2ed 100644
+--- a/runtime_phase1/tests/test_grok_control.py
++++ b/runtime_phase1/tests/test_grok_control.py
+@@ -330,7 +330,7 @@ def test_cancel_fences_a_request_received_before_it_registered(tmp_path):
+         assert release.wait(3)
+         return mailbox.permission(params)
+ 
+-    transport = SimpleNamespace(permission=permission, interaction=None, _reverse_slots=Semaphore(4),
++    transport = SimpleNamespace(permission=permission, interaction=None, _reverse_slots=Semaphore(4), _lock=Lock(), _reverse_open=0,
+                                 permission_timeout=35, _send=lambda message: (wire.append(message), sent.set()))
+     try:
+         # Real reverse dispatch; the callback is scheduled only after Stop.
+@@ -369,7 +369,7 @@ def test_registered_permission_cannot_allow_while_cancel_notification_is_in_flig
+         def flush(self):
+             pass
+ 
+-    transport = SimpleNamespace(_reverse_slots=Semaphore(4), permission_timeout=35,
++    transport = SimpleNamespace(_reverse_slots=Semaphore(4), _lock=Lock(), _reverse_open=0, permission_timeout=35,
+                                 process=SimpleNamespace(stdin=Pipe()), max_frame_bytes=1024 * 1024,
+                                 _write_lock=Lock())
+     transport._send = lambda message: AcpClient._send(transport, message)
+@@ -418,6 +418,25 @@ def test_registered_permission_cannot_allow_while_cancel_notification_is_in_flig
+         mailbox.close()
+ 
+ 
++def test_nothing_of_a_turn_that_ended_is_asked_or_can_be_allowed(tmp_path):
++    events, unanswered = [], [1]
++    mailbox = ControlMailbox(tmp_path / 'mailbox', run_id='run-1', attempt_id='attempt-1',
++                             session=_NativeSession(), event=events.append, permission_timeout=30)
++    over = {}
++    closing = Thread(target=lambda: over.update(done=mailbox.turn_over(lambda: unanswered[0])))
++    closing.start()
++    while not mailbox._between_turns:
++        time.sleep(.005)
++    assert mailbox.permission(_options('late')) is None  # read before the turn's end, here only now: never shown
++    assert [(e['type'], e.get('reason')) for e in events] == [('grok.permission.response_submitted', 'turn_ended')]
++    assert mailbox.terminal_cause() is None and closing.is_alive()
++    unanswered[0] = 0
++    closing.join(2)
++    assert over == {'done': True} and not mailbox._between_turns
++    # One request that is never answered: the run does not go on, and still takes no new one.
++    assert mailbox.turn_over(lambda: 1, wait=.05) is False and mailbox.permission(_options('later')) is None
++
++
+ def test_a_decline_survives_a_later_concurrent_allow(tmp_path):
+     events, result = [], {}
+     seen = {'denied': Event(), 'allowed': Event()}
+diff --git a/runtime_phase1/tests/test_grok_external_auth.py b/runtime_phase1/tests/test_grok_external_auth.py
+index 436b61f..abfaddd 100644
+--- a/runtime_phase1/tests/test_grok_external_auth.py
++++ b/runtime_phase1/tests/test_grok_external_auth.py
+@@ -1,3 +1,4 @@
++import fnmatch
+ import json
+ import os
+ import subprocess
+@@ -7,7 +8,7 @@ from io import StringIO
+ 
+ import pytest
+ 
+-from workers_projects_runtime import grok_acp, grok_acp_runner, grok_ask_hook, grok_control
++from workers_projects_runtime import grok_acp, grok_acp_runner, grok_ask_hook, grok_control, grok_runtime
+ from workers_projects_runtime.failure_classification import classify_cli_failure, classify_runtime_error
+ from workers_projects_runtime.grok_runtime import GrokWorkerAuthDisabledError, HostGrokBuildRuntime
+ from workers_projects_runtime.openclaw_runtime import ProviderAuthenticationMissingError, RuntimeErrorBase
+@@ -83,9 +84,14 @@ def test_local_provider_declares_auth_in_a_fresh_private_worker_home(tmp_path, m
+     'ls -la "My Folder" | grep x', "grep -n 'def f(' a.py 2>/dev/null", 'cd src && git --no-pager log --oneline -5 | head -3',
+     'sort -t, -k2,2n a.csv | uniq -c | sort -rn', 'date "+%F %H:%M"', "printf '%s\\n' \"$HOME\"", 'ls\npwd', 'git diff HEAD~1 -- a.py',
+     "rg -n --glob '*.py' foo", 'wc -l *.csv 2>&1; echo ---', 'mkdir -p a/b && touch a/b/c',
+-    'ps', 'ps aux | grep node', 'ps -ax -o pid,command', 'ps -p 12 -o rss='])
++    'ps', 'ps aux | grep node', 'ps -ax -o pid,command', 'ps -p 12 -o rss=', 'ps -ef', 'ps -axo pid,command', 'ps -u me -ww',
++    'ps aux | grep -E "a|b"', "ps aux | grep '[n]ode'", 'ps -axo pid,etime,command | grep -iE x | head -5', 'ps -ef | grep -e x',
++    'ps -ef | grep -v grep | wc -l', 'ps -u me', 'ps -efww', 'ps -o etime= -p 12',
++    'ps -p 12 -o pid,stat,etime,command; echo "---"; ls -la'])
+ def test_a_plain_look_is_left_to_groks_own_list(line):
+     assert grok_ask_hook.plain(line)
++    if line.startswith('ps'):  # (nor do the rules beside the check ask)
++        assert not [rule for rule in grok_ask_hook.RULES if fnmatch.fnmatchcase(line, _glob(rule))]
+ 
+ 
+ @pytest.mark.parametrize('line', [
+@@ -94,11 +100,35 @@ def test_a_plain_look_is_left_to_groks_own_list(line):
+     'printf -v a b', "printf ''-v a b", 'date 0101', 'hostname a', 'git -c a=b log', 'git log --output=a', 'git diff --ou"t"=a', 'git grep a',
+     'git branch a', 'rg --pre a b', 'rg "--pre" a b', 'rg --p"re" a b', 'rg * b', 'rg ""* b', 'rg $A b', 'rg -nz a', 'ls 2>/dev/null a',
+     'ls 2>/dev/null/a', 'ls >&2', 'ls "a', "ls 'a\nb'", 'ls "$A[1]"', 'ls $A[1]', 'ls ${A}', 'find .', 'python3 -c 1', 'if', 'ls; rm a',
+-    'ps -E', 'ps e', 'ps auxe', 'ps aux e', 'ps aux -E', 'ps -wwE', 'ps -?', 'ps a*', 'ps -[E]', "ps -'E'", 'ps -o pid E', 'ps -ef', 'ps -u E'])
++    'ps -E', 'ps e', 'ps auxe', 'ps aux e', 'ps aux -E', 'ps -wwE', 'ps -?', 'ps a*', 'ps -[E]', "ps -'E'", 'ps -o pid E', 'ps -efE', 'ps -ef -ax',
++    'ps auxwwe', 'ps -axe', 'ps -oe E'])
+ def test_every_other_line_is_asked_about(line):
+     assert not grok_ask_hook.plain(line)
+ 
+ 
++@pytest.mark.parametrize('line', ['ps -E', 'ps e', 'ps auxe', 'ps auxwwe', 'ps aux -E', 'ps -axe', 'ps -axwwE', 'ps -?', 'ps a*', 'ps -[E]',
++    'ps -A -o pid,command -E', 'ps -axo pid,ppid,pcpu,pmem,etime,command,args -E', 'ps -p 123 -E', 'ps -p123 -wwE', 'ps 123 -E', 'ps -ax -ww -E',
++    'ps  -E', 'ps\t-E', 'ps -ax  -E', 'ps -ax\t-E', 'ps -axww *', 'ps -o command *', 'ps -ax -[E]', 'ps -ax "-E"', "ps -ax -'E'", 'ps -u bishop -E',
++    'ps -ax -u prep -E', 'ps -ax -o pid,pgrep -E', 'ps -o command=grep -E', 'ps -ax -u grep -E', 'ps grep -E',
++    'ps -ww -p 12 -o command \\\n-E', 'ps -p 12 -o command=a\\;grep -E', 'ps -p 12 >|grep -E', 'ps -p 12 >&grep -E', 'ps -ax -\\E', 'ps -ax -""E',
++    'ps -ax ""-E', 'ps -ax [-]E'])
++def test_a_list_that_shows_more_asks_by_the_rules_too(line):
++    assert [rule for rule in grok_ask_hook.RULES if fnmatch.fnmatchcase(line, _glob(rule))]
++
++
++def _glob(rule):
++    return rule.removeprefix('Bash(').removesuffix(')').replace('\\\\', '\\')
++
++
++def test_an_attended_worker_is_told_to_look_with_its_own_file_tools():
++    worker = {'worker_id': 'worker', 'profile': 'grok-build', '_run_local_attended_external_auth': True}
++    said = grok_runtime.grok_native_authority_instructions(worker, {'developer_instructions': 'Do it.'}, [], None)
++    assert said.startswith('Do it.') and grok_runtime.OWN_TOOLS_FIRST in said
++    for other in ({'trusted_run_lane': 'conversation'}, {'_run_local_attended_external_auth': False}):
++        assert grok_runtime.grok_native_authority_instructions(
++            {**worker, **other}, {'developer_instructions': 'Do it.'}, [], None) == 'Do it.'
++
++
+ def test_a_question_our_check_asked_for_looks_like_groks_own():
+     own = {'sessionId': 's', 'toolCall': {'toolCallId': 'c', 'kind': 'execute', 'title': 'Execute `rm x`'}, 'options': []}
+     name = 'global/xperfect-asks:pre_tool_use[0].hooks[0]'
+diff --git a/runtime_phase1/tests/test_grok_runtime.py b/runtime_phase1/tests/test_grok_runtime.py
+index 62e076f..49b2acf 100644
+--- a/runtime_phase1/tests/test_grok_runtime.py
++++ b/runtime_phase1/tests/test_grok_runtime.py
+@@ -9,6 +9,7 @@ import sys
+ 
+ import pytest
+ from jsonschema import Draft202012Validator
++from workers_projects_runtime import grok_acp_runner
+ from workers_projects_runtime.agent_builder_control import conversation_output_schema, parse_conversation_output
+ 
+ from workers_projects_runtime.grok_runtime import GrokBuildRuntime, HostGrokBuildRuntime
+@@ -799,6 +800,109 @@ def test_an_attended_approval_is_answered_long_after_the_short_wait_of_everythin
+     assert 'done' in output
+ 
+ 
++DECLINE_FIXTURE = '''#!PYTHON
++import json,sys
++asks=ASKS; prompts=0
++def ask(name):
++ print(json.dumps({'jsonrpc':'2.0','id':name,'method':'session/request_permission','params':{'sessionId':'native-id','toolCall':{'title':name},'options':[{'optionId':'allow','kind':'allow_once','name':'Allow'},{'optionId':'reject','kind':'reject_once','name':'No'}]}}),flush=True)
++for line in sys.stdin:
++ r=json.loads(line); method=r.get('method')
++ if method=='initialize': result={'protocolVersion':1,'agentCapabilities':{},'authMethods':[{'id':'grok.com','_meta':{'external_provider':True}}],'_meta':{'grokShell':True,'agentVersion':'fixture','defaultAuthMethodId':'grok.com'}}
++ elif method=='authenticate': result={}
++ elif method=='session/new': result={'sessionId':'native-id','models':{'currentModelId':'grok-selected'}}
++ elif method is None: open('late.jsonl','a').write(json.dumps([r.get('id'),r['result']['outcome']['outcome']])+chr(10)); continue
++ elif method=='session/prompt':
++  open('prompts.jsonl','a').write(json.dumps(r['params']['prompt'][0]['text'])+chr(10))
++  names=asks[prompts] if prompts<len(asks) else []; prompts+=1
++  for name in names: ask(name)
++  stop='cancelled' if names is None else 'end_turn'
++  answers={}
++  while names and len(answers)<1:
++   reply=json.loads(sys.stdin.readline())
++   if reply.get('id') in names: answers[reply['id']]=reply['result']['outcome'].get('optionId')
++  if 'reject' in answers.values() or names==[] and LAST_CANCELLED: stop='cancelled'
++  if stop=='cancelled' and names: [ask('late%d'%n) for n in range(LATE)]
++  if stop=='end_turn': print(json.dumps({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'native-id','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'the rest is done'}}}}),flush=True)
++  result={'stopReason':stop}
++ else: continue
++ print(json.dumps({'jsonrpc':'2.0','id':r['id'],'result':result}),flush=True)
++'''
++
++
++@pytest.mark.parametrize('asks,last_cancelled,late,code,prompts', [
++    ([['one']], False, 0, 0, 2),                       # one No: the rest is done
++    ([['one'], ['two']], False, 0, 0, 3),              # a second No to another request: so again
++    ([['one', 'beside']], False, 0, 0, 2),             # a request still open beside it is taken back, not left waiting
++    ([['one']], False, 3, 0, 2),                       # so is what the turn asked in the moment it ended
++    ([['one']], True, 0, 2, 2),                        # its turn ended again with no new No: the end, as before
++    ([['one', 'beside']], True, 0, 2, 2),              # and its cause is the No, not the request taken back after it
++    ([[f'ask {n}'] for n in range(5)], False, 0, 2, 5),  # a Worker that only asks for the next thing does not go on for ever
++])
++def test_a_decline_is_an_answer_to_one_request_and_the_rest_is_still_done(tmp_path, asks, last_cancelled, late, code, prompts):
++    """Grok ends its turn at a decline: the whole run ended with it, and the work beside that request was lost."""
++    import hashlib
++    import signal
++    import time
++    from workers_projects_runtime import grok_acp_runner
++    from workers_projects_runtime.grok_control import control_digest, submit_control
++    from workers_projects_runtime.models import NativeControlRequest
++
++    peer, issuer, root = tmp_path / 'grok', tmp_path / 'issuer.py', tmp_path / 'control'
++    peer.write_text(DECLINE_FIXTURE.replace('PYTHON', sys.executable).replace('ASKS', repr(asks))
++                    .replace('LAST_CANCELLED', repr(last_cancelled)).replace('LATE', repr(late)))
++    peer.chmod(0o700)
++    issuer.write_text("def credential(off, *, cached_for): return b'K', b'synthetic-access'\n")
++    command = [sys.executable, '-m', 'workers_projects_runtime.grok_acp_runner', '--binary', str(peer),
++               '--model', 'grok-selected', '--managed-binary-sha256', hashlib.sha256(peer.read_bytes()).hexdigest(),
++               '--yolo-mode', 'false', '--control-dir', str(root), '--run-id', 'run', '--attempt-id', 'attempt']
++    env = {**os.environ, 'GROK_HOME': str(tmp_path / 'home'), 'GROK_AUTH_PATH': '/dev/null/auth.json',
++           'WPR_GROK_ATTENDED': '1', 'PYTHONPATH': str(Path(grok_acp_runner.__file__).parents[1]),
++           'WPR_GROK_AUTH_ISSUER_FILE': str(issuer), 'WPR_GROK_AUTH_OFF_PATH': str(tmp_path / 'grok.off')}
++    with subprocess.Popen(command, env=env, cwd=tmp_path, text=True, stdin=subprocess.PIPE,
++                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as runner:
++        try:
++            runner.stdin.write('Synthetic instruction')
++            runner.stdin.close()
++            for names in asks:
++                stop_at, question = time.monotonic() + 10, None
++                while question is None and time.monotonic() < stop_at:
++                    for path in root.glob('*.pending'):
++                        with contextlib.suppress(OSError, ValueError):
++                            kept = json.loads(path.read_text())
++                            if kept['request']['toolCall']['title'] == names[0]:
++                                question = kept
++                    time.sleep(.02)
++                body = NativeControlRequest(run_id='run', attempt_id='attempt', action='permission',
++                                            request_id=question['request_id'], option_id='reject',
++                                            request_fingerprint=control_digest(question)).model_dump(exclude_none=True)
++                assert submit_control(root, {**body, 'session_id': 'native-id'})['status'] == 'permission_submitted'
++            output, error = runner.stdout.read(), runner.stderr.read()
++            assert runner.wait(timeout=5) == code, error
++        finally:
++            with contextlib.suppress(ProcessLookupError, PermissionError):
++                os.killpg(runner.pid, signal.SIGKILL)
++    said = [json.loads(line) for line in (tmp_path / 'prompts.jsonl').read_text().splitlines()]
++    assert len(said) == prompts and 'Synthetic instruction' in said[0]
++    assert all(later == grok_acp_runner.AFTER_A_DECLINE for later in said[1:])
++    events = [json.loads(line) for line in output.splitlines()]
++    assert not list(root.glob('*.pending'))
++    kept = tmp_path / 'late.jsonl'
++    answers = dict(json.loads(line) for line in kept.read_text().splitlines()) if kept.exists() else {}
++    assert {f'late{n}': 'cancelled' for n in range(late)}.items() <= answers.items()
++    assert not [e for e in events if e['type'] == 'grok.permission.response_submitted' and e['outcome'] == 'selected'
++                and e['option_id'] == 'allow']
++    if code:
++        assert events[-1]['failure_class'] == 'native_input_declined'
++    else:
++        assert events[-1]['type'] == 'grok.result' and events[-1]['output'] == 'the rest is done'
++
++
++def test_what_was_said_during_a_declined_turn_is_said_again_with_the_next_prompt():
++    said = grok_acp_runner._after_a_decline(['Make it blue.', 'And add a date.'])
++    assert said.endswith('Make it blue.\nAnd add a date.\n\n' + grok_acp_runner.AFTER_A_DECLINE)  # (the refusal has the last word)
++    assert grok_acp_runner._after_a_decline([]) == grok_acp_runner.AFTER_A_DECLINE
++
++
+ @pytest.mark.parametrize('expired', [False, True])
+ def test_runner_mission_deadline_covers_native_permission_and_acp_backstop(tmp_path, monkeypatch, capfd, expired):
+     import io, threading, time

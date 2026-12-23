@@ -125,7 +125,7 @@ def begin(kept: Path) -> None:
             ask.keep(kept, name, {**came, "whole": name != "claude-code"}, came["version"])
 
 
-def keep(program: str, said: object, version: str = "") -> None:
+def keep(program: str, said: object, version: str = "") -> threading.Thread:
     """An answer her chat already has joins the list, off the conversation's own thread; whatever is wrong with it, the
     conversation goes on and the list stays."""
     kept = file()  # (named here: what starts now is written where it belongs, whatever changes meanwhile)
@@ -138,7 +138,9 @@ def keep(program: str, said: object, version: str = "") -> None:
                 ask.keep(kept, program, answer, version)
         except Exception:  # noqa: BLE001
             pass
-    threading.Thread(target=work, name="models-offered", daemon=True).start()
+    thread = threading.Thread(target=work, name="models-offered", daemon=True)
+    thread.start()
+    return thread  # (for who reads the list right after: core/codex_plan.probe)
 
 
 def always_thinks(model_id: str) -> bool:

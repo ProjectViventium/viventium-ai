@@ -136,6 +136,14 @@ def assets(steps):
     return draft[4:draft.index('--draft')]
 
 
+def left_out(name, kind, way):
+    """A release with our own certificate leaves out Apple's steps, and signs no disk image: macOS judges an image that
+    carries a signature, and stops one Apple does not know before the installer's window is seen. Without one the window
+    opens, and the one stop comes at the app, where that window says how to go on. The app is signed all the same, and
+    the feed's signature covers the image's bytes."""
+    return way == 'certificate' and (kind in ('apple', 'notary') or name == 'sign disk image')
+
+
 def shaped(name, cmd, way, env):
     """One step's command for this way of running: values from the environment; ad-hoc signing in place of the
     Developer ID; the check's own rules; and, in a stand-in built with no updater, no feed or key to compare."""
@@ -144,10 +152,7 @@ def shaped(name, cmd, way, env):
         cmd = ['-' if s == '${DEVELOPER_ID_APPLICATION}' else s for s in cmd]
         if name == 'sign disk image':
             cmd = [s for s in cmd if s != '--timestamp']
-    elif way == 'certificate' and name == 'sign disk image':
-        stamp = '--timestamp' if env.get('VX_SIGN_TIMESTAMP') != 'no' else '--timestamp=none'
-        cmd = ['codesign', stamp, '--keychain', '${VX_SIGN_KEYCHAIN}', '--sign', '${VX_SIGN_IDENTITY}', cmd[-1]]
-    if way == 'certificate' and name in ('build', 'sign disk image'):
+    if way == 'certificate' and name == 'build':
         cmd = ['bash', 'tools/package/signing.sh', 'use', *cmd]
     if name == 'check app':
         cmd = [rules if s == '--release' else s for s in cmd]
@@ -208,9 +213,9 @@ def main():
               + (', VX_SIGN_KEYCHAIN, VX_SIGN_TIMESTAMP, VX_SIGN_LIBRARY; VX_SIGN_IDENTITY=$(tools/package/signing.sh id)'
                  if args.own_certificate else ', NOTARY_PROFILE, VX_SIGN_IDENTITY=$DEVELOPER_ID_APPLICATION'))
         for name, kind, cmd in steps:
-            left_out = args.own_certificate and kind in ('apple', 'notary')
-            print(f'# {name}' + (' (left out: no Developer ID)' if left_out else ''))
-            if not left_out:
+            skipped = left_out(name, kind, way)
+            print(f'# {name}' + (' (left out: no Developer ID)' if skipped else ''))
+            if not skipped:
                 print(shlex.join(shaped(name, cmd, way, {})))
         print(('After each notarization: require Accepted. Gatekeeper must accept both. ' if not args.own_certificate else
                'Before the build: tools/package/signing.sh open. After it: tools/package/signing.sh lock. ')
@@ -249,7 +254,7 @@ def main():
     args.output.mkdir()
     (args.output / 'updates').mkdir()
     for name, kind, cmd in steps:
-        if args.own_certificate and kind in ('apple', 'notary'):
+        if left_out(name, kind, way):
             continue
         cmd = shaped(name, cmd, way, os.environ)
         result = subprocess.run(cmd, check=True, text=True,

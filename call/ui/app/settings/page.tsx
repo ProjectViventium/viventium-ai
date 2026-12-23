@@ -163,9 +163,17 @@ function Settings({ phone = false }: { phone?: boolean }) {
                 {chat && !line.tone && (
                   <a href="#brain">
                     <b>{mind?.model ?? 'Chat'}</b>
-                    <span>· {saving ? 'Saving…' : chat.label}</span>
-                    {!saving && chat.warn && <span className="vs-warn">· {chat.warn}</span>}
-                    <ChevronRight size={14} />
+                    <span>
+                      · {saving ? 'Saving…' : chat.label}
+                      {(saving || !chat.warn) && <ChevronRight size={14} />}
+                    </span>
+                    {!saving && chat.warn && (
+                      <span className="vs-warn">
+                        <i>· </i>
+                        {chat.warn}
+                        <ChevronRight size={14} />
+                      </span>
+                    )}
                   </a>
                 )}
               </div>

@@ -358,6 +358,7 @@ struct Reaching: View {
                 Color.clear.frame(width: 92, height: 44)
                 if (paired.problem == nil || paired.problem == .unreachable) && !needsLocalNetwork && !paired.pendingScan {
                     ModeCapsule(selection: paired.tapped, ready: false, settled: false, tap: paired.tap) { _ in false }
+                        .environment(\.colorScheme, .dark)  // (this screen is dark in every look, and glass takes its light from it)
                 } else {
                     Spacer(minLength: 0)
                 }

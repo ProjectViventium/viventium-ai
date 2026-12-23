@@ -476,6 +476,7 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
             if job.get("state") in STOPPING and not approvals_only:
                 # Reconciliation can run here even when an older stop still names another destination.
                 job["owner"] = os.getpid()
+                job.pop("checking", None)  # (a verdict of a process that is gone: it can no longer land)
                 mine.append(job)
                 continue
             page_approval = time.time() < (job.get("approval_page_until") or 0) and bool(open_questions(job))
@@ -501,6 +502,7 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
                 if telegram and spoken(job) and time.time() >= float((job.get("wait") or {}).get("telegram", 0)):
                     continue
             job["owner"] = os.getpid()
+            job.pop("checking", None)  # (a verdict of a process that is gone: it can no longer land)
             mine.append(job)
         return sorted((dict(job) for job in mine), key=lambda job: job["t"])
 
@@ -583,6 +585,15 @@ async def listen(wake):
     return stop
 
 
+def unchecked(job_id: str) -> None:
+    """This process's verdict on words that may have given this job is in, or will not come: the job may be told again.
+    Whatever its outcome is by now, this process's or nobody's, as mark(); never another's (it took the job over: claim)."""
+    with _locked() as jobs:
+        job = jobs.get(job_id)
+        if job is not None and job.get("owner") in (os.getpid(), None):
+            job.pop("checking", None)
+
+
 def take(job_id: str, version, *, given: bool = False, channel: str = "") -> bool:
     """This process owns one job nobody alive owns (or its own), still at this outcome (`version`): held while it decides
     about it (a verdict on words that may have given it), so no other channel takes it meanwhile. given: her words on this
@@ -602,6 +613,8 @@ def take(job_id: str, version, *, given: bool = False, channel: str = "") -> boo
                     or job.get("state") in (*STOPPING, *PROVISIONAL_RESULTS, "needs_input") \
                     or (telling.get("version") == version and telling.get("state") == "presenting"):
                 return False
+        if job.get("owner") != os.getpid():  # (a verdict of whoever had it: it can no longer land, as in claim)
+            job.pop("checking", None)
         job["owner"] = os.getpid()
         if given:
             job["taken"] = {"version": version, "channel": channel, "at": round(time.time(), 1)}

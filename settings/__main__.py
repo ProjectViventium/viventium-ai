@@ -37,6 +37,8 @@ elif action == "setup-terminal":
     print(choice)
 elif action == "goes-on":  # (vx next_plan: the mind this profile runs on, from its environment)
     sys.exit(0 if service.goes_on({"where": "plan", "env": {"QUEEN": os.environ.get("QUEEN", "")}}, os.environ) else 1)
+elif action == "keep-models":  # (vx, before a start: 0 when it wrote a line this start has to read)
+    sys.exit(0 if service.keep_models() else 1)
 elif action == "setup-mind":
     sys.exit(0 if service.setup_mind(os.environ) else 1)
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)

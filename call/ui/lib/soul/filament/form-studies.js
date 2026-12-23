@@ -6,7 +6,7 @@ const studies = [
   {
     id: 'filament',
     name: 'Filament',
-    description: 'A folded chamber woven from light. The established Viventium presence.',
+    description: 'A folded chamber woven from light. The established Viventium AI presence.',
     signature: 'Open toroidal body, continuous fibres and event-driven travelling light.',
     rationale:
       'A persistent inner opening preserves identity while the whole body can take readable attitudes.',

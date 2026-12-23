@@ -5,6 +5,8 @@ catalog.py also holds her voices' own texts and is kept byte for byte. Each of i
 program; a model that program offers is that row again under the model's name. Whoever reads catalog.PARTS finds these
 rows in it, also in a process that has run for days: they are read again when the list has changed.
 """
+import re
+
 from core import offered
 from settings import catalog
 
@@ -31,16 +33,19 @@ NAMES = {exact(part, row): row["model"] for part in WHOLE for row in WHOLE[part]
 
 
 def _name(model_id: str, said: str, where: str) -> str:
-    """catalog.py's name for a model it knows, so one model has one name on the page; else its program's own for it. Where
-    the program has only the id (Grok), that id written as a name ("grok-4.6": Grok 4.6)."""
-    own = said if said != model_id or where == "mac" else ""
-    return NAMES.get(model_id) or own or (model_id[:1].upper() + model_id[1:]).replace("-", " ")
+    """Its program's own name for a model, whoever wrote its row, so a list names all of them one way. Codex writes one word
+    after a space and the next after a hyphen ("GPT-6.1 Terra", "GPT-6.3-Astra"): a space for all. Where the program has only
+    the id (Grok), catalog.py's name for it, else that id written as a name ("grok-4.6": Grok 4.6)."""
+    if where == "mac" and said:
+        return said
+    own = re.sub(r"-(?=[A-Za-z])", " ", said) if said != model_id else ""
+    return own or NAMES.get(model_id) or (model_id[:1].upper() + model_id[1:]).replace("-", " ")
 
 
 def _first(kept: dict) -> str:
-    """The model a program puts first: the one it marks as its default, else the first it names."""
+    """The model a program puts first: the one it marks as its default, else the first it names that it still offers."""
     listed = kept.get("models") or [{}]
-    return next((m for m in listed if m.get("default")), listed[0]).get("id", "")
+    return next((m for m in listed if m.get("default")), next((m for m in listed if not _said_of(m)), listed[0])).get("id", "")
 
 
 def _said_of(found: dict) -> dict:
@@ -52,13 +57,15 @@ def _said_of(found: dict) -> dict:
 
 
 def _own(part: str, row: dict) -> dict:
-    """catalog.py's row, in the place its program gives its model for the person signed in to it: one it does not put first
-    is `more`. Where no one is signed in, or the program does not name the model, the row stays as it is."""
+    """catalog.py's row under its program's name for the model, in the place its program gives it for the person signed in to
+    it: one it does not put first is `more`. Where no one is signed in the place stays; where the program does not name the
+    model, the row stays as it is."""
     kept = offered.programs().get(_program(part, row)) or {}
-    if row["where"] != "plan" or not kept.get("signed_in") or not exact(part, row):
+    found = next((m for m in [*(kept.get("models") or ()), *_gone(kept)] if m["id"] == exact(part, row)), None)
+    if found is None or row["where"] == "mac":  # (this Mac's server says a file's name: catalog.py's is the one to read)
         return row
-    found = next((m for m in [*kept["models"], *_gone(kept)] if m["id"] == exact(part, row)), None)
-    if found is None or found["id"] == _first(kept):
+    row = {**row, "model": _name(found["id"], found.get("name", ""), row["where"])}
+    if row["where"] != "plan" or not kept.get("signed_in") or found["id"] == _first(kept):
         return row
     return {**row, "more": True, **_said_of(found)}
 
@@ -258,6 +265,16 @@ def workers() -> dict:
     return out
 
 
+def starts(part: str, row: dict) -> dict | None:
+    """The row chat or a Worker starts on where nobody chose a model, for this subscription (row: catalog.py's own): the
+    model its program puts first for the person signed in to it. None while the program has not said so: then the row's own."""
+    kept = offered.programs().get(_program(part, row)) or {}
+    if row["where"] != "plan" or not kept.get("signed_in") or not (first := _first(kept)):
+        return None
+    return next((o for o in catalog.PARTS[part]["options"] if exact(part, o) == first and o["where"] == "plan"
+                 and o.get("needs") == row.get("needs")), None)
+
+
 def first_mind(provider: str) -> str:
     """The model of her chat's first row on this subscription: what a quick helper asks there when none is named."""
     return next((exact("mind", r) for r in WHOLE["mind"] if r["where"] == "plan" and r["env"]["QUEEN"] == provider), "")
@@ -277,7 +294,10 @@ def chosen_mind(provider: str, env) -> dict | None:
 
 
 def running(option: dict, env) -> dict:
-    """The Worker row whose model this program runs now (WORKER_MODEL_<HARNESS>, when it is one of ours), else the row itself."""
+    """The Worker row whose model this program runs now (WORKER_MODEL_<HARNESS>, when it is one of ours), else the row
+    itself as Workers show it: the manager's own is one of catalog.py's, under the name written there."""
+    if option["where"] == "mac":
+        return option
+    rows = [o for o in catalog.PARTS["hands"]["options"] if o["where"] != "mac" and o["harness"] == option.get("harness")]
     named = env.get(f"WORKER_MODEL_{catalog.HARNESS_ENV.get(option.get('harness', ''), '')}", "")
-    return next((o for o in catalog.PARTS["hands"]["options"] if named and o.get("exact") == named and o["where"] != "mac"
-                 and o["harness"] == option.get("harness") and option["where"] != "mac"), option)
+    return next((o for o in rows if named and o.get("exact") == named), None) or next((o for o in rows if o["id"] == option["id"]), option)

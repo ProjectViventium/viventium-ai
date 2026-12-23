@@ -2,11 +2,11 @@
 
 ## What it does
 
-Viventium is a personal AI and second brain on your Mac. The conversation stays in one place when you switch between typing and talking. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while you keep talking.
+Viventium AI is a personal AI and second brain on your Mac. The conversation stays in one place when you switch between typing and talking. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while you keep talking.
 
 ## Settings
 
-Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium reacts. Use Voice to select how it listens, speaks and sounds. The available choices depend on your Mac and the accounts you connected. In System, you can connect more accounts or enter API keys. You can change where Viventium runs at the top of Settings.
+Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. Use Voice to select how it listens, speaks and sounds. The available choices depend on your Mac and the accounts you connected. In System, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings.
 
 ## Controls
 
@@ -14,7 +14,7 @@ Click the V to open the menu-bar panel. Under Voice, a tap on Talk, Quiet or Lis
 
 ## Stored on this Mac
 
-Viventium AI saves its conversation history, Life notes and settings on the Mac. You can correct or forget memories in Settings. When Sleep, Dreaming or Getting to know you changes or removes a note in the Life folder, the note as it was before is kept on this Mac for up to 30 days (sooner when they take much room, never within two days), never in a backup; to put one back, a Worker runs `.venv/bin/python -m brain.earlier list` and `.venv/bin/python -m brain.earlier put-back <routine> <night> <note>` in Viventium's own folder, which keeps the version it replaces so that can be put back too. Online services can still receive conversation or memory context for a request they process.
+Viventium AI saves its conversation history, Life notes and settings on the Mac. You can correct or forget memories in Settings. When Sleep, Dreaming or Getting to know you changes or removes a note in the Life folder, the note as it was before is kept on this Mac for up to 30 days (sooner when they take much room, never within two days), never in a backup; to put one back, a Worker runs `.venv/bin/python -m brain.earlier list` and `.venv/bin/python -m brain.earlier put-back <routine> <night> <note>` in Viventium AI's own folder, which keeps the version it replaces so that can be put back too. Online services can still receive conversation or memory context for a request they process.
 
 ## Processing
 

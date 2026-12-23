@@ -3222,7 +3222,12 @@ a.vs-act {
   /* Keep each mode and its description anchored as the hint changes width. */
   #voice .vs-foot > .vs-seg {
     flex-basis: 100%;
-    justify-content: center;
+  }
+  #voice .vs-foot > .vs-seg button {
+    flex: 1;
+  }
+  .vs-grp-line {
+    display: none; /* (no room beside the facts: it slipped under them) */
   }
   #voice .vs-foot .vs-seg-tip {
     max-width: 100%;

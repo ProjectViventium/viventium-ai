@@ -1,0 +1,136 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+index e5b9e08..a904583 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+@@ -68,6 +68,7 @@ _STATIC_ENVIRONMENT_KEYS = frozenset({
+     "GROK_EXTERNAL_OTEL", "GROK_CURSOR_MCPS_ENABLED", "GROK_CLAUDE_MCPS_ENABLED",
+     "GLASSHIVE_WORKER_ID", "GLASSHIVE_WORKER_RUNTIME", "GLASSHIVE_EXECUTION_MODE",
+     "GLASSHIVE_WORKSPACE_DIR", "GLASSHIVE_LOG_DIR", "GLASSHIVE_RUN_MODE", "NODE_PATH", "PYTHONPATH",
++    "PATH_HELPER_ROOT",
+ })
+ 
+ 
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 5c8c112..a438ba0 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -51,6 +51,7 @@ from .bootstrap import (
+     GLASSHIVE_SAFETY_CHECKPOINT_RULE,
+     GLASSHIVE_WORKER_COMPLETION_CONTRACT,
+     _worker_prompt,
++    _write_private_native_file,
+     bootstrap_env_for,
+     conversation_file_delivery_instructions,
+     canonicalize_viventium_feeling_projection,
+@@ -1394,6 +1395,20 @@ def _append_unique_paths(existing: str, additions: list[Path]) -> str:
+     return os.pathsep.join(parts)
+ 
+ 
++SYSTEM_PATHS = Path("/etc")  # (macOS: `paths` and the files of `paths.d`, one folder a line)
++
++
++def _login_shell_paths(path: str) -> str:
++    """The PATH macOS gives a login shell of a Worker, one folder a line: this one's order, then what the system adds."""
++    more: list[Path] = []
++    for file in (SYSTEM_PATHS / "paths", *sorted(SYSTEM_PATHS.glob("paths.d/*"))):
++        try:
++            more += [Path(line.strip()) for line in file.read_text().splitlines() if line.strip()]
++        except (OSError, UnicodeError):
++            continue
++    return "\n".join([*_append_unique_paths(path, more).split(os.pathsep), ""])
++
++
+ def _existing_dirs_from_env(*names: str) -> list[Path]:
+     found: list[Path] = []
+     seen: set[str] = set()
+@@ -13398,6 +13413,16 @@ raise SystemExit(exit_code)
+         env["GLASSHIVE_EXECUTION_MODE"] = "host"
+         env["GLASSHIVE_WORKSPACE_DIR"] = str(workspace)
+         _project_workspace_dependency_env(env)
++        if sys.platform == "darwin":
++            # A harness starts a login shell for its commands, and macOS sets its PATH anew (path_helper, in /etc/zprofile
++            # and /etc/profile): /usr/bin first, where git and python3 are stubs that open Apple's install window on a Mac
++            # without its developer tools. path_helper reads its folders under this root: the order above holds there too.
++            root = Path(".config") / "login-shell"
++            try:
++                _write_private_native_file(home, root / "etc" / "paths", os.fsencode(_login_shell_paths(env["PATH"])))
++                env["PATH_HELPER_ROOT"] = str(home / root)
++            except OSError:
++                pass  # (a link where the folder should be, a full disk: the worker starts all the same, with macOS's own order)
+         if run_id:
+             env["GLASSHIVE_RUN_ID"] = run_id
+         return env
+diff --git a/runtime_phase1/tests/test_host_login_shell_path.py b/runtime_phase1/tests/test_host_login_shell_path.py
+new file mode 100644
+index 0000000..19ae03c
+--- /dev/null
++++ b/runtime_phase1/tests/test_host_login_shell_path.py
+@@ -0,0 +1,68 @@
++"""A harness starts a login shell for its commands. macOS then sets the PATH anew, with /usr/bin before the tools this
++service was started with; on a Mac without Apple's developer tools /usr/bin/python3 and git only open their install window.
++Real shells and the system's real startup files, in made-up homes; the tools are stand-ins."""
++import subprocess
++import sys
++from pathlib import Path
++
++import pytest
++
++from workers_projects_runtime import profile_runtime
++from workers_projects_runtime.grok_runtime import HostGrokBuildRuntime
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime, HostCodexCliRuntime
++
++pytestmark = pytest.mark.skipif(sys.platform != "darwin", reason="macOS sets the PATH of a login shell with its own tool")
++RUNTIMES = {"claude-code": HostClaudeCodeRuntime, "codex-cli": HostCodexCliRuntime, "grok-build": HostGrokBuildRuntime}
++TOOLS = ("python3", "git")
++
++
++def tools(folder, names=TOOLS):
++    folder.mkdir(parents=True)
++    for name in names:
++        (folder / name).write_text("#!/bin/sh\n")
++        (folder / name).chmod(0o755)
++    return folder
++
++
++def environment(tmp_path, monkeypatch, profile):
++    monkeypatch.setenv("PATH", f"{tools(tmp_path / 'its tools')}:/usr/bin:/bin:/a/later/one")
++    return RUNTIMES[profile](tmp_path / "state")._host_env({"worker_id": "w", "profile": profile, "execution_mode": "host"})
++
++
++def found(shell, env, words="command -v python3 git"):
++    said = subprocess.run([f"/bin/{shell}", "-lc", words], env=env, capture_output=True, text=True, timeout=30)
++    assert said.returncode == 0 and not said.stderr, said
++    return said.stdout.split("\n")[:-1]
++
++
++@pytest.mark.parametrize("shell", ["zsh", "bash", "sh"])
++@pytest.mark.parametrize("profile", RUNTIMES)
++def test_a_login_shell_finds_the_services_own_tools_first(tmp_path, monkeypatch, profile, shell):
++    env = environment(tmp_path, monkeypatch, profile)
++    assert found(shell, env) == [str(tmp_path / "its tools" / name) for name in TOOLS]
++
++
++def test_what_the_system_and_the_owner_add_still_counts(tmp_path, monkeypatch):
++    system = tmp_path / "etc"
++    (system / "paths.d").mkdir(parents=True)
++    (system / "paths").write_text("/usr/local/bin\n/usr/bin\n/bin\n")
++    (system / "paths.d" / "50-more").write_text("/opt/more/bin\n\n")
++    monkeypatch.setattr(profile_runtime, "SYSTEM_PATHS", system)
++    env = environment(tmp_path, monkeypatch, "codex-cli")
++    assert found("zsh", env, "echo $PATH")[0].split(":") == [*env["PATH"].split(":"), "/usr/local/bin", "/opt/more/bin"]
++    mine = tools(tmp_path / "mine", ("python3",))  # (a startup file in the worker's home comes after, as always)
++    (Path(env["HOME"]) / ".zprofile").write_text(f'export PATH="{mine}:$PATH"\n')
++    assert found("zsh", env) == [str(mine / "python3"), str(tmp_path / "its tools" / "git")]
++
++
++@pytest.mark.parametrize("profile", RUNTIMES)
++def test_a_worker_whose_folder_became_a_link_still_starts(tmp_path, monkeypatch, profile):
++    """A tool a worker ran may have made its ~/.config a link: nothing is written through it, and the worker starts as macOS sets it."""
++    config = Path(environment(tmp_path, monkeypatch, profile)["HOME"]) / ".config"
++    elsewhere = tmp_path / "elsewhere"
++    config.rename(config.with_name("as-it-was"))
++    elsewhere.mkdir()
++    config.symlink_to(elsewhere)
++    env = RUNTIMES[profile](tmp_path / "state")._host_env({"worker_id": "w", "profile": profile, "execution_mode": "host"})
++    assert "PATH_HELPER_ROOT" not in env and not list(elsewhere.rglob("paths"))
++    assert found("zsh", env, "echo started") == ["started"]

@@ -4,7 +4,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { Mark } from '@/components/app/mark';
 import type { Settings } from '../lib/api';
 import { healthy } from '../lib/connection';
-import { Pane, Row } from './glass';
+import { Disc, Pane, Row } from './glass';
 import './phone-access.css';
 
 type Approval = { status?: 'approved' | 'pair'; phones?: { code: string }[] };
@@ -141,12 +141,13 @@ export function PhoneSystem({ settings: s }: { settings: Settings }) {
       <div className="vs-account-status">
         {s.accounts.map((a) => (
           <div key={a.id}>
+            <Disc mark={a.mark} />
             <span>{a.product || a.name}</span>
             <span>
               {[a.key, a.mind, a.plan].some((line) => line?.on && line.use && !healthy(line.state))
                 ? 'Check on Mac'
                 : [a.key, a.mind, a.plan].some((line) => line?.on && line.use)
-                  ? 'Enabled'
+                  ? 'Connected'
                   : [a.key, a.mind, a.plan].some((line) => line?.on)
                     ? 'Off'
                     : 'Not connected'}

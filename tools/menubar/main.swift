@@ -1209,7 +1209,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "675e2f061f0338fe0ce344e3acf610fcb074d1762495b3bd25a54fddf78e4875 packaged",  // release 150
                                  "45cf0055dabb0b33d1209e845386c39cfa77b5ee38e5eae25c98a5542a02ffee packaged",  // release 153
                                  "8efd2f2009b843de18b1965c8cbec64a14656cef3f63cd3950afb87983d26966 packaged",  // release 154
-                                 "62e9c029cb7158ccc30eb664dfc77e61b868f81760b6fb48572746a2f8471a92 packaged"  // release 155
+                                 "62e9c029cb7158ccc30eb664dfc77e61b868f81760b6fb48572746a2f8471a92 packaged",  // release 155
+                                 "a868d7257623a1dbfddba7c16385a08f136fc99781ba0296f1b2dfd882e523ac packaged"  // release 156
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -3972,7 +3973,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let mode = up ? liveVoice() : nil
         let had = markDot.color != nil
         markDot.color = mode.flatMap { voiceDots[$0] }
-        button.setAccessibilityValue(["ears": "Voice on", "wing": "Quiet", "listen": "Listen"][mode ?? ""] ?? "Chat only")
+        button.setAccessibilityValue(["ears": "Talk", "wing": "Quiet", "listen": "Listen"][mode ?? ""] ?? "Chat only")
         if had != (markDot.color != nil) { button.image = mark(dim: !up, dot: markDot.color != nil) }
     }
 

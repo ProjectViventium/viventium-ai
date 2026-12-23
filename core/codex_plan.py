@@ -155,6 +155,7 @@ class _Client:
         self.pending = deque()
         self.thread = self.turn = ""
         self.version = ""  # (the program's own, as it names itself)
+        self.keeping = None  # (its list being kept: offered.keep)
         self.identity = ""
         self.same = False
 
@@ -238,13 +239,15 @@ class _Client:
         return None
 
     async def models(self, model, effort):
+        """This model, where the program offers it at this effort; asked for none ("": may this plan carry a chat at all?),
+        every one it does, first the one it puts first for this person."""
         cursor, listed = None, []
         for _ in range(16):
             page = await self.call("model/list", {"modelProvider": "openai", "includeHidden": True, "limit": 100,
                                                  **({"cursor": cursor} if cursor else {})})
             listed += page["data"]
             if not page.get("nextCursor"):  # (its whole list, asked for anyway: it is the one Settings offers)
-                offered.keep("codex-cli", listed, self.version)
+                self.keeping = offered.keep("codex-cli", listed, self.version)
             for item in page["data"]:
                 if item.get("hidden") or not isinstance(item.get("model"), str):
                     continue
@@ -256,7 +259,11 @@ class _Client:
             cursor = page.get("nextCursor")
             if not cursor:
                 break
-        raise CodexPlanError("model_unavailable")
+        fit = [] if model else [item for item in listed if not item.get("hidden") and isinstance(item.get("model"), str)
+                                and any(e.get("reasoningEffort") == effort for e in item.get("supportedReasoningEfforts") or ())
+                                and "text" in item.get("inputModalities", ["text"])]
+        _require(fit, "model_unavailable")
+        return [item["model"] for item in sorted(fit, key=lambda item: item.get("isDefault") is not True)]
 
     async def start(self, folder, model, effort, tools):
         result = await self.call("thread/start", {
@@ -316,17 +323,20 @@ async def _open(tool, timeout):
         raise CodexPlanError("unavailable") from None
 
 
-async def probe(tool: str, model: str, effort: str = "low", *, timeout: float = 4.0, kept: dict | None = None) -> dict:
-    """No turn, token refresh request, previous thread, key or sign-in action. kept: the choice it is compared with; its
+async def probe(tool: str, model: str = "", effort: str = "low", *, timeout: float = 4.0, kept: dict | None = None) -> dict:
+    """No turn, token refresh request, previous thread, key or sign-in action. model: none is asked with what the program
+    itself puts first (no name of ours can keep a plan out). kept: the choice it is compared with; its
     name comes back as "was" when this is still the same person and workspace, also on another plan."""
     try:
         async with _open(tool, timeout) as (client, folder):
             plan = await client.account(kept, other=True)
             who = {"identity": client.identity, **({"was": kept["identity"]} if client.same else {})}
             names = await client.models(model, effort)
-            await client.start(folder, model, effort, [])
+            await client.start(folder, names[0], effort, [])
             await client.account({"identity": client.identity, "plan": plan})
             reset = await client.limit()
+            if client.keeping:
+                await asyncio.to_thread(client.keeping.join, 1)  # (its list is on file before anyone reads it for this answer)
             if reset is not None:
                 return dict(on=True, state="limited", checking=False, carriesMind=False, plan=plan,
                             models=names, reset=reset, **who)
@@ -337,7 +347,7 @@ async def probe(tool: str, model: str, effort: str = "low", *, timeout: float = 
                     plan="", models=[], identity="")
 
 
-def discover(tool: str, model: str, effort: str = "low", *, timeout: float = 4.0, kept: dict | None = None) -> dict:
+def discover(tool: str, model: str = "", effort: str = "low", *, timeout: float = 4.0, kept: dict | None = None) -> dict:
     return asyncio.run(probe(tool, model, effort, timeout=timeout, kept=kept))
 
 

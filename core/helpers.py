@@ -34,6 +34,7 @@ import logging
 import os
 import re
 import tempfile
+import threading
 import time
 from contextlib import suppress
 from dataclasses import dataclass, field
@@ -467,25 +468,110 @@ def _grok_sync(model, messages, max_tokens, wait, json_out, think, _fast, effort
 
 
 async def _grok(model, messages, max_tokens, wait, json_out, think, effort="") -> str:
-    from brain.queen import _mind
-    from livekit.agents import APIConnectOptions, APIError
-    from livekit.agents.llm import ChatContext
+    """Her Grok subscription as a helper: the provider's own SDK, never her whole mind (brain/queen). Her Feelings react in
+    a program of their own, a new one for each message, and what is loaded there she waits for: all of her mind took
+    seconds, and on a small, busy Mac most of the question's whole wait, so a slow answer was given up and asked again.
+    As her mind on it (brain/queen._GrokPlan): the sign-in's current token for each request, never sent on to another
+    address; a refused one asked once more with a fresh one; turned off, nothing is sent; how it was found is kept on
+    her account; and nothing said of a failure but its class."""
+    import httpx2
+    import openai
+    from core import grok_sign_in as sign_in
+    from core.provider_switch import turned_off
+    sign_in.redacting()  # (no log record of this process carries her tokens)
+    messages = [*messages, *([{"role": "system", "content": "Reply with one JSON object and nothing else."}] if json_out else [])]
+    values = {"model": model, "input": [{"role": m["role"], "content": m["content"]} for m in messages], "store": False,
+              "max_output_tokens": max_tokens + (8000 if think else 1000), "stream": True,
+              "reasoning": {"effort": "low" if effort in QUICK else effort or "low"}}
 
-    chat = ChatContext()
-    for message in messages:
-        chat.add_message(role=message["role"], content=message["content"])
-    if json_out:
-        chat.add_message(role="system", content="Reply with one JSON object and nothing else.")
-    mind = _mind("xai_plan", model, "low" if effort in QUICK else effort or "low", None)
+    async def nothing_if_off() -> None:
+        try:
+            off = await asyncio.wait_for(asyncio.to_thread(turned_off, sign_in.NEEDS), 2.0)
+        except asyncio.TimeoutError:
+            off = True  # (not read in time: nothing is sent)
+        if off:
+            raise Unavailable("auth", lasting=True)
+
+    async def current() -> str:
+        await nothing_if_off()
+        try:
+            token = await asyncio.to_thread(sign_in.token)
+        except sign_in.NotSignedIn:
+            _grok_found(401)
+            raise Unavailable("auth", lasting=True) from None
+        except sign_in.Unavailable:
+            _grok_found(-1)
+            raise Unavailable("unreachable") from None
+        await nothing_if_off()  # (turned off while it waited for its token)
+        return token
+
+    async def ask(token: str) -> str:
+        words, cut = [], None  # (None: no finish came, so whether it is whole is not known)
+        async with openai.AsyncOpenAI(
+                api_key=token, base_url=sign_in.api_url(), max_retries=0, default_headers={"User-Agent": sign_in.UA},
+                http_client=httpx2.AsyncClient(timeout=wait, follow_redirects=False)) as client, \
+                await client.responses.create(**values) as stream:
+            async for event in stream:
+                if event.type == "response.output_text.delta":
+                    words.append(event.delta)
+                elif event.type in ("response.completed", "response.incomplete"):
+                    cut = _openai_cut(event.response)  # (cut at its allowance: an answer, never her account's outage)
+                elif event.type in ("response.failed", "error"):
+                    code = str(getattr(event, "code", None) or "")
+                    raise openai.APIStatusError("stream", response=httpx2.Response(int(code), request=httpx2.Request(
+                        "POST", sign_in.api_url())), body=None) if code.isdigit() and 400 <= int(code) < 600 \
+                        else ValueError("its answer failed")
+        return _said("".join(words), cut)
+
     try:
         async with asyncio.timeout(wait):
-            async with mind.chat(chat_ctx=chat, conn_options=APIConnectOptions(max_retry=0, timeout=wait),
-                                 extra_kwargs={"max_output_tokens": max_tokens + (8000 if think else 1000)}) as stream:
-                return "".join([chunk.delta.content async for chunk in stream if chunk.delta and chunk.delta.content])
-    except (APIError, TimeoutError) as error:
+            token = await current()
+            try:
+                text = await ask(token)
+            except openai.APIStatusError as error:
+                if error.status_code not in (401, 403):
+                    raise
+                try:
+                    fresh = await asyncio.to_thread(sign_in.refused, token)
+                except sign_in.NotSignedIn:  # (it ended for good: a sign-in is needed, never "refused")
+                    _grok_found(401)
+                    raise Unavailable("auth", lasting=True) from None
+                except sign_in.Unavailable:
+                    fresh = None
+                if fresh is None:
+                    raise
+                await nothing_if_off()
+                text = await ask(fresh)
+    except Unavailable:
+        raise
+    except (openai.APITimeoutError, TimeoutError) as error:
         raise _unavailable(error) from None
-    finally:
-        await mind.aclose()
+    except openai.APIStatusError as error:
+        _grok_found(error.status_code)
+        raise _unavailable(error) from None
+    except Exception:  # noqa: BLE001 (it broke off, could not be read, or this Mac failed: the next helper is asked)
+        _grok_found(-1)
+        raise Unavailable("unreachable") from None
+    _grok_found(None)
+    return text
+
+
+def _grok_found(status: int | None) -> None:
+    """How her Grok account was found (None: it answered), kept behind the answer, as her mind keeps it."""
+    from core import accounts, grok_sign_in as sign_in
+    if sign_in._checking["on"]:
+        return
+    seen = time.time()
+
+    def keep() -> None:
+        try:
+            if status is not None:
+                accounts.down(sign_in.NEEDS, accounts.failure_of(status, subscription=True), seen=seen)
+            elif accounts.states().get(accounts.route(sign_in.NEEDS), {}).get("state"):
+                accounts.up(sign_in.NEEDS, seen=seen)
+        except Exception:  # noqa: BLE001 (the page's; never an answer's)
+            log.debug("her Grok account's state was not kept", exc_info=True)
+    threading.Thread(target=keep, name="grok-found", daemon=True).start()
 
 
 def _unavailable(error=None, *, status_code=None) -> "Unavailable":

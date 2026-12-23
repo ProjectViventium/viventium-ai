@@ -84,3 +84,57 @@ export function phoneGlass(
     off,
   };
 }
+
+// The message box stands on the app's glass too. This page says where on the page, and leaves the box's fill and its own
+// plain ground out (conversation.css data-box-glass). Raised messages lie on their glass, and glass never lies on glass:
+// the box has its fill then, and on a pinched page.
+export function boxGlass(
+  box: HTMLElement,
+  thread: HTMLElement,
+  post: (message: { box: number[] }) => void
+) {
+  const root = document.documentElement;
+  if (root.getAttribute('data-viv-glass') !== 'box') return; // (an older app, or iOS before 26: the blur stays)
+  const view = window.visualViewport;
+  let last = '';
+  let opening: ReturnType<typeof setTimeout> | undefined;
+  const tell = (place: number[]) => {
+    const now = String(place);
+    if (now === last) return;
+    last = now;
+    // (with the next frame: this one is on the screen then, and the glass never stands where the box is not yet)
+    requestAnimationFrame(() => {
+      post({ box: place });
+      // (the glass is up before the fill goes)
+      if (now && now === last)
+        opening ??= setTimeout(() => root.setAttribute('data-box-glass', ''), 2 * EVERY);
+    });
+  };
+  const off = () => {
+    clearTimeout(opening);
+    opening = undefined;
+    root.removeAttribute('data-box-glass');
+    tell([]);
+  };
+  const look = () => {
+    const at = box.getBoundingClientRect();
+    if (!at.width || (view?.scale ?? 1) > 1.01 || thread.hasAttribute('data-expanded'))
+      return off();
+    const page = root.getBoundingClientRect();
+    const round = parseFloat(getComputedStyle(box).borderTopLeftRadius);
+    tell([at.left - page.left, at.top - page.top, at.width, at.height, round]);
+  };
+  const sized = new ResizeObserver(look);
+  sized.observe(box);
+  sized.observe(box.closest('.vx-chat')!);
+  const raised = new MutationObserver(look);
+  raised.observe(thread, { attributes: true, attributeFilter: ['data-expanded'] });
+  view?.addEventListener('resize', look);
+  look();
+  return () => {
+    sized.disconnect();
+    raised.disconnect();
+    view?.removeEventListener('resize', look);
+    off();
+  };
+}

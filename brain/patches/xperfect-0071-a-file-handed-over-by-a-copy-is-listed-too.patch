@@ -1,0 +1,159 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 5c8c112..c169e6c 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -205,6 +205,10 @@ from .run_evidence import (
+ 
+ 
+ logger = logging.getLogger(__name__)
++# Copies of selected files from outside a workspace, listed for the caller. A dot folder: no scan takes them for the run's own work.
++SELECTED_OUTPUT_PREFIX = Path(".selected-output")
++SELECTED_OUTPUT_MAX_BYTES = 64 * 1024 * 1024  # a listing answers in seconds; larger files stay where they are
++SELECTED_OUTPUT_LOCK = Lock()
+ 
+ _ACTIVE_SESSION_EXPECTATION_UNSET = object()
+ _HOST_SLOT_EXPECTATION_UNSET = object()
+@@ -5139,7 +5143,7 @@ class BaseCliWorkerRuntime:
+             return {}
+ 
+     def published_output_files(self, worker: dict, run_id: str, attempt_id: str) -> list[dict]:
+-        """The workspace files one attempt of a run published in its own manifest: paths and digests.
++        """The files one attempt of a run published in its own manifest: their paths in the workspace, and digests.
+ 
+         A caller reads a run's results here, never in this runtime's run folder."""
+         workspace = Path(str(worker.get("workspace_dir") or ""))
+@@ -5154,15 +5158,35 @@ class BaseCliWorkerRuntime:
+         items = scope.get("output_files")
+         files = []
+         for item in items if isinstance(items, list) else []:
+-            if not isinstance(item, dict) or item.get("source_root", "workspace") != "workspace":
++            if not isinstance(item, dict):
+                 continue
+             name, digest = item.get("root_path") or item.get("workspace_path"), item.get("sha256")
+             if (not isinstance(name, str) or "\x00" in name or not isinstance(digest, str)
+                     or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+                 continue
+             relative = Path(name)
+-            if relative.parts and not relative.is_absolute() and ".." not in relative.parts:
+-                files.append({"path": relative.as_posix(), "sha256": digest})
++            if not relative.parts or relative.is_absolute() or ".." in relative.parts:
++                continue
++            if item.get("source_root", "workspace") != "workspace":
++                # A file its answer selected from this Worker's $TMPDIR or the host was admitted and copied when the
++                # run ended. That verified copy, never the original, is listed from the workspace under its own name.
++                run_root = self._run_root(str(worker["worker_id"]), run_id)
++                kept, relative = Path(str(item.get("snapshot_path") or "")), SELECTED_OUTPUT_PREFIX / run_id / digest / relative.name
++                size = item.get("bytes")
++                if (not workspace.is_dir() or item["source_root"] not in {"managed_tmp", "selected_host"} or kept.parent != Path("output-files")
++                        or kept.stem != digest or type(size) is not int or size > SELECTED_OUTPUT_MAX_BYTES):
++                    continue
++                try:
++                    with SELECTED_OUTPUT_LOCK:  # a copy a caller may be reading is never replaced by an equal one
++                        try:
++                            verified_native_file(workspace, relative, digest, size)
++                        except (OSError, ValueError):
++                            copy_native_file(run_root, kept, workspace, target=relative,
++                                             expected=NativeFileSnapshot(run_root, kept, digest, size))
++                except (OSError, ValueError) as error:
++                    logger.warning("a selected output file of run %s could not be listed (%s)", run_id, type(error).__name__)
++                    continue
++            files.append({"path": relative.as_posix(), "sha256": digest})
+         return files
+ 
+     def _run_payload(
+diff --git a/runtime_phase1/tests/test_run_output_files.py b/runtime_phase1/tests/test_run_output_files.py
+index 716a442..df9b0a9 100644
+--- a/runtime_phase1/tests/test_run_output_files.py
++++ b/runtime_phase1/tests/test_run_output_files.py
+@@ -1,12 +1,18 @@
+ """A caller reads the files a run published through xPerfect, never in the runtime's run folder."""
+ import hashlib
++import shutil
++from concurrent.futures import ThreadPoolExecutor
+ from pathlib import Path
+ 
+ import pytest
+ from fastapi.testclient import TestClient
++from workers_projects_runtime import profile_runtime
+ from workers_projects_runtime.api import create_app
++from workers_projects_runtime.deliverables import candidate_artifact_paths, candidate_html_paths
+ from workers_projects_runtime.openclaw_runtime import StubRuntime
++from workers_projects_runtime.run_evidence import _iter_scan_files
+ from test_native_image_output import fixture, project
++from test_native_selected_host_files import full_host
+ 
+ ADMIN = {"Authorization": "Bearer runtime-admin-token"}
+ 
+@@ -35,6 +41,72 @@ def test_the_runtime_lists_only_what_this_attempt_published(tmp_path, harness):
+     assert runtime.published_output_files(worker, "run-never", "") == []
+ 
+ 
++@pytest.mark.parametrize("harness", ["codex", "claude"])
++def test_a_file_selected_from_the_workers_tmpdir_is_listed_as_its_own_copy(tmp_path, harness):
++    """An authorized file elsewhere is delivered by a copy in $TMPDIR (the bootstrap's own instruction): the caller
++    gets that copy's bytes from the workspace, under the file's name, also when the temporary one is gone."""
++    runtime, worker, info, scope, _ = fixture(tmp_path, harness)
++    scope.update(images=[], file_output_transport="artifact_sha256")
++    scope.pop("output_transport", None)
++    worker["bootstrap_bundle_json"] = "{}"
++    data, workspace = b"# Packing list\n", Path(info.workspace_dir)
++    staged = runtime._home_dir(worker["worker_id"]) / ".tmp" / "packing list.md"
++    staged.parent.mkdir(parents=True, exist_ok=True)
++    staged.write_bytes(data)
++    assert "artifact_sha256:" in project(runtime, worker, info, f"[List](<{staged}>)", scope, scope["run_id"])
++    staged.write_text("changed after the run")
++    for _again in range(2):
++        [listed] = runtime.published_output_files(worker, "run-current", "")
++        assert Path(listed["path"]).name == "packing list.md" and listed["sha256"] == hashlib.sha256(data).hexdigest()
++        assert (workspace / listed["path"]).read_bytes() == data
++        (workspace / listed["path"]).write_text("changed in the workspace")
++    kept = next((runtime._run_root(worker["worker_id"], "run-current") / "output-files").iterdir())
++    kept.write_text("changed in the run's own folder")
++    assert runtime.published_output_files(worker, "run-current", "") == []
++    assert runtime.published_output_files(worker, "run-current", "another-attempt") == []
++
++
++@pytest.mark.parametrize("harness", ["codex", "claude", "grok"])
++def test_files_selected_on_the_host_are_listed_by_name_and_the_originals_stay_untouched(tmp_path, harness):
++    runtime, worker, info, scope = full_host(tmp_path, harness)
++    folder = tmp_path / "ordinary files"
++    folder.mkdir()
++    for name in ("list.md", "same words.md"):
++        (folder / name).write_bytes(b"# Packing list\n")
++    (folder / "unselected.md").write_text("private reference")
++    project(runtime, worker, info, "\n".join(f"[File](<{(folder / n).as_uri()}>)" for n in ("list.md", "same words.md")), scope)
++    listed = runtime.published_output_files(worker, scope["run_id"], str(scope.get("attempt_id") or ""))
++    assert sorted(Path(item["path"]).name for item in listed) == ["list.md", "same words.md"]
++    assert all((Path(info.workspace_dir) / item["path"]).read_bytes() == b"# Packing list\n" for item in listed)
++    assert sorted(path.name for path in folder.iterdir()) == ["list.md", "same words.md", "unselected.md"]
++
++
++def test_the_copies_are_small_enough_to_list_and_no_work_of_a_run(tmp_path, monkeypatch):
++    """A file too large to hash inside a listing is left out and the others are still listed; no scan of the
++    workspace takes a copy for the run's own page or text; many callers at once read one unchanged file."""
++    runtime, worker, info, scope = full_host(tmp_path, "codex")
++    folder, workspace = tmp_path / "ordinary files", Path(info.workspace_dir)
++    folder.mkdir()
++    (folder / "page.html").write_text("<p>Packing list</p>")
++    (folder / "large.bin").write_bytes(b"x" * 4096)
++    names = ("page.html", "large.bin")
++    project(runtime, worker, info, "\n".join(f"[File](<{(folder / n).as_uri()}>)" for n in names), scope)
++    monkeypatch.setattr(profile_runtime, "SELECTED_OUTPUT_MAX_BYTES", 4095)
++    attempt = str(scope.get("attempt_id") or "")
++    with ThreadPoolExecutor(8) as pool:
++        lists = list(pool.map(lambda _n: runtime.published_output_files(worker, scope["run_id"], attempt), range(16)))
++    [listed] = lists[0]
++    assert all(item == lists[0] for item in lists) and Path(listed["path"]).name == "page.html"
++    copy = workspace / listed["path"]
++    inode = copy.stat().st_ino
++    runtime.published_output_files(worker, scope["run_id"], attempt)
++    assert copy.stat().st_ino == inode
++    assert candidate_html_paths(worker) == [] and copy not in candidate_artifact_paths(worker)
++    assert copy not in list(_iter_scan_files(workspace))
++    shutil.rmtree(workspace)
++    assert runtime.published_output_files(worker, scope["run_id"], attempt) == [] and not workspace.exists()
++
++
+ def test_the_route_answers_for_the_workers_own_run(tmp_path, monkeypatch):
+     monkeypatch.setenv("WPR_API_TOKEN", "runtime-admin-token")
+     app = create_app(str(tmp_path / "runtime.db"), runtime_backend="stub", runtime=StubRuntime(),

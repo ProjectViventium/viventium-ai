@@ -36,6 +36,7 @@ type PairBridge = Bridge<
   | `tap:${string}`
   | ThreadPosition
   | { glass: string }
+  | { box: number[] }
 >;
 type Holder = { webkit?: { messageHandlers?: { vivCall?: Bridge; vivPair?: PairBridge } } };
 

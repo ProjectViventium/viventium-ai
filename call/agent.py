@@ -684,8 +684,9 @@ async def show_worker_approval(participant, note, text: str, history: str, *, re
     note("shown", text=history)
 
 
-def _levels() -> tuple[str, dict[float, list[dict]]]:
-    """One snapshot: her levels, and what each message of theirs moved (one commit time for all the bands it moved)."""
+def _levels() -> tuple[str, dict[float, list[dict]], str | None]:
+    """One snapshot: her levels, what each message of theirs moved (one commit time for all the bands it moved), and when
+    her Feelings last answered one, moved or not (None: they only gave way to her answer, and will)."""
     now = feelings.state()
     bands = now.get("bands", {}) if now.get("enabled") is True else {}
     levels = {key: round(value) for key in feelings.kernel.BAND_IDS
@@ -695,7 +696,8 @@ def _levels() -> tuple[str, dict[float, list[dict]]]:
     for entry in now.get("trail", []):
         if entry["sourceType"] == "user_turn" and entry["band"] in levels:
             moved.setdefault(datetime.fromisoformat(entry["timestamp"]).timestamp(), []).append(entry)
-    return json.dumps(levels), moved
+    last = now.get("reactionHealth") or {}
+    return json.dumps(levels), moved, None if last.get("lastSkipReason") == "gave_way" else last.get("lastCompletedAt") or ""
 
 
 class RoomActivity:
@@ -710,11 +712,15 @@ class RoomActivity:
         self.pending: asyncio.Task | None = None
         self.cues: set[asyncio.Task] = set()
         self.record = lambda kind, **fields: None
-        self.voiced = ("", 0.0)  # the last reaction her voice showed, and when
+        # Their messages so far, those her Feelings have answered, and what she showed herself in a reply to one they have
+        # not: (message, kind): size.
+        self.asked, self.answered, self.asked_at, self.last_answer = 0, 0, 0.0, None
+        self.voiced: dict[tuple[int, str], int] = {}
 
     def enable(self, on: bool) -> None:
         if on and not self.enabled:
             self.felt_at = time.time()  # never replay an earlier reaction on opening or switching on
+            self.answered, self.last_answer, self.voiced = self.asked, None, {}
         was, self.enabled = self.enabled, on
         if on:
             self.cue("feelings")  # (her levels, for a page that is already here)
@@ -725,13 +731,26 @@ class RoomActivity:
 
     def feel(self, kind: str, size: int, by: str) -> None:
         """One reaction of hers, now, on every page of theirs (call/soul.py says which). by: "voice", a mark of hers just
-        played, or "felt", her Feelings: what her voice has just shown is not shown again by them."""
-        now = time.time()
-        if self.enabled and not (by == "felt" and self.voiced[0] == kind and now - self.voiced[1] < 6):
-            if by == "voice":
-                self.voiced = (kind, now)
+        played, or "felt", her Feelings, deeper and often later (up to half a minute on a small Mac): they add what is
+        another reaction or a stronger one, never again what she has already shown herself for that message."""
+        if by == "voice" and self.answered < self.asked:  # (they have still to answer it)
+            self.voiced[self.asked, kind] = max(size, self.voiced.get((self.asked, kind), 0))
+        shown = [had for (message, what), had in self.voiced.items() if message <= self.answered and what == kind]
+        if self.enabled and (by == "voice" or size > max(shown, default=0)):
             self.cue(f"feel:{kind}:{size}")
             self.record("face", shows=kind, size=size, by=by)
+
+    def _asked(self) -> None:
+        """A message of theirs. Her Feelings answer each once, in turn, and never say which: counted here (one they never
+        answered is let go after a quiet minute)."""
+        now = time.time()
+        if now - self.asked_at > 60:
+            self.answered = self.asked
+        self.asked, self.asked_at = self.asked + 1, now
+        self._forget()
+
+    def _forget(self) -> None:
+        self.voiced = {key: size for key, size in self.voiced.items() if key[0] > self.answered}
 
     @contextlib.contextmanager
     def watch(self):
@@ -769,7 +788,9 @@ class RoomActivity:
 
     def note(self, kind: str, fields: dict) -> None:
         event = fields.get("event")
-        if kind == "remembered":
+        if kind == "turn" and fields.get("role") == "user":
+            self._asked()
+        elif kind == "remembered":
             self.cue("remembering")
         elif kind == "tool_event" and fields.get("type") == "tool_call_started" and fields.get("name") == memory_tools.recall.id:
             self.cue("searching")
@@ -820,12 +841,18 @@ class RoomActivity:
                         await peer.set_attributes({"viv.felt": levels})
                     elif cue == "feelings" and self.enabled:
                         started = time.time()
-                        levels, moved = await asyncio.to_thread(_levels)
+                        levels, moved, answer = await asyncio.to_thread(_levels)
                         if not self.enabled or started < self.felt_at:
                             return
-                        for at, moves in sorted(moved.items()):
-                            if at > self.felt_at and 0 <= started - at <= 6 and (shows := soul.felt(moves)):
+                        new = [(at, moves) for at, moves in sorted(moved.items()) if at > self.felt_at]
+                        if answer is not None and answer != self.last_answer:
+                            if self.last_answer is not None:  # (the first read says only where they stand)
+                                self.answered = min(self.asked, self.answered + max(1, len(new)))
+                            self.last_answer = answer
+                        for at, moves in new:
+                            if 0 <= started - at <= 6 and (shows := soul.felt(moves)):
                                 self.feel(*shows, "felt")  # the time and trail stay here
+                        self._forget()
                         self.felt_at = max(self.felt_at, started)
                         # (kept on her, so a page that comes later, or comes back, reads them: the iPhone's too. Whoever
                         # is in the room can read them, and that is only the person's own: every way in is this Mac's)
@@ -1130,8 +1157,8 @@ async def call(ctx: JobContext) -> None:
         if max(failed_mind["at"], MIND_FAILED["at"]) < begun:  # (its model's error, or a step given up: brain/queen.bounded)
             return
         failed_mind["streak"] = failed_mind.get("streak", 0) + 1  # (she answered in between: reset in mind_silent above)
-        words = mind_silent_words(failed_mind["streak"], speech=handle)
-        await tell_plain(words, "mind_silent", channel_now())
+        if words := mind_silent_words(failed_mind["streak"], speech=handle, asked=queen.asked(handle)):
+            await tell_plain(words, "mind_silent", channel_now())
 
     async def tell_plain(words: str, source: str, channel: str) -> None:
         note(source, channel=channel)
@@ -1376,16 +1403,16 @@ async def call(ctx: JobContext) -> None:
 
     async def typed(sess: AgentSession, words: ChatMessage, sender: str) -> None:  # typed on the page, while talking or not
         alive()                                                       # same per-turn notes as speech (LiveKit's own default, plus prepare)
-        they_began()
         page_listening.set()
         text = attachments.said(words)  # (the runtime acts on his own words only, never on what a file says)
         # A press on a card is an answer to her Worker, never words to her: her reply in progress goes on (it was cut
-        # off here, and the result she was just telling had to be begun again).
+        # off here, and the result she was just telling had to be begun again), and so does a greeting being written.
         if press := workers.approval_choice(text):
             reply = await workers.approval_reply(text, local_page=ctx.room.name if mac_participant(sender) else "")
             await ctx.room.local_participant.send_text(reply, topic="lk.chat", attributes={"viv.approval.code": press[1]})
             note("shown", text=reply)
             return
+        they_began()
         if phone_output is not None:
             phone_output.cancel_pending()
         async with sess._claim_user_turn():

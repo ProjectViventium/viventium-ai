@@ -57,6 +57,7 @@ from livekit.agents import llm as lk_llm
 from livekit.agents.llm import ChatChunk, ChoiceDelta, CompletionUsage
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN
 
+from call import soul
 from core import offered
 
 log = logging.getLogger("fastmind")
@@ -496,7 +497,8 @@ class _Claude:
         fresh = [item for item in items if item.id not in self.known]
         for item in fresh:
             if item.type == "message" and item.role == "assistant":
-                if self.said and not getattr(item, "interrupted", False) and _message_text(item).strip() == self.said.strip():
+                if self.said and not getattr(item, "interrupted", False) \
+                        and _message_text(item).strip() == soul.unmarked(self.said).strip():
                     self.saw([item])
                     fresh = [i for i in fresh if i is not item]
                 break  # (only the first reply after its own can be its own)

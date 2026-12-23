@@ -238,7 +238,7 @@ struct Shell: UIViewRepresentable {
         content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-phone', ''); document.documentElement?.setAttribute('data-viv-inline', ''); window.vivInlineVoice = true; window.vivChatMuted = \(muted);",
                                            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if #available(iOS 26, *) {
-            content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-glass', '');",
+            content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-glass', 'box');",
                                                injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         content.addUserScript(WKUserScript(source: phoneSettings, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -455,6 +455,23 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
             }
         }
+    }
+
+    private let boxGlass = UIVisualEffectView()
+
+    /// Apple's glass for the page's message box, where the page says it stands (call/ui lib/phone-glass.ts). It lies under
+    /// the page in the page's own scroll view, so iOS moves both as one, with the keyboard too. An older Mac says nothing
+    /// and keeps its own.
+    private func glaze(_ box: [Double]) {
+        guard #available(iOS 26, *), let web = main, box.count == 5, box.allSatisfy({ abs($0) <= 5000 }), box[2] > 0, box[3] > 0, box[4] >= 0
+        else { return boxGlass.removeFromSuperview() }
+        if boxGlass.superview == nil {
+            boxGlass.effect = UIGlassEffect(style: .regular)
+            boxGlass.isUserInteractionEnabled = false
+            web.scrollView.insertSubview(boxGlass, at: 0)
+        }
+        boxGlass.cornerConfiguration = .uniformCorners(radius: .fixed(box[4]))
+        boxGlass.frame = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
     }
 
     func closePage() {
@@ -759,6 +776,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             checkNumber += 1
             paired.bar = nil
             paired.heard()
+            boxGlass.removeFromSuperview()
         }
     }
 
@@ -1008,6 +1026,9 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             } else if (page.path == "/" || page.path.isEmpty),
                       let glass = (message.body as? [String: String])?["glass"] {
                 lift.lit(glass)
+            } else if (page.path == "/" || page.path.isEmpty),
+                      let box = (message.body as? [String: [Double]])?["box"] {
+                glaze(box)
             } else if (page.path == "/" || page.path.isEmpty),
                       let pick = message.body as? [String: String] {
                 let face = pick["face"].flatMap(Paired.Face.init)
