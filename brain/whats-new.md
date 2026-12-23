@@ -1,10 +1,10 @@
 # What is new
 
-The same 0.5.3, quicker to talk to, and at a plan's limit your next plan answers.
-Talk works as soon as the page shows. On your Mac, a window opened again within half an hour is there at once.
-When the plan you chat on reaches its limit, your next signed-in plan answers, before the model on this Mac.
-The three modes are now called Talk, Quiet and Listen. Quiet is the one that was called Wing.
-New models from Claude Code, Codex, Grok and this Mac appear in Settings by themselves, most under More choices.
-Fast can be switched on in Settings for some models on a plan. Claude charges extra for it.
-The whole list is in the changelog.
-Settings → System shows the installed version and any reason an update is waiting.
+Still 0.5.3, now quicker to talk to. And when a plan hits its limit, your next plan picks up the chat.
+Tap Talk the moment the page shows. On your Mac, reopen a closed window within half an hour and it's there at once.
+Plan hit its limit? Your next signed-in plan answers, and only after that the AI on your Mac, if it has one.
+The three modes have new names: Talk, Quiet and Listen. Quiet is the one that used to be called Wing.
+New models from Claude Code, Codex, Grok and your Mac show up in Settings on their own, most under More choices.
+Want faster replies? Some models on a plan have a Fast switch in Settings. Claude charges extra for it.
+Everything else is in the changelog.
+Settings, This Mac, shows your version and why an update may be waiting.

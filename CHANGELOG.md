@@ -4,39 +4,53 @@ What changed for people who use Viventium AI, one entry per public release, newe
 
 ## 0.5.3 · release 154 · 22 December 2026
 
-The same 0.5.3, quicker to talk to, and at a plan's limit your next plan answers.
+Still 0.5.3, now quicker to talk to. And when a plan hits its limit, your next plan picks up the chat.
 
-- Talk works as soon as the page shows. On your Mac, a window opened again within half an hour is there at once.
-- When the plan you chat on reaches its limit, your next signed-in plan answers, before the model on this Mac.
-- The three modes are now called Talk, Quiet and Listen. Quiet is the one that was called Wing.
-- New models from Claude Code, Codex, Grok and this Mac appear in Settings by themselves, most under More choices.
-- Fast can be switched on in Settings for some models on a plan. Claude charges extra for it.
+- Tap Talk the moment the page shows. On your Mac, reopen a closed window within half an hour and it's there at once.
+- Plan hit its limit? Your next signed-in plan answers, and only after that the AI on your Mac, if it has one.
+- The three modes have new names: Talk, Quiet and Listen. Quiet is the one that used to be called Wing.
+- New models from Claude Code, Codex, Grok and your Mac show up in Settings on their own, most under More choices.
+- Want faster replies? Some models on a plan have a Fast switch in Settings. Claude charges extra for it.
 
 ### Also in this release
 
-- A page or iPhone app that loses its connection and is back within half an hour is in the same conversation, with what
-  was said meanwhile.
-- Talk in the menu bar starts sooner.
-- On a Mac with 32 GB of memory or more, an AI on a plan that you choose in Settings during a call or a Telegram chat
-  answers from the next reply on. In every other case the AI you choose starts as soon as no call or work is in progress.
-- When another AI answers because a plan is at its limit, you are told when the limit ends, if its provider says so.
-- Choosing Hybrid or Cloud in Settings keeps chat on your plan. Before, it could move to a key billed by use.
-- A check-in at a plan's limit is written by your next plan with room, too.
-- A Grok Worker's request that you can allow waits up to seven days for your answer. Opening a web page can be allowed, too.
-- A job that is running when Viventium AI is closed, updated or restarted goes on at the next start.
-- Microsoft's ONNX Runtime, the part that notices when you speak, no longer sends events about its own use to Microsoft.
-  Until this release it did, by its own default. The AI program you connect may still report its use to its maker.
-- An update keeps Viventium AI away for less time on a smaller Mac.
-- The first window has fewer words, and a way in if you have no AI plan yet.
-- On a busy or smaller Mac a slow start gets up to four minutes before it counts as failed.
-- Click its icon right after Quit, and Viventium AI opens again once it has closed.
-- In Settings a paired iPhone stands inside Phone, and a scan of the code is all it takes. A phone that was paired earlier
-  but never allowed into Settings scans the code once more. In the app, the iPhone's own settings stand last.
-- On a phone, scrolling over the feelings moves the page and no longer changes them.
-- On the iPhone, what you say while Talk opens is kept and arrives, if it opens within 20 seconds. Install the iPhone app
-  again to get what is new in it.
-- In dark, the mode that is on stands out.
-- When there is too little space to install something, Settings names how much it needs, rounded up.
+- Lost your connection? Come back within half an hour, on the page or the iPhone app, and you are right back in the
+  same chat, with everything said while you were gone.
+- Talk in the menu bar starts faster.
+- Switch to another AI plan in Settings during a call or a Telegram chat: on a Mac with 32 GB of memory or more, it
+  answers your very next message. In every other case, the AI you pick takes over once no call or work is going on.
+- When another AI fills in because your plan hit its limit, you see when your plan is back, if the company behind it
+  says so.
+- Picking Hybrid or Cloud in Settings now keeps chat on your plan. Before, it could slip onto a pay-as-you-go API key.
+- Check-ins keep coming when a plan hits its limit: your next plan with room writes them.
+- When a Grok Worker asks for a yes you can give, it now waits up to seven days for you. You can also let it open a
+  web page.
+- Close, update or restart Viventium AI in the middle of a job? The job carries on at the next start.
+- The part that hears when you start to speak (Microsoft's ONNX Runtime) no longer reports its own use to Microsoft.
+  Until now it did, because that was its default. The AI program you connect may still report its use to its maker.
+- On a smaller Mac, Viventium AI is back sooner after an update.
+- The first window is cleaner, with fewer words. No AI plan yet? It now shows you a way in.
+- Busy or smaller Mac? Viventium AI now gets up to four minutes to start before it counts as a failed start.
+- Quit, then click the icon right away? Viventium AI now opens again as soon as it has closed.
+- Your iPhone now lives under Phone in Settings, and scanning the code is all it takes. Paired a phone before but
+  never let it into Settings? Scan the code once more. In the iPhone app, the phone's own settings now sit at the
+  bottom.
+- On a phone, scrolling over the feelings now scrolls the page and leaves the feelings alone.
+- On the iPhone, start talking while Talk is still opening: your words are kept and arrive, as long as it opens within
+  20 seconds. Install the iPhone app again to get these changes.
+- In dark mode, the mode you are in now stands out.
+- Not enough space to install something? Settings now tells you how much it needs, rounded up.
+- Three fixes came in last: a job now starts once 1 GB of memory is free, a job that had to wait still tells you its
+  answer, and after a slow update the window opens by itself.
+- Known limits:
+  - Using Grok for chat? A change you ask for in the middle of a job can get missed, even when Viventium AI says it
+    passed it on. Check the result, or ask again.
+  - Grok as your only account? Viventium AI may say it has started a job when it has not. Ask "Has it started?", or
+    ask again.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - A Grok Worker may ask your permission a few times for one question, even just to look something up.
 
 ## 0.5.3 · release 153 · 22 December 2026
 

@@ -24,8 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CHANGELOG = 'CHANGELOG.md'
 NOTES = 'brain/whats-new.md'
 TITLE = '# What is new'
-TAIL = ('The whole list is in the changelog.',
-        'Settings → System shows the installed version and any reason an update is waiting.')
+TAIL = ('Everything else is in the changelog.',
+        'Settings, This Mac, shows your version and why an update may be waiting.')
 WIDTH = 118  # (the changelog's own line width)
 MOST_LINES = 9  # (under the title, the two closing lines counted)
 
