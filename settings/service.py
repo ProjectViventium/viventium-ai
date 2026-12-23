@@ -334,7 +334,9 @@ def character(env: dict) -> dict:
     (its state carries levelBounds and levelWords: brain/feelings); without it they are as shipped."""
     from brain import feelings_kernel as kernel
     state = feeling(env).state()
-    nature = state.get("nature") or (env.get("FEELINGS") if env.get("FEELINGS") in NATURES else "warm")
+    # (none of it runs yet, as a Mac with 8 GB begins: the personality picked meanwhile, kept until Feelings go on)
+    picked = next((n for n in (env.get("FEELINGS"), store.remembered().get("nature")) if n in NATURES), "warm")
+    nature = state.get("nature") or picked
     trail, yours = state.get("trail") or [], state.get("additions") or {}
     says = kernel.policy()["levels"] if state.get("bands") else {}
     words = {band.id: band.words for band in kernel.BANDS}
@@ -781,13 +783,29 @@ def keep_models() -> bool:
     """At a start, before anything runs: the model a subscription runs where no line names one is written down by its exact
     name, so nothing moves it later. That is the row you have ticked; on a new Mac, where nobody chose, what the program
     puts first. A program that has not answered yet is not waited for: catalog.py's row runs, and the next start looks
-    again. Whether a line was written."""
-    new, moved, wrote = undecided(), {}, False
-    if new:
+    again; chat stays on that one once you have sent it a message. A save under way is not waited for either: it writes
+    what it read, and the next start looks. Whether a line was written."""
+    talked = False
+    if undecided():
         offered.refresh_soon(60)
+        from core import life
+        try:
+            talked = any(row and row.get("role") == "user" for row in life.record_rows())
+        except life.Unreadable:
+            talked = True  # (a talk nobody can read is one)
+    with runtime.locked("settings-save", wait=False) as editing:
+        return editing is not None and _keep_models(undecided(), talked)
+
+
+def _keep_models(new: set[str], talked: bool) -> bool:
+    moved, wrote = {}, False
     active = os.environ.get("PROFILE") or runtime.profile_now()
     for profile in [p["id"] for p in profiles(active)]:
-        env, block, found = store.values(profile, KEYS), store.block(profile), {}
+        block = store.block(profile)
+        if (opened := _opened(profile, block)) != block:
+            _save_setup(profile, block := opened)
+            wrote = True
+        env, found = store.values(profile, KEYS), {}
         for row in (o for o in OWN if "harness" in o and env.get("WORKERS") != "local"):
             name, take = catalog.HARNESS_ENV[row["harness"]], models.starts("hands", row) if row["harness"] in new else row
             if take and not env.get(f"WORKER_MODEL_{name}"):
@@ -797,6 +815,7 @@ def keep_models() -> bool:
             provider, model = row["env"]["QUEEN"], models.exact("mind", row)
             take = starts_on(row, runtime.chatgpt_status().get("models") if row["needs"] == "chatgpt_mind" else None)
             if (block.get("QUEEN"), block.get("QUEEN_MODEL")) == (provider, model):  # (setup's own, before the answer)
+                take = row if talked else take
                 found |= {"QUEEN_MODEL": models.exact("mind", take), **_level("QUEEN_EFFORT", "mind", row, take, env)}
                 moved[provider] = row["id"], take["id"]
             elif profile == active and env.get("QUEEN") != provider and not env.get(models.mind_line(provider)):
@@ -804,6 +823,8 @@ def keep_models() -> bool:
                     store.save_block(store.files("local")[1], {**store.machine_block(), models.mind_line(provider): models.exact("mind", take)})
                     wrote = True
                 moved.setdefault(provider, (row["id"], take["id"]))
+        if block.get("QUEEN") in models.MINDS and not block.get("QUEEN_MODEL"):  # (an earlier version left it to the profile)
+            found.setdefault("QUEEN_MODEL", env["QUEEN_MODEL"])
         if any(block.get(k) != v for k, v in found.items()):
             _save_setup(profile, {**block, **found})
             wrote = True
@@ -878,11 +899,40 @@ def _first_workers(env, statuses, block, failed):
     available = runtime.side_by_side(*(lambda a=a: ready(a) for a in catalog.ACCOUNTS if a.get("plan")))
     order = [env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(","), *available]
     picked = [route for route in dict.fromkeys(order) if route and route in available]
-    if not picked and env.get("WORKERS_OPTIONAL") != "1" and env["PROFILE"] != "hybrid":
-        return {}
+    if not picked:
+        optional = env.get("WORKERS_OPTIONAL") == "1" or env["PROFILE"] == "hybrid"
+        return _nobody_yet(env, off, muted) if optional else {}
     # An empty manager inherits the first Worker in vx and in Settings.
-    return {"WORKER_PROFILE": picked[0] if picked else "", "WORKER_FALLBACK": ",".join(picked[1:]),
+    return {"WORKER_PROFILE": picked[0], "WORKER_FALLBACK": ",".join(picked[1:]), "MANAGER_PROFILE": "", "WORKERS_LISTED_ONLY": "1"}
+
+
+WORKER_LIST = ("WORKER_PROFILE", "WORKER_FALLBACK", "MANAGER_PROFILE", "WORKERS_LISTED_ONLY")
+
+
+def _nobody_yet(env: dict, off: set, muted: set) -> dict:
+    """No subscription can do her jobs yet: the profile's own Workers stay named, so the one connected later does the next
+    job by itself (brain/queen.sign_in_required). Lines are needed only to keep out what the person turned off. Before,
+    an empty list was written, and nothing ever joined it: she asked for the same sign-in at every job."""
+    out = {PLAN_HARNESS[a["plan"]] for a in catalog.ACCOUNTS if a.get("plan")
+           and (PLAN_HARNESS[a["plan"]] in off or muted & {a["plan"], a.get("mind")})}
+    if not out:
+        return {}
+    named = [h for h in (env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(",")) if h and h not in out]
+    return {"WORKER_PROFILE": named[0] if named else "", "WORKER_FALLBACK": ",".join(named[1:]),
             "MANAGER_PROFILE": "", "WORKERS_LISTED_ONLY": "1"}
+
+
+def _opened(profile: str, block: dict) -> dict:
+    """The page's block without the empty Worker list an earlier setup left in it (_nobody_yet). Nobody chose that list:
+    Settings saves none ("Choose at least one."). A save writes only what differs from the profile, so a first Worker
+    that is not in the block is the profile's own, ticked: only a line that is there and empty is setup's. While setup
+    itself still runs, it is left to setup."""
+    if (block.get("WORKERS_LISTED_ONLY") != "1" or block.get("WORKER_PROFILE") != "" or block.get("WORKER_FALLBACK")
+            or not (runtime.LOGS / ".first-ready").exists()):
+        return block
+    left = {k: v for k, v in block.items() if k not in WORKER_LIST}
+    plain = store.shell_values([store.read(store.files(profile)[0])], KEYS)
+    return {**left, **_nobody_yet(plain, set(turned_off()) | set(removed()), set(store.values(profile, KEYS).get("KEYS_OFF", "").split()))}
 
 
 def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
@@ -923,7 +973,7 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
         current = block.get("QUEEN", "")
         automatic_backup = saved.get("backup") is True
         if saved.get("workers") is True:
-            for field in ("WORKER_PROFILE", "WORKER_FALLBACK", "MANAGER_PROFILE", "WORKERS_LISTED_ONLY"):
+            for field in WORKER_LIST:
                 block.pop(field, None)
         if saved.get("answer") != _revision(answer):
             verdict = store.read(answer).splitlines() if not answer.is_symlink() else []
@@ -1568,6 +1618,11 @@ def available_option(part: str, option: dict, env: dict) -> bool:
     return True
 
 
+# Models nobody is offered until they ask for them, by a word of their name. A saved `models_left_out` takes its place, an
+# empty one too.
+LEFT_OUT = ["haiku"]
+
+
 def is_left_out(part: str, option: dict, words: list) -> bool:
     """Whether a word you left out names this model: its program's own short name for it, or one whole part of the model's
     id between its dashes (an earlier model is listed by its id alone). Never the first part, which says whose model it is."""
@@ -1627,7 +1682,7 @@ def _page(profile, places, env, defaults, now, saved, hers, later, applying) -> 
     """The page from one look's answers (later: the parts still being asked, each taken where it is shown)."""
     from core import accounts as found
 
-    left_out = saved.get("models_left_out") or []  # (models you do not want offered, by a word of their name: is_left_out)
+    left_out = LEFT_OUT if saved.get("models_left_out") is None else saved["models_left_out"]  # (is_left_out)
     return {
         "profile": profile,
         "profiles": places,
@@ -2173,6 +2228,11 @@ def _apply(want: dict) -> dict:
             if why := runtime.set_system(name, bool(want[name])):
                 return no(why)
     hers = now["character"]
+    if not hers["module"] and "nature" in want:  # (answered with yes before, and gone)
+        if want["nature"] not in NATURES:
+            return no("That personality does not exist.")
+        store.remember(lambda saved: saved.__setitem__("nature", want["nature"]))
+        hers = {**hers, "nature": want["nature"]}
     if hers["module"] and any(k in want for k in ("feelings", "nature", "band", "reset_feelings", "words", "bounds", "says")):
         control = feeling(env).control
         try:
@@ -2339,10 +2399,21 @@ def _apply(want: dict) -> dict:
 
     plain, block = plains[target], {}
     # Rebuilding this profile for another setting must not reopen its Worker list or require a Worker for chat.
-    if (previous := store.block(target)).get("WORKERS_LISTED_ONLY") == "1":
-        block["WORKERS_LISTED_ONLY"] = "1"
-        if previous.get("WORKERS_OPTIONAL") == "1":
-            block["WORKERS_OPTIONAL"] = "1"
+    previous = store.block(target)
+    block |= {k: "1" for k in ("WORKERS_LISTED_ONLY", "WORKERS_OPTIONAL") if previous.get(k) == "1"}
+    # What a subscription runs stays under its name until you press another (keep_models): a program you only untick keeps
+    # its model and level, for the manager, a card or a routine that runs on it (the Worker on this Mac runs on such a
+    # program too, and says nothing about its subscription); chat's model is named also where the profile comes with it.
+    ticked = {catalog.HARNESS_ENV.get(o.get("harness", "")) for i in chosen["hands"]["use"] if (o := catalog.option("hands", i)) and o["where"] != "mac"}
+    # With every Worker on this Mac, a level left there would be theirs (vx coordinator): only the models stay then.
+    stays = ("WORKER_MODEL_", "WORKER_EFFORT_") if ticked else "WORKER_MODEL_"
+    unticked = {k: v for k, v in previous.items() if k.startswith(stays) and k.split("_", 2)[2] not in ticked}
+    # (a small Mac comes with a plan as its own: where neither you nor setup chose one, its line stays the profile's; and
+    # a model you wrote by hand is written there already)
+    by_name = on_plan(chosen["mind"]) and ("mind" in want or bool({"QUEEN", "QUEEN_MODEL"} & set(previous))
+                                           or first("mind", chosen["mind"]) != first("mind", defaults[target]["mind"])) \
+        and not store.assigned(target, ["QUEEN_MODEL"])
+    named = ("QUEEN", "QUEEN_MODEL") if by_name else ()
     # (each profile as it runs now, and what its tracked file alone says: where an option's private lines are)
     running = {p["id"]: store.values(p["id"], KEYS) for p in now["profiles"]}
     tracked = {p["id"]: store.shell_values([store.read(store.files(p["id"])[0])], KEYS) for p in now["profiles"]}
@@ -2353,7 +2424,7 @@ def _apply(want: dict) -> dict:
                 [k for o in PARTS[part]["options"] for k in o["env"]] + ["QUEEN_EFFORT"]
             block.update({k: v for k, v in store.block(target).items() if k in keys})
             continue
-        own = lines(part, choice)
+        own = {**(unticked if part == "hands" else {}), **lines(part, choice)}
         for key in [k for k in own if k.startswith("WORKER_MODEL_") and not own[k]]:
             if plain.get(key) and not any(o.get("exact") == plain[key] for o in PARTS["hands"]["options"]):
                 del own[key]  # (a model named by hand that no row has: it stays, as your own lines do)
@@ -2366,8 +2437,8 @@ def _apply(want: dict) -> dict:
             own = {}  # An unrelated setting must not turn the automatic voice into a saved choice.
         elif part not in ("hands", "manager") and not fixed_voice and first(part, choice) == first(part, defaults[target][part]):
             # The profile's own option: its lines are the shipped profile's, so an update to them is followed; only the
-            # thinking effort is yours (an option chosen elsewhere carries its lines from the catalog).
-            own = {k: v for k, v in own.items() if k == PARTS[part].get("effort")}
+            # thinking effort is yours, and a plan's name (an option chosen elsewhere carries its lines from the catalog).
+            own = {k: v for k, v in own.items() if k == PARTS[part].get("effort") or part == "mind" and k in named}
         # (your own lines stay in force as they are; the ones the page keeps for you are written as they are, empty too)
         hand, found = private_lines(part, choice, target, plains, running, tracked, saved)
         wanted = {**own, **hand}
@@ -2376,10 +2447,11 @@ def _apply(want: dict) -> dict:
             if wanted["MANAGER_PROFILE"] == lines("hands", chosen["hands"])["WORKER_PROFILE"]:
                 wanted["MANAGER_PROFILE"] = ""
             levels = {models.program(i): level for i, level in chosen["hands"].get("effort", {}).items() if i in chosen["hands"]["use"]}
-            follows = levels.get(choice["id"]) or (catalog.option("manager", choice["id"]) or {}).get("effort", "")
+            follows = levels.get(choice["id"]) or unticked.get(f"WORKER_EFFORT_{catalog.HARNESS_ENV.get(wanted['MANAGER_PROFILE'])}") \
+                or (catalog.option("manager", choice["id"]) or {}).get("effort", "")
             if wanted["MANAGER_EFFORT"] == follows:
                 wanted["MANAGER_EFFORT"] = ""
-        block.update({k: v for k, v in wanted.items() if plain.get(k, "") != v})
+        block.update({k: v for k, v in wanted.items() if plain.get(k, "") != v or k in named})
         if fixed_voice:
             block["TTS"] = wanted["TTS"]  # Even a choice equal to today's default stays the person's choice.
         block.update(found)
@@ -2424,7 +2496,7 @@ def _apply(want: dict) -> dict:
         if last != models.chosen_mind(provider, {})["env"]["QUEEN_MODEL"]:
             mine[line] = last
     if not hers["module"] and want.get("feelings"):  # the one case that is a profile line: the module itself, on
-        mine["FEELINGS"] = want.get("nature") if want.get("nature") in NATURES else "warm"
+        mine["FEELINGS"] = hers["nature"]
 
     before = {own: store.read(own), machine: store.read(machine)}
     after = {own: store.join(store.split(before[own])[0], block), machine: store.join(store.split(before[machine])[0], mine)}
@@ -2459,6 +2531,12 @@ def _apply(want: dict) -> dict:
                 return no(f"Nothing changed: {names.get(target, target)} cannot start on this Mac right now, so Viventium AI "
                           f"stays on {names.get(profile, profile)}.")
             return no("Nothing changed: that choice cannot start on this Mac right now, so Viventium AI keeps what it had.")
+        if not hers["module"] and want.get("feelings"):  # (over a mood kept from before, as a backup of another Mac
+            control = feeling(mine).control                # brings one: its own personality and its pause would win over
+            control("resume")                              # what was picked and switched on here)
+            if "nature" in want or store.remembered().get("nature") in NATURES:
+                control("nature", hers["nature"])
+                store.remember(lambda saved: saved.pop("nature", None))  # (hers from here on: her feelings keep it)
         runtime.apply_when_idle(target, asked)
         store.remember(lambda s: keep_left(s, target, left))
     decided(pressed)

@@ -6602,7 +6602,8 @@ class Queen(Agent):
                 {"summary": item["summary"], "until": float(item["t"])} if item.get("summary") else {})}, **when)
         elif item.get("heard"):  # (words only heard nearby: carried as heard, never in their own words, extra["said"])
             chat_ctx.add_message(role="user", content=HEARD + item["text"], extra={"said": "", "heard": True, **row}, **when)
-        elif item.get("notice"):  # (Light's own notice to the person, shown in the chat: a fact, never her words)
+        elif item.get("notice") or item["role"] == "assistant" and attachments.app_line(item):
+            # (the app's own notice or file link, shown in the chat: a fact, never her words, so never copied as hers)
             chat_ctx.add_message(role="system", content="Shown to the person in the chat, a notice from the app, not your "
                                  "words: " + item["text"].removeprefix("(in the chat) "), extra={"notice": True, **row}, **when)
         else:
@@ -8196,6 +8197,10 @@ class Queen(Agent):
                           "from):\n" + recalled})
         if state:
             notes.append({"role": "system", "content": state})
+        channel = getattr(self, "channel", "")
+        if channel and (self.mode != "call" or self.screen()) and (face := own_face_now(channel)):  # (last, right before
+            # their words, in a draft too: only where her instructions tell her of her face)
+            notes.append({"role": "system", "content": face})
         return notes, files
 
     def _ask_check(self, turn: dict, mid: bool = False) -> None:
@@ -9630,6 +9635,12 @@ def own_face(channel: str) -> str:
     if channel not in ("call", "typed") or store.remembered().get("presence") == "dots":
         return ""
     return "\n\n" + ledger.text("prompts/light/own_face")
+
+
+def own_face_now(channel: str) -> str:
+    """The same in one short sentence, each turn, right before their words: in her whole request (her tools, a long talk) her
+    instructions stand far from them. On Grok, the same 14 lines that move a person: 9 marks without it, 13 with it."""
+    return ledger.text("prompts/light/own_face_now") if own_face(channel) else ""
 
 
 SOUND_ORDER = ("[laugh]", "[chuckle]", "[giggle]", "[sigh]", "[gasp]")  # (how her sounds are listed: the commonest first)

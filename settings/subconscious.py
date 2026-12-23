@@ -21,14 +21,15 @@ WAITS = (1, 3, 10)  # minutes the linked cortices wait for each other, at most
 LIMITS = {"name": 60, "when": 2000, "then": 6000, "every_cortex": 4000, "surfacing": 4000}
 FOLLOW = "manager"  # the coordinator runs on whatever the Worker manager runs on, unless you choose
 HELPERS = "helpers"  # a card may run on her quick helpers, as the profile sets them (core/helpers.py)
-HELPER_NAMES = {"claude": "Claude", "openai": "OpenAI", "xai_plan": "Grok", "mac": "this Mac"}
-HELPER_MARKS = {"claude": "claude", "openai": "openai", "xai_plan": "xai", "mac": "ollama"}
+HELPER_NAMES = {"claude": "Claude", "openai": "OpenAI", "xai_plan": "Grok", "mac": "this Mac",
+                "chatgpt_plan": "ChatGPT while it answers you"}
+HELPER_MARKS = {"claude": "claude", "openai": "openai", "xai_plan": "xai", "mac": "ollama", "chatgpt_plan": "openai"}
 HELPER_EFFORTS = ("none", "low")  # thinking off, or on (each helper thinks its own way: core/helpers.py, think)
 # What a part on this Mac's model can take (Qwen 3.6 thinks or not; brain/rounds.mac_effort). The Workers' own choice
 # of it has none to set (its harness sets its own), but a cortex or the coordinator asked there directly does: before,
 # the coordinator thought at low while its card said "This model has one".
 MAC_EFFORTS = ("none", "low", "medium", "high")
-PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "MEMORY_CORTEX", "MEMORY_URL",
+PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "QUEEN", "MEMORY_CORTEX", "MEMORY_URL",
                 "WORKER_MODEL_CLAUDE_CODE"]
 # Working Memory: a card that hands back neither a thought nor a change to Feelings but writes what she keeps in mind of
 # where they are and their coming days (her view's My days ahead, core/life.refresh_days, on core/clock.py's upkeep). It
@@ -184,12 +185,15 @@ def _last() -> dict:
 
 def _helpers(env: dict) -> dict:
     """Her quick helpers as a choice for a card: they follow the profile (core/helpers.py)."""
-    kinds = [part.split(":", 1)[0].strip() for part in (env.get("HELPERS") or "mac").split(",") if part.strip()] or ["mac"]
+    from core import helpers
+    kinds = [kind for kind, _ in helpers.listed(env)] or ["mac"]
     names = [HELPER_NAMES.get(k, k) for k in kinds]
     return {"id": HELPERS, "provider": "Viventium AI", "model": "Quick helpers", "mark": HELPER_MARKS.get(kinds[0], "ollama"),
             "where": "mac" if kinds == ["mac"] else "key", "tried": True, "needs": "", "efforts": list(HELPER_EFFORTS),
             "effort": "none",
-            "detail": "Follows your profile: " + ", then ".join(names) + "."}
+            "detail": "Follows your profile: " + ", then ".join(names) + "." + (
+                " For Feelings and for summaries of your talks, one of the others must be connected."
+                if kinds[0] == "chatgpt_plan" else "")}
 
 
 def _status(on: bool, local: bool, last: dict | None) -> str:

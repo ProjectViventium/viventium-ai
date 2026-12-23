@@ -1198,12 +1198,18 @@ def result_offers(outcomes, *, visible: bool = False, channels: tuple[str, ...] 
 
 FILE_MARK = "#viv-file-"  # (a link's target naming a file of hers: link(); the page's FileLink, Telegram)
 FILE_TARGET = re.compile(r"#viv-file-([a-f0-9]{32})")  # (the whole target of a file she can have offered)
+APP_LINK = re.compile(r"\[Download (?:\\.|[^\\\[\]\r\n])+\]\(" + FILE_TARGET.pattern + r"\)")  # (link(), and nothing else beside it)
 ARTIFACT = "artifact_sha256:"
 ARTIFACT_LINK = re.compile(
     r"\\.|!?\[((?:\\.|[^\\\[\]\r\n])*)\]\(\s*<?artifact_sha256:([a-f0-9]{64})>?"
     r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)"""
     r"|<artifact_sha256:([a-f0-9]{64})>|(?<![\w:])artifact_sha256:([a-f0-9]{64})(?![\w])"
 )
+
+
+def app_line(row: dict) -> bool:
+    """Whether an assistant row of the record is only the app's own line that a file is there: never her words."""
+    return bool(row.get("files") or row.get("file_offer") or APP_LINK.fullmatch(str(row.get("text") or "").strip()))
 
 
 def result_view(text: str, offers: dict[str, dict] | None = None) -> str:

@@ -1,7 +1,10 @@
 'use client';
 
 import { useState } from 'react';
-import { type Install as Item, save as post } from '../lib/api';
+import { type Install, save as post } from '../lib/api';
+
+// (settings/install.py status: "cannot", why this Mac cannot run it, said in the row before any press)
+type Item = Install & { cannot?: string };
 
 // Something this Mac does not have yet (a photo, video or language model; a provider's own tool): one click gets
 // it. While it comes, a thin line, a percent and a few plain words; if it stops, why, and "Try again". The work
@@ -45,6 +48,13 @@ export function Install({ item, quiet = true }: { item?: Item | null; quiet?: bo
       </span>
     );
   }
+  // this Mac cannot run it: its row says so in the same words a press would get, and offers nothing to press
+  if (item.cannot)
+    return (
+      <span className="vs-install" data-state="cannot">
+        <span className="vs-install-why">{item.cannot}</span>
+      </span>
+    );
   const failed = why || (item.state === 'failed' ? item.error : '');
   return (
     <span className="vs-install" data-state={failed ? 'failed' : 'idle'}>

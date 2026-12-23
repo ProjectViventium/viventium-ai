@@ -2,6 +2,57 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 161 · 23 December 2026
+
+You restarted your Mac while an update was waiting? Viventium AI now starts without waiting for it.
+
+- You began with ChatGPT, and nobody could take on longer jobs yet? Connect Claude or Codex, and that account does them
+  now.
+- On a Mac with 8 GB of memory, feelings you switch on really move now, with Claude or Grok connected.
+- The face of Viventium AI reacts sooner in a long conversation, too.
+- Does your Mac have too little memory for a model? Settings now says so before you try to install it.
+
+### Also in this release
+
+- Does Codex do your longer jobs already? To add Claude, tick it in Settings, Brain.
+- On a Mac with 8 GB of memory, the personality you pick while feelings are off is kept.
+- You chose a model for chat or for your Workers? It stays the one you chose when you change something else in Settings.
+- On a Mac with less than 32 GB of memory, the small steps behind a conversation, such as feelings and summaries, now
+  also run on Claude when your chat does. Before, they needed Grok or an OpenAI key.
+- Setting up a Mac with less than 32 GB of memory? The window now says it in one line: one AI account is enough.
+- After a restart, Viventium AI no longer mistakes a file link in the chat for something it said.
+- Settings no longer offers Claude's small model Haiku. If you use it, it stays.
+- To use the Claude or Codex account on your Mac, Viventium AI reads its saved sign-in, and it makes its own copy of the
+  Codex one. A note in the source said that it did not read the Claude one. That was wrong. The README now says it.
+- The README said that sign-ins are kept in the macOS Keychain. Some are kept in files on your Mac. The README now says
+  so.
+- Known limits:
+  - ChatGPT as your only account on a Mac with less than 32 GB of memory? Feelings and the summaries of your talks wait
+    until you connect Claude or Grok.
+  - Do you use Codex on this Mac yourself? After a Worker has used the same account for a while, Codex may ask you
+    to sign in again.
+  - Now and then a longer job does not begin, and you hear only after some minutes that it failed. Ask for it once
+    more.
+  - Did your Mac lose power in the middle of an update? Give Viventium AI a few minutes. It sorts that out by itself.
+  - Grok can be slow at busy hours. If it needs more than 30 seconds to begin, Viventium AI tells you. Then ask again.
+  - Has the hello already begun? Let it finish before you speak. On your Mac, what you say during it is not heard yet.
+  - Talk in the menu bar does not keep your first words yet. Wait until it listens.
+  - Does getting ready take more than 20 seconds? Press Talk again and repeat what you said.
+  - On a call with online hearing, a long time offline can still end the call. Close the window and open it again.
+  - Grok as your only account? The deeper feeling usually shows on the face within half a minute. Now and then it takes
+    a minute.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - You may still hear one result twice now and then, or see the link to a file twice.
+  - On build 153 and this update has not come? Close the window, then open Viventium AI once more.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - Grok as your only account? The thoughts of the Subconscious still need Claude or ChatGPT.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then twice
+    for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - On a busy Mac, a face you pick can take some seconds to show on the other device. The last one you picked stays.
+
 ## 0.5.3 · release 160 · 23 December 2026
 
 Just start talking. Viventium AI hears your first words now, and it comes back by itself when your internet does.

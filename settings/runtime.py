@@ -488,6 +488,16 @@ def signed_in(name: str, *, setup: bool = False) -> bool:
     return asked(("signed_in", name, setup), lambda: _signed_in(name, setup=setup))
 
 
+def known_out(name: str) -> bool:
+    """Whether a look at this Worker program's sign-in in the last hour found it signed out, read without asking it again.
+    One never looked at, that gave no answer, or looked at longer ago is not known to be out: it may have been signed in
+    since, in the Terminal, and only Settings and setup look."""
+    with _cache_lock:
+        last = _kept(_sign_ins()).get(name)
+    return (isinstance(last, dict) and last.get("ok") is False and not last.get("unavailable")
+            and 0 <= time.time() - last.get("t", 0) < 3600)
+
+
 def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subprocess.CompletedProcess:
     """A harness CLI's own answer, run once per look for the same question (`claude auth status` tells both whether it is
     signed in and who: asked once). Raises as subprocess.run does. (Per sign-in: an added Claude account has this Mac's own

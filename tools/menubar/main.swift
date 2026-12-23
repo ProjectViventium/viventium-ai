@@ -1140,6 +1140,15 @@ func unfinishedSetup(at folder: URL, source: String) -> Bool {
              "/.git", "/.vx-complete", "/.vx-adopted"].contains { fm.fileExists(atPath: sibling($0).path) }
 }
 
+/// Whether a round of the keeper keeps the version in place: this app's own, and the one before it while this app's is
+/// made ready beside it, or cannot be (no room, no network, a build that failed). An open by hand starts it then too.
+/// Left to the updater: a switch at work, an older install still to be moved, a first setup that never ended.
+func keepsInPlace(at folder: URL, source: String) -> Bool {
+    guard let mark = try? String(contentsOf: folder.appendingPathComponent(".vx-release"), encoding: .utf8) else { return false }
+    return mark == source + "\n" || !(FileManager.default.fileExists(atPath: folder.path + "-update.json")
+        || requiresManualInstall(at: folder) || olderInstall(at: folder) || unfinishedSetup(at: folder, source: source))
+}
+
 /// Recreate export.py's component-ordered digest and build.sh's versioned release stamp.
 /// Do not follow links. A partial environment is kept with its original folder, never reused.
 func intactPayload(_ root: URL, stamp: String, partial: Bool) throws -> Bool {
@@ -1218,7 +1227,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "a868d7257623a1dbfddba7c16385a08f136fc99781ba0296f1b2dfd882e523ac packaged",  // release 156
                                  "6f259fe57300467916e2b86238b4802445cc228f8f58b7b22787a7608fdc1505 packaged",  // release 157
                                  "a377c407aa3571314921a9c8b759606ea952085c264820308840a3e25affc0da packaged",  // release 158
-                                 "012182b0fc0bc2cb0659deb20b2194d9a9583d6db53bafb1c8b319554b8abd31 packaged"  // release 159
+                                 "012182b0fc0bc2cb0659deb20b2194d9a9583d6db53bafb1c8b319554b8abd31 packaged",  // release 159
+                                 "27180317e1bdc3e3cee3ff87b3200d29578b0c44ddb0707923217540545c0b0d packaged"  // release 160
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -2783,8 +2793,7 @@ func setupStillChecking(_ accounts: [SetupAccount], looking: Bool, checked: Bool
     return !checked || accounts.contains(where: { $0.isChatPlan && $0.waitingForPlan })
 }
 
-func setupHeading(_ accounts: [SetupAccount], looking: Bool, local: Bool, checked: Bool,
-                  small: String? = nil) -> (String, String) {
+func setupHeading(_ accounts: [SetupAccount], looking: Bool, local: Bool, checked: Bool) -> (String, String) {
     if looking {  // (what it looks for, by name)
         let names = accounts.filter(\.isChatPlan).map(\.product)
         return ("Welcome to Viventium AI", names.count < 2 ? "Checking this Mac…"
@@ -2800,9 +2809,9 @@ func setupHeading(_ accounts: [SetupAccount], looking: Bool, local: Bool, checke
     if accounts.contains(where: { $0.isChatPlan && $0.signedIn == true && $0.disabled != true && !$0.waitingForPlan }) {
         return ("Your AI accounts", local ? "Use this Mac or choose another plan." : "Choose another plan for chat.")
     }
-    // (someone with no account yet gets one on its page; on a small Mac first why it is needed: smallMacFit)
+    // (someone with no account yet gets one on its page. The same words on every size of Mac)
     return ("Connect your AI", local ? "Optional. Use an existing account in your browser."
-                                     : "\(small ?? "Choose one.") Sign in or get a plan.")
+                                     : "One is enough. Sign in or get a plan.")
 }
 /// The other accounts and the keys, one click away: its name, as Settings has it.
 let setupMoreWords = "More choices"
@@ -2861,27 +2870,6 @@ enum Moment: Equatable {
 struct RestoreCopy: Decodable, Equatable {
     let name: String
     let made: String
-}
-
-/// profiles/resources.tsv, the one table that picks a small Mac's profile (core/resources.py): this app's own copy.
-func resourcesTable() -> String {
-    let inside = Bundle.main.resourceURL?.appendingPathComponent("Light/profiles/resources.tsv").path
-    return [inside, root + "/profiles/resources.tsv"].compactMap { $0 }
-        .lazy.compactMap { try? String(contentsOfFile: $0, encoding: .utf8) }.first ?? ""
-}
-
-/// A Mac too small for her own mind, said simply where an account is asked for: her thinking needs the online AI
-/// connected there. The tier is core/resources.py's selected() over the same table. nil: a full Mac.
-func smallMacFit(memory: UInt64, resources: String) -> String? {
-    var gib: [String: UInt64] = [:]
-    for row in resources.split(separator: "\n") where !row.hasPrefix("#") {
-        let cells = row.split(whereSeparator: { $0 == " " || $0 == "\t" })
-        if cells.count >= 2, let size = UInt64(cells[1]) { gib[String(cells[0])] = size }
-    }
-    guard let full = gib["local"], let low = gib["small-16"], memory > 0,
-          memory < full << 30 else { return nil }
-    let size = "\((memory + (1 << 29)) >> 30) GB"
-    return "On this \(size) Mac, Viventium AI thinks online\(memory < low << 30 ? " and you type" : "")."
 }
 
 func words(_ moment: Moment) -> (title: String, detail: String?) {
@@ -3027,9 +3015,7 @@ final class Face: NSView {
         if moment == .opening {
             (title, detail) = ("Welcome to Viventium AI", "Getting this Mac ready…")
         } else if moment == .accounts {
-            (title, detail) = setupHeading(accounts, looking: searching, local: local, checked: checked,
-                                           small: smallMacFit(memory: ProcessInfo.processInfo.physicalMemory,
-                                                              resources: resourcesTable()))
+            (title, detail) = setupHeading(accounts, looking: searching, local: local, checked: checked)
             if movingOn {
                 if !setupHasChatAccount(accounts) { title = "Welcome to Viventium AI" }
                 detail = "Opening Viventium AI…"
@@ -3879,7 +3865,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             guard !self.turningOff, !rounding else { return }
             rounding = true
             DispatchQueue.global().async {
-                if packaged, (try? String(contentsOf: installed.appendingPathComponent(".vx-release"), encoding: .utf8)) != appSource + "\n" {
+                if packaged, !keepsInPlace(at: installed, source: appSource) {
                     return DispatchQueue.main.async { rounding = false }
                 }
                 let allowed = keep()

@@ -7,6 +7,8 @@ minutes, a timeout for one). The requirement for Hybrid, which had kept them on 
 one you talk to runs online, Claude first with OpenAI as its fallback (without that, Hybrid could not go live):
 
     HELPERS=claude:claude-opus-5-5,openai:gpt-6.1-sol,mac       Hybrid and Cloud: Claude, then OpenAI, then this Mac
+    HELPERS=xai_plan:grok-4.7,openai:gpt-6.1-sol                 a Mac under 32 GB, with nothing on this Mac to ask: the
+                                                                 subscription her chat runs on goes first (listed)
     (unset)                                                      Local: this Mac (MEMORY_URL, MEMORY_MODEL)
 
 A question's time (`wait`) is shared in that order: each helper gets what is left, less a moment kept for this Mac when
@@ -24,10 +26,13 @@ claude: your Claude sign-ins first, then your Anthropic key, or the model on you
     hangs never leaves it no time.
 openai: the OpenAI mind's Responses endpoint and key, when you chose that key for her mind or its backup, or your
     explicit helper endpoint; a key saved and chosen for nothing is never asked ("not_chosen").
-chatgpt_plan: Light's selected ChatGPT grant, inside an attended turn.
+chatgpt_plan: Light's selected ChatGPT grant, inside an attended turn. With ChatGPT alone nothing else is asked of anyone:
+    her feelings after a turn and the summary of a talk wait for another subscription (available() is False).
+xai_plan: Light's own Grok sign-in.
 mac: this Mac's helper server.
 """
 import asyncio
+import functools
 import subprocess
 import json
 import logging
@@ -42,6 +47,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from core import offered
+from core.paths import ROOT
 
 log = logging.getLogger("helpers")
 
@@ -123,6 +129,36 @@ def _openai_cut(reply) -> bool:
     return getattr(reply, "status", "") == "incomplete" and getattr(details, "reason", "") == "max_output_tokens"
 
 
+HER_CHATS = {"claude_plan": "claude", "anthropic": "claude", "xai_plan": "xai_plan", "chatgpt_plan": "chatgpt_plan"}  # (QUEEN: its helper)
+
+
+@functools.lru_cache(maxsize=1)
+def _profile_lists() -> frozenset:
+    """The HELPERS lines the profiles come with: one that is none of these was written by hand."""
+    lines = (line for file in (ROOT / "profiles").glob("*.env") if ".local." not in file.name
+             for line in file.read_text().splitlines() if line.startswith("HELPERS="))
+    return frozenset(line.partition("=")[2].partition("#")[0].strip().strip("'\"") for line in lines)
+
+
+def listed(env=None) -> list[tuple[str, str]]:
+    """His order (HELPERS) as [(kind, model)], "" for a model it does not name. A profile's own list that names nothing on
+    this Mac (one under 32 GB) and not what her chat runs on has that too: her chat's subscription first, a key after the
+    subscriptions. Beside ChatGPT, which answers only in the person's own turn, Claude as well, for where it is connected.
+    Before, such a Mac with Claude alone had nobody to ask: her feelings stood still and no talk was summed up. A list
+    written by hand stays as it is."""
+    env = os.environ if env is None else env
+    named = [(kind.strip(), model.strip()) for kind, _, model in
+             (part.partition(":") for part in (env.get("HELPERS") or "mac").split(",")) if kind.strip()]
+    kinds, chat = [kind for kind, _ in named], env.get("QUEEN", "")
+    lead = HER_CHATS.get(chat, "")
+    if not kinds or not lead or lead in kinds or "mac" in kinds or env["HELPERS"].strip() not in _profile_lists():
+        return named
+    after_plans = kinds.index("openai") if "openai" in kinds else len(kinds)
+    if chat in ("chatgpt_plan", "anthropic") and "claude" not in kinds:
+        named.insert(after_plans, ("claude", ""))
+    return named if chat == "anthropic" else [(lead, ""), *named]
+
+
 def routes(fast: bool = False) -> list[tuple[str, str]]:
     """The helpers to ask, in his order (HELPERS): [(kind, model)]. The same for a quick check (fast)."""
     global _said_fast
@@ -135,25 +171,49 @@ def routes(fast: bool = False) -> list[tuple[str, str]]:
     approval = auth.current.get()
     attended = approval is not None and approval.purpose == auth.Purpose.TURN and not approval.denied
     plan = models.first_mind("chatgpt_plan")
-    spec = os.environ.get("HELPERS") or "mac"
     out = []
-    for part in (p.strip() for p in spec.split(",")):
-        if not part:
-            continue
-        kind, _, model = part.partition(":")
-        kind = kind.strip()
+    for kind, model in listed():
         if kind == "chatgpt_plan" and not attended:
             continue
-        default = os.environ.get("MEMORY_MODEL", "qwen3.6:latest") if kind == "mac" else plan if kind == "chatgpt_plan" else ""
-        out.append((kind, model.strip() or default))
+        default = (os.environ.get("MEMORY_MODEL", "qwen3.6:latest") if kind == "mac" else plan if kind == "chatgpt_plan"
+                   else models.first_mind("claude_plan") if kind == "claude" else "")
+        out.append((kind, model or default))
     if attended and os.environ.get("QUEEN") == "chatgpt_plan" and all(kind != "chatgpt_plan" for kind, _ in out):
         out.insert(0, ("chatgpt_plan", plan))
     return out
 
 
 def available() -> bool:
-    """Whether any helper can be asked here (an online one, or this Mac's helper server)."""
-    return any(kind != "mac" or os.environ.get("MEMORY_URL") for kind, _ in routes())
+    """Whether any helper can be asked here (an online one that is connected, or this Mac's helper server)."""
+    return any(_there(kind) for kind, _ in routes())
+
+
+_looks: dict[str, tuple[float, object]] = {}  # (what a look that starts a program said, and when)
+
+
+def _once_a_minute(name: str, look):
+    """What this look said, asked again after a minute: her clock comes by here at every tick (core/life.core_is_stale)."""
+    at, said = _looks.get(name, (None, None))
+    if at is None or time.monotonic() - at >= 60:
+        at, said = _looks[name] = (time.monotonic(), look())
+    return said
+
+
+def _there(kind: str) -> bool:
+    """Whether this helper is connected here, told without asking it: what cannot be told counts as there."""
+    if kind == "mac":
+        return bool(os.environ.get("MEMORY_URL"))
+    if kind == "openai":
+        return bool(_openai_access()[1]) and chosen("OPENAI_API_KEY")
+    if kind == "xai_plan":
+        from core import grok_sign_in
+        from core.provider_switch import turned_off
+        return not turned_off(grok_sign_in.NEEDS) and _once_a_minute(kind, grok_sign_in.presence) is not False
+    if kind == "claude" and os.environ.get("QUEEN") != "claude_plan" and _sign_ins() == [""] and not (
+            os.environ.get("ANTHROPIC_API_KEY") and chosen("ANTHROPIC_API_KEY")):  # (her chat runs on it: it is there)
+        from settings import runtime
+        return not runtime.known_out("claude")  # (what setup or Settings last found; a sign-in made there counts at once)
+    return True
 
 
 def online() -> bool:

@@ -10,6 +10,7 @@ the program that runs it is there. Before anything is downloaded, this Mac's fre
 checked, and a refusal says why in plain words.
 """
 from contextlib import contextmanager, suppress
+import functools
 import hashlib
 import json
 import math
@@ -496,7 +497,8 @@ def status(item: str) -> dict | None:
         return None
     last = read(item)
     out = {"id": item, "name": name(item), "size_gb": round(size(item) / 1e9), "size_mb": round(size(item) / 1e6, 1),
-           "state": "", "percent": 0, "words": "", "error": ""}
+           "state": "", "percent": 0, "words": "", "error": "",
+           "cannot": short_of_memory(item)}  # (this Mac cannot run it: the row says so, and offers nothing to press)
     if last.get("state") == "running" and not alive(last.get("pid")):
         last = {"state": "failed", "error": "It stopped before it finished. Try again: it continues where it left off."}
     if last.get("state") in ("running", "failed"):
@@ -519,15 +521,34 @@ def free_bytes() -> float:
     return shutil.disk_usage(target if target.exists() else Path.home()).free
 
 
+def memory_gb() -> float:
+    """This Mac's memory in GB; 0 when not known (tests offline read none, unless they name one)."""
+    if os.environ.get("VX_SETTINGS_MEMORY_GB"):
+        return float(os.environ["VX_SETTINGS_MEMORY_GB"])
+    return 0.0 if OFFLINE else _mac_memory_gb()
+
+
+@functools.lru_cache(maxsize=1)
+def _mac_memory_gb() -> float:  # (read once: every look asks it for every row that is not here yet)
+    return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout or 0) / 2**30
+
+
+def short_of_memory(item: str) -> str:
+    """"" when this Mac has the memory to run it, else why not: the same words on its row and at a press."""
+    need = (MEDIA.get(item) or MODELS.get(item) or {}).get("memory_gb", 0)
+    have = memory_gb() if need else 0.0
+    if have and have < need + 8:  # (it runs beside everything else that is open: the whole need is said, never its part)
+        return (f"{name(item)} needs a Mac with at least {need + 8} GB of memory: about {need} GB while it works, and room "
+                f"for everything else that is open. This Mac has {have:.0f} GB.")
+    return ""
+
+
 def refuse(item: str) -> str:
     """"" when this Mac can take it, else why not, in plain words."""
     if item in ADDONS:  # (about a megabyte: no memory or space to weigh; where it comes from is checked when it is fetched)
         return ""
-    need = (MEDIA.get(item) or MODELS.get(item) or {}).get("memory_gb", 0)
-    if need and not OFFLINE:
-        have = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout or 0) / 2**30
-        if have and have < need + 8:  # (it runs beside everything else that is open)
-            return f"{name(item)} needs about {need} GB of memory while it works, and this Mac has {have:.0f} GB."
+    if why := short_of_memory(item):
+        return why
     present = 0
     if item in MEDIA and not OFFLINE:
         folder = media_home() / "models" / catalog.MEDIA_WEIGHTS[item]

@@ -230,6 +230,9 @@ load_profile() {
   if [ "${QUEEN_FALLBACK:-}" = openai ] && [ "${QUEEN_FALLBACK_CHOSEN:-}" != openai ]; then
     if [ -n "$vx_backup_set" ]; then QUEEN_FALLBACK=$vx_backup; else unset QUEEN_FALLBACK; fi
   fi; unset vx_backup vx_backup_set
+  # Feelings switched on where the profile has them off (a Mac with 8 GB): moved by her quick helpers, as on every other
+  # small Mac. Their switch was on there, nobody was asked, and her mood never moved; also for one switched on before.
+  if [ "${FEELINGS:-off}" != off ] && [ -z "${FEELINGS_URL:-}${FEELINGS_MODEL:-}" ]; then FEELINGS_URL=helpers; fi
   # Calling from the phone turned off in Settings over a line of your own (VX_PHONE=off): off, whatever a file says.
   if [ "${VX_PHONE:-}" = off ]; then VX_LAN_ORIGIN="" VX_LAN_LIVEKIT_URL=""; fi
   # Her memory of you: your Viventium Life folder, read in place (where main Viventium keeps it too).
@@ -1682,7 +1685,8 @@ env["WPR_WEBHOOK_ALLOW_LOCAL_HTTP"] = "true"
 env["WPR_WEBHOOK_ALLOWED_PORTS"] = "8869"
 # Several Claude subscriptions (Accounts, the + on the settings page): on this single-user Mac each one signs in in
 # its own home (Claude Code keeps one Keychain login per config folder); xPerfect allows it only when told
-# (brain/patches/xperfect-0006). This Mac's own Claude sign-in is not read, copied or changed.
+# (brain/patches/xperfect-0006). This switch does not touch this Mac's own Claude log-in. Viventium AI does read that
+# log-in when it starts Claude Code on it.
 env["GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS"] = "1"
 # A job in line waits for its place as long as it takes (a week, the longest xPerfect takes): the Workers before it can
 # be long at work, or wait for an answer. It was given up after 30 minutes.
@@ -1768,11 +1772,17 @@ EOF
 keep_models() {  # the model each subscription runs, written down once by its exact name (settings/service.keep_models): on a new
   # Mac what its program puts first, on any other the row that is ticked. Everything named: nothing to do, nothing asked.
   # (on Local, Hybrid's own: what is ticked there is named too, before a later version could mean another model by it)
-  if [ ! -e "$LOGS/.models-first" ]; then
-    if [ "${WORKERS:-}" = local ]; then
-      if grep -q '^WORKER_MODEL_CODEX_CLI=.' "$(data_path "profiles/hybrid.local.env")" 2>/dev/null; then return 0; fi
-    elif [ -n "${WORKER_MODEL_CLAUDE_CODE:-}" ] && [ -n "${WORKER_MODEL_CODEX_CLI:-}" ]; then return 0; fi
-  fi
+  local own="$PROFILE" page
+  if [ "${WORKERS:-}" = local ]; then own=hybrid; fi
+  own="$(data_path "profiles/$own.local.env")"
+  page="$(sed -n '/^# >>> settings page/,$p' "$own" 2>/dev/null || true)"
+  if [ -e "$LOGS/.models-first" ] || { grep -q '^QUEEN="*[a-z]*_plan' <<< "$page" && ! grep -q '^QUEEN_MODEL=.' <<< "$page"; }; then
+    :  # (a new Mac that waits for an answer; or chat on a plan, its model left to the profile by an earlier version)
+  elif [ "${WORKERS_LISTED_ONLY:-}" = 1 ] && [ -z "${WORKER_PROFILE:-}${WORKER_FALLBACK:-}" ]; then
+    :  # (an earlier setup's empty Worker list: settings/service._opened)
+  elif [ "${WORKERS:-}" = local ]; then
+    if grep -q '^WORKER_MODEL_CODEX_CLI=.' "$own" 2>/dev/null; then return 0; fi
+  elif [ -n "${WORKER_MODEL_CLAUDE_CODE:-}" ] && [ -n "${WORKER_MODEL_CODEX_CLI:-}" ]; then return 0; fi
   if (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models); then load_profile "$PROFILE"; fi
 }
 

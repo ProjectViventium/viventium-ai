@@ -45,16 +45,20 @@
   color: var(--low);
   line-height: 1.35;
 }
-/* A reason needs the whole width of its tile, and on a narrow screen so does the line: both drop under the
-   option's own words (in line with them, past its mark) instead of squeezing them. */
-.vs-opt:has(.vs-install[data-state='failed']) {
+/* A reason (a failure, or why this Mac cannot run it) needs the whole width of its tile, and on a narrow screen
+   so does the line: both drop under the option's own words (in line with them, past its mark) instead of
+   squeezing them. */
+.vs-opt:has(.vs-install[data-state='failed']),
+.vs-opt:has(.vs-install[data-state='cannot']) {
   flex-wrap: wrap;
 }
-.vs-opt:has(.vs-install[data-state='failed']) > .vs-opt-side {
+.vs-opt:has(.vs-install[data-state='failed']) > .vs-opt-side,
+.vs-opt:has(.vs-install[data-state='cannot']) > .vs-opt-side {
   flex-basis: 100%;
   padding-left: 53px;
 }
-.vs-opt:has(.vs-install[data-state='failed']) .vs-install-why {
+.vs-opt:has(.vs-install[data-state='failed']) .vs-install-why,
+.vs-opt:has(.vs-install[data-state='cannot']) .vs-install-why {
   max-width: none;
 }
 @media (max-width: 900px) {

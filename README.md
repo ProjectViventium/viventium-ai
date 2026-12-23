@@ -175,7 +175,10 @@ What you say goes to the AI account you chose, so it can answer. Fully local, it
 ask it to look up. Your history, notes and memory are files on your Mac either way.
 Viventium AI sends no usage data. The AI program you connect may report its use to its maker.
 
-In more detail: sign-ins and keys are kept in the macOS Keychain. When a part is set to an online service, that
+In more detail: the API keys you add are kept in the macOS Keychain. Sign-ins are kept there or in files on your Mac,
+depending on how you signed in. To use the Claude or Codex account already on your Mac, Viventium AI reads its saved
+sign-in, and makes its own copy of the Codex one.
+When a part is set to an online service, that
 service receives what the request needs, through your own account: your words for an online mind (with the time, and
 the time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
 Mac; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
