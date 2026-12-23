@@ -289,7 +289,7 @@ function AgentChatInput({
           aria-label="What’s on your mind?"
           value={message}
           disabled={!chatOpen || isSending}
-          placeholder={waiting ? 'Draft while connecting…' : 'What’s on your mind?'}
+          placeholder="What’s on your mind?"
           onKeyDown={handleKeyDown}
           onSelect={(e) => {
             const { selectionStart, selectionEnd } = e.currentTarget;

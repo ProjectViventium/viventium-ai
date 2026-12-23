@@ -4,8 +4,9 @@
 
 wake_due(queen, taker) is what every channel runs every 20 s: Telegram's clock (chat/telegram.py), a call or the
 typed chat while the person is in it (call/agent.py). core/schedules.due decides who takes what: the person's moments
-go to the channel they are on (a call with them in it, the typed chat around their turns, else Telegram), or to the
-one a moment names; her beat is the always-on channel's; the night any always-on process starts (brain/night.py).
+go to the channel they are on (a call with them in it, the typed chat around their turns, else Telegram, else her page
+open in use), or to the one a moment names; her beat is the always-on channel's; the night any always-on process starts
+(brain/night.py).
 The same Queen decides what a moment needs (woken): she tells it, starts the work it asks for, or says nothing.
 
 Execution apart from delivery (work started for a moment ran again when her "started" was not sent):
@@ -16,10 +17,12 @@ before anything is sent: after a crash it is settled from what is known (its job
 whose delivery is unknown is never sent again by itself. During a call the call takes a moment exactly when the
 channel rule (core/jobs.present) names it: in Wing or Listen it is the channel he is on otherwise.
 
-With no bot and no call this process is the clock (main below): nobody can be told at that minute, so this Mac shows
-the moment's own words at once, and the moment waits, within its window, for the next call or chat, which wakes her
-with it (before, it became an owed "result" whose words said "start nothing": scheduled work never started
-without a bot). If both clocks ever ran together nothing would fire twice: a moment is taken under a file lock, once.
+With no bot this process is the clock (main below). With no call and no page in use nobody can be told at that minute,
+so this Mac shows the moment's own words at once, and the moment waits, within its window, for the next call, chat or
+page in use, which wakes her with it (before, it became an owed "result" whose words said "start nothing": scheduled
+work never started without a bot). The same words are shown, once, when she was woken and could say nothing: a reminder
+never hangs on her mind (core/schedules.unsaid). If both clocks ever ran together nothing would fire twice: a moment is
+taken under a file lock, once.
 
 Never during a test run (./vx test swaps her agent onto a synthetic state; yours stays as it is).
 What every always-on process also looks after is here too (Upkeep), for Telegram's clock and this one.
@@ -250,14 +253,14 @@ def woken(queen, item: dict) -> asyncio.Task:
         except Exception:  # noqa: BLE001
             log.exception("woken")
             if speech is None:  # (no reply was made: nothing went out, woken again)
-                schedules.presenting(item["id"], occurrence, on=False)
+                await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                 return
             try:  # (a reply that began and broke may have gone out: its receipt decides, else unknown, never resent)
                 got = await _delivery(queen, speech)
             except Exception:  # noqa: BLE001
                 got = "unknown"
             if got == "refused":
-                schedules.presenting(item["id"], occurrence, on=False)
+                await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                 return
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "unknown", why="the reply broke after it began")
             return
@@ -280,19 +283,20 @@ def woken(queen, item: dict) -> asyncio.Task:
                                         why="the work could not start; " + ("you were told" if got == "delivered" else
                                                                              "whether you were told is not known"))
                 return
-            await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the work could not start")  # (nothing was said)
+            await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)  # (nothing was said)
+            await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the work could not start")
             return
         if said:
             got = await _delivery(queen, speech)
             if got == "refused":
-                schedules.presenting(item["id"], occurrence, on=False)
-                return  # (stays, firing: woken again; nothing was sent)
+                await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
+                return  # (stays: woken again; nothing was sent)
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told" if got == "delivered" else "unknown")
             return
         if calls:  # (no_reply, or another tool: nothing to tell)
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "quiet")
             return
-        schedules.presenting(item["id"], occurrence, on=False)  # (nothing came out: woken again)
+        await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)  # (nothing came out: woken again)
     return asyncio.create_task(run())
 
 

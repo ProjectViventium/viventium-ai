@@ -5,15 +5,23 @@ finds none it will use, so it never reached the room server beside it: the page 
 typed or spoken, whichever mind she had (measured: not joined in 25 s). Given an empty list it uses any address, its own
 fallback for a list it cannot read, and joins in 0.4 s. It has no setting for that, so its one import of getifaddrs is
 answered with an empty list, in this process alone, and only when this Mac has no address. With a network nothing is
-touched. The page needs none of this: WebKit does the same by itself."""
+touched. The page needs none of this: WebKit does the same by itself.
+
+Wi-Fi turned off in a conversation: her place in the room stood on the address that went, and the library saw that only
+after some 15 s and stood again after 31 to 36 s; she had left the room meanwhile and what was typed then reached nobody. So it
+is looked for each second (stays) and the line is made again at once, by the library's own resume: 5 to 6 s, she never
+leaves, and what is typed meanwhile still comes. The page's own sockets stand on no single address while its microphone is
+off, so its line holds by itself."""
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import ctypes
 import struct
 import sys
 
 LIBRARY = "/liblivekit_ffi.dylib"
+READS = 2.2  # s: the library reads the list of addresses again every 2 s
 _kept: list = []  # (the answer the library calls from now on: it may never be freed)
 
 
@@ -69,3 +77,17 @@ def reach_this_mac(library: str = LIBRARY) -> bool:
         ctypes.c_uint64.from_address(place).value = ctypes.cast(empty, ctypes.c_void_p).value
         return True
     return False
+
+
+async def stays(room, acted=lambda: None) -> None:
+    """From the join to the room's end: the last address of this Mac goes, and the line is made again on 127.0.0.1 at once,
+    in the same place in the room. Once is enough: the library then stands on no address that can go."""
+    while not _kept:
+        if reach_this_mac():
+            acted()
+            await asyncio.sleep(READS)
+            from livekit.rtc import SimulateScenarioKind
+            with contextlib.suppress(RuntimeError):  # (already on its way back by itself)
+                await room.simulate_scenario(SimulateScenarioKind.SIMULATE_SIGNAL_RECONNECT)  # (its one door to a resume)
+            return
+        await asyncio.sleep(1)

@@ -116,7 +116,8 @@ export const useOrbitReport = () => useContext(OrbitReport);
 function Status({ activity }: { activity?: string }) {
   const [word, setWord] = useState('');
   useEffect(() => {
-    if (!activity || activity === 'present' || activity === 'resting') {
+    // (a wait is said above the message box, once it has become one)
+    if (!activity || ['present', 'resting', 'waiting'].includes(activity)) {
       setWord('');
       return;
     }

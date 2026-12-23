@@ -17,6 +17,11 @@ export function wishMicrophone(owner: object, on: boolean): void {
   wishes.set(owner, on);
 }
 
+/** Whether the microphone was chosen on this page at all, on or off. */
+export function choseMicrophone(owner: object): boolean {
+  return wishes.has(owner);
+}
+
 /** Holds the last choice against a late start (on LiveKit's TrackUnmuted and LocalTrackPublished); returns its cleanup. */
 export function holdMicrophoneWish<E>(owner: Owner<E>, events: readonly E[]): () => void {
   const hold = () => {

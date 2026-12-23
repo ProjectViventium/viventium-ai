@@ -1,0 +1,926 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+index 54324c7..f035794 100644
+--- a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
++++ b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+@@ -369,7 +369,7 @@ def serve(record_path, binary):
+         rpc = native_input.CodexRpc([binary, "app-server", "--stdio"], stderr=stderr.fileno())
+         try:
+             rpc.call("initialize", {"clientInfo": {"name": "xperfect-native", "version": "1"},
+-                                   "capabilities": {"experimentalApi": True}})
++                                   "capabilities": {"experimentalApi": True}}, timeout=native_input.PROGRAM_START_S)
+             rpc.send({"method": "initialized", "params": {}})
+ 
+             def native_exited():
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 87315b5..203e512 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -240,6 +240,8 @@ _SAFE_FOREGROUND_FAILURE_CODES = frozenset({
+     "provider_connected_account_reconnect_required", "provider_unauthorized",
+     # An account's own typed limits and refusal: the caller can move the conversation to another account.
+     "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden",
++    # The program itself: not there or too old by its own answer, or it gave none at its start.
++    "runtime_dependency_missing", "runtime_not_answering",
+ })
+ 
+ 
+@@ -1215,6 +1217,10 @@ class CoordinatorService:
+                     started_at=run.get("started_at", ...),
+                 )
+             )
++        elif result["state"] == "blocked" and goal["blocker"] in _SAFE_FOREGROUND_FAILURE_CODES:
++            # Refused before it had a run: its typed reason, as a failed run gives its own, so the caller can use its
++            # backup. (It read as failed with no reason, and no backup was tried.)
++            result["failure_class"] = goal["blocker"]
+         if goal["worker_id"] and (steers := self._native_steer_outcomes(conversation_id, goal_id, goal["worker_id"])):
+             result["native_steers"] = steers
+         if joined := self._joined(conversation_id, goal_id):
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 05811c2..0fc656e 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -280,6 +280,8 @@ GROK_NATIVE_INPUT_STOPS = {
+     "model_configuration_required": "The selected model is not available for this account. Check the account and model "
+                                     "before trying again.",
+     "native_mcp_unavailable": "The configured tool connection was not ready before the model turn.",
++    "runtime_dependency_missing": "Grok could not be started on this computer.",
++    "runtime_not_answering": "Grok is installed on this computer and did not answer in time.",
+     "native_input_unanswered": "Grok ended before an owner response was recorded.",
+     "native_input_expired": "Grok stopped because its request for your response expired without an answer.",
+     "native_input_declined": "Grok stopped after you declined its request.",
+@@ -682,6 +684,18 @@ def classify_runtime_error(
+             diagnostic_summary=f"host capacity class={capacity_class}: {message}",
+             structured=True,
+         )
++    if structured_failure_class == "runtime_not_answering":
++        return FailureClassification(
++            failure_class="runtime_not_answering",
++            retryable=False,
++            user_message=message,
++            recommended_recovery=(
++                "Open the program once by itself or restart this computer, then retry the same request, or choose "
++                "another available worker profile."
++            ),
++            diagnostic_summary=message,
++            structured=True,
++        )
+     if structured_failure_class == "provider_rate_limited":
+         return FailureClassification(
+             failure_class="provider_rate_limited",
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp.py b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+index 65d4c90..6285acf 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+@@ -35,6 +35,7 @@ class AcpTimeout(AcpError):
+ # Grok keeps a usable external credential in memory when its cache is unwritable.
+ # A child of the null device can never be a file. Do not point Grok at the device itself.
+ EXTERNAL_AUTH_MEMORY_PATH = '/dev/null/auth.json'
++PROGRAM_START_S = 60.0  # The first answer of a program just started: it loads itself first (runtime_requirements).
+ EXTERNAL_AUTH_TIMEOUT = 305.0  # xAI allows the initial provider 300 s, plus transport.
+ EXTERNAL_AUTH_MESSAGE = 'Grok sign-in is unavailable. Sign in to the configured Grok account and try again.'
+ 
+@@ -610,7 +611,8 @@ class GrokSession:
+             raise AcpError('Grok system authority must have one native placement')
+         self.initialization = self.client.request('initialize', {
+             'protocolVersion':1,'clientInfo':{'name':'xperfect','version':'1'},
+-            'clientCapabilities':{'fs':{'readTextFile':False,'writeTextFile':False},'terminal':False}})
++            'clientCapabilities':{'fs':{'readTextFile':False,'writeTextFile':False},'terminal':False}},
++            timeout=PROGRAM_START_S)
+         if self.initialization.get('protocolVersion') != 1:
+             raise AcpError('Unsupported Grok ACP protocol version')
+         if self.initialization.get('_meta', {}).get('grokShell') is not True:
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+index 6c3e76b..a6c2f38 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+@@ -30,12 +30,12 @@ from datetime import datetime, timezone
+ from threading import Lock, Thread
+ 
+ try:
+-    from .grok_acp import AcpClient, AcpError, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
++    from .grok_acp import AcpClient, AcpError, AcpTimeout, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
+     from .grok_control import QUESTION_WAIT_SECONDS, ControlMailbox
+     from .owner_worker_access import native_deny_rules
+     from .agent_builder_control import conversation_interjection_supported, conversation_controls_from_schema, conversation_output_contract_instructions, minimal_conversation_output_schema
+ except ImportError:  # Private, materialized standalone runtime copy.
+-    from grok_acp import AcpClient, AcpError, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
++    from grok_acp import AcpClient, AcpError, AcpTimeout, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
+     from grok_control import QUESTION_WAIT_SECONDS, ControlMailbox
+     from owner_worker_access import native_deny_rules
+     from agent_builder_control import conversation_interjection_supported, conversation_controls_from_schema, conversation_output_contract_instructions, minimal_conversation_output_schema
+@@ -141,6 +141,8 @@ def _stopped_turn(exc, session, mailbox):
+     # A cancelled turn is explained from typed state, never from Grok's text.
+     if isinstance(exc, ExternalAuthError):
+         return ('provider_auth_timeout' if exc.timed_out else 'provider_auth_missing'), str(exc)
++    if isinstance(exc, AcpTimeout) and not getattr(session, 'initialization', None):
++        return 'runtime_not_answering', 'Grok did not answer in time after it was started.'
+     if exc.stop_reason == 'mcp_unavailable':
+         return 'native_mcp_unavailable', 'Configured Grok MCP tools did not become ready before prompting.'
+     if exc.stop_reason == 'model_unavailable':
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_input.py b/runtime_phase1/src/workers_projects_runtime/native_input.py
+index b8d0d17..af53618 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_input.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_input.py
+@@ -447,6 +447,11 @@ def codex_app_launch(command: list[str], *, native_profile: dict | None = None)
+ CODEX_RPC_MAX_EVENT_BYTES = 8 * 1024 * 1024
+ 
+ 
++# The first answer of a program that was just started: it loads the whole program first (runtime_requirements
++# PROGRAM_WAIT_S says how this was chosen). Everything after it is asked of a running program.
++PROGRAM_START_S = 60.0
++
++
+ class CodexRpc:
+     """One native stdio connection; control responses never block event reading."""
+     def __init__(self, command: list[str], **process_options):
+@@ -798,12 +803,12 @@ def codex_relay(context_path: Path, command: list[str], *, initialized_rpc=None,
+         sys.stdout.write(json.dumps(value, separators=(",", ":")) + "\n")
+         sys.stdout.flush()
+ 
+-    def timed_call(method, params):
++    def timed_call(method, params, **limit):
+         started_ms = time.monotonic_ns() / 1_000_000
+         emit({"type": "codex.rpc", "method": method, "phase": "started",
+               "observed_at_ms": time.time_ns() / 1_000_000, "monotonic_ms": started_ms})
+         try:
+-            result = rpc.call(method, params)
++            result = rpc.call(method, params, **limit)
+         except BaseException:
+             emit({"type": "codex.rpc", "method": method, "phase": "failed",
+                   "observed_at_ms": time.time_ns() / 1_000_000,
+@@ -826,7 +831,7 @@ def codex_relay(context_path: Path, command: list[str], *, initialized_rpc=None,
+               "duration_ms": process_ready_ms - process_started_ms})
+         if initialized_rpc is None:
+             timed_call("initialize", {"clientInfo": {"name": "xperfect-native", "version": "1"},
+-                                    "capabilities": {"experimentalApi": True}})
++                                    "capabilities": {"experimentalApi": True}}, timeout=PROGRAM_START_S)
+             rpc.send({"method": "initialized", "params": {}})
+         options = launch["thread"]
+         method = "thread/resume" if launch["resumed"] else "thread/start"
+diff --git a/runtime_phase1/src/workers_projects_runtime/openclaw_runtime.py b/runtime_phase1/src/workers_projects_runtime/openclaw_runtime.py
+index b6db43d..537b0d2 100644
+--- a/runtime_phase1/src/workers_projects_runtime/openclaw_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/openclaw_runtime.py
+@@ -162,6 +162,7 @@ class HostCapacityError(RuntimeErrorBase):
+         self.used = dict(used or {})
+ 
+ class RuntimeDependencyMissingError(RuntimeErrorBase):
++    code = "runtime_dependency_missing"
+     failure_class = "runtime_dependency_missing"
+ 
+     def __init__(
+@@ -188,6 +189,20 @@ class RuntimeDependencyMissingError(RuntimeErrorBase):
+         self.recovery_hint = recovery_hint
+ 
+ 
++class RuntimeNotAnsweringError(RuntimeErrorBase):
++    """The program is installed and gave no answer about itself, asked at the hand-over and again at the start."""
++
++    code = "runtime_not_answering"
++    failure_class = "runtime_not_answering"
++    retryable = False
++
++    def __init__(self, label: str, *, runtime_name: str = "", profile: str = "") -> None:
++        super().__init__(f"{label} is installed on this computer and did not answer in time.")
++        self.runtime_name = runtime_name
++        self.profile = profile
++        self.dependency_label = label
++
++
+ class ProviderAuthenticationMissingError(RuntimeDependencyMissingError):
+     """The selected runtime cannot start without reconnecting its provider auth."""
+ 
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 6e90d3c..1b3a664 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -35,7 +35,6 @@ except ModuleNotFoundError:  # pragma: no cover - Python < 3.11 compatibility
+     import tomli as tomllib
+ from dataclasses import replace
+ from datetime import datetime, timezone
+-from functools import lru_cache
+ from pathlib import Path
+ from threading import Event, Lock, Thread
+ from typing import Callable
+@@ -120,8 +119,13 @@ from .native_model_selection import gateway_codex_model_required
+ from .provider_accounts import ProviderAccountHomeManager, _local_macos_claude_accounts
+ from .runtime_requirements import (
+     CLAUDE_CODE_EFFORT_LEVELS,
+-    capture_runtime_probe,
++    HAND_OVER_WAIT_S,
++    ProgramSilent,
++    ask_program,
++    forget_answer,
++    hand_over,
+     host_runtime_requirement_issue,
++    left_open,
+ )
+ from .run_evidence import (
+     final_report_text,
+@@ -187,6 +191,7 @@ from .openclaw_runtime import (
+     RuntimeErrorBase,
+     RuntimeDependencyMissingError,
+     RuntimeInfo,
++    RuntimeNotAnsweringError,
+     RunStartupRejectedError,
+     WorkerDetachedError,
+     WorkerInterruptedError,
+@@ -1036,26 +1041,19 @@ def _claude_effort_help_supports(help_text: str, effort: str) -> bool:
+     return re.search(r"\bxhigh\b", help_text[marker : marker + 320], flags=re.IGNORECASE) is not None
+ 
+ 
+-@lru_cache(maxsize=16)
+-def _claude_binary_help(resolved: str, identity: tuple[int, ...]) -> str:
+-    # Help is a property of the installed binary, not a per-turn provider call.
+-    # Exceptions are not cached; an unavailable probe can recover on retry.
+-    completed = capture_runtime_probe([resolved, "--help"], timeout=5)
+-    if completed.returncode:
+-        raise RuntimeError("Claude Code capability probe failed")
+-    return f"{completed.stdout}\n{completed.stderr}"
+-
+-
+ def _host_claude_help_text(binary: str) -> str:
++    """The installed program's own help, asked once per program file. "" when it is not there or its help fails;
++    ProgramSilent when it has not answered: what it can do is not known then, never "it cannot"."""
+     resolved = shutil.which(binary)
+     if not resolved:
+         return ""
+     try:
+-        info = Path(resolved).stat()
+-        identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+-        return _claude_binary_help(resolved, identity)
++        completed = ask_program([resolved, "--help"])
++    except ProgramSilent:
++        raise
+     except Exception:
+         return ""
++    return "" if completed.returncode else f"{completed.stdout}\n{completed.stderr}"
+ 
+ 
+ def _claude_read_only_help_supports(help_text: str) -> bool:
+@@ -1075,7 +1073,11 @@ def _claude_restricted_help_supports(help_text: str) -> bool:
+ 
+ def _host_claude_read_only_supported() -> bool:
+     binary = os.environ.get("WPR_CLAUDE_CODE_BIN", "claude")
+-    return _claude_read_only_help_supports(_host_claude_help_text(binary))
++    try:
++        with hand_over():
++            return _claude_read_only_help_supports(_host_claude_help_text(binary))
++    except ProgramSilent:
++        return True  # (not known yet: its start asks again, and a run without these controls is refused there)
+ 
+ 
+ # Claude Code's sign-in is its own: this service never reads it, neither the login Keychain's item nor its file. It asks
+@@ -13611,17 +13613,39 @@ raise SystemExit(exit_code)
+             )
+         issue = host_runtime_requirement_issue(profile, self.runtime_name, configured_binary=self.binary)
+         if issue is not None:
+-            raise RuntimeDependencyMissingError(
+-                issue.user_message,
+-                binary=issue.binary,
+-                runtime_name=self.runtime_name,
+-                profile=profile,
+-                execution_mode=execution_mode,
+-                required_version=issue.required_version,
+-                actual_version=issue.actual_version,
+-                dependency_label=issue.label,
+-                recovery_hint=issue.recommended_recovery,
+-            )
++            raise self._program_unusable(issue, profile, execution_mode)
++
++    def _program_unusable(self, issue, profile: str, execution_mode: str) -> RuntimeDependencyMissingError:
++        return RuntimeDependencyMissingError(
++            issue.user_message,
++            binary=issue.binary,
++            runtime_name=self.runtime_name,
++            profile=profile,
++            execution_mode=execution_mode,
++            required_version=issue.required_version,
++            actual_version=issue.actual_version,
++            dependency_label=issue.label,
++            recovery_hint=issue.recommended_recovery,
++        )
++
++    def _settle_open_questions(self, worker: dict) -> None:
++        """What the program left unanswered when this run was handed over is asked again before the run starts on it.
++        Everything answered then is not asked again here (ensure_worker_ready)."""
++        if not left_open(self.binary):
++            return
++        profile = str(worker.get("profile") or "")
++        try:
++            issue = host_runtime_requirement_issue(
++                profile, self.runtime_name, configured_binary=self.binary, starting=True)
++        except ProgramSilent:
++            raise self._silent_program(profile) from None
++        if issue is not None:
++            raise self._program_unusable(issue, profile, "host")
++
++    def _silent_program(self, profile: str) -> RuntimeNotAnsweringError:
++        return RuntimeNotAnsweringError(
++            {"codex-cli": "Codex", "claude-code": "Claude Code", "grok-build": "Grok"}.get(profile, self.runtime_name),
++            runtime_name=self.runtime_name, profile=profile)
+ 
+     def ensure_worker_ready(self, worker: dict) -> RuntimeInfo:
+         # Service admission owns the durable preflight reservation. Repeating
+@@ -15221,6 +15245,7 @@ raise SystemExit(exit_code)
+         effective_run_id = (run_id or secrets.token_hex(8)).strip()
+         worker = {**worker, "_active_run_id": effective_run_id, "_glasshive_conversation_run": True}
+         info = self.ensure_worker_ready(worker)
++        self._settle_open_questions(worker)
+         worker = {**worker, "workspace_dir": info.workspace_dir}
+         command, env = self._build_command(worker, instruction, info)
+         native_image_bundle = self._bootstrap_bundle_for_worker(worker)
+@@ -15511,6 +15536,7 @@ raise SystemExit(exit_code)
+             "_glasshive_task_run": True,
+         }
+         info = self.ensure_worker_ready(worker)
++        self._settle_open_questions(worker)
+         worker = {**worker, "workspace_dir": info.workspace_dir}
+         workspace = Path(str(info.workspace_dir or self._host_workspace_dir(worker)))
+         native_image_scope = {
+@@ -16529,7 +16555,8 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+             with tempfile.TemporaryDirectory(prefix="xperfect-native-schema-") as directory:
+                 try:
+                     result = subprocess.run([self.binary, "app-server", "generate-json-schema", "--experimental",
+-                        "--out", directory], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
++                        "--out", directory], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                        stderr=subprocess.DEVNULL, timeout=HAND_OVER_WAIT_S, check=False)
+                 except (OSError, subprocess.TimeoutExpired):
+                     return None
+                 if result.returncode == 0:
+@@ -17274,28 +17301,13 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         ride. Whether a run can take words is then shown by that run itself: its SessionStart hook marks the
+         session active, and interject is offered only from then on."""
+         binary = shutil.which(self.binary) or self.binary
+-        try:
+-            identity = (str(Path(binary).resolve()), Path(binary).stat().st_mtime_ns)
+-        except OSError:
+-            return False
+-        with self.__dict__.setdefault("_native_probe_lock", Lock()):  # (one question at a time)
+-            cached = self.__dict__.get("_native_context_hooks_cache")
+-            if cached and cached[0] == identity:
+-                return cached[1]
+-            return self._native_hooks_answer(identity)
+-
+-    def _native_hooks_answer(self, identity):
+-        try:  # (no answer from the program, an error or a timeout: nothing kept; asked again at its next launch)
+-            version = subprocess.run([self.binary, "--version"], capture_output=True,
+-                text=True, timeout=5, check=False)
+-            supported = version.returncode == 0 and version.stdout.strip().endswith("(Claude Code)")
+-            if supported:
+-                usage = subprocess.run([self.binary, "--help"], capture_output=True,
+-                    text=True, timeout=5, check=False)
+-                supported = usage.returncode == 0 and "--settings" in usage.stdout
+-            self.__dict__["_native_context_hooks_cache"] = (identity, supported)
+-            return supported
+-        except (OSError, subprocess.TimeoutExpired):
++        try:  # (no answer from the program or an error: nothing kept, asked again at its next launch)
++            version = ask_program([binary, "--version"])
++            if version.returncode or not version.stdout.strip().endswith("(Claude Code)"):
++                return False
++            usage = ask_program([binary, "--help"])
++            return usage.returncode == 0 and "--settings" in usage.stdout
++        except (OSError, ProgramSilent):
+             return False
+ 
+     def _prepare_conversation_authority_command(self, worker, command, *, run_root, timeout_sec):
+@@ -17527,7 +17539,10 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         return bool(help_text) and _claude_effort_help_supports(help_text, effort)
+ 
+     def _help_text(self) -> str:
+-        return _host_claude_help_text(self.binary)
++        try:
++            return _host_claude_help_text(self.binary)
++        except ProgramSilent:
++            raise self._silent_program("claude-code") from None
+ 
+     def _help_supports(self, flag: str) -> bool:
+         return flag in self._help_text()
+@@ -17540,7 +17555,11 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         ).strip().lower()
+         return effort == "max"
+ 
++    def _forget_help(self) -> None:
++        forget_answer([shutil.which(self.binary) or self.binary, "--help"])
++
+     def _raise_missing_effort_support(self, profile: str, execution_mode: str, effort: str) -> None:
++        self._forget_help()
+         raise RuntimeDependencyMissingError(
+             f"Claude Code workers requested `{effort}` effort, but the configured Claude Code CLI "
+             "does not advertise that native --effort capability.",
+@@ -17556,11 +17575,26 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         )
+ 
+     def preflight_worker_profile(self, profile: str, execution_mode: str = "host") -> None:
+-        super().preflight_worker_profile(profile, execution_mode)
++        with hand_over():
++            super().preflight_worker_profile(profile, execution_mode)
++            try:
++                self._require_configured_controls(profile, execution_mode)
++            except RuntimeNotAnsweringError:
++                pass  # (what it can do is not known yet: its start asks again, _build_command)
++        if not enterprise_authentication_enabled() and not claude_code_custom_route():
++            # Fail before a provider session, worker, or run is reserved. The
++            # command builder repeats this check at execution time because
++            # credentials can still be revoked after admission. A Worker on an
++            # explicit endpoint never uses the owner's sign-in: none is read for
++            # it here (its own token is checked where it is launched).
++            self._inject_private_subscription_auth(dict(os.environ))
++
++    def _require_configured_controls(self, profile: str, execution_mode: str) -> None:
+         effort = os.environ.get("WPR_CLAUDE_CODE_EFFORT", "").strip().lower()
+         if effort and effort != "default" and not self._effort_supported(effort):
+             self._raise_missing_effort_support(profile, execution_mode, effort)
+         if self._chrome_enabled() and not self._chrome_supported():
++            self._forget_help()
+             raise RuntimeDependencyMissingError(
+                 "Claude Code host workers require a Claude Code CLI that supports --chrome, "
+                 "or WPR_CLAUDE_CODE_ENABLE_CHROME=0 for an explicit locked-down launch.",
+@@ -17574,13 +17608,6 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+                     "host Claude Chrome support only when that locked-down mode is intended."
+                 ),
+             )
+-        if not enterprise_authentication_enabled() and not claude_code_custom_route():
+-            # Fail before a provider session, worker, or run is reserved. The
+-            # command builder repeats this check at execution time because
+-            # credentials can still be revoked after admission. A Worker on an
+-            # explicit endpoint never uses the owner's sign-in: none is read for
+-            # it here (its own token is checked where it is launched).
+-            self._inject_private_subscription_auth(dict(os.environ))
+ 
+     def _inject_private_subscription_auth(self, env: dict[str, str]) -> str:
+         """Project access-only auth or select the owner's managed local login boundary."""
+diff --git a/runtime_phase1/src/workers_projects_runtime/runtime_requirements.py b/runtime_phase1/src/workers_projects_runtime/runtime_requirements.py
+index a2b55dc..9af36f5 100644
+--- a/runtime_phase1/src/workers_projects_runtime/runtime_requirements.py
++++ b/runtime_phase1/src/workers_projects_runtime/runtime_requirements.py
+@@ -6,10 +6,25 @@ import re
+ import shutil
+ import subprocess
+ import tempfile
++import time
++from concurrent.futures import Future
++from contextlib import contextmanager, nullcontext
+ from dataclasses import dataclass
+ from pathlib import Path
++from threading import Lock, Thread, local
+ from typing import Any
+ 
++# What an installed program is asked before a Worker starts on it (its version, its help) loads the whole program,
++# 170 to 390 MB each for the ones known here, and the first start after an install or a restart also waits for macOS to
++# check the file. Warm that is well under a second; on a small, busy Mac it is not.
++# One question may take a minute: the largest file read at under 7 MB/s.
++PROGRAM_WAIT_S = 60.0
++# At a hand-over somebody's request is open (callers give up after 30 s), so all its questions together hold it no longer
++# than this. The question itself goes on, and the start of the run waits for the rest of its minute.
++HAND_OVER_WAIT_S = 20.0
++# A program that was silent there once does not hold up every later hand-over too: it is only looked at again.
++HAND_OVER_LOOK_S = 1.0
++
+ 
+ def capture_runtime_probe(command: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+     """Read complete local CLI probe output even when the CLI short-flushes pipes."""
+@@ -17,7 +32,7 @@ def capture_runtime_probe(command: list[str], *, timeout: float) -> subprocess.C
+         mode="w+", encoding="utf-8"
+     ) as stderr:
+         completed = subprocess.run(
+-            command, check=False, stdout=stdout, stderr=stderr, text=True, timeout=timeout,
++            command, check=False, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, text=True, timeout=timeout,
+         )
+         stdout.seek(0)
+         stderr.seek(0)
+@@ -26,6 +41,115 @@ def capture_runtime_probe(command: list[str], *, timeout: float) -> subprocess.C
+         )
+ 
+ 
++class ProgramSilent(Exception):
++    """An installed program gave no answer: none in time, or it was ended before it could. What was asked of it is not
++    known yet, which never means that it is missing or too old."""
++
++
++_asking = Lock()
++_asked: dict[tuple, Future] = {}  # (questions under way: whoever asks the same meanwhile waits for the same answer)
++_answers: dict[tuple, subprocess.CompletedProcess[str]] = {}  # (what a program file said of itself, while it is that file)
++_silent: set[tuple] = set()  # (questions a program did not answer the last time)
++_open: set[tuple] = set()  # (program files somebody went on with before they had answered: left_open)
++_ANSWERS_KEPT = 64
++_FILE = 7  # (the parts of a question that name the program file: _question)
++_waiting = local()  # (.until: when this thread's open request must have its reply)
++
++
++@contextmanager
++def hand_over():
++    """Every question asked in here shares one wait: somebody's request is open meanwhile."""
++    outer = getattr(_waiting, "until", None)
++    _waiting.until = outer or time.monotonic() + HAND_OVER_WAIT_S
++    try:
++        yield
++    finally:
++        _waiting.until = outer
++
++
++def _question(command: list[str]) -> tuple | None:
++    """This question to exactly this program file. None: no file to know it by (it is asked and nothing is kept)."""
++    try:
++        path = Path(command[0]).resolve(strict=True)
++        info = path.stat()
++    except OSError:
++        return None
++    return (command[0], str(path), info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, *command[1:])
++
++
++def _ask(command: list[str], question: tuple, limit: float, asked: Future) -> None:
++    try:
++        completed = capture_runtime_probe(command, timeout=limit)
++        if completed.returncode < 0:  # (ended by the system, short of memory for one: it said nothing of itself)
++            raise ProgramSilent
++    except BaseException as exc:  # noqa: BLE001 (whoever waits gets it)
++        silent = isinstance(exc, (subprocess.TimeoutExpired, ProgramSilent))
++        with _asking:
++            _asked.pop(question, None)
++            if silent:
++                _silent.add(question)
++        asked.set_exception(ProgramSilent() if silent else exc)
++        return
++    with _asking:
++        _asked.pop(question, None)
++        _silent.discard(question)
++        if completed.returncode == 0:
++            while len(_answers) >= _ANSWERS_KEPT:
++                _answers.pop(next(iter(_answers)))
++            _answers[question] = completed
++    asked.set_result(completed)
++
++
++def ask_program(command: list[str], *, limit: float = PROGRAM_WAIT_S) -> subprocess.CompletedProcess[str]:
++    """What an installed program answers to a question about itself. An answer is kept for that program file; a question
++    under way is shared, so jobs that start together do not start the program once each. Raises ProgramSilent when this
++    caller's wait ends first (the question goes on to its own limit, and the next caller finds its answer)."""
++    until = getattr(_waiting, "until", None)
++    wait = limit if until is None else min(limit, max(0.01, until - time.monotonic()))
++    question = _question(command)
++    if question is None:
++        try:
++            completed = capture_runtime_probe(command, timeout=wait)
++        except subprocess.TimeoutExpired:
++            raise ProgramSilent from None
++        if completed.returncode < 0:
++            raise ProgramSilent
++        return completed
++    with _asking:
++        if question in _answers:
++            return _answers[question]
++        if until is not None and question in _silent:
++            wait = min(wait, HAND_OVER_LOOK_S)
++        asked = _asked.get(question)
++        if asked is None:
++            asked = _asked[question] = Future()
++            Thread(target=_ask, args=(list(command), question, limit, asked), name="wpr-program-question",
++                   daemon=True).start()
++    try:
++        return asked.result(timeout=wait)
++    except (TimeoutError, ProgramSilent):
++        with _asking:
++            _open.add(question[:_FILE])
++            if question in _asked:
++                _silent.add(question)
++        raise ProgramSilent from None
++
++
++def forget_answer(command: list[str]) -> None:
++    """A no is asked again each time: what stands behind the same file (a version manager's) may have been updated."""
++    with _asking:
++        _answers.pop(_question(command), None)
++
++
++def left_open(binary: str) -> bool:
++    """Whether a run may have been taken on this program file before it had answered: its start looks at the answer then,
++    also when it came meanwhile (it may say that it is too old)."""
++    resolved = shutil.which(binary)
++    question = _question([resolved]) if resolved else None
++    with _asking:
++        return question is not None and question in _open
++
++
+ # Native CLI values; launch-time help checks retain compatibility with installed versions.
+ CLAUDE_CODE_EFFORT_LEVELS = ("default", "low", "medium", "high", "xhigh", "max")
+ 
+@@ -150,11 +274,21 @@ def host_runtime_requirement_issue(
+     runtime_name: str,
+     *,
+     configured_binary: str = "",
++    starting: bool = False,
+ ) -> RuntimeRequirementIssue | None:
++    """Why this program cannot run this profile: it is not there, or its own answer says so. A program that has not
++    answered yet is no such reason (None): the run is taken, and its start asks again (starting: each question has its
++    whole minute, and no answer raises ProgramSilent)."""
+     for requirement in host_runtime_requirements_for(profile, runtime_name):
+         if configured_binary and requirement.get("use_configured_binary"):
+             requirement = {**requirement, "binary": configured_binary}
+-        issue = _evaluate_requirement(requirement, profile=profile, runtime_name=runtime_name)
++        try:
++            with nullcontext() if starting else hand_over():
++                issue = _evaluate_requirement(requirement, profile=profile, runtime_name=runtime_name)
++        except ProgramSilent:
++            if starting:
++                raise
++            return None
+         if issue is not None:
+             return issue
+     return None
+@@ -280,12 +414,12 @@ def _evaluate_requirement(
+             recovery_hint=recovery_hint,
+         )
+ 
+-    args = _version_args(requirement)
++    question = [resolved, *_version_args(requirement)]
++    limit = float(requirement.get("version_timeout_sec") or PROGRAM_WAIT_S)
+     try:
+-        completed = capture_runtime_probe(
+-            [resolved, *args],
+-            timeout=float(requirement.get("version_timeout_sec") or 5),
+-        )
++        completed = ask_program(question, limit=limit)
++    except ProgramSilent:
++        raise
+     except Exception as exc:
+         return RuntimeRequirementIssue(
+             profile=profile,
+@@ -300,6 +434,10 @@ def _evaluate_requirement(
+ 
+     output = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+     actual_version = _extract_version(output)
++    if (completed.returncode != 0 or not actual_version
++            or exact_version and actual_version != exact_version
++            or min_version and _version_tuple(actual_version) < _version_tuple(min_version)):
++        forget_answer(question)
+     if completed.returncode != 0 or not actual_version:
+         return RuntimeRequirementIssue(
+             profile=profile,
+@@ -389,6 +527,7 @@ def _evaluate_capability_requirements(
+             runtime_name=runtime_name,
+             recovery_hint=recovery_hint,
+             probe_label="MCP server list",
++            keep=False,
+         )
+         if issue is not None:
+             return issue
+@@ -415,12 +554,12 @@ def _run_requirement_probe(
+     runtime_name: str,
+     recovery_hint: str,
+     probe_label: str,
++    keep: bool = True,
+ ) -> RuntimeRequirementIssue | None:
+     try:
+-        completed = capture_runtime_probe(
+-            command,
+-            timeout=8,
+-        )
++        completed = ask_program(command)
++    except ProgramSilent:
++        raise
+     except Exception as exc:
+         return RuntimeRequirementIssue(
+             profile=profile,
+@@ -434,6 +573,8 @@ def _run_requirement_probe(
+     output = "\n".join(part for part in (completed.stdout, completed.stderr) if part).strip()
+     lowered = output.lower()
+     missing = sorted(item for item in required if item.lower() not in lowered)
++    if not keep or missing:  # (what is set up in a program can change while its file does not)
++        forget_answer(command)
+     if completed.returncode != 0 or missing:
+         detail = f"missing required values: {', '.join(missing)}" if missing else f"exited {completed.returncode}"
+         return RuntimeRequirementIssue(
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 981bb52..165517f 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -12402,8 +12402,7 @@ def test_host_claude_help_cache_follows_the_exact_installed_binary(tmp_path, mon
+     def help_result(command, **_kwargs):
+         calls.append(command)
+         return subprocess.CompletedProcess(command, 0, stdout=binary.read_text(), stderr="")
+-    monkeypatch.setattr(profile_runtime_module, "capture_runtime_probe", help_result)
+-    profile_runtime_module._claude_binary_help.cache_clear()
++    monkeypatch.setattr("workers_projects_runtime.runtime_requirements.capture_runtime_probe", help_result)
+     first = profile_runtime_module._host_claude_help_text(str(binary))
+     assert profile_runtime_module._host_claude_help_text(str(binary)) == first
+     assert len(calls) == 1
+diff --git a/runtime_phase1/tests/test_runtime_requirements_configuration.py b/runtime_phase1/tests/test_runtime_requirements_configuration.py
+index 7c35a03..4fe4b8b 100644
+--- a/runtime_phase1/tests/test_runtime_requirements_configuration.py
++++ b/runtime_phase1/tests/test_runtime_requirements_configuration.py
+@@ -141,7 +141,7 @@ def test_runtime_probe_closes_capture_files_after_timeout(tmp_path, monkeypatch)
+     assert all(capture.closed for capture in captures)
+ 
+ 
+-def test_requirement_probe_timeout_remains_unverified(monkeypatch):
++def test_requirement_probe_timeout_is_not_a_missing_capability(monkeypatch):
+     import subprocess
+     import workers_projects_runtime.runtime_requirements as requirements
+ 
+@@ -149,14 +149,12 @@ def test_requirement_probe_timeout_remains_unverified(monkeypatch):
+         raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+ 
+     monkeypatch.setattr(requirements, "capture_runtime_probe", timeout)
+-    issue = requirements._run_requirement_probe(
+-        ["synthetic-cli", "--help"], required={"--effort"}, binary="synthetic-cli",
+-        label="Synthetic CLI", profile="synthetic", runtime_name="synthetic",
+-        recovery_hint="", probe_label="help output",
+-    )
+-
+-    assert issue is not None
+-    assert issue.problem == "capability_unverified"
++    with pytest.raises(requirements.ProgramSilent):
++        requirements._run_requirement_probe(
++            ["synthetic-cli", "--help"], required={"--effort"}, binary="synthetic-cli",
++            label="Synthetic CLI", profile="synthetic", runtime_name="synthetic",
++            recovery_hint="", probe_label="help output",
++        )
+ 
+ 
+ def test_runtime_probe_preserves_separate_stdout_stderr_and_exit():
+diff --git a/runtime_phase1/tests/test_slow_programs.py b/runtime_phase1/tests/test_slow_programs.py
+new file mode 100644
+index 0000000..06a308b
+--- /dev/null
++++ b/runtime_phase1/tests/test_slow_programs.py
+@@ -0,0 +1,179 @@
++"""An installed program that is slow to say what it is: a small, busy computer starts a program of hundreds of MB.
++
++No answer is "not known yet", never "missing": the job is taken and its start asks again. Only a program that is not
++there, or that answers itself that it is too old, is missing. The stand-ins below sleep as long as the case says; the
++waits are the product's own, so the case that never answers shortens them."""
++from __future__ import annotations
++
++import subprocess
++import threading
++import time
++from types import SimpleNamespace
++
++import pytest
++
++import workers_projects_runtime.runtime_requirements as requirements
++from workers_projects_runtime.failure_classification import classify_runtime_error
++from workers_projects_runtime.openclaw_runtime import RuntimeDependencyMissingError
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime, HostCodexCliRuntime
++
++HELP = "--effort <level> (low, medium, high, xhigh, max) --chrome --settings --tools"
++KINDS = {"claude-code": (HostClaudeCodeRuntime, "WPR_CLAUDE_CODE_BIN", "2.1.332 (Claude Code)", "2.0.1 (Claude Code)"),
++         "codex-cli": (HostCodexCliRuntime, "WPR_CODEX_BIN", "codex-cli 0.180.0", "codex-cli 0.90.0")}
++
++
++@pytest.fixture(autouse=True)
++def alone(monkeypatch):
++    for name in ("WPR_RUNTIME_REQUIREMENTS_JSON", "WPR_CLAUDE_CODE_EFFORT", "WPR_CLAUDE_CODE_ENABLE_CHROME"):
++        monkeypatch.delenv(name, raising=False)
++    monkeypatch.setattr(HostClaudeCodeRuntime, "_inject_private_subscription_auth", lambda self, env: None)
++
++
++def program(folder, version, seconds="0", slow_starts=99):
++    """A program that needs so many seconds for its first starts, and writes down each question."""
++    folder.mkdir(exist_ok=True)
++    path = folder / "program"
++    path.write_text(f"""#!/bin/sh
++echo "$*" >> '{folder}/asked'
++n=$(grep -c . '{folder}/asked')
++[ "$n" -le {slow_starts} ] && sleep {seconds}
++case "$1" in --version) echo '{version}';; --help) echo '{HELP}';; esac
++""")
++    path.chmod(0o755)
++    return path
++
++
++def asked(folder):
++    path = folder / "asked"
++    return path.read_text().split("\n")[:-1] if path.exists() else []
++
++
++def runtime(kind, path, tmp_path, monkeypatch):
++    cls, variable, _, _ = KINDS[kind]
++    monkeypatch.setenv(variable, str(path))
++    return cls(base_dir=str(tmp_path / "state"))
++
++
++@pytest.mark.parametrize("kind", KINDS)
++@pytest.mark.parametrize("slow_starts", [1, 99], ids=["once", "always"])
++def test_a_program_that_needs_six_seconds_is_used(kind, slow_starts, tmp_path, monkeypatch):
++    path = program(tmp_path / "bin", KINDS[kind][2], "6", slow_starts)
++    host = runtime(kind, path, tmp_path, monkeypatch)
++    host.preflight_worker_profile(kind, "host")
++    host._settle_open_questions({"profile": kind})
++
++
++def test_what_it_said_is_not_asked_again_until_the_program_changes(tmp_path, monkeypatch):
++    path = program(tmp_path / "bin", KINDS["claude-code"][2])
++    for _ in range(3):  # (a runtime of its own per job: what was learned belongs to the program, not to one job)
++        host = runtime("claude-code", path, tmp_path, monkeypatch)
++        host.preflight_worker_profile("claude-code", "host")
++        assert host._native_context_hooks_supported()
++    assert asked(tmp_path / "bin") == ["--version", "--help"]
++    program(tmp_path / "bin", "2.1.400 (Claude Code)")
++    host.preflight_worker_profile("claude-code", "host")
++    assert asked(tmp_path / "bin") == ["--version", "--help"] * 2
++
++
++def test_jobs_that_start_together_ask_once(tmp_path):
++    path = program(tmp_path / "bin", KINDS["claude-code"][2], "1")
++    found = []
++    threads = [threading.Thread(target=lambda: found.append(requirements.ask_program([str(path), "--version"]).stdout))
++               for _ in range(4)]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join()
++    assert len(found) == 4 and asked(tmp_path / "bin") == ["--version"]
++
++
++@pytest.mark.parametrize("kind", KINDS)
++def test_a_program_slower_than_the_hand_over_is_taken_and_asked_at_the_start(kind, tmp_path, monkeypatch):
++    """Forty seconds: the request is answered after twenty, and the start waits for the same question's answer."""
++    path = program(tmp_path / "bin", KINDS[kind][2], "40", 1)
++    host = runtime(kind, path, tmp_path, monkeypatch)
++    began = time.monotonic()
++    host.preflight_worker_profile(kind, "host")
++    assert 19 < time.monotonic() - began < 26
++    host._settle_open_questions({"profile": kind})
++    assert 38 < time.monotonic() - began < 58
++    assert asked(tmp_path / "bin").count("--version") == 1
++
++
++@pytest.mark.parametrize("kind", KINDS)
++def test_a_program_that_never_answers_says_so_at_its_start(kind, tmp_path, monkeypatch):
++    monkeypatch.setattr(requirements, "HAND_OVER_WAIT_S", 0.3)
++    monkeypatch.setattr(requirements, "PROGRAM_WAIT_S", 1.0)
++    monkeypatch.setattr(requirements.ask_program, "__kwdefaults__", {"limit": 1.0})
++    path = program(tmp_path / "bin", KINDS[kind][2], "30")
++    host = runtime(kind, path, tmp_path, monkeypatch)
++    host.preflight_worker_profile(kind, "host")  # (not known yet: taken)
++    monkeypatch.setattr(requirements, "HAND_OVER_WAIT_S", 20.0)
++    monkeypatch.setattr(requirements, "HAND_OVER_LOOK_S", 0.1)
++    began = time.monotonic()
++    host.preflight_worker_profile(kind, "host")  # (the next job is not held up again for the same silence)
++    assert time.monotonic() - began < 5
++    with pytest.raises(Exception) as stop:
++        host._settle_open_questions({"profile": kind})
++    failure = classify_runtime_error(stop.value, runtime_name=host.runtime_name)
++    assert failure.failure_class == "runtime_not_answering" and not failure.retryable
++    assert "did not answer in time" in failure.user_message
++    assert not isinstance(stop.value, RuntimeDependencyMissingError)
++
++
++@pytest.mark.parametrize("kind", KINDS)
++def test_only_an_absent_or_too_old_program_is_missing(kind, tmp_path, monkeypatch):
++    absent = runtime(kind, tmp_path / "nowhere" / "program", tmp_path, monkeypatch)
++    with pytest.raises(RuntimeDependencyMissingError) as stop:
++        absent.preflight_worker_profile(kind, "host")
++    assert stop.value.code == stop.value.failure_class == "runtime_dependency_missing"
++    old = program(tmp_path / "bin", KINDS[kind][3], "6")
++    host = runtime(kind, old, tmp_path, monkeypatch)
++    with pytest.raises(RuntimeDependencyMissingError):
++        host.preflight_worker_profile(kind, "host")
++    program(tmp_path / "bin", KINDS[kind][2])  # (updated: the no before is not kept against it)
++    host.preflight_worker_profile(kind, "host")
++
++
++def test_a_program_that_says_too_late_that_it_is_too_old_is_not_run(tmp_path, monkeypatch):
++    monkeypatch.setattr(requirements, "HAND_OVER_WAIT_S", 0.3)
++    host = runtime("claude-code", program(tmp_path / "bin", KINDS["claude-code"][3], "3"), tmp_path, monkeypatch)
++    host.preflight_worker_profile("claude-code", "host")  # (taken: it had not answered)
++    time.sleep(6)
++    for _ in range(2):  # (every job taken meanwhile, not only the first)
++        with pytest.raises(RuntimeDependencyMissingError):
++            host._settle_open_questions({"profile": "claude-code"})
++
++
++def test_a_no_is_asked_again_behind_the_same_file(tmp_path, monkeypatch):
++    """A version manager's file stays the same while the program behind it is updated."""
++    folder = tmp_path / "bin"
++    path = program(folder, "$(cat " + str(tmp_path / "current") + ")")
++    path.write_text(path.read_text().replace("echo '$(", 'echo "$(').replace(")';;", ')";;', 1))
++    (tmp_path / "current").write_text(KINDS["claude-code"][3])
++    host = runtime("claude-code", path, tmp_path, monkeypatch)
++    with pytest.raises(RuntimeDependencyMissingError):
++        host.preflight_worker_profile("claude-code", "host")
++    (tmp_path / "current").write_text(KINDS["claude-code"][2])
++    host.preflight_worker_profile("claude-code", "host")
++
++
++def test_a_program_the_system_ended_has_not_answered(tmp_path, monkeypatch):
++    monkeypatch.setattr(requirements, "capture_runtime_probe",
++                        lambda command, timeout: subprocess.CompletedProcess(command, -9, "", ""))
++    path = program(tmp_path / "bin", "")
++    host = runtime("claude-code", path, tmp_path, monkeypatch)
++    host.preflight_worker_profile("claude-code", "host")
++    assert requirements.left_open(str(path))
++
++
++def test_a_refused_goal_says_why():
++    """A goal refused before it had a run gives the typed reason, as a failed run does, and a wait for room gives none."""
++    from workers_projects_runtime.coordinator import CoordinatorService, _safe_blocker_code
++    code = _safe_blocker_code(RuntimeDependencyMissingError("no such program"))
++    assert code == "runtime_dependency_missing"
++    for blocker, expected in ((code, code), ("host_capacity", None)):
++        goal = dict(goal_id="g", source_turn_id="t", text="x", work_ref="", worker_id="", run_id="", blocker=blocker,
++                    intent_state="accepted", restore_hold=0)
++        stand_in = SimpleNamespace(_conversation=lambda *_: {}, _goal=lambda *_: goal, _joined=lambda *_: None)
++        assert CoordinatorService.goal_snapshot(stand_in, "local", "o", "c", "g").get("failure_class") == expected

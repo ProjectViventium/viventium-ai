@@ -630,10 +630,36 @@ class Connection:
                 for position, account in enumerate(self._read().get("accounts", []), 1)
                 if (kept := self._get(account))]
 
-    def save_catalog(self, grant, models):
+    def save_catalog(self, grant, models, named=()):
+        """What this sign-in is offered now (named: with those only not shown), and beside it all it ever was, by whose it
+        is: a visit of chat to another account, or signing in again, forgets nothing."""
         with self._locked() as data:
-            self._selected(data, using=grant)
-            data["catalog"] = {"session": grant.session, "models": list(models)}
+            _, kept = self._selected(data, using=grant)
+            was = data.get("catalog") or {}
+            if kept.get("subject"):
+                ever = data.setdefault("offered", {})
+                ever[self._owner(kept)] = sorted({*ever.get(self._owner(kept), ()), *models, *(
+                    was.get("models") or () if was.get("session") == grant.session else ())})
+            hidden = sorted(set(named) - set(models))
+            data["catalog"] = {"session": grant.session, "models": list(models), **({"hidden": hidden} if hidden else {})}
+
+    def instead_of(self, model, names=None):
+        """The model ChatGPT itself puts first (its row, core/offered), where the sign-in chat uses had the chosen one and is
+        not offered it now: what a turn is asked of then. {} for any doubt. The choice stays where it is written.
+        names: the list a turn goes by, else the last one kept."""
+        from core import offered
+        data = self._read()
+        kept = offered.programs().get("codex-cli") or {}
+        if not data.get("active") and data.get("codex"):
+            lost, names = ((kept.get("gone") or {}).get(model) or {}).get("sure") is True, None
+        else:
+            ever, catalog = data.get("offered") or {}, data.get("catalog") or {}
+            names = catalog.get("models") or () if names is None else names
+            if model in (*names, *(catalog.get("hidden") or ())) or not any(model in had for had in ever.values()):
+                return {}  # (no sign-in is read for a model it has, nor for one that none of them had)
+            using = self._choice(data)[1]
+            lost = bool(using.get("subject")) and catalog.get("session") == using.get("session") and model in ever.get(self._owner(using), ())
+        return next((m for m in kept.get("models") or () if lost and m.get("default") is True and (names is None or m["id"] in names)), {})
 
     def refresh_catalog(self):
         """Get account metadata without submitting an inference request."""
@@ -647,7 +673,7 @@ class Connection:
                 reply = client.get(API + "/models", headers={"Authorization": f"Bearer {grant.token}"})
                 if not reply.is_success:
                     return
-                self.save_catalog(grant, model_slugs(_body(reply)))
+                self.save_catalog(grant, model_slugs(_body(reply)), model_slugs(_body(reply), hidden=True))
         except httpx.HTTPError:
             raise Unavailable("ChatGPT model catalog could not be reached") from None
 
@@ -1034,12 +1060,13 @@ class _QuietHTTPServer(HTTPServer):
 connection = Connection(STATE_ROOT / "core" / "chatgpt-sign-in")
 
 
-def model_slugs(body):
+def model_slugs(body, *, hidden=False):
+    """The models this answer offers. hidden: every one it names, those it does not show too."""
     rows = body.get("models")
     if not isinstance(rows, list):
         raise Unavailable("Unexpected ChatGPT model catalog")
     return tuple(row["slug"] for row in rows if isinstance(row, dict)
-                 and row.get("visibility") == "list" and isinstance(row.get("slug"), str))
+                 and (hidden or row.get("visibility") == "list") and isinstance(row.get("slug"), str))
 
 
 def browser_login(account=None, *, consent_file=None, wait=300, consent=False):

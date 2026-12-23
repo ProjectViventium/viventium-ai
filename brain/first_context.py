@@ -23,7 +23,7 @@ FOLDERS = ("Documents", "Desktop", "Downloads")
 SOURCES = {"document": "local-note", "message-export": "local-export"}
 FILE = life.FIRST_CONTEXT_FILE
 WINDOW = 16.0
-SETUP_WINDOW = 55.0  # s: beside setup its model can take 0.7 s a token (16 s cut one answer off six times); a note's ticket lasts 60
+SETUP_WINDOW = 55.0  # s: beside setup its model can take 0.7 s a token (16 s cut one answer off six times); what code picked holds longer
 KEEPING = 1.0  # s: beside setup, the end of that time is for keeping what it read: her page opens right after it
 EARLIER_SCAN_MS = 250
 ANSWER_WAIT = 5.0  # s: setup starts this job a moment before it takes away the mark of a model that has not answered yet
@@ -301,7 +301,7 @@ async def run(root, model, status):
             if left < 1 or _busy():
                 interrupted = True
                 break
-            if beside and rows and left < slowest:  # (her first line waits for this: never on a note it cannot finish)
+            if beside and rows and left < slowest:  # (her page opens soon: never on a note it cannot finish)
                 break
             kind = item["kind"]
             text = _text(item)

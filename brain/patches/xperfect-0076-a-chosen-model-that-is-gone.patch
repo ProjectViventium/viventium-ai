@@ -1,0 +1,526 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/allowed_ai_policy.py b/runtime_phase1/src/workers_projects_runtime/allowed_ai_policy.py
+index 46dc525..7d64789 100644
+--- a/runtime_phase1/src/workers_projects_runtime/allowed_ai_policy.py
++++ b/runtime_phase1/src/workers_projects_runtime/allowed_ai_policy.py
+@@ -828,7 +828,7 @@ class AllowedAiPolicyService:
+                 continue
+             models = [
+                 model for model in GLASSHIVE_MODELS.values()
+-                if model.harness_profile == descriptor.profile and model.native_model
++                if model.harness_profile == descriptor.profile and model.native_model and not model.gone
+             ]
+             adapter_modes = [
+                 mode
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+index 31bd954..f0b2d13 100644
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -4433,7 +4433,7 @@ def create_app(
+                             "effort_choices": list(model.effort_choices),
+                             "recommended_effort": model.recommended_effort}
+                            for model in GLASSHIVE_MODELS.values()
+-                           if model.harness_profile == descriptor.profile] + ([{
++                           if model.harness_profile == descriptor.profile and not model.gone] + ([{
+                                "id": model_id, "native_model": model_id, "connection_id": account["account_id"],
+                                "effort_choices": (account["connection_config"].get("model_contracts", {}).get(model_id) or {}).get("effort_choices"),
+                                "recommended_effort": (account["connection_config"].get("model_contracts", {}).get(model_id) or {}).get("recommended_effort"),
+diff --git a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+index 76d2bdf..54324c7 100644
+--- a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
++++ b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+@@ -219,7 +219,7 @@ class CodexNativeWarmMixin(GrokNativeWarmMixin):
+             info = path.stat() if path.exists() else None
+             revision.append([str(path), [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns] if info else None])
+         scope = WarmScope(*self._warm_owner(worker), "codex-cli",
+-            str(worker.get("model") or self.resolve_model("codex-cli")), "native-current",
++            self._codex_model_for_worker(worker, "WPR_MODEL_HOST_CODEX_CLI"), "native-current",
+             hashlib.sha256(json.dumps(revision, separators=(",", ":")).encode()).hexdigest(),
+             native_environment_digest(environment, lane=lane, profile="codex-cli"), lane=lane)
+         return scope, environment, str(binary)
+diff --git a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+index 6956290..002e01c 100644
+--- a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
++++ b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+@@ -17,7 +17,7 @@ import time
+ import uuid
+ from contextlib import contextmanager, nullcontext
+ from collections.abc import Iterable
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from datetime import UTC, datetime, timedelta
+ from pathlib import Path
+ from typing import Any, Literal
+@@ -364,6 +364,7 @@ class HarnessModel:
+     recommended_effort: str
+     context_window: int
+     connection_id: str = ""
++    gone: bool = False  # (its program names it no more: known where it was chosen, offered to no one)
+ 
+     def api_payload(self, *, readiness: dict[str, Any] | None = None) -> dict[str, Any]:
+         # Preserve the established public ordering and append the native CLI
+@@ -525,6 +526,10 @@ class _ModelCatalog(dict):
+                 for offered in kept["models"]:
+                     row = _offered_model(profile, offered, peers)
+                     added.setdefault(row.id, row)
++                for native, was in (kept.get("gone") or {}).items():  # (a list kept before its levels were: any the run itself meets)
++                    row = _offered_model(profile, {"id": native, **was, "efforts": was.get("efforts") or sorted(
++                        {level for peer in peers for level in peer.effort_choices})}, peers)
++                    added.setdefault(row.id, replace(row, gone=True))
+         return {**added, **reviewed} if added else reviewed
+ 
+     def get(self, key, default=None):
+@@ -4027,7 +4032,7 @@ class ConversationProvider:
+         self, *, tenant_id: str = "local", owner_id: str = "", check_readiness: bool = False,
+     ) -> dict[str, Any]:
+         configured_grok = self._selected_grok_model(tenant_id, owner_id)
+-        models = list(GLASSHIVE_MODELS.values())
++        models = [model for model in GLASSHIVE_MODELS.values() if not model.gone]
+         models.extend(self._bedrock_models(tenant_id, owner_id))
+         if configured_grok is not None and configured_grok.id not in GLASSHIVE_MODELS:
+             models.append(configured_grok)
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 1a9e36d..05811c2 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -277,6 +277,8 @@ GROK_NATIVE_INPUT_STOPS = {
+     "provider_auth_timeout": "Grok authentication did not answer in time. Try the job again.",
+     "provider_auth_refreshing": "Grok sign-in is refreshing. Try again shortly.",
+     "provider_auth_disabled": "Grok access is off for the configured account.",
++    "model_configuration_required": "The selected model is not available for this account. Check the account and model "
++                                    "before trying again.",
+     "native_mcp_unavailable": "The configured tool connection was not ready before the model turn.",
+     "native_input_unanswered": "Grok ended before an owner response was recorded.",
+     "native_input_expired": "Grok stopped because its request for your response expired without an answer.",
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp.py b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+index ee2285b..65d4c90 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp.py
+@@ -680,8 +680,13 @@ class GrokSession:
+         if actual_model != model:
+             # Native selection owns its bounded catalog readiness and refusal.
+             # The initial session catalog can precede an auth/catalog refresh.
+-            configured = self.client.request('session/set_config_option', {
+-                'sessionId': self.session_id, 'configId': 'model', 'value': model})
++            try:
++                configured = self.client.request('session/set_config_option', {
++                    'sessionId': self.session_id, 'configId': 'model', 'value': model})
++            except AcpError as exc:
++                if exc.code == -32602:  # Its own answer: this account does not have that model.
++                    exc.stop_reason = 'model_unavailable'
++                raise
+             if (self._options(configured, 'model') or {}).get('currentValue') != model:
+                 raise AcpError('Grok did not retain the exact configured model')
+             state.update(configured)
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+index 3897fe5..6c3e76b 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+@@ -143,6 +143,8 @@ def _stopped_turn(exc, session, mailbox):
+         return ('provider_auth_timeout' if exc.timed_out else 'provider_auth_missing'), str(exc)
+     if exc.stop_reason == 'mcp_unavailable':
+         return 'native_mcp_unavailable', 'Configured Grok MCP tools did not become ready before prompting.'
++    if exc.stop_reason == 'model_unavailable':
++        return 'model_configuration_required', 'Grok does not offer the configured model for this account.'
+     if exc.stop_reason != 'cancelled':
+         return None, str(exc)
+     if mailbox and mailbox.on_permission_expired and mailbox.terminal_cause() == 'expired':
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_models.py b/runtime_phase1/src/workers_projects_runtime/native_models.py
+index f9979a5..2f38bb7 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_models.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_models.py
+@@ -38,6 +38,7 @@ PROGRAMS = {
+ LOCAL = "local"
+ WAIT = 20.0  # seconds one program has for everything it is asked, its version among it
+ FRESH = 600.0  # seconds a kept answer is new enough for a reader that asks behind its own answer
++CODEX_LIST = 300.0  # seconds Codex goes on with the list its server gave it before it asks there again
+ MOST = 200  # models of one program that are kept
+ QUIET = {"DISABLE_AUTOUPDATER": "1", "GROK_DISABLE_AUTOUPDATER": "1"}  # asking for a list never updates a program
+ 
+@@ -222,7 +223,7 @@ def ask_codex(binary: str, wait: float = WAIT) -> dict:
+                 raise NoAnswer(f"it refused {method}")
+             return result
+ 
+-        call(1, "initialize", {"clientInfo": {"name": "native-models", "title": None, "version": "1"}, "capabilities": None})
++        home = call(1, "initialize", {"clientInfo": {"name": "native-models", "title": None, "version": "1"}, "capabilities": None}).get("codexHome")
+         talk.say({"method": "initialized"})
+         account = call(2, "account/read", {"refreshToken": False}).get("account")
+         cursor, turned = None, set()
+@@ -237,7 +238,7 @@ def ask_codex(binary: str, wait: float = WAIT) -> dict:
+             if cursor in turned:
+                 raise NoAnswer("it gave the same page again")
+             turned.add(cursor)
+-    return codex_answer(listed, bool(account), _whose(account))
++    return codex_answer(listed, bool(account), _whose(account), home)
+ 
+ 
+ def _whose(account: object) -> str:
+@@ -247,8 +248,24 @@ def _whose(account: object) -> str:
+     return hashlib.sha256(json.dumps(account, sort_keys=True).encode()).hexdigest()[:16]
+ 
+ 
+-def codex_answer(listed: list, signed_in: bool = True, whose: str = "") -> dict:
+-    """What Codex says of its models in every page of "model/list" (includeHidden), whoever asked."""
++def _of_its_server(home: object, named: set) -> bool:
++    """Whether the list Codex gives now is its server's. One that cannot reach it does not say so: it names the models
++    built into the program, for the same sign-in. What its server gave it, it writes in its home as it gets it; the file
++    an older program or another sign-in wrote stays there too. So it is its server's where it is that file's, by name."""
++    home = home if isinstance(home, str) and home else os.environ.get("CODEX_HOME") or Path.home() / ".codex"
++    file = Path(home) / "models_cache.json"
++    try:
++        if time.time() - os.stat(file).st_mtime >= CODEX_LIST + WAIT:
++            return False
++        kept = {m["slug"]: m.get("visibility") for m in json.loads(file.read_bytes())["models"]}
++    except (OSError, ValueError, KeyError, TypeError, AttributeError):
++        return False
++    return bool(kept) and {name for name, shown in kept.items() if shown == "list"} <= named <= set(kept)
++
++
++def codex_answer(listed: list, signed_in: bool = True, whose: str | None = None, home: object = None) -> dict:
++    """What Codex says of its models in every page of "model/list" (includeHidden), whoever asked. whose: "" where it says
++    that no sign-in stands behind it (a key), None where it was not asked. home: its own, as it names it."""
+     found: dict[str, dict] = {}
+     for item in listed:
+         if not isinstance(item, dict):
+@@ -259,7 +276,9 @@ def codex_answer(listed: list, signed_in: bool = True, whose: str = "") -> dict:
+                     replaced_by=item.get("upgrade"))
+         if row:
+             found.setdefault(row["id"], row)
+-    return {"models": list(found.values()), "signed_in": signed_in, "whose": whose}
++    return {"models": list(found.values()), "signed_in": signed_in, "whose": whose,
++            # (with a key, or no one signed in, it asks no server: what is built into it is all it has)
++            "built_in": bool(whose) and not _of_its_server(home, {m.get("model") for m in listed if isinstance(m, dict)})}
+ 
+ 
+ def ask_grok(binary: str, wait: float = WAIT) -> dict:
+@@ -335,15 +354,16 @@ def _sound(kept: object) -> bool:
+ 
+     return (isinstance(kept, dict) and isinstance(kept.get("models"), list) and all(named(m) for m in kept["models"])
+             and isinstance(kept.get("version", ""), str) and isinstance(kept.get("gone", {}), dict)
+-            and all(usable(i) and isinstance(was, dict) and isinstance(was.get("name", ""), str) for i, was in kept.get("gone", {}).items()))
++            and all(isinstance(was, dict) and named({**was, "id": i}) for i, was in kept.get("gone", {}).items()))
+ 
+ 
+ def joined(before: dict, answer: dict, said_by: str, now: float) -> dict:
+     """What is kept of a program after this answer. A program older than the one that gave the kept list, one no one is
+-    signed in to where someone was, or an answer that does not say whose it is where that was known, knows less: what it
+-    names is added ("aside"), and nothing is taken away for it. A program whose list is not all it runs ("whole": False)
+-    never takes a model away: one it stopped naming is kept as an earlier one. A model that is gone is "sure" to be no
+-    longer offered only where the same sign-in had it in its own list."""
++    signed in to where someone was, an answer that does not say whose it is where that was known, or one that is only
++    what is built into the program ("built_in"), knows less: what it names is added ("aside"), and nothing is taken away
++    for it. A program whose list is not all it runs ("whole": False) never takes a model away: one it stopped naming is
++    kept as an earlier one. A model that is gone is "sure" to be no longer offered only where the same sign-in had it in
++    its own list, and only while that one is signed in."""
+     named, signed_in, whole = answer["models"], bool(answer.get("signed_in", True)), answer.get("whole", True)
+     models, whose = named[:MOST], answer.get("whose") or ""
+     same = bool(whose) and whose == before.get("whose")
+@@ -352,17 +372,20 @@ def joined(before: dict, answer: dict, said_by: str, now: float) -> dict:
+     models = [m if m.get("alias") or m["id"] not in lines else  # (a model keeps its line's name; the name moved on: an earlier one)
+               {**m, "alias": lines[m["id"]], **({"earlier": True} if lines[m["id"]] in current else {})} for m in models]
+     listed = {m["id"] for m in named}  # (all of them: one past the most that are kept is not gone)
++    if whose and not same:
++        gone = {i: {k: v for k, v in was.items() if k != "sure"} for i, was in gone.items()}
+     past = [{k: v for k, v in m.items() if k not in ("default", "tiers")} | {"earlier": True} for m in had if m["id"] not in listed]
+     if had and (numbers(said_by) < numbers(before.get("version") or "") or signed_in < bool(before.get("signed_in"))
+-                or whole and bool(before.get("whose")) and not whose):
++                or whole and bool(before.get("whose")) and answer.get("whose") is None or bool(answer.get("built_in"))):
+         known = {m["id"] for m in had} | set(gone)
+         more = [m for m in models if m["id"] not in known]
+         more = [{k: v for k, v in m.items() if k not in (("default",) if whole else ("default", "tiers"))}
+                 | ({"aside": True} if whole else {"earlier": True}) for m in more]
+-        return {**before, "models": [*had, *more]}
++        return {**before, "models": [*had, *more], **({"gone": gone} if gone else {})}
+     if whole:
+-        gone = {i: {k: v for k, v in was.items() if same or k != "sure"} for i, was in gone.items()}
++        gone = gone if same else {i: {k: v for k, v in was.items() if k != "sure"} for i, was in gone.items()}
+         gone |= {m["id"]: {"name": m.get("name") or m["id"], "version": said_by, "at": int(now),
++                           **{k: m[k] for k in ("efforts", "effort") if k in m},  # (its levels: a choice of it keeps its own)
+                            **({"sure": True} if same and not m.get("aside") else {})} for m in past}
+         past = []
+     return {"version": said_by, "signed_in": signed_in, "models": [*models, *past][:MOST], **({"whose": whose} if whose else {}),
+@@ -487,6 +510,16 @@ def fast_tier(program: str, native_model: str) -> str:
+     return next((m["tiers"][0]["id"] for m in models if m["id"] == native_model and m.get("tiers")), "")
+ 
+ 
++def instead_of(program: str, chosen: str) -> dict:
++    """The model this program itself puts first, where the chosen one is certain to be gone ("sure"): what a run on this
++    computer's own sign-in is asked for then. {} for any doubt. The choice stays where it is written, and holds again when
++    the program names that model again."""
++    kept = offered().get(program) or {}
++    if not ((kept.get("gone") or {}).get(chosen) or {}).get("sure"):
++        return {}
++    return next((m for m in kept["models"] if m.get("default") is True), {})
++
++
+ def refresh_soon() -> bool:
+     """A fresh list behind the answer being given now, when the kept one is old. WPR_NATIVE_MODELS_ASK=0: this process
+     only reads the list (another one asks, or none does)."""
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 2eee516..14ac67d 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -4557,7 +4557,7 @@ class BaseCliWorkerRuntime:
+                             raise RuntimeErrorBase(
+                                 "The Codex direct Worker does not expose its configured native model"
+                             ) from exc
+-                if native_models != [str(model)]:
++                if native_models != [str((worker.get("_codex_model_instead") or {}).get("id") or model)]:
+                     raise RuntimeErrorBase(
+                         "The Codex direct Worker command differs from its configured native model"
+                     )
+@@ -9139,12 +9139,21 @@ class CodexCliRuntime(BaseCliWorkerRuntime):
+         return raw in {"1", "true", "yes", "on", "enabled"}
+ 
+     def _codex_model_for_worker(self, worker: dict, env_name: str) -> str:
+-        return str(
++        """The model this run names. One that native Codex is certain to offer this computer's own sign-in no longer gives
++        way to the one it puts first itself, named by it: without a name a resumed session would go on with the old one,
++        and so would a run where the owner's own config names it."""
++        chosen = str(
+             self._bootstrap_env_value(worker, env_name)
+             or worker.get("model")
+             or self.resolve_model(worker.get("profile", "codex-cli"))
+             or ""
+         ).strip()
++        worker.pop("_codex_model_instead", None)
++        if (instead := native_models.instead_of("codex-cli", chosen)) and native_current_account_allowed(worker) \
++                and not self._compatible_provider_enabled(worker):
++            worker["_codex_model_instead"] = instead
++            return instead["id"]
++        return chosen
+ 
+     def _compatible_provider_base_url(self, worker: dict | None = None) -> str:
+         if worker is not None:
+@@ -9260,6 +9269,9 @@ class CodexCliRuntime(BaseCliWorkerRuntime):
+ 
+     def _append_codex_reasoning_effort_config(self, command: list[str], worker: dict) -> None:
+         reasoning_effort = self._codex_reasoning_effort_for_worker(worker)
++        instead = worker.get("_codex_model_instead") or {}
++        if reasoning_effort and instead and reasoning_effort not in instead.get("efforts", ()):
++            reasoning_effort = instead.get("effort", "")  # (a level of the model that was chosen, unknown to this one)
+         if reasoning_effort in {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+             command.extend(["-c", f'model_reasoning_effort="{reasoning_effort}"'])
+         if reasoning_effort == "minimal":
+diff --git a/runtime_phase1/tests/test_native_models.py b/runtime_phase1/tests/test_native_models.py
+index 1dc6f5c..510711a 100644
+--- a/runtime_phase1/tests/test_native_models.py
++++ b/runtime_phase1/tests/test_native_models.py
+@@ -40,13 +40,17 @@ assert sys.argv[1:] == ["app-server"]
+ for line in sys.stdin:
+     asked = json.loads(line)
+     if asked["method"] == "initialize":
+-        print(json.dumps({**said["started"], "id": asked["id"]}), flush=True)
++        started = {**said["started"]["result"], "codexHome": os.environ["CODEX_HOME"]}
++        print(json.dumps({"id": asked["id"], "result": started}), flush=True)
+         print(json.dumps(said["notice"]), flush=True)
+     elif asked["method"] == "account/read":
+         print(json.dumps({"id": asked["id"], "result": {"account": said["account"], "requiresOpenaiAuth": True}}), flush=True)
+     elif asked["method"] == "model/list":
+         at = int(asked["params"].get("cursor") or 0)
+         assert asked["params"]["includeHidden"] is True
++        if not at and not said.get("offline"):  # (what its server named is written here; without it, nothing is, and nothing is said)
++            kept = [{"slug": m["model"], "visibility": "hide" if m.get("hidden") else "list"} for m in said["models"]]
++            open(os.environ["CODEX_HOME"] + "/models_cache.json", "w").write(json.dumps({"models": kept}))
+         more = at + 2 < len(said["models"])
+         page = said["models"][at:at + 2]
+         turn = str(0 if said.get("turns") else at + 2) if more else None
+@@ -98,16 +102,23 @@ def programs(tmp_path, monkeypatch):
+     for variable in ("WPR_CLAUDE_CODE_BIN", "WPR_CODEX_BIN", "WPR_GROK_BIN"):
+         monkeypatch.delenv(variable, raising=False)
+     monkeypatch.setenv("WPR_NATIVE_MODELS_FILE", str(tmp_path / "kept" / "native-models.json"))
++    (tmp_path / "codex-home").mkdir()
++    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+ 
+     def say(claude=(DEFAULT, OPUS, FABLE), version="2.1.356", account=None, codex=None, codex_version="0.179.0", turns=False,
+-            silent=False, grok="  * grok-4.7 (default)\n  - grok-5-made-up\n", signed_in=True, email="one@example.test"):
++            silent=False, grok="  * grok-4.7 (default)\n  - grok-5-made-up\n", signed_in=True, email="one@example.test", offline=False):
+         answer = json.loads(json.dumps(CLAUDE_SAID))
+         account = {"subscriptionType": "max"} if account is None else account
+         answer["response"]["response"].update(models=list(claude), claude_code_version=version, account=account)
+         (tools / "claude.json").write_text(json.dumps({"version": version, "answer": answer, "silent": silent}))
+         rows = codex or [CODEX_ROWS["gpt-6.3-astra"], NEW_CODEX, CODEX_ROWS["codex-auto-review"]]
+         (tools / "codex.json").write_text(json.dumps({"version": codex_version, "started": CODEX_SAID[0], "notice": CODEX_SAID[1],
+-                                                      "account": {"type": "chatgpt", "email": email} if signed_in else None, "models": rows, "turns": turns}))
++                                                      "account": {"type": "apiKey"} if signed_in == "key" else {"type": "chatgpt", "email": email} if signed_in else None, "models": rows, "turns": turns, "offline": offline}))
++        if offline and (cache := tmp_path / "codex-home" / "models_cache.json").exists():
++            if offline == "another's":  # (the file is as new as can be, and an older program or another sign-in wrote it)
++                cache.write_text(json.dumps({"models": [{"slug": "gpt-of-another", "visibility": "list"}]}))
++            else:
++                os.utime(cache, (time.time() - 3600,) * 2)
+         whole = (FIXTURES / "grok-1.0.50.txt").read_text()
+         (tools / "grok.txt").write_text(whole[whole.index("\n") + 1:whole.index("  * ")] + grok)
+         return native_models.refresh(native_models.kept_file())
+@@ -188,7 +199,9 @@ def test_a_whole_list_takes_away_what_it_no_longer_has_when_the_program_is_as_ne
+     programs(codex=[astra], signed_in=False)  # (what it offers can depend on the account)
+     assert "gpt-9-nova" in ids("codex-cli") and not native_models.offered()["codex-cli"]["gone"]
+     programs(codex=[astra])
+-    assert ids("codex-cli") == ["gpt-6.3-astra"] and native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]["name"] == "GPT-9-Nova"
++    gone = native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]  # (with its levels: a choice of it keeps its own)
++    assert ids("codex-cli") == ["gpt-6.3-astra"] and gone["name"] == "GPT-9-Nova"
++    assert (gone["efforts"], gone["effort"]) == ([e["reasoningEffort"] for e in NEW_CODEX["supportedReasoningEfforts"]], NEW_CODEX["defaultReasoningEffort"])
+     programs(codex=[astra, NEW_CODEX], codex_version="0.180.0")
+     assert "gpt-9-nova" in ids("codex-cli") and not native_models.offered()["codex-cli"]["gone"]
+ 
+@@ -215,6 +228,58 @@ def test_no_longer_offered_is_certain_only_for_the_same_sign_in_and_a_program_as
+     assert sure() == {"gpt-9-nova": False, "gpt-no-tier": False}  # (this sign-in never had it in its own list)
+ 
+ 
++def test_codex_without_its_server_takes_nothing_away(programs):
++    """It does not say that it could not reach it: it names the models built into the program, for the same sign-in."""
++    programs()
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"], NO_TIER], offline=True)
++    kept = native_models.offered()["codex-cli"]
++    assert {"gpt-9-nova", "gpt-no-tier"} <= set(ids("codex-cli")) and not kept["gone"]
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]])
++    assert ids("codex-cli") == ["gpt-6.3-astra"]
++    assert sure() == {"gpt-9-nova": True, "codex-auto-review": True, "gpt-no-tier": False}  # (that one was never its server's word)
++
++
++def test_codex_with_a_list_of_another_beside_it_takes_nothing_away(programs):
++    """A file just written proves nothing by its age: an older program, or another sign-in, can have written it."""
++    programs()
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]], offline="another's")
++    kept = native_models.offered()["codex-cli"]
++    assert "gpt-9-nova" in ids("codex-cli") and not kept["gone"]
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]])  # (its server's own list again: now it is gone, for certain)
++    assert "gpt-9-nova" not in ids("codex-cli") and native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]["sure"] is True
++
++
++@pytest.mark.parametrize("signed_in", ["key", False])
++def test_codex_without_a_chatgpt_sign_in_is_followed_by_what_is_built_into_it(programs, signed_in):
++    """It asks no server for its list then, and never writes one down: what the program names is all there is."""
++    programs(signed_in=signed_in, offline=True)
++    programs(signed_in=signed_in, offline=True, codex=[{**NEW_CODEX, "isDefault": True}], codex_version="0.200.0")
++    kept = native_models.offered()["codex-cli"]
++    assert (kept["version"], [m["id"] for m in kept["models"] if m.get("default")], ids("codex-cli")) == ("0.200.0", ["gpt-9-nova"], ["gpt-9-nova"])
++
++
++@pytest.mark.parametrize("signed_in", ["key", "nobody"])
++def test_codex_with_a_key_after_a_chatgpt_sign_in(programs, signed_in):
++    """A key says that no sign-in stands behind the list: the earlier one's no longer counts. With nobody signed in, it stays."""
++    programs()
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]])
++    programs(signed_in=signed_in if signed_in == "key" else False, offline=True, codex=[{**CODEX_ROWS["gpt-6.2-sol"], "isDefault": True}], codex_version="0.200.0")
++    kept = native_models.offered()["codex-cli"]
++    if signed_in == "key":
++        assert (kept["version"], ids("codex-cli")) == ("0.200.0", ["gpt-6.2-sol"]) and not any(was.get("sure") for was in kept["gone"].values())
++    else:
++        assert kept["version"] == "0.179.0" and kept["gone"]["gpt-9-nova"]["sure"] is True
++
++
++def test_another_sign_in_without_its_server_is_told_nothing_for_certain(programs):
++    """What one sign-in lost says nothing of the next, also while the next one's own list cannot be had."""
++    programs()
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]])
++    assert native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]["sure"] is True
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"]], email="two@example.test", offline=True)
++    assert "sure" not in native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]
++
++
+ def test_a_list_longer_than_what_is_kept_takes_nothing_away(programs, monkeypatch):
+     astra = CODEX_ROWS["gpt-6.3-astra"]
+     programs(codex=[astra, NEW_CODEX, NO_TIER])
+@@ -369,10 +434,102 @@ def test_the_real_commands_of_a_job_carry_the_choice(programs, tmp_path, monkeyp
+ def test_a_file_that_is_no_list_is_no_list(tmp_path):
+     kept = tmp_path / "native-models.json"
+     for shape in ("3", "[3]", '[{"id": "--help"}]', '[{"id": "a", "name": 3}]', '[{"id": "a", "efforts": "low"}]', '[{"id": "a", "tiers": [3]}]',
+-                  '[{"id": "a", "tiers": [{"id": "fast"}]}]', '[{"id": "a"}], "gone": [1]', '[{"id": "a"}], "gone": {"b": 1}', '[{"id": "a"}], "version": 2'):
++                  '[{"id": "a", "tiers": [{"id": "fast"}]}]', '[{"id": "a"}], "gone": [1]', '[{"id": "a"}], "gone": {"b": 1}', '[{"id": "a"}], "gone": {"b": {"efforts": 3}}', '[{"id": "a"}], "version": 2'):
+         kept.write_text('{"programs": {"claude-code": {"models": ' + shape + "}}}")
+         assert native_models.read(kept) == {}, shape
+     for text in ("", "[]", '{"programs": 3}'):
+         kept.write_text(text)
+         assert native_models.read(kept) == {}
+     assert native_models.read(tmp_path / "none") == {} and time.time() - native_models.asked_at(tmp_path / "none") > 1e6
++
++
++# -- A model that was chosen and is gone since --
++
++def _left(tmp_path, monkeypatch, *, whose="same"):
++    file = tmp_path / "native-models.json"
++    monkeypatch.setenv("WPR_NATIVE_MODELS_FILE", str(file))
++    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
++
++    def listed(*names):  # (as Codex has it of its server)
++        (tmp_path / "models_cache.json").write_text(json.dumps({"models": [{"slug": n, "visibility": "list"} for n in names]}))
++        return [{"model": n, "displayName": n, "isDefault": n == names[0], "defaultReasoningEffort": "medium",
++                 "supportedReasoningEfforts": [{"reasoningEffort": e} for e in ("low", "medium")]} for n in names]
++    native_models.keep(file, "codex-cli", native_models.codex_answer(listed("gpt-first", "gpt-chosen"), True, "same"), "0.179.0")
++    native_models.keep(file, "codex-cli", native_models.codex_answer(listed("gpt-first"), True, whose), "0.179.0")
++    return lambda *names: native_models.keep(file, "codex-cli", native_models.codex_answer(listed(*names), True, "same"), "0.179.1")
++
++
++def _codex(tmp_path):
++    from workers_projects_runtime.profile_runtime import HostCodexCliRuntime
++    return HostCodexCliRuntime(tmp_path / "home")
++
++
++def test_a_chosen_model_that_is_gone_gives_way_to_the_programs_own_first_and_comes_back(tmp_path, monkeypatch):
++    again = _left(tmp_path, monkeypatch)
++    worker = {"worker_id": "w", "profile": "codex-cli", "model": "gpt-chosen", "execution_mode": "host"}
++    runtime = _codex(tmp_path)
++    assert runtime._codex_model_for_worker(worker, "WPR_MODEL_HOST_CODEX_CLI") == "gpt-first"
++    for level, runs in (("low", "low"), ("xhigh", "medium")):  # (a level the other model does not have: its own)
++        monkeypatch.setenv("WPR_CODEX_CLI_REASONING_EFFORT", level)
++        command = []
++        runtime._append_codex_reasoning_effort_config(command, worker)
++        assert command == ["-c", f'model_reasoning_effort="{runs}"']
++    assert worker["model"] == "gpt-chosen"  # (the choice itself is not touched)
++    again("gpt-first", "gpt-chosen")
++    assert runtime._codex_model_for_worker(worker, "WPR_MODEL_HOST_CODEX_CLI") == "gpt-chosen"
++    command = []
++    runtime._append_codex_reasoning_effort_config(command, worker)
++    assert command == ["-c", 'model_reasoning_effort="xhigh"']
++
++
++@pytest.mark.parametrize("why", ["another sign-in's list", "a run on an added account", "a run through a broker",
++                                 "a run on another endpoint", "no list"])
++def test_a_chosen_model_is_asked_for_wherever_it_is_not_certain_that_it_is_gone(tmp_path, monkeypatch, why):
++    _left(tmp_path, monkeypatch, whose="another" if why == "another sign-in's list" else "same")
++    worker = {"worker_id": "w", "profile": "codex-cli", "model": "gpt-chosen", "execution_mode": "host"}
++    if why == "a run on an added account":
++        worker["_glasshive_provider_account_bound"] = True
++    if why == "a run through a broker":
++        worker["_glasshive_inference_broker_bound"] = True
++    if why == "a run on another endpoint":
++        monkeypatch.setenv("WPR_CODEX_CLI_BASE_URL", "http://127.0.0.1:9/v1")
++    if why == "no list":
++        monkeypatch.setenv("WPR_NATIVE_MODELS_FILE", str(tmp_path / "none.json"))
++    assert _codex(tmp_path)._codex_model_for_worker(worker, "WPR_MODEL_HOST_CODEX_CLI") == "gpt-chosen"
++
++
++@pytest.mark.parametrize("whose", ["same", "another"])
++def test_a_model_that_is_gone_is_known_where_it_was_chosen_and_offered_to_no_one(tmp_path, monkeypatch, whose):
++    _left(tmp_path, monkeypatch, whose=whose)
++    row = GLASSHIVE_MODELS.get("codex-cli:gpt-chosen")
++    assert row.gone and row.native_model == "gpt-chosen" and row.effort_choices == ("low", "medium")  # (its own levels, as before)
++    assert not GLASSHIVE_MODELS["codex-cli:gpt-first"].gone and GLASSHIVE_MODELS.get("codex-cli:gpt-never") is None
++    from workers_projects_runtime.conversation_provider import ConversationProvider
++    provider = ConversationProvider.__new__(ConversationProvider)
++    monkeypatch.setattr(provider, "_selected_grok_model", lambda *a: None, raising=False)
++    monkeypatch.setattr(provider, "_bedrock_models", lambda *a: [], raising=False)
++    offered = {item["id"] for item in provider.models_payload()["data"]}
++    assert "codex-cli:gpt-first" in offered and "codex-cli:gpt-chosen" not in offered
++    kept = json.loads(native_models.kept_file().read_text())  # (a list written before a model's levels were kept)
++    kept["programs"]["codex-cli"]["gone"]["gpt-chosen"] = {"name": "gpt-chosen"}
++    native_models.kept_file().write_text(json.dumps(kept))
++    assert {"low", "medium", "high", "xhigh"} <= set(GLASSHIVE_MODELS.get("codex-cli:gpt-chosen").effort_choices)
++
++
++def test_a_grok_run_on_a_model_its_account_does_not_have_says_that_by_its_class():
++    """Grok's list never says whose it is, so no other model of its own is put in its place: the run ends with the one
++    class that lets the owner's next route take the job, and nothing was asked of a model."""
++    from test_grok_acp import ActualAccountPeer
++    from workers_projects_runtime.failure_classification import classify_cli_failure
++    from workers_projects_runtime.grok_acp import AcpError, GrokSession
++    from workers_projects_runtime.grok_acp_runner import _stopped_turn
++
++    client = ActualAccountPeer("account-default", ["grok-first"])
++    session = GrokSession(client)
++    with pytest.raises(AcpError) as refused:
++        session.open(cwd="/workspace", model="grok-chosen", effort="high")
++    failure_class, message = _stopped_turn(refused.value, session, None)
++    found = classify_cli_failure(stdout=json.dumps({"type": "grok.error", "code": refused.value.code, "message": message,
++                                                    "failure_class": failure_class}), stderr="", runtime_name="grok-build", exit_code=2)
++    assert (found.failure_class, found.retryable, found.structured) == ("model_configuration_required", False, True)
++    assert "grok-chosen" not in message and not any(method == "session/prompt" for method, _ in client.calls)

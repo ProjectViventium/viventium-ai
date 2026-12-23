@@ -1,0 +1,59 @@
+diff --git a/scripts/host.py b/scripts/host.py
+index 063727b..e57a33c 100644
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -442,7 +442,7 @@ def serve(state: Path) -> None:
+                 try:  # A caller that hung up or says nothing ends its own question, never the service.
+                     with connection:
+                         connection.settimeout(3)
+-                        request = connection.recv(64).decode()
++                        request = connection.recv(64).decode(errors="replace")
+                         payload = {"status": "running", "instance": instance, "ports": config["ports"], "checkout": str(ROOT),
+                                    "path": env.get("PATH", "")}
+                         if request == "stop":
+diff --git a/tests/test_host_activation.py b/tests/test_host_activation.py
+index e0a5b5d..974ee09 100644
+--- a/tests/test_host_activation.py
++++ b/tests/test_host_activation.py
+@@ -360,7 +360,8 @@ class LocalUnlockTests(unittest.TestCase):
+ 
+     def test_a_caller_that_hangs_up_or_says_nothing_never_ends_the_service(self):
+         """On a busy machine a health look took longer than its caller waits (3 s): the answer met a closed socket, and that
+-        error ended the service and every running job with it."""
++        error ended the service and every running job with it. Bytes that are no text did the same. A fault of its own still
++        ends it, and is named."""
+         import threading
+         import time
+         ports = {}
+@@ -376,9 +377,11 @@ class LocalUnlockTests(unittest.TestCase):
+         key.write_text("synthetic private key")
+         jwks.write_text(json.dumps({"keys": [{"kty": "RSA", "n": "x", "e": "AQAB", "kid": "xperfect-local-test"}]}))
+         sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
+-        looks = []
++        looks, faults = [], []
+ 
+         def probe(*_):
++            if faults:
++                raise RuntimeError(faults[0])
+             looks.append(1)
+             time.sleep(0.5 if len(looks) > 1 else 0)  # (the first one is the start's own)
+             return {name: True for name in host.DEFAULT_PORTS}
+@@ -398,8 +401,18 @@ class LocalUnlockTests(unittest.TestCase):
+                 with socket.socket(socket.AF_UNIX) as silent:
+                     silent.connect(host.control_path(state))
+                     time.sleep(3.6)
++                for not_text in (b"\xff\xfe\x00", ("a" * 63 + "é").encode()):  # (the second is a letter cut at the 64th byte)
++                    with socket.socket(socket.AF_UNIX) as caller:
++                        caller.settimeout(3)
++                        caller.connect(host.control_path(state))
++                        caller.sendall(not_text)
++                        self.assertIn(b'"running"', caller.recv(65536))
+                 self.assertEqual((host.control(state, "status") or {}).get("status"), "running")
+                 self.assertFalse(json.loads((state / "startup.json").read_text()).get("error"))
++                faults.append("a made-up fault")
++                host.control(state, "doctor")
++                service.join(20)
++                self.assertEqual(json.loads((state / "startup.json").read_text()).get("error"), "a made-up fault")
+             finally:
+                 os.umask(umask)
+                 host.control(state, "stop")

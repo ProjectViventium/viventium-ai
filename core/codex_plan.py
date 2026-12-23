@@ -155,9 +155,13 @@ class _Client:
         self.pending = deque()
         self.thread = self.turn = ""
         self.version = ""  # (the program's own, as it names itself)
+        self.home = None  # (where it keeps its own files, as it names it)
         self.keeping = None  # (its list being kept: offered.keep)
+        self.listed = []  # (all it lists, once it was read to its end)
+        self.signed_in = None  # (its answer about who is signed in, as offered.had compares it)
         self.identity = ""
         self.same = False
+        self.allowance_read = False  # (it named how much of the plan is used: a limit not read looks like none)
 
     async def send(self, method, params, *, request=True):
         self.serial += 1
@@ -206,6 +210,7 @@ class _Client:
         """Who is signed in now: the one kept, or refused (other: only told, as self.same)."""
         result = await self.call("account/read", {"refreshToken": False}, "workspace_unknown")
         self.identity, plan, self.same = _account(result, kept)
+        self.signed_in = result["account"]
         _require(self.same or other, "account_changed")
         return plan
 
@@ -230,6 +235,7 @@ class _Client:
             if not isinstance(window, dict):
                 continue
             used, reset = window.get("usedPercent"), window.get("resetsAt")
+            self.allowance_read |= type(used) in (int, float)
             if type(used) in (int, float) and used >= 100:
                 if type(reset) is int and 0 < reset <= now:
                     continue
@@ -247,7 +253,7 @@ class _Client:
                                                  **({"cursor": cursor} if cursor else {})})
             listed += page["data"]
             if not page.get("nextCursor"):  # (its whole list, asked for anyway: it is the one Settings offers)
-                self.keeping = offered.keep("codex-cli", listed, self.version)
+                self.keeping, self.listed = offered.keep("codex-cli", listed, self.version, self.home), listed
             for item in page["data"]:
                 if item.get("hidden") or not isinstance(item.get("model"), str):
                     continue
@@ -264,6 +270,22 @@ class _Client:
                                 and "text" in item.get("inputModalities", ["text"])]
         _require(fit, "model_unavailable")
         return [item["model"] for item in sorted(fit, key=lambda item: item.get("isDefault") is not True)]
+
+    async def answering(self, model, effort):
+        """The model and level this turn is asked of: the chosen one. Where the program took it back (this sign-in's whole
+        list, read now, lacks it, and it named it here before), the one it puts first; the choice stays where it is written."""
+        try:
+            await self.models(model, effort)
+            return model, effort
+        except CodexPlanError as error:
+            if error.state != "model_unavailable" or not self.listed or any(item.get("model") == model for item in self.listed) \
+                    or not offered.had("codex-cli", model, self.version, self.signed_in, self.listed, self.home):
+                raise
+        first = next((item for item in self.listed if item.get("isDefault") is True and not item.get("hidden")), {})
+        levels = [e.get("reasoningEffort") for e in first.get("supportedReasoningEfforts") or ()]
+        effort = effort if effort in levels else first.get("defaultReasoningEffort")
+        _require(effort in levels and "text" in first.get("inputModalities", ["text"]), "model_unavailable")
+        return first["model"], effort
 
     async def start(self, folder, model, effort, tools):
         result = await self.call("thread/start", {
@@ -309,6 +331,7 @@ async def _open(tool, timeout):
                     "clientInfo": {"name": "viventium", "title": "Viventium AI", "version": "0.5.3"},
                     "capabilities": {"experimentalApi": True},
                 }, "incompatible")
+                client.home = told.get("codexHome")
                 client.version = str(told.get("userAgent") or "").partition("/")[2].partition(" ")[0]
                 await client.send("initialized", {}, request=False)
                 yield client, folder
@@ -340,7 +363,8 @@ async def probe(tool: str, model: str = "", effort: str = "low", *, timeout: flo
             if reset is not None:
                 return dict(on=True, state="limited", checking=False, carriesMind=False, plan=plan,
                             models=names, reset=reset, **who)
-            return dict(on=True, state="connected", checking=False, carriesMind=True, plan=plan, models=names, **who)
+            return dict(on=True, state="connected", checking=False, carriesMind=True, plan=plan, models=names,
+                        allowance_read=client.allowance_read, **who)
     except CodexPlanError as error:
         return dict(on=False, state=error.state, checking=error.state in ("timeout", "unavailable", "workspace_unknown"),
                     carriesMind=False,
@@ -455,7 +479,10 @@ async def stream(tool: str, model: str, effort: str, *, identity: str, instructi
             specs, allowed = [], set()
         history = _history(instructions, messages)
         await client.account(kept)
-        await client.models(model, effort)
+        asked = await client.answering(model, effort)
+        if asked[0] != model:
+            tier = ""  # (a faster tier is chosen for one model: it can cost money)
+        model, effort = asked
         await client.start(folder, model, effort, specs)
         await client.account(kept)
         # The provider can stay signed in after the owner turns this app off or disconnects it.

@@ -506,6 +506,39 @@ def status(item: str) -> dict | None:
     return out
 
 
+def coming(item: str) -> bool:
+    """Whether getting it was begun here and it is not here yet (under way, or stopped): nothing says it can answer."""
+    return bool(read(item)) and not installed(item)
+
+
+def brought(item: str, pid: int) -> None:
+    """vx gets this model itself, beside a start (vx model_beside, the process `pid`): what it says of it, line by line, is
+    kept as this item's own state, so its row shows how far it is or why it waits, and a press starts no second download.
+    Each line goes on to that job's log."""
+    percent, words = read(item).get("percent", 0), "Starting"
+    moved = stopped = False  # (it has shown how far it is; it has said why it ended since)
+    whole_gb = size(item) / 1e9
+
+    def keep(**fields) -> None:
+        with suppress(OSError):  # (a note that cannot be written never ends the download)
+            write(item, **{"state": "running", "percent": percent, "words": words, "pid": pid, **fields})
+    keep()
+    for line in sys.stdin:
+        print(line, end="", flush=True)
+        said = line.strip()
+        if said.startswith("download: ") and said.endswith("%"):
+            now = int(said.rsplit(" ", 1)[1][:-1])
+            if stopped and now == percent:
+                continue  # (a new try, no further than where the last one ended: why it ended stays said)
+            percent, moved, stopped = now, True, False
+            words = f"Downloading · {percent / 100 * whole_gb:.1f} of {whole_gb:.0f} GB" if whole_gb else "Downloading"
+        elif said:
+            words, stopped = said, moved
+        keep()
+    if installed(item):
+        keep(state="done", percent=100, words="Installed")
+
+
 def running() -> bool:
     folder = state_file().parent / "installs"
     return any(row.get("state") == "running" and alive(row.get("pid"))

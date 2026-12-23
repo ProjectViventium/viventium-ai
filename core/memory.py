@@ -46,6 +46,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -228,6 +229,73 @@ def pieces(text: str, least: int = LEAST) -> list[tuple[int, str]]:
     return [(n, piece) for n, piece in out if len(piece) >= max(least, 1)]
 
 
+def _damaged(error: BaseException) -> bool:
+    """SQLite itself says that the file is damaged (a power cut in the middle of a write), or no database any more: its
+    codes CORRUPT and NOTADB. Never a busy, full or unreadable disk."""
+    return isinstance(error, sqlite3.DatabaseError) and getattr(error, "sqlite_errorcode", 0) & 0xFF in (
+        sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _mark() -> Path:
+    """Beside a damaged index, until the one made in its place is whole: empty while its words are owed too, then "meaning"."""
+    return INDEX.with_suffix(".damaged")
+
+
+def _owed() -> str:
+    """What the index being made again still lacks: "all", "meaning" (its words are whole), "" when none is."""
+    try:
+        return _mark().read_text() or "all"
+    except OSError:
+        return ""
+
+
+def _to_make_again(error: BaseException) -> bool:
+    """A reader met a damaged index: marked, for the next refresh (the one writer). False for any other error."""
+    if not _damaged(error):
+        return False
+    said = "her memory index is damaged, it is made again from the notes: %s"
+    try:
+        closed_file(_mark(), "x").close()
+        logging.getLogger("viventium.memory").warning(said, error)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        logging.getLogger("viventium.memory").warning(said + "; not marked yet: %s", error, e)
+    return True
+
+
+def _sound() -> bool:
+    """SQLite's own check of the whole file, and of the words in it. A disk that cannot be read is not a damaged file: that
+    is raised."""
+    try:
+        with closing(sqlite3.connect(f"file:{INDEX}?mode=rw", uri=True, timeout=30)) as db:
+            said = db.execute("PRAGMA integrity_check(1)").fetchone()[0]
+            if said == "ok" and db.execute("SELECT count(*) FROM sqlite_master WHERE name IN ('chunks_fts', 'meta')").fetchone() == (2,) \
+                    and db.execute("SELECT 1 FROM meta WHERE key='text' AND value=?", (TEXT_FORM,)).fetchone():
+                # Then FTS5's own check of the words against the passages: SQLite's leaves out the table of their lengths, which
+                # each ranked search reads. It changes nothing, and is about as much work again. (Words not made whole yet are
+                # _text_layer's to make.)
+                db.execute("INSERT INTO chunks_fts(chunks_fts, rank) VALUES ('integrity-check', 1)")
+                db.rollback()
+    except sqlite3.DatabaseError as e:
+        if not _damaged(e):
+            raise
+        return False
+    code = re.search(r"error code=(\d+)", said)  # (a page it could not read: told in a row, not as an error)
+    if "failed to get page" in said or code and int(code[1]) & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+        raise sqlite3.OperationalError(said)
+    return said == "ok"
+
+
+def _throw_away() -> None:
+    """The damaged index, under the writer's lock: it is made from the notes alone, so nothing is lost, and no copy of it
+    stays (it may hold what they asked to forget). Marked first, so a second cut at any point goes on from here; what is
+    left of its journal then, SQLite drops itself beside a new, empty file."""
+    closed_file(_mark(), "w").close()
+    for name in ("", "-journal", "-wal", "-shm"):
+        Path(f"{INDEX}{name}").unlink(missing_ok=True)
+
+
 _MAKING = threading.Lock()
 
 
@@ -387,17 +455,60 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
     passages are searchable by words when this ends, with their vectors when the embedding server answered (else
     later: the next refresh that can embeds them). vectors False: words only (the quick refresh after a turn).
     One refresh at a time (a second caller returns at once); `seconds` stops a long first build early, and
-    the next refresh continues where it stopped."""
+    the next refresh continues where it stopped. An index that SQLite calls damaged is thrown away and made again."""
     root = life.life()
     if not root:
         return {"life": False}
-    began, done = time.monotonic(), {"embedded": 0, "removed": 0, "files": 0, "words": 0}
+    began = time.monotonic()
     with closed_file(INDEX.with_suffix(".lock"), "w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             return {"busy": True}
-        db = _open()
+        with closed_file(INDEX.with_suffix(".fresh"), "w"):
+            pass  # (its time: when the notes were last looked at, fresh_words; before anything here can fail)
+        # A search that met damage marked it (_to_make_again). A cut can also leave pages of two writes side by side that no
+        # search trips over: its answers are then wrong or short, and nothing says so. So each refresh but the quick one
+        # after a turn has SQLite read the whole file first (half a second of work for 20,000 passages); without search
+        # by meaning the quick one too, for there is no other. No turn waits for it: it runs beside her (fresh_words).
+        if (_owed() or vectors or os.environ.get("MEMORY_EMBED") == "off") and INDEX.exists() and not _sound():
+            logging.getLogger("viventium.memory").warning("her memory index is damaged, it is made again from the notes")
+            _throw_away()
+        try:
+            return _refresh_owed(root, began, seconds, vectors)
+        except sqlite3.DatabaseError as e:
+            if not _damaged(e):
+                raise
+            logging.getLogger("viventium.memory").warning("her memory index is damaged, it is made again from the notes: %s", e)
+        _throw_away()
+        return _refresh_owed(root, time.monotonic(), seconds, vectors)
+
+
+def _refresh_owed(root: Path, began: float, seconds: float | None, vectors: bool) -> dict:
+    """One refresh. While one is made again (_mark): the words of every note first, so her search by words is whole again
+    soon, then their meaning; the mark goes when nothing is owed any more, in this refresh or a later one."""
+    if not _owed():
+        return _refresh(root, began, seconds, vectors)
+    done = _refresh(root, began, seconds, False)
+    if done.get("more"):
+        return done
+    if os.environ.get("MEMORY_EMBED") != "off":
+        with closed_file(_mark(), "w") as mark:
+            mark.write("meaning")
+        if not vectors:
+            return done
+        done = _refresh(root, began, seconds, True)
+        # (still owed while it gets on, or its server is not there; a note the model refuses each time ends it, as in any index)
+        if done.get("more") or "vectors" in done and (done["embedded"] or not _vector_size()):
+            return done
+    _mark().unlink(missing_ok=True)
+    return done
+
+
+def _refresh(root: Path, began: float, seconds: float | None, vectors: bool) -> dict:
+    """refresh() under its lock."""
+    done: dict = {"embedded": 0, "removed": 0, "files": 0, "words": 0}
+    with closing(_open()) as db:
         with db:
             previous = dict(db.execute("SELECT key, value FROM meta"))
             if (previous.get("model", EMBED_MODEL) != EMBED_MODEL or previous.get("life", str(root)) != str(root)
@@ -409,8 +520,6 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
             db.executemany("INSERT OR REPLACE INTO meta VALUES(?,?)",
                            (("model", EMBED_MODEL), ("life", str(root)), ("chunker", CHUNKER)))
         _text_layer(db, root)
-        with closed_file(INDEX.with_suffix(".fresh"), "w"):
-            pass  # (its time: when the notes were last looked at, fresh_words)
         now = _files(root)
         if vectors:
             with db:
@@ -477,6 +586,8 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
             except life.Unreadable:
                 done["said"] = "unreadable"  # (nothing of it added or kept while the change list cannot be read)
             except Exception as e:  # noqa: BLE001  (keep the words, retry an interrupted embedding pass)
+                if _damaged(e):
+                    raise
                 done["said"] = f"not now: {why_not(e)}"
                 done["vectors"] = f"later: {why_not(e)}"
             if owner and "vectors" not in done and not done.get("more"):
@@ -485,7 +596,6 @@ def refresh(seconds: float | None = None, vectors: bool = True) -> dict:
                 else:
                     with db:
                         db.execute("INSERT OR REPLACE INTO meta VALUES('embedding_server', ?)", (owner,))
-        db.close()
     return {**done, "seconds": round(time.monotonic() - began, 1)}
 
 
@@ -788,10 +898,10 @@ def top_up() -> None:
     turn's search uses what is there, and says what is not). Only into an index that exists (refresh builds it), and
     only when the record or its changes moved since the last one ended whole."""
     global _topped
-    if not life.life() or not INDEX.exists():
+    if not life.life() or not (INDEX.exists() or _owed()):
         return
     fresh_words()
-    if os.environ.get("MEMORY_EMBED") == "off":
+    if os.environ.get("MEMORY_EMBED") == "off" or _owed():  # (one made again takes the record in itself, at its end)
         return
     try:
         from core import relationship
@@ -814,6 +924,7 @@ def top_up() -> None:
                 finally:
                     db.close()
         except Exception as e:  # noqa: BLE001  (no server, no index, busy: the next turn tries again)
+            _to_make_again(e)
             logging.getLogger("viventium.memory").info("the record's top-up gave way: %s", type(e).__name__)
         finally:
             _topping.release()
@@ -826,7 +937,7 @@ _fresh: dict = {"run": None}
 def fresh_words() -> None:
     """New and changed notes into her search by words, at most every FRESH seconds: a refresh of words alone in a
     process of its own, at low priority, never waited for (a walk of a large Life in her own process would take turns
-    from her). The embedding of what changed waits for the next whole refresh."""
+    from her). The embedding of what changed waits for the next whole refresh: this one, while it is made again."""
     if os.environ.get("MEMORY_FRESH") == "off" or (_fresh["run"] is not None and _fresh["run"].poll() is None):
         return
     try:  # (every refresh marks its start: FRESHED)
@@ -834,9 +945,10 @@ def fresh_words() -> None:
             return
     except OSError:
         pass  # (no refresh marked yet: one now)
+    whole = _owed() and os.environ.get("MEMORY_EMBED") != "off"
     try:
         _fresh["run"] = subprocess.Popen(
-            [os.sys.executable, "-m", "core.memory", "refresh", "--words"], cwd=str(Path(__file__).resolve().parents[1]),
+            [os.sys.executable, "-m", "core.memory", "refresh", *([] if whole else ["--words"])], cwd=str(Path(__file__).resolve().parents[1]),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             preexec_fn=lambda: os.nice(10))
     except OSError as e:
@@ -866,9 +978,10 @@ def _match(words: list[str]) -> str:
 def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0) -> list[tuple] | None:
     """The passages of her index holding any of these words, best first by BM25: (path, line, text, the file's time),
     at most WORD_ROWS, never a message of the record (said_words reads those as they stand). `within`: only below
-    those Life folders. None when the index has no words of this Life yet (the caller searches the files themselves)."""
+    those Life folders. None when the index has no words of this Life yet, or not all of them (the caller searches the
+    files themselves)."""
     root = life.life()
-    if not root or not words or not INDEX.exists():
+    if not root or not words or not INDEX.exists() or _owed() == "all":
         return None
     try:
         db = sqlite3.connect(f"file:{INDEX}?mode=ro", uri=True, timeout=max(0.05, wait))
@@ -890,6 +1003,7 @@ def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0)
             [args[0], SAID, *args[1:], WORD_ROWS]).fetchall()
         return rows
     except sqlite3.Error as e:  # (no table yet, busy past its wait, a query it cannot read: the files themselves)
+        _to_make_again(e)
         logging.getLogger("viventium.memory").info("her search by words fell back to the files: %s", e)
         return None
     finally:
@@ -914,16 +1028,24 @@ def _warm() -> None:
 
 
 def _index() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
-    """The whole index in memory (a few thousand passages), reloaded when a refresh has changed it."""
+    """The whole index in memory (a few thousand passages), reloaded when a refresh has changed it. A damaged one holds
+    nothing until it is made again whole: half of it would answer "there is nothing"."""
     with _index_lock:
-        return _index_now()
+        try:
+            if not _owed():
+                return _index_now()
+        except sqlite3.DatabaseError as e:
+            if not _to_make_again(e):
+                raise
+        return np.zeros((0, 1), dtype=np.float32), []
 
 
 def _index_now() -> tuple[np.ndarray, list[tuple[str, int, str]]]:
     global _loaded
     root = life.life()
     try:
-        stamp = (INDEX.stat().st_mtime_ns, str(root), EMBED_MODEL, CHUNKER)
+        there = INDEX.stat()
+        stamp = (there.st_mtime_ns, there.st_ino, str(root), EMBED_MODEL, CHUNKER)  # (another file: read whole, never added to)
     except OSError:
         return np.zeros((0, 1), dtype=np.float32), []
     if not root:  # no Life folder: no memory (a test without one never reads an index built from a real one)
@@ -1027,7 +1149,7 @@ def _nearest(query: str | list[str], k: int, under: tuple[str, ...], timeout: fl
         return Near(answered=False)
     matrix, rows = _index()
     if not rows:
-        return Near(answered=False, why=("its index is being built again" if INDEX.exists() and _stale() else
+        return Near(answered=False, why=("its index is being built again" if _owed() or INDEX.exists() and _stale() else
                                          "no index yet") if life.life() else "")
     parts = list(dict.fromkeys(part for text in ([query] if isinstance(query, str) else query) for part in windows(text)))
     if not parts:
@@ -1165,15 +1287,15 @@ def _passage_span(path: str, line: int, text: str) -> tuple[str, int, int] | Non
 
 
 def _stale() -> bool:
-    """Whether the index on disk was cut another way (CHUNKER) and is waiting to be built again."""
+    """Whether the index on disk was cut another way (CHUNKER), or is damaged, and is waiting to be built again."""
     try:
         db = _open()
         try:
             return (db.execute("SELECT value FROM meta WHERE key='chunker'").fetchone() or [""])[0] != CHUNKER
         finally:
             db.close()
-    except sqlite3.Error:
-        return False
+    except sqlite3.Error as e:
+        return _damaged(e)
 
 
 def answers(path: str, shown_from: int = 0, shown_to: int = -1, room: int = ANSWER_ROOM,
@@ -2605,22 +2727,29 @@ def _list_state() -> dict:
 def stats() -> dict:
     if not INDEX.exists():
         return {"index": False}
-    db = _open()
-    meta = dict(db.execute("SELECT key, value FROM meta"))
-    current = (meta.get("model") == EMBED_MODEL and meta.get("life") == str(life.life())
-               and meta.get("chunker") == CHUNKER)
-    width = _expected_size(db)
-    low, high = db.execute("SELECT min(CASE WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END), "
-                           "max(length(vec)) FROM chunks WHERE vec IS NOT NULL").fetchone()
-    ready = (current and os.environ.get("MEMORY_EMBED") != "off" and (low is None or low == high == width)
-             and bool(meta.get("embedding_server")) and meta["embedding_server"] == _server_id())
-    out = {"files": db.execute("SELECT count(*) FROM files").fetchone()[0],
-           "passages": db.execute("SELECT count(*) FROM chunks").fetchone()[0],
-           "model": meta.get("model", ""), "model_ready": ready,
-           "vector_bytes": width if width and low == high == width else 0,
-           "bytes": INDEX.stat().st_size}
-    db.close()
-    return out
+    try:
+        return _stats()
+    except sqlite3.DatabaseError as e:
+        if not _to_make_again(e):
+            raise
+        return {"index": False}
+
+
+def _stats() -> dict:
+    with closing(_open()) as db:
+        meta = dict(db.execute("SELECT key, value FROM meta"))
+        current = (meta.get("model") == EMBED_MODEL and meta.get("life") == str(life.life())
+                   and meta.get("chunker") == CHUNKER)
+        width = _expected_size(db)
+        low, high = db.execute("SELECT min(CASE WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END), "
+                               "max(length(vec)) FROM chunks WHERE vec IS NOT NULL").fetchone()
+        ready = (current and os.environ.get("MEMORY_EMBED") != "off" and (low is None or low == high == width)
+                 and bool(meta.get("embedding_server")) and meta["embedding_server"] == _server_id())
+        return {"files": db.execute("SELECT count(*) FROM files").fetchone()[0],
+                "passages": db.execute("SELECT count(*) FROM chunks").fetchone()[0],
+                "model": meta.get("model", ""), "model_ready": ready,
+                "vector_bytes": width if width and low == high == width else 0,
+                "bytes": INDEX.stat().st_size}
 
 
 def _refresh_command(options: list[str]) -> int:

@@ -18,7 +18,7 @@ import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from urllib.parse import urlparse
 
@@ -36,7 +36,7 @@ ON_MAC = next(o["id"] for o in PARTS["hands"]["options"] if o["where"] == "mac")
 PRIVATE = ("QUEEN_URL", "OPENAI_API_KEY_ITEM", "ANTHROPIC_API_KEY_ITEM", "XAI_API_KEY_ITEM", "ASSEMBLYAI_API_KEY_ITEM", "STT_MODEL")
 HANDS_KEYS = ["WORKERS", "WORKERS_LOCAL", "WORKER_PROFILE", "WORKER_FALLBACK", "XPERFECT_STATE"] \
     + [f"WORKER_{line}_{name}" for line in ("MODEL", "EFFORT") for name in catalog.HARNESS_ENV.values()]
-MANAGER_KEYS = ["MANAGER_PROFILE", "MANAGER_EFFORT"]
+MANAGER_KEYS = ["MANAGER_PROFILE", "MANAGER_EFFORT"] + [f"MANAGER_MODEL_{name}" for name in catalog.HARNESS_ENV.values()]
 KEYS = sorted({k for part in PARTS.values() for o in part["options"] for k in o.get("env", {})} | set(HANDS_KEYS) | set(PRIVATE)
               | set(MANAGER_KEYS) | {models.mind_line(provider) for provider in models.MINDS} | set(models.FAST)
               | {"QUEEN_EFFORT", "FEELINGS", "TELEGRAM", "TELEGRAM_TOKEN_ITEM", "KEYS_OFF", "QUEEN_FALLBACK", "MISSING_KEY",
@@ -136,7 +136,10 @@ def read_choice(part: str, env: dict) -> dict:
         if option is None:
             return {"id": "other"}
         level = env.get("MANAGER_EFFORT") or env.get(f"WORKER_EFFORT_{catalog.HARNESS_ENV[harness]}") or option.get("effort", "")
-        return {"id": option["id"], "effort": level}
+        option = models.managing(option, env)
+        if env.get(f"MANAGER_MODEL_{catalog.HARNESS_ENV[harness]}") and level not in option.get("efforts", ()):
+            level = option.get("effort", "")  # (your own choice of a model, without the Workers' level: its own, as vx sets it)
+        return {"id": option["id"], **({"effort": level} if option.get("efforts") else {})}
     match = {"listen": ("STT",), "talk": ("TTS",), "mind": ("QUEEN", "QUEEN_MODEL")}[part]
     for option in PARTS[part]["options"]:
         if all(env.get(key, "") == option["env"][key] for key in match):
@@ -189,7 +192,9 @@ def lines(part: str, choice: dict) -> dict:
     if part == "manager":
         if option["where"] == "mac":
             return {"MANAGER_PROFILE": "", "MANAGER_EFFORT": ""}
-        return {"MANAGER_PROFILE": option["harness"], "MANAGER_EFFORT": choice.get("effort") or option.get("effort", "")}
+        return {"MANAGER_PROFILE": option["harness"], f"MANAGER_MODEL_{catalog.HARNESS_ENV[option['harness']]}":
+                option.get("exact") or models.workers()[option["harness"]],
+                "MANAGER_EFFORT": choice.get("effort") or option.get("effort", "") if option.get("efforts") else "default"}
     out = dict(option["env"])
     if option.get("efforts"):
         out[PARTS[part]["effort"]] = choice.get("effort") or option["effort"]
@@ -282,8 +287,6 @@ def needs(part: str, option: dict, env: dict) -> str:
 
 
 def describe(part: str, option: dict, env: dict) -> dict:
-    if part == "manager":  # (it manages on the model its program runs, chosen under Workers)
-        option = {**option, **{k: v for k, v in models.running(option, env).items() if k in ("model", "tried")}}
     out = {k: option[k] for k in ("id", "provider", "model", "title", "detail", "mark", "where", "words", "speed", "smart",
                                   "timed", "efforts", "effort", "sample", "backup", "pick", "instead", "more", "unlisted") if k in option}
     out["tried"] = option.get("tried", True)
@@ -299,15 +302,28 @@ def describe(part: str, option: dict, env: dict) -> dict:
         # can belong to the same provider without granting the same use.
         out["connection"] = next((line for a in catalog.ACCOUNTS for line in ("key", "mind", "plan")
                                   if a.get(line) == need), "")
-    if part in models.WHOLE and (fast := models.fast(part, option, env)):
+    if part in models.RUN and (fast := models.fast(part, option, env)):
         out["fast"] = fast
-    if said := models.said(part, option, env):
+    if part == "mind" and option.get("needs") == "chatgpt_mind":  # (its own list says what it lost, never this Mac's Codex)
+        option = {**option, "gone": bool(runtime.chatgpt_instead(models.exact(part, option)))}
+    if said := models.said(part, option, env) or unmanaged(part, option, out["needs"], env):
         out["said"] = said
     if option.get("backup"):
         out["backup_name"] = next(o for o in PARTS[part]["options"] if o["id"] == option["backup"])["provider"]
         if part == "talk" and option["id"] in ("eve", "eve-plan") and env.get("SMALL_MAC_TIER") in ("8", "16"):
             out.update(backup="mac-speech", backup_name="Apple")
     return out
+
+
+def unmanaged(part: str, option: dict, missing: str, env: dict) -> str:
+    """What is said of a Worker manager whose AI does not manage (xperfect.COORDINATING; vx coordinator never wakes it), while
+    one that does is signed in here: without one there is nothing to choose. Signed out, the row asks for the sign-in."""
+    from brain import xperfect
+    if part != "manager" or option["where"] != "plan" or missing or option["harness"] in xperfect.COORDINATING:
+        return ""
+    if all(needs(part, o, env) for o in PARTS[part]["options"] if o["harness"] in xperfect.COORDINATING and o["where"] == "plan"):
+        return ""
+    return f"{sign_in_name(option['needs'])} can't manage jobs yet."
 
 
 def sign_in_name(need: str) -> str:
@@ -440,6 +456,7 @@ def check_chat_plan() -> None:
             if not _can_check_chat(env, chat):
                 return
             found = codex_plan.discover(install.tool_path("codex", for_chat=True), kept=sign_in.connection.codex_kept())
+            _limit_known(found)
             if chat.get("transport") == "codex":  # (her kept plan: what its program says now is what every look says)
                 if found.get("checking") or (not found.get("on")
                                              and found.get("state") not in ("signed_out", "not_subscription")):
@@ -578,6 +595,21 @@ def setup_plan_issue(status: dict, option: dict) -> str:
     return ""
 
 
+def _limit_known(found: dict) -> None:
+    """What the plan's own program just said of its usage limit, kept where every part of hers looks: no Worker and no
+    first look waits for an account that cannot answer. The mark goes only when that program named how much is used and
+    there is some left: an allowance it could not read in time looks like one that is there."""
+    from core import accounts
+    route = PLAN_HARNESS["codex"]
+    kept = (accounts.states().get(accounts.route(route)) or {}).get("state") == "limited" and accounts.resting(route)
+    limited = found.get("on") is True and found.get("state") == "limited"
+    with suppress(OSError):
+        if limited and not kept:
+            accounts.down(route, "provider_rate_limited", until=found.get("reset"))
+        elif kept and not limited and found.get("allowance_read") is True:
+            accounts.up(route)
+
+
 def _setup_sign_in(name, env, option, *, off=None, native_row=False):
     """An existing grant wins. During first use only, ask the provider's app about an existing chat plan."""
     status = runtime.own_sign_in(name)
@@ -607,6 +639,7 @@ def _setup_sign_in(name, env, option, *, off=None, native_row=False):
                 and not (runtime.LOGS / ".setup-done").exists()):
             return {**status, "_preparing_tool": True}
         return status
+    _limit_known(found)
     return {**status, "state": found["state"], "on": True, "transport": "codex", "privacy": "",
             "plan": found["plan"], "models": found["models"], "reset": found.get("reset"), "_found": found}
 
@@ -664,6 +697,8 @@ def setup_connect(name: str) -> str:
     else:
         return "off"
     accounts.up(name)
+    if name == chatgpt_sign_in.NEEDS:
+        accounts.program_again(PLAN_HARNESS["codex"])
     return "connected"
 
 
@@ -745,7 +780,7 @@ def _revision(path) -> list[int]:
 
 # -- Where nobody chose a model: what its program puts first, written down once under its exact name --
 
-OWN = [o for part in models.WHOLE for o in models.WHOLE[part]  # (a row that names no model, Grok's Worker, follows by itself)
+OWN = [o for part in models.RUN for o in models.WHOLE[part]  # (a row that names no model, Grok's Worker, follows by itself)
        if o["where"] == "plan" and models.exact(part, o)]
 
 
@@ -855,7 +890,7 @@ def _save_setup(profile: str, block: dict) -> None:
 
 def _follow(saved: dict, ids: dict) -> None:
     """The choices kept for a change of place name the rows these ids became."""
-    for part in models.WHOLE:
+    for part in models.RUN:
         kept = models.renamed({"last": {part: (saved.get("last") or {}).get(part) or {}}})["last"][part].get("cloud")
         if not kept:
             continue
@@ -1270,8 +1305,15 @@ def next_minds(env: dict, resting: bool = True) -> list[str]:
     (brain/queen._next_subscriptions). resting False: without those last found unable to answer."""
     from core import accounts
     states = {} if resting else accounts.states()
-    return [o["model"] for o in minds.next_minds(env) if not needs("mind", o, env)
+    return [_answers_as(o) for o in minds.next_minds(env) if not needs("mind", o, env)
             and not states.get(accounts.route(account_of(o["needs"])), {}).get("state")]
+
+
+def _answers_as(option: dict) -> str:
+    """The name of the model that answers for this row of chat: its own, or the one ChatGPT puts first where it took it back."""
+    instead = runtime.chatgpt_instead(models.exact("mind", option)) if option.get("needs") == "chatgpt_mind" else {}
+    return next((o["model"] for o in PARTS["mind"]["options"] if instead and o["where"] == "plan" and o["needs"] == option["needs"]
+                 and models.exact("mind", o) == instead["id"]), option["model"])
 
 
 def goes_on(option: dict | None, env: dict) -> bool:
@@ -1311,7 +1353,8 @@ def own_backup(env: dict, now: dict) -> str:
     if env.get("SMALL_MAC_TIER") and (model := install.MODELS.get(env.get("MEMORY_MODEL"))):
         return f"{model['name']} on this Mac"
     local = next((o for o in PARTS["mind"]["options"] if o["where"] == "mac"), None)
-    return f"{local['model']} on this Mac" if local and local.get("model") else "This Mac's model"
+    name = f"{local['model']} on this Mac" if local and local.get("model") else "This Mac's model"
+    return name + (" (not downloaded yet)" if install.coming(env.get("MEMORY_MODEL") or "qwen3.6:latest") else "")
 
 
 def backup_now(env: dict, now: dict) -> str:
@@ -1393,7 +1436,7 @@ def account(want: dict, env: dict, chosen: dict) -> str | dict:
     if want["line"] == "plan" and not use and manager and manager.get("harness") == harness:
         left = [w for w in chosen["hands"]["use"] if (o := catalog.option("hands", w)) and o["where"] != "mac" and o["harness"] not in off]
         if left:  # (the manager ran on this Mac's sign-in of it: the first Worker whose own sign-in is on manages)
-            out["manager"] = {"id": models.program(left[0])}
+            out["manager"] = {"id": left[0]}
     del added
     return out
 
@@ -1426,7 +1469,8 @@ def sign_in_again(want: dict) -> str:
     """An account you added whose sign-in ended without finishing, or that its provider signed out: its own sign-in
     again, in its own home (it opens in your browser, or gives a code). Returns why not, or ""."""
     account_id = str(want.get("account") or "")
-    if not any(str(a.get("account_id")) == account_id for a in connected()):
+    account = next((a for a in connected() if str(a.get("account_id")) == account_id), None)
+    if account is None:
         return "That account does not exist."
     try:
         runtime.xperfect("POST", f"/v1/provider-accounts/{account_id}/setup")
@@ -1436,6 +1480,7 @@ def sign_in_again(want: dict) -> str:
     runtime.bound_sign_in(account_id)
     from core import accounts
     accounts.up(f"account:{account_id}")  # (signed in again: tried among the first again; found out again, it rests)
+    accounts.program_again(PLAN_HARNESS.get(str(account.get("provider") or ""), ""))
     recheck(want)
     return ""
 
@@ -1606,7 +1651,8 @@ def profiles(active: str) -> list[dict]:
 
 def available_option(part: str, option: dict, env: dict) -> bool:
     if part == "mind" and option.get("needs") == "chatgpt_mind" and not runtime.OFFLINE:
-        return option["env"]["QUEEN_MODEL"] in (runtime.chatgpt_status().get("models") or [])
+        model = option["env"]["QUEEN_MODEL"]
+        return model in (runtime.chatgpt_status().get("models") or []) or bool(runtime.chatgpt_instead(model))
     if not env.get("SMALL_MAC_TIER"):
         return True
     if option.get("local_model"):
@@ -1646,6 +1692,12 @@ def voice_available(env: dict) -> bool:
     return env.get("STT") != "off" or (
         env.get("STT_AUTO") == "1" and any(runtime.has_key(key, env) for key in ("XAI_API_KEY", "OPENAI_API_KEY"))
     )
+
+
+def voice_need(env: dict) -> str:
+    """What hearing still needs on a Mac where a key turns it on, in the page's words (core/attachments.hear gives her the
+    same ones); "" when nothing is missing."""
+    return "Voice needs a Grok or ChatGPT API key." if env.get("STT_AUTO") == "1" and not voice_available(env) else ""
 
 
 def show() -> dict:
@@ -1696,7 +1748,7 @@ def _page(profile, places, env, defaults, now, saved, hers, later, applying) -> 
                                      if shown(part, o, env, now[part].get("use") or [now[part].get("id")], left_out)]}
                   for part, spec in PARTS.items()},
         "voice_available": voice_available(env),
-        **({"voice_need": "Voice needs a Grok or ChatGPT API key."} if env.get("STT_AUTO") == "1" and not voice_available(env) else {}),
+        **({"voice_need": need} if (need := voice_need(env)) else {}),
         "ask": catalog.ASK, "accounts": later["accounts"].result(), "media": media(env, saved), "backup": backup(env, now),
         "backup_answers": backup_answering(env, now),
         "backup_now": backup_now(env, now), **backup_attempt(env, now), "paused": paused(env, now),
@@ -2297,7 +2349,7 @@ def _apply(want: dict) -> dict:
             runtime.logged("a sign-in code for an added account", f"{type(e).__name__}: {e}")
             return no("The code was not taken. Check it and try again.")
         return {"ok": True, "state": show()}
-    keys_off, restart = None, False
+    keys_off, restart, managed = None, False, "manager" in want  # (managed: the manager's model is one you pressed, now or before)
     if "account" in want:  # (an account off or on: what it amounts to, applied as the same choices would be)
         made = account(want["account"], env, dict(now["choices"]))
         if isinstance(made, str):
@@ -2351,13 +2403,15 @@ def _apply(want: dict) -> dict:
         # (asked for by name, a profile always puts every part back where it says, also from "your own mix")
         # (its own Workers, where none were ever chosen: on the models written down for them, keep_models)
         kept = {k: v for k, v in store.block(target).items() if k.startswith(("WORKER_MODEL_", "WORKER_EFFORT_"))}
-        defaults[target]["hands"] = read_choice("hands", {**plains[target], **kept})
+        defaults[target].update({part: read_choice(part, {**plains[target], **kept}) for part in ("hands", "manager")})
         chosen, lately = {}, chat_stays(saved, target, profile, env, list(plains))
         for part in PARTS:
             chosen[part], why = put_back(part, defaults[target][part], lately, env)
             kept = lately.get("last", {}).get(part, {}).get(place(part, defaults[target][part]))
             if kept and chosen[part] != kept and not check(part, kept, env, away=True):
                 stands_in_for.add(part)  # (yours only lacks its sign-in: what runs meanwhile is not your choice)
+            if part == "manager":
+                managed = managed or chosen[part] == kept and not kept.get("follows")
             if why and part not in want:
                 return no(why)
     else:
@@ -2382,7 +2436,7 @@ def _apply(want: dict) -> dict:
             chosen["hands"] = {"use": [chosen["manager"]["id"]], "effort": {}}
         else:  # (the first online Worker; with none, the one on this Mac)
             online = [i for i in chosen["hands"]["use"] if catalog.option("hands", i)["where"] != "mac"]
-            chosen["manager"] = {"id": models.program((online or chosen["hands"]["use"])[0])}
+            chosen["manager"], managed = {"id": (online or chosen["hands"]["use"])[0]}, False
     # Parts that now sit where another profile puts them: she is on that profile (one name for one truth).
     if "profile" not in want:
         places = {part: place(part, chosen[part]) for part in PARTS}
@@ -2414,6 +2468,10 @@ def _apply(want: dict) -> dict:
                                            or first("mind", chosen["mind"]) != first("mind", defaults[target]["mind"])) \
         and not store.assigned(target, ["QUEEN_MODEL"])
     named = ("QUEEN", "QUEEN_MODEL") if by_name else ()
+    # The manager's model is a line of its own once you pressed one there; until then it is what its program's Workers run.
+    kept = {**previous, **({} if "profile" in want or place("manager", chosen["manager"]) == "mac" else store.block(profile))}
+    manages = {k: v for k, v in kept.items() if k.startswith("MANAGER_MODEL_")}
+    manages |= {k: v for k, v in lines("manager", chosen["manager"]).items() if k.startswith("MANAGER_MODEL_")} if managed else {}
     # (each profile as it runs now, and what its tracked file alone says: where an option's private lines are)
     running = {p["id"]: store.values(p["id"], KEYS) for p in now["profiles"]}
     tracked = {p["id"]: store.shell_values([store.read(store.files(p["id"])[0])], KEYS) for p in now["profiles"]}
@@ -2425,11 +2483,20 @@ def _apply(want: dict) -> dict:
             block.update({k: v for k, v in store.block(target).items() if k in keys})
             continue
         own = {**(unticked if part == "hands" else {}), **lines(part, choice)}
+        if part == "manager":
+            own = {**{k: v for k, v in own.items() if not k.startswith("MANAGER_MODEL_")}, **manages}
         for key in [k for k in own if k.startswith("WORKER_MODEL_") and not own[k]]:
             if plain.get(key) and not any(o.get("exact") == plain[key] for o in PARTS["hands"]["options"]):
                 del own[key]  # (a model named by hand that no row has: it stays, as your own lines do)
+        for row in (catalog.option("hands", i) for i in choice["use"]) if part == "hands" else ():
+            key = f"WORKER_MODEL_{catalog.HARNESS_ENV.get(row.get('harness', ''), '')}"
+            if row["where"] == "plan" and row.get("exact") and not own.get(key) and (previous.get(key) or row["harness"] in pressed) \
+                    and (not plain.get(key) or key in own):
+                own[key] = row["exact"]  # (named once, or pressed now: by its name, so a later version's list moves nothing)
         if part == "talk" and own.get("TTS") in ("xai", "xai_plan") and env.get("SMALL_MAC_TIER") in ("8", "16"):
             own["TTS_FALLBACK"] = "mac_say"
+        if part == "mind" and own.get("QUEEN_FALLBACK") == "local" != plain.get("QUEEN_FALLBACK") and tracked[target].get("SMALL_MAC_TIER"):
+            own["QUEEN_FALLBACK"] = ""  # (as at setup: a small Mac cannot run the full local backup)
         automatic_voice = part == "talk" and tracked[target].get("TTS") == "auto"
         fixed_voice = automatic_voice and ("talk" in want or "TTS" in store.block(target)
                                          or first(part, choice) != first(part, defaults[target][part]))
@@ -2447,8 +2514,9 @@ def _apply(want: dict) -> dict:
             if wanted["MANAGER_PROFILE"] == lines("hands", chosen["hands"])["WORKER_PROFILE"]:
                 wanted["MANAGER_PROFILE"] = ""
             levels = {models.program(i): level for i, level in chosen["hands"].get("effort", {}).items() if i in chosen["hands"]["use"]}
-            follows = levels.get(choice["id"]) or unticked.get(f"WORKER_EFFORT_{catalog.HARNESS_ENV.get(wanted['MANAGER_PROFILE'])}") \
-                or (catalog.option("manager", choice["id"]) or {}).get("effort", "")
+            program = models.program(choice["id"])
+            follows = levels.get(program) or unticked.get(f"WORKER_EFFORT_{catalog.HARNESS_ENV.get(wanted['MANAGER_PROFILE'])}") \
+                or (catalog.option("manager", program) or {}).get("effort", "")
             if wanted["MANAGER_EFFORT"] == follows:
                 wanted["MANAGER_EFFORT"] = ""
         block.update({k: v for k, v in wanted.items() if plain.get(k, "") != v or k in named})
@@ -2473,7 +2541,7 @@ def _apply(want: dict) -> dict:
         phone_lines(mine, on, plain)
     if "fast" in want:  # (fast replies of one model on a subscription, for chat or for the Workers: this Mac's line)
         asked_for = want["fast"] if isinstance(want["fast"], dict) else {}
-        row = catalog.option(asked_for.get("part"), str(asked_for.get("id"))) if asked_for.get("part") in models.WHOLE else None
+        row = catalog.option(asked_for.get("part"), str(asked_for.get("id"))) if asked_for.get("part") in models.RUN else None
         if not row or row["where"] != "plan" or not models.exact(asked_for["part"], row) or type(asked_for.get("on")) is not bool:
             return no("That choice does not exist.")
         line, one = models.fast_line(asked_for["part"], row), models.exact(asked_for["part"], row)
@@ -2541,6 +2609,8 @@ def _apply(want: dict) -> dict:
         store.remember(lambda s: keep_left(s, target, left))
     decided(pressed)
     ran = chat_chosen(saved, profile, env) if {"mind", "profile"} & set(want) else {"id": "other"}  # (left now, to come back to)
+    if not managed:
+        chosen["manager"] = {**chosen["manager"], "follows": True}
     store.remember(lambda s: [remember_choice(s, "mind", ran)]
                    + [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want and part not in stands_in_for])
     return {"ok": True, "state": show()}

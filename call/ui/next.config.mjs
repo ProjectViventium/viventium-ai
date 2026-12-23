@@ -1,14 +1,13 @@
-import type { NextConfig } from 'next';
-import { createRequire } from 'node:module';
-import { loadEnvConfig } from '@next/env';
+import nextEnv from '@next/env';
+import path from 'node:path';
 
-const { dataPath } = createRequire(`${__dirname}/next.config.ts`)(
-  './lib/paths.ts'
-) as typeof import('./lib/paths');
+// (plain JavaScript: Next needs TypeScript and its compiler at every start to read a .ts one, and installs them by
+// itself where they are missing. This folder is lib/paths.ts dataPath('call/ui'), whose rule for VX_HOME is this one)
+if (process.env.VX_HOME)
+  nextEnv.loadEnvConfig(path.join(path.resolve(process.env.VX_HOME), 'call', 'ui'));
 
-if (process.env.VX_HOME) loadEnvConfig(dataPath('call/ui'));
-
-const nextConfig: NextConfig = {
+/** @type {import('next').NextConfig} */
+const nextConfig = {
   devIndicators: false, // no developer badge on the call screen
   distDir: process.env.NEXT_DIST_DIR || '.next', // (tests build beside the running page, never into it)
   async rewrites() {

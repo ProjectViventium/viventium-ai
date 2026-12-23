@@ -22,9 +22,11 @@ Mac slept has its own line, and so has each moment taken long after its time ("l
 
 Who takes it. due(now, taker): the channel the person is on takes their moments (core/jobs' one rule for where they
 are, once it has one; until then, a live call), or the channel a moment names; else the always-on channel (Telegram);
-with no bot and no call, a moment is shown once on this Mac and waits for the next call or chat, which wakes her with
-it. The beat is the always-on channel's (on a call it passes); a night routine any always-on process starts
-(brain/night.py). No scheduler runs here: every channel asks due() every 20 s.
+with no bot and no call, her page that stands open in use, though nobody types there; with none of these, a moment is
+shown once on this Mac and waits for the next call, chat or page in use, which wakes her with it. One she tried to tell
+and could not (unsaid) is shown on this Mac too, and waits for the next typed words or call. The beat is the always-on
+channel's (on a call it passes); a night routine any always-on process starts (brain/night.py). No scheduler runs here:
+every channel asks due() every 20 s.
 
 Settling is one write: the history line first, then the list, then the inbox, so a crash in between never wakes an
 occurrence again.
@@ -324,12 +326,13 @@ def _clock_time(text: str) -> dt.time:
 
 def _next(when: dt.datetime, item: dict) -> dt.datetime:
     """A repeating moment's turn after `when` (wall times). A beat ("every") comes every so many minutes from the
-    start of the awake hours to their end, and then waits for the next day's start."""
+    start of the awake hours to their end, past midnight where they run past it (awake), and then waits for the next
+    start."""
     if item["repeat"] == "every":
-        start, end = _clock_time(item["from"]), _clock_time(item["to"])
         when += dt.timedelta(minutes=item["every"])
-        if when.time() > end or when.time() < start:
-            when = dt.datetime.combine(when.date() + dt.timedelta(days=when.time() > end), start)
+        if not awake(item, when):
+            start = _clock_time(item["from"])
+            when = dt.datetime.combine(when.date() + dt.timedelta(days=when.time() > start), start)
         return when
     step = dt.timedelta(days=REPEATS.get(item["repeat"], 1))
     when += step
@@ -365,10 +368,8 @@ def set_routine(name: str, on: bool, every: int = 30, awake_from: str = "08:00",
                     beat += dt.timedelta(days=1)
                 if have is not None and have.get("at") == at:  # (only its end changed: its turn stays)
                     beat = _wall(have)
-            else:
-                # (from one turn before today's first beat: always at least one turn, so set before the awake hours, as
-                # after midnight, its next beat is their start, never the turn before it; 01:00 once gave 07:30)
-                beat = _next(dt.datetime.combine(now.date(), _clock_time(awake_from)) - dt.timedelta(minutes=item["every"]), item)
+            else:  # (from yesterday's first beat, as a day that runs past midnight may still be going: its next turn after now)
+                beat = dt.datetime.combine(now.date() - dt.timedelta(days=1), _clock_time(awake_from))
                 while beat <= now:
                     beat = _next(beat, item)
             item["when"] = beat.isoformat(timespec="seconds")
@@ -445,14 +446,15 @@ def _note(run: dict) -> None:
         del runs[:-KEPT_RUNS]
 
 
-def where() -> str | None:
+def where(page: bool = True) -> str | None:
     """The channel the person is on now: core/jobs' one rule for it (a call with them in it, else a typed
-    chat around their turns, else Telegram), and until it has one, a live call. None: the always-on channel."""
+    chat around their turns, else Telegram, else, with page, her page open in use, though nobody types there), and until
+    it has one, a live call. None: the always-on channel."""
     from core import jobs
     rule = getattr(jobs, "present", None)
     if callable(rule):
         try:
-            return rule() or None
+            return rule() or ("typed" if page and jobs.page_open() else None)
         except Exception:  # noqa: BLE001 (never a lost reminder because the rule failed)
             pass
     return "call" if call_live() else None
@@ -509,6 +511,7 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
     now_local = local(now_at)
     wait = dt.timedelta(seconds=RING_AFTER if _clock() is not None else 0)
     here = where() if taker is not None else None
+    quiet = taker in ("call", "typed") and where(page=False) is None  # (her page stands open, nobody types there)
     fired, missed = [], []
     with _locked("runs", "list", "due") as (runs, items, inbox):
         by_id = {i["id"]: i for i in items}
@@ -592,10 +595,13 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
                 inbox.remove(entry)
                 _past(item, items, now_at)
                 continue
-            if not _takes(item, taker, here):
+            takes = _takes(item, taker, here)
+            if entry.get("unsaid"):  # (this Mac shows it, wherever they are; she tries again only where they type or talk)
+                takes = taker == "clock" or takes and not quiet
+            if not takes:
                 continue
             if taker == "clock" and not item.get("routine"):  # no channel: shown once on this Mac, it waits for one
-                if not entry.get("shown") and not entry.get("firing_at"):
+                if not entry.get("shown") and (entry.get("unsaid") or not entry.get("firing_at")):
                     entry["shown"] = now_local.isoformat(timespec="seconds")
                     fired.append({**item, "occurrence": entry["occurrence"], "notify_only": True})
                 continue
@@ -638,6 +644,20 @@ def presenting(schedule_id: str, occurrence: str, on: bool = True) -> bool:
             return False
         entry["presenting"] = {**me(), "at": dt.datetime.now().isoformat(timespec="seconds")}
     return True
+
+
+def unsaid(schedule_id: str, occurrence: str) -> None:
+    """She was woken with this moment and nothing reached the person (her mind did not answer, its work could not start):
+    the clock shows its own words on this Mac, once (due). She tries again after FIRING_RETRY where the person types or
+    talks, or as soon as they do; never by herself on a page nobody types on."""
+    nobody = where(page=False) is None
+    with _locked("due") as inbox:
+        for e in inbox:
+            if e["id"] == schedule_id and same(e["occurrence"], occurrence):
+                e.pop("presenting", None)
+                e["unsaid"] = True
+                if nobody:
+                    e.pop("firing_at", None)
 
 
 TRIES = 3  # a moment whose work could not start is tried this many times, then failed with why

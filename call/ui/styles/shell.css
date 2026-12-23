@@ -22,6 +22,18 @@ body {
   place-items: center;
   font-size: 15px;
 }
+/* Opening and joining are said, softly, only once they have taken two seconds: every control works meanwhile
+   (lib/native-call.ts whenHere). A problem is said at once. */
+.vx-opening,
+.vx-connect:not([data-problem]) {
+  animation: vx-wait-in 180ms ease-out 2s backwards;
+}
+@keyframes vx-wait-in {
+  from {
+    visibility: hidden;
+    opacity: 0;
+  }
+}
 .vx-colors {
   --text: #15171c;
   --soft: #555963;

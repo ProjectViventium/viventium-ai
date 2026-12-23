@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
 
 export type ApprovalReply = (text: string, code: string) => Promise<unknown>;
@@ -10,22 +10,79 @@ const STILL = 500;
 /** A pointer that has rested this long on a request lets the page follow again, in ms. */
 const RESTED = 5000;
 
-/** The command a request would run, as a person reads it: "" for any other request. A sign that shows nothing, only
- * looks like a space or turns the text around is written out, so what stands here is what runs. */
-function commandOf(request: string): string {
-  try {
-    const call = JSON.parse(request)?.request?.toolCall;
-    const tool = call?._meta?.['x.ai/tool'];
-    const command = { ...call?.rawInput, ...tool?.input }.command;
-    return typeof command === 'string'
-      ? command.replace(
-          /[^\P{C}\n]|[^\P{Z} ]|[\p{DI}\u2800]/gu,
-          (sign) => `\\u{${sign.codePointAt(0)!.toString(16)}}`
+/** A sign that shows nothing, only looks like a space or turns the text around. */
+const HIDDEN = /[^\P{C}\n]|[^\P{Z} ]|[\p{DI}\u2800]/gu;
+/** Those of them that everyday writing is made of, where they do their work: a tab, a wide or narrow space, a line's end,
+ * what shapes or joins an emoji, and the joiner after a letter of a script without capitals (Persian, Hindi). */
+const EVERYDAY =
+  /\t|[^\P{Zs} ]|\r(?=\n)|[\d#*]\ufe0f\u20e3|\p{Extended_Pictographic}[\ufe0e\ufe0f\p{Emoji_Modifier}]?(?:\u200d(?=\p{Extended_Pictographic}))?|[^\P{Lo}\p{DI}][^\P{M}\p{DI}]*\p{Join_Control}/u;
+const IN_TEXT = new RegExp(`(${EVERYDAY.source})|${HIDDEN.source}`, 'gu');
+const code = (sign: string) => `\\u{${sign.codePointAt(0)!.toString(16)}}`;
+/** The letters of other alphabets that are taken for Latin ones, and two of Latin's own that are. */
+const LOOKS_LATIN =
+  /[\p{Script=Cyrillic}\p{Script=Armenian}\p{Script=Cherokee}\p{Script=Coptic}\p{Script=Lisu}\u0391\u0392\u0395-\u0397\u0399\u039a\u039c\u039d\u039f\u03a1\u03a4\u03a5\u03a7\u03b1\u03b3\u03b9\u03ba\u03bd\u03bf\u03c1\u03c4\u03c5\u03c9\u03f2\u03f3\u03f9\u0251\u0261]/gu;
+/** Inside a Latin word such a letter is written out, in a site every letter that is not plain ("github" with one of
+ * them is another site). Whole words of another alphabet stay as they are: a command and a name stand there once more
+ * in codes (approval_reading). */
+const toldApart = (text: string) =>
+  text
+    .replace(/:\/\/[^\s/]+/gu, (site) => site.replace(/[^\x00-\x7f]/gu, code))
+    .replace(/[\p{L}\p{M}\p{N}]+/gu, (word) =>
+      /\p{Script=Latin}/u.test(word.replace(LOOKS_LATIN, ''))
+        ? word.replace(LOOKS_LATIN, code)
+        : word
+    );
+
+/** A request's text as it is, so what stands here is what the Worker asked for: every hidden sign is written out, in
+ * what has a name (a file's text) all but the everyday ones. A command has none: there each of them is written out. */
+const written = (name: string, text: string) =>
+  name
+    ? toldApart(text).replace(IN_TEXT, (sign, everyday) => everyday ?? code(sign))
+    : toldApart(text).replace(HIDDEN, code);
+
+/** A request as it came, once: the card draws itself four times a second, and a file can be long. */
+function read(message: string, structured: boolean) {
+  let text = message;
+  let details: [name: string, text: string][] = [];
+  let approval:
+    | { code: string; expires_at: number; choices: string[]; job_scope?: string }
+    | undefined;
+  if (structured) {
+    text = 'The full request could not be shown.';
+    try {
+      const payload = JSON.parse(message);
+      if (typeof payload?.text === 'string' && typeof payload?.request === 'string') {
+        text = payload.text;
+        // (what the agent made of it for a person to read; without that, the request itself)
+        details = Array.isArray(payload.details)
+          ? payload.details
+          : payload.request
+            ? [['', payload.request]]
+            : [];
+        const a = payload.approval;
+        if (
+          /^[a-f0-9]{10}$/.test(a?.code) &&
+          typeof a?.expires_at === 'number' &&
+          Number.isFinite(a.expires_at) &&
+          Array.isArray(a?.choices) &&
+          a.choices.every((c: unknown) => typeof c === 'string') &&
+          (a.job_scope === undefined ||
+            (typeof a.job_scope === 'string' && a.job_scope.length < 40))
         )
-      : '';
-  } catch {
-    return '';
+          approval = a;
+      }
+    } catch {
+      // Malformed requests offer no action.
+    }
   }
+  return {
+    text,
+    details: details.map(([name, value]) => [
+      name && written(name, name),
+      value && written(name, value),
+    ]),
+    approval,
+  };
 }
 
 /** Presentation only. The agent checks the exact reply, page, request, preview and expiry. */
@@ -43,35 +100,10 @@ export function WorkerApproval({
   /** The pointer moves on this open request (true), or has left it or rests: the page stands still meanwhile. */
   onHold?: (held: boolean) => void;
 }) {
-  let text = message;
-  let fullRequest = '';
-  let approval:
-    | { code: string; expires_at: number; choices: string[]; job_scope?: string }
-    | undefined;
-  if (structured) {
-    text = 'The full request could not be shown.';
-    try {
-      const payload = JSON.parse(message);
-      if (typeof payload?.text === 'string' && typeof payload?.request === 'string') {
-        text = payload.text;
-        fullRequest = payload.request;
-        const a = payload.approval;
-        if (
-          /^[a-f0-9]{10}$/.test(a?.code) &&
-          typeof a?.expires_at === 'number' &&
-          Number.isFinite(a.expires_at) &&
-          Array.isArray(a?.choices) &&
-          a.choices.every((c: unknown) => typeof c === 'string') &&
-          (a.job_scope === undefined ||
-            (typeof a.job_scope === 'string' && a.job_scope.length < 40))
-        )
-          approval = a;
-      }
-    } catch {
-      // Malformed requests offer no action.
-    }
-  }
-  const command = fullRequest && commandOf(fullRequest);
+  const { text, details, approval } = useMemo(
+    () => read(message, structured),
+    [message, structured]
+  );
   const [now, setNow] = useState(Date.now());
   const [sending, setSending] = useState(false);
   const locked = useRef(false);
@@ -162,8 +194,7 @@ export function WorkerApproval({
       <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{text}</p>
       {(settled || expired || result || error || sending) && (
         <p role="status" className="mt-2">
-          {settled ||
-            (expired ? 'This request expired. The Worker stopped.' : result || error || 'Sending…')}
+          {settled || (expired ? 'This request has run out.' : result || error || 'Sending…')}
         </p>
       )}
       {approval && open && (
@@ -205,7 +236,7 @@ export function WorkerApproval({
           )}
         </div>
       )}
-      {fullRequest && (
+      {details.length > 0 && (
         <details
           className="text-muted-foreground mt-3"
           onToggle={(e) => {
@@ -214,17 +245,22 @@ export function WorkerApproval({
           }}
         >
           <summary className="cursor-pointer text-sm">Details</summary>
-          {command && (
-            <pre
-              data-command
-              className="text-foreground mt-2 text-sm [overflow-wrap:anywhere] whitespace-pre-wrap"
-            >
-              {command}
-            </pre>
-          )}
-          <pre className="mt-2 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap">
-            {fullRequest}
-          </pre>
+          {details.map(([name, value], i) => (
+            <div key={i} className="mt-2">
+              {name && (
+                <p
+                  className={value ? 'text-xs' : 'text-foreground text-sm [overflow-wrap:anywhere]'}
+                >
+                  {name}
+                </p>
+              )}
+              {value && (
+                <pre className="text-foreground text-sm [overflow-wrap:anywhere] whitespace-pre-wrap">
+                  {value}
+                </pre>
+              )}
+            </div>
+          ))}
         </details>
       )}
     </div>

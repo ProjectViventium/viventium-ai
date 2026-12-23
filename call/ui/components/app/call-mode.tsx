@@ -213,10 +213,14 @@ export function ModeToast({ mode }: { mode: string }) {
 // Whether this page is in view, told to her agent on the call's data channel (topic "viv.seen": "visible" or "hidden")
 // when it joins, when her agent joins, and at each change: a result told while it is out of view also goes to Telegram,
 // and is marked told only from there (call/agent.py away). "away": the Mac app's window was closed and this page stays behind it,
-// silent, its microphone off (lib/put-away.ts).
+// silent, its microphone off (lib/put-away.ts). "used" or "unused": whether it is the window in use and shows the
+// conversation, told at each change of view too. One in view beside the app the person works in is not, nor one with
+// Settings open over the conversation (call-chrome.tsx keeps it, hidden), and a reminder then comes as this Mac's
+// notification.
 export function useSeen() {
   const { room, isConnected } = useSessionContext();
   const away = useAway();
+  const chat = usePathname() === '/';
   useEffect(() => {
     if (!isConnected || !room) return;
     if (away) {
@@ -235,6 +239,25 @@ export function useSeen() {
       room.off(RoomEvent.ParticipantConnected, tell);
     };
   }, [room, isConnected, away]);
+  // (apart: a change of view says this word alone, never "visible" again, which her agent takes for a return)
+  useEffect(() => {
+    if (!isConnected || !room) return;
+    const use = () => {
+      const now = chat && document.hasFocus() ? 'used' : 'unused';
+      room.localParticipant.sendText(now, { topic: 'viv.seen' }).catch(() => undefined);
+    };
+    use();
+    window.addEventListener('focus', use);
+    window.addEventListener('blur', use);
+    document.addEventListener('visibilitychange', use);
+    room.on(RoomEvent.ParticipantConnected, use);
+    return () => {
+      window.removeEventListener('focus', use);
+      window.removeEventListener('blur', use);
+      document.removeEventListener('visibilitychange', use);
+      room.off(RoomEvent.ParticipantConnected, use);
+    };
+  }, [room, isConnected, away, chat]);
 }
 
 // A choice made on the top bar's Mode is saved as how the next call starts too, the way the menu bar's and the settings page's

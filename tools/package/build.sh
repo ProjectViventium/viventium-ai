@@ -100,8 +100,8 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
   <key>NSCalendarsUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
   <key>NSDocumentsFolderUsageDescription</key><string>Viventium AI keeps what it learns about you here, in a folder called Life. What it reads here can go to the AI you connect, so it gets to know you.</string>
-  <key>NSDesktopFolderUsageDescription</key><string>Viventium AI looks for recent work on your Desktop to help you pick up where you left off. What it reads here can go to the AI you connect.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>Viventium AI looks here for recent notes and files, to know what you are working on. What it reads here can go to the AI you connect.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent work on your Desktop, to help you pick up where you left off. What it reads here can go to the AI you connect.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent notes and files, to know what you are working on. What it reads here can go to the AI you connect.</string>
   <key>NSMicrophoneUsageDescription</key><string>Viventium AI uses your microphone when you turn on voice in a conversation or the menu bar.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>

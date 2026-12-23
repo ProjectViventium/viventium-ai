@@ -10,6 +10,9 @@ dependencies = [
 ]
 
 [dependency-groups]
+# What the first window needs: the look for accounts and the sign-ins (vx first_part). It comes before everything else;
+# tests/first_part_test.py loads both with this group alone.
+sign-in = ["httpx>=0.27", "numpy>=1.26", "pyjwt[crypto]>=2.10,<3"]
 test = ["playwright>=1.48"]
 
 [tool.uv]

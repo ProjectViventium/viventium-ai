@@ -18,7 +18,7 @@ import urllib.request
 PYTHON = os.path.realpath(sys.executable)
 SCHEMA = 1
 LIMIT = 3
-SWITCH_SECONDS = 720  # (her parts wait one after another, her local model's first load alone up to 180 s: a slow Mac's start fits)
+SWITCH_SECONDS = 840  # (her parts wait one after another, her local model's first load alone up to 180 s: a slow Mac's start fits)
 OPEN = '/usr/bin/open'
 # A start that stops at a step only the person can take (vx's typed logs/blocked kinds: a sign-in, a key) is a new
 # install's normal state before that step. When the old release stood at that step or before it (not signed in yet),

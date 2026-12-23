@@ -37,7 +37,7 @@ sys.path.insert(0, str(ROOT))
 from core.state import STATE_ROOT, private_dir, private_file  # noqa: E402
 
 CLAUDE, CODEX, MAC = "claude", "codex", "mac"  # who reads a source's content, as brain/acquaint.py routes them
-GROK = "grok"  # her own Grok where it is the only AI connected (brain/first_look.py): the first look's notes, nothing listed
+GROK = "grok"  # her own Grok where no other AI can read (brain/first_look.py): the first look's notes, nothing listed
 
 
 HERE_ONLY = ("browser-history", "safari-history")  # read, and what they teach her shown, only when she runs all here
@@ -179,6 +179,7 @@ _FIRST_CODE = (".git", ".hg", ".svn", "AGENTS.md", "package.json", "pyproject.to
                "Package.swift", "CMakeLists.txt")
 _FIRST_SKIP = {"_chat", "agents", "claude", "readme", "license", "changelog", "contributing", "security", "build", "config"}
 _FIRST_TICKETS: dict[str, tuple] = {}
+FIRST_HOLDS = 240  # s a picked note holds: longer than her Grok's look at it (brain/first_look.WAIT)
 
 
 def _first_grants(given) -> set[str]:
@@ -385,7 +386,7 @@ def first_use(*, route: str, granted=None, limit: int = 12, seconds: float = .25
                    route=route, size=identity[2], mtime=stamp)
         while len(_FIRST_TICKETS) >= 64:
             _FIRST_TICKETS.pop(next(iter(_FIRST_TICKETS)), None)
-        _FIRST_TICKETS[key] = (started + 60, row.copy(), base, names, chain, identity, granted, os.getpid())
+        _FIRST_TICKETS[key] = (started + FIRST_HOLDS, row.copy(), base, names, chain, identity, granted, os.getpid())
         rows.append(row)
     return rows
 
@@ -562,7 +563,7 @@ def holds_secret(text: str) -> bool:
 
 
 def _first_reader(route: str) -> bool:
-    """Who may be given the first look's notes: the reader on this Mac; or her own Grok, only where it is the only AI connected
+    """Who may be given the first look's notes: the reader on this Mac; or her own Grok, only where no other AI can read now
     (brain/first_look.alone, looked at each time: listed, read and sent, and before a line is kept)."""
     if route != GROK:
         return route == MAC

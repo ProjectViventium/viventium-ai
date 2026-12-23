@@ -640,12 +640,14 @@ def delivered_today(text: str) -> bool:
     """Whether these words are, word for word, words of hers already delivered today on any channel (her conversation
     record keeps a reply once its channel delivered it; a notice of Light's is not hers). A check-in never says them
     again: it stays quiet (repeated). On every mind, and before, this Mac's model answering for her copied its own last
-    check-in, the same message up to four times a day."""
+    check-in, the same message up to four times a day. After midnight, a day of theirs that runs past it is still today."""
     words = _words_of(text)
     if not words:
         return False
     from core import life, relationship
-    start = dt.datetime.combine(now().date(), dt.time()).timestamp()
+    here, day = now(), next(r for r in read() if "awake_from" in r)
+    late = day["awake_to"] < day["awake_from"] and here.strftime("%H:%M") < day["awake_from"]
+    start = dt.datetime.combine(here.date() - dt.timedelta(days=late), dt.time()).timestamp()
     for row in reversed(life.record_rows()):
         at = relationship._time(row) if row else None
         if at is None:

@@ -9,7 +9,7 @@ import { nativePair } from '@/lib/native-call';
 // is no failure of a start (onLeft), so the page rejoins without counting it. Before, one restart counted as two
 // failures (the library says it twice), and with the first room after it missing her (LiveKit still offering it to the
 // agent that had just stopped), the page gave up for good after a single settings change.
-export const HER_START_MS = 120_000;
+export const HER_START_MS = 240_000;
 
 export function useAgentErrors({
   onFailed,

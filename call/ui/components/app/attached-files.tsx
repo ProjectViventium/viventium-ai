@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FileIcon, X } from 'lucide-react';
 import { cn } from '@/lib/shadcn/utils';
 
@@ -19,11 +19,24 @@ const PICTURE = /^image\/(png|jpe?g|gif|webp|bmp|avif)$/;
 /** A file in a message: the file itself (sent now), or what the conversation's record keeps of one sent earlier. */
 export type SentFile = File | { name: string; size: number; type: string };
 
+const FileSign = () => (
+  <FileIcon className="text-muted-foreground ml-1 size-4 shrink-0" aria-hidden />
+);
+
 function Thumb({ file }: { file: File }) {
   const url = useMemo(() => URL.createObjectURL(file), [file]);
+  const [lost, setLost] = useState(''); // (the file is no picture after all: shown as any other file)
   useEffect(() => () => URL.revokeObjectURL(url), [url]);
-  // eslint-disable-next-line @next/next/no-img-element
-  return <img src={url} alt={file.name} className="size-16 rounded-md object-cover" />;
+  if (lost === url) return <FileSign />;
+  return (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      src={url}
+      alt={file.name}
+      className="size-16 rounded-md object-cover"
+      onError={() => setLost(url)}
+    />
+  );
 }
 
 /**
@@ -52,11 +65,7 @@ export function AttachedFiles({
           key={`${file.name}-${file.size}-${index}`}
           className="bg-foreground/5 flex max-w-60 items-center gap-1.5 rounded-xl p-1 pr-2 text-xs"
         >
-          {file instanceof File && PICTURE.test(file.type) ? (
-            <Thumb file={file} />
-          ) : (
-            <FileIcon className="text-muted-foreground ml-1 size-4 shrink-0" aria-hidden />
-          )}
+          {file instanceof File && PICTURE.test(file.type) ? <Thumb file={file} /> : <FileSign />}
           <span className="min-w-0">
             <span className="block truncate" title={file.name}>
               {file.name}

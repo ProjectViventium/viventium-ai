@@ -54,6 +54,9 @@ elif action == "chatgpt-connect":
 elif action == "install":  # one thing this Mac lacks, from start to end (settings/install.py)
     from settings import install
     sys.exit(install.run(sys.argv[2] if len(sys.argv) > 2 else ""))
+elif action == "brought":  # vx's own download of a model, its lines on stdin (vx model_beside)
+    from settings import install
+    install.brought(sys.argv[2], int(sys.argv[3]))
 elif action == "recognize":  # at each start (vx up): photo and video models already here, proved with no download
     from settings import install
     for item in install.recognize():

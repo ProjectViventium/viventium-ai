@@ -124,7 +124,7 @@ def _read():
                                     if type(stamp) in (int, float) and 0 <= stamp <= sys.float_info.max
                                     } if isinstance(answers, dict) else {}
     for key, row in list(known.items()):
-        if key.startswith(("plan:", "account:", "key:", "signin:")):
+        if key.startswith(("plan:", "account:", "key:", "signin:", "program:")):
             if not isinstance(row, dict) or not all(
                 type(row[field]) in (int, float) and 0 <= row[field] <= sys.float_info.max
                 for field in ("seen", "since", "answered") if field in row
@@ -180,6 +180,12 @@ def route(harness_or_name: str) -> str:
     if harness_or_name in PLANS:
         return f"plan:{PLANS[harness_or_name]}"
     return harness_or_name if ":" in harness_or_name else f"key:{harness_or_name}"
+
+
+# xPerfect's typed classes for a Worker's program itself, not an account of it: it is not there or too old by its own
+# answer, or it gave none in time at its start. No account of that program can run a job then.
+PROGRAM = frozenset({"runtime_dependency_missing", "runtime_not_answering"})
+PROGRAM_REST = 600.0  # (long enough that jobs do not wait for it again one by one, short enough to notice it is back)
 
 
 def kind(failure_class: str) -> str:
@@ -294,7 +300,12 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
     provider, call/voice_key.py); the page counts a key's fault only while that use is chosen.
     until: when its provider said it answers again (a limit's reset, as xPerfect kept it: resting). Found again in the
     same state, it keeps what it had: the reset already known (a finding without a time never erases a later one) and
-    whether it was told (tell_once); another state starts afresh. alone: found by a run nobody asked for (ALONE)."""
+    whether it was told (tell_once); another state starts afresh. A program's own trouble (PROGRAM) is kept for the
+    program, never against an account of it. alone: found by a run nobody asked for (ALONE)."""
+    if failure_class in PROGRAM:
+        with _locked() as known:
+            known["program:" + name.partition("@")[0]] = {"state": "down", "seen": time.time()}
+        return
     key = ALONE.get(name, "") if alone and kind(failure_class) == "sign_in" else ""
     key = key or route(name)
     with _locked() as known:
@@ -328,6 +339,7 @@ def up(name: str, seen: float | None = None, alone: bool = False) -> None:
     if sign_in:
         seen = time.time() if seen is None else seen
     with _locked() as known:
+        known.pop("program:" + name.partition("@")[0], None)
         if alone and name in ALONE:
             known[ALONE[name]] = {"answered": time.time()}
         last = known.get(key, {})
@@ -479,6 +491,18 @@ def resting(name: str, now: float | None = None, alone: bool = False) -> bool:
     known = states()
     last = last_found(name, known, now) if alone else known.get(route(name))
     return (time.time() if now is None else now) < rest_end(last)
+
+
+def program_out(name: str, now: float | None = None) -> bool:
+    """Whether the program of this Worker's route was last found not usable (PROGRAM), within PROGRAM_REST."""
+    seen = float((states().get("program:" + name.partition("@")[0]) or {}).get("seen") or 0)
+    return (time.time() if now is None else now) < seen + PROGRAM_REST
+
+
+def program_again(harness: str) -> None:
+    """They connected or repaired an account of this program: it is tried again at once, its ten minutes are over."""
+    with _locked() as known:
+        known.pop("program:" + harness, None)
 
 
 def at_limit(name: str) -> bool:

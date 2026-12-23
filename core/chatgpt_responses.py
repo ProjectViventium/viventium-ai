@@ -51,6 +51,16 @@ def _request(values):
     return {**request, "store": False, "stream": True}
 
 
+def _own_first(request, row, names):
+    """This request, asked of the model ChatGPT itself puts first, at the level that was chosen where that model has it."""
+    if row.get("id") not in names:
+        raise sign_in.NotEntitled
+    asked = {**request, "model": row["id"]}
+    if (request.get("reasoning") or {}).get("effort") not in (None, *(row.get("efforts") or ())):
+        asked["reasoning"] = {**request["reasoning"], "effort": row.get("effort") or "medium"}
+    return asked
+
+
 def _bearer(grant):
     return {"Authorization": f"Bearer {grant.token}"}
 
@@ -88,7 +98,7 @@ async def _models(http, grant, timeout):
     if not reply.is_success:
         raise openai.APIStatusError("ChatGPT model catalog request failed", response=reply, body=sign_in._body(reply))
     models = sign_in.model_slugs(sign_in._body(reply))
-    await asyncio.to_thread(sign_in.connection.save_catalog, grant, models)
+    await asyncio.to_thread(sign_in.connection.save_catalog, grant, models, sign_in.model_slugs(sign_in._body(reply), hidden=True))
     _catalogs.clear()
     _catalogs[key] = (time.monotonic() + 300, models)
     return models
@@ -363,7 +373,7 @@ def client(*, purpose=None):
                                                 admitted=admission)
                 names = await _models(http, grant, request.get("timeout"))
                 if request["model"] not in names:
-                    raise sign_in.NotEntitled
+                    request = _own_first(request, await asyncio.to_thread(sign_in.connection.instead_of, request["model"], names), names)
                 await _still(grant, admission)
                 if await _off_now(sign_in.NEEDS):
                     raise _plan_error("off", 401)

@@ -12,9 +12,9 @@ export const SAY = {
   missing: 'No microphone was found. Connect one, then try again.',
   busy: 'Another app is using the microphone. Close it, then try again.',
   waiting: 'Viventium AI is joining. You can type while you wait.',
-  starting: 'Chat is still unavailable. Retrying automatically.',
+  starting: 'Viventium AI is still getting ready.',
   unpaired: 'Pair again. Copy your draft and remove attachments before clearing it to continue.',
-  refused: 'This device could not join. Retrying automatically.',
+  refused: 'This device could not join yet.',
   full: 'Viventium AI has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
   failed: 'Viventium AI could not be reached yet. Trying again.',
 };

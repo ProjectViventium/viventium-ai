@@ -1,0 +1,198 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py b/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
+index f9caeb5..99820b8 100644
+--- a/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
++++ b/runtime_phase1/src/workers_projects_runtime/terminal_takeover.py
+@@ -4,6 +4,7 @@ import asyncio
+ import json
+ import os
+ import pty
++import signal
+ import struct
+ import subprocess
+ import termios
+@@ -124,20 +125,24 @@ async def bridge_terminal(
+                 continue
+             if not task.done():
+                 task.cancel()
++        # The command heads a group of its own in both modes above, never the service's, and its number stays its own until
++        # the wait below. Everything it started ends with it: a watcher left alone holds the terminal open.
+         try:
+-            process.terminate()
++            os.killpg(process.pid, signal.SIGTERM)
+         except OSError:
+             pass
+         try:
+             await asyncio.wait_for(asyncio.to_thread(process.wait), timeout=2)
+         except (asyncio.TimeoutError, ProcessLookupError):
+             try:
+-                process.kill()
++                os.killpg(process.pid, signal.SIGKILL)
+             except OSError:
+                 pass
++        # Closing waits for the reader above, and that one for the terminal's next line, if a program that left the group
++        # still holds it. The service answers meanwhile.
+         try:
+-            os.close(master_fd)
+-        except OSError:
++            await asyncio.wait_for(asyncio.to_thread(os.close, master_fd), timeout=2)
++        except (asyncio.TimeoutError, OSError):
+             pass
+         try:
+             await websocket.close(code=target.close_code, reason=target.close_reason)
+diff --git a/runtime_phase1/tests/test_terminal_look_ends.py b/runtime_phase1/tests/test_terminal_look_ends.py
+new file mode 100644
+index 0000000..9223772
+--- /dev/null
++++ b/runtime_phase1/tests/test_terminal_look_ends.py
+@@ -0,0 +1,151 @@
++"""A look at a running job ends with everything it started, and the service answers all the while."""
++from __future__ import annotations
++
++import asyncio
++import os
++import shlex
++import signal
++import subprocess
++import sys
++import threading
++import time
++
++import pytest
++from fastapi import WebSocketDisconnect
++
++from workers_projects_runtime.terminal_takeover import TerminalTarget, bridge_terminal
++
++STANDSTILL = 8.0  # s after which the test itself ends what still holds the terminal, so that a fault is a red and no hang
++
++
++class Page:
++    def __init__(self) -> None:
++        self.said, self.closed = "", []
++        self.shown, self.left = asyncio.Event(), asyncio.Event()
++
++    async def accept(self) -> None:
++        pass
++
++    async def send_text(self, text: str) -> None:
++        self.said += text
++        if "at work" in self.said:
++            self.shown.set()
++
++    async def receive_text(self) -> str:
++        await self.left.wait()
++        raise WebSocketDisconnect(1001)
++
++    async def close(self, code: int = 1000, reason: str = "") -> None:
++        if self.closed:
++            raise RuntimeError("closed already")
++        self.closed.append((code, reason))
++
++
++def named(path) -> list[int]:
++    listed = subprocess.run(["/bin/ps", "-axwwo", "pid=,command="], capture_output=True, text=True, check=True).stdout
++    return [int(line.split(None, 1)[0]) for line in listed.splitlines() if str(path) in line]
++
++
++def end(path) -> None:
++    for pid in named(path):
++        try:
++            os.kill(pid, signal.SIGKILL)
++        except OSError:
++            pass
++
++
++async def look(command: str, path, ends: str) -> tuple[Page, float, float]:
++    """One look, ended by the page or by the job: the page, the longest the loop stood still, and how long the end took."""
++    page, over, gaps = Page(), False, [0.0]
++
++    async def beat() -> None:
++        last = time.monotonic()
++        while True:
++            await asyncio.sleep(0.02)
++            now = time.monotonic()
++            gaps.append(now - last)
++            last = now
++
++    guard = threading.Timer(STANDSTILL, end, (path,))
++    beating = asyncio.create_task(beat())
++    looking = asyncio.create_task(bridge_terminal(
++        page, TerminalTarget(command=["bash", "-c", command], env={"PATH": "/usr/bin:/bin"}),
++        should_close=lambda: over and (1000, "the job ended")))
++    try:
++        await asyncio.wait_for(page.shown.wait(), 20)
++        await asyncio.sleep(0.3)  # (the reader waits for the job's next line, which never comes)
++        guard.start()
++        began = time.monotonic()
++        if ends == "job":
++            over = True
++        else:
++            page.left.set()
++        await looking
++        took = time.monotonic() - began
++        await asyncio.sleep(0.05)
++        return page, max(gaps), took
++    finally:
++        guard.cancel()
++        beating.cancel()
++
++
++@pytest.fixture(params=["packaged", "own session"])
++def mode(request, monkeypatch) -> str:
++    if request.param == "packaged":
++        monkeypatch.setenv("WPR_SERVICE_SESSION", "1")
++    else:
++        monkeypatch.delenv("WPR_SERVICE_SESSION", raising=False)
++    return request.param
++
++
++@pytest.fixture
++def job(tmp_path):
++    path = tmp_path / "terminal.log"
++    path.write_text("at work\n")
++    yield path
++    end(path)
++
++
++@pytest.mark.parametrize("ends", ["job", "page"])
++def test_nothing_of_a_look_stays_and_the_service_answers(mode, job, ends) -> None:
++    page, still, took = asyncio.run(look(f"cd / && tail -n 80 -f {shlex.quote(str(job))}", job, ends))
++    assert still < 1.0 and took < 2.0, (still, took)
++    assert named(job) == []
++    assert page.closed == [(1000, "the job ended" if ends == "job" else "")]
++
++
++def test_a_shell_that_is_gone_already_leaves_no_watcher(mode, job) -> None:
++    _, still, took = asyncio.run(look(f"tail -n 80 -f {shlex.quote(str(job))} & sleep 0.1", job, "job"))
++    assert still < 1.0 and took < 3.0, (still, took)
++    assert named(job) == []
++
++
++def test_a_program_that_left_the_group_never_stops_the_service(mode, job) -> None:
++    alone = "import os, time; os.fork() and os._exit(0); os.setsid(); print('at work', flush=True); time.sleep(60)"
++
++    async def one() -> tuple[Page, float, float]:
++        try:
++            return await look(f"{shlex.quote(sys.executable)} -c {shlex.quote(alone)} {shlex.quote(str(job))}; sleep 60", job, "job")
++        finally:
++            end(job)
++    _, still, took = asyncio.run(one())
++    assert still < 1.0 and took < 6.0, (still, took)
++
++
++def test_the_service_itself_is_never_in_the_looks_group(mode, job) -> None:
++    async def one() -> int:
++        page = Page()
++        looking = asyncio.create_task(bridge_terminal(page, TerminalTarget(
++            command=["bash", "-c", f"cd / && tail -n 80 -f {shlex.quote(str(job))}"], env={"PATH": "/usr/bin:/bin"})))
++        await asyncio.wait_for(page.shown.wait(), 20)
++        groups = {os.getpgid(pid) for pid in named(job)}
++        page.left.set()
++        await looking
++        assert len(groups) == 1
++        return groups.pop()
++    guard = threading.Timer(STANDSTILL, end, (job,))
++    guard.start()
++    try:
++        assert asyncio.run(one()) != os.getpgid(0)
++    finally:
++        guard.cancel()

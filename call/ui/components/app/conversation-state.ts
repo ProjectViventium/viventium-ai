@@ -140,6 +140,11 @@ export function listenForMute(
   return () => target.removeEventListener('viv:mute', mute);
 }
 
+// Catching up needs something to catch up on: words of theirs from before this page opened.
+export function talkedBefore(earlier?: ReadonlyArray<{ from?: { isLocal: boolean } }>) {
+  return !!earlier?.some((line) => line.from?.isLocal);
+}
+
 // A suggestion only fills an empty draft. Sending still goes through the user's normal action.
 export function catchUpSuggestion(message: string, fileCount: number, sending: boolean) {
   return !message && !fileCount && !sending

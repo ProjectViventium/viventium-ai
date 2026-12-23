@@ -295,7 +295,12 @@ export function AgentChatTranscript({
               const isUser = from?.isLocal;
               const approvalFormat = receivedMessage.attributes?.['viv.approval'];
               const locale = typeof navigator !== 'undefined' ? navigator.language : 'en-US';
-              const title = time.toLocaleTimeString(locale, { timeStyle: 'full' });
+              const result = results.get(approvalCode(receivedMessage));
+              // (none over a request without its answer: under a resting pointer the label came up right on its buttons)
+              const title =
+                approvalFormat && !result
+                  ? undefined
+                  : time.toLocaleTimeString(locale, { timeStyle: 'full' });
               let _scrollAnchor = false;
 
               if (
@@ -336,7 +341,7 @@ export function AgentChatTranscript({
                                 structured={approvalFormat !== '1'}
                                 onReply={onApprovalReply}
                                 onHold={hold}
-                                result={results.get(approvalCode(receivedMessage))}
+                                result={result}
                               />
                             ) : isUser ? (
                               <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">

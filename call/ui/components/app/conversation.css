@@ -625,17 +625,6 @@
   min-height: 44px;
   margin-bottom: 7px;
 }
-/* An ordinary join says nothing: every control works meanwhile (lib/native-call.ts whenHere). Only a wait that has become one
-   is said, softly, and in time (within 3 s); a problem, at once. */
-.vx-connect:not([data-problem]) {
-  animation: vx-link-in 180ms ease-out 1.5s backwards;
-}
-@keyframes vx-link-in {
-  from {
-    visibility: hidden;
-    opacity: 0;
-  }
-}
 html[data-viv-phone] .vx-connect p::before {
   content: '';
   display: inline-block;

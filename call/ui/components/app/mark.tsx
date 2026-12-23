@@ -93,10 +93,27 @@ export function Mark({
   const [failed, setFailed] = useState(false);
   const plain = still !== false || failed;
   pace.current = busy ? 2.4 : 1;
+  // Its picture did not come (the page opened in the second Viventium AI stopped): its place stays empty, never the
+  // browser's broken sign, and it is asked for again until it is there. Each time at a new address: WebKit never asks
+  // twice for a picture the page's head asked for and did not get.
+  const [missing, setMissing] = useState(false);
+  const [tries, setTries] = useState(0);
+  const src = tries ? `${SRC}?${tries}` : SRC;
+  useEffect(() => {
+    if (!missing) return;
+    const again = setTimeout(
+      () => {
+        setTries(tries + 1);
+        setMissing(false);
+      },
+      Math.min(30_000, 1000 * 2 ** tries)
+    );
+    return () => clearTimeout(again);
+  }, [missing, tries]);
 
   useEffect(() => {
     const el = canvas.current;
-    if (!el || plain) return;
+    if (!el || plain || missing) return;
     const picture = new Image();
     let stop: (() => void) | undefined;
     picture.onload = () => {
@@ -134,13 +151,13 @@ export function Mark({
       );
       if (!stop) setFailed(true);
     };
-    picture.onerror = () => setFailed(true);
-    picture.src = SRC;
+    picture.onerror = () => setMissing(true);
+    picture.src = src;
     return () => {
       picture.onload = picture.onerror = null;
       stop?.();
     };
-  }, [plain, featured]);
+  }, [plain, featured, missing, src]);
 
   return (
     <span
@@ -150,9 +167,19 @@ export function Mark({
       className={styles.mark}
       style={{ width: size, height: size }}
     >
-      {plain ? (
+      {missing ? null : plain ? (
         // eslint-disable-next-line @next/next/no-img-element
-        <img src={SRC} alt="" width={size} height={size} draggable={false} />
+        <img
+          ref={(img) => {
+            if (img?.complete && !img.naturalWidth) setMissing(true); // (it failed before the page was awake)
+          }}
+          src={src}
+          alt=""
+          width={size}
+          height={size}
+          draggable={false}
+          onError={() => setMissing(true)}
+        />
       ) : (
         <canvas ref={canvas} style={{ width: size, height: size }} aria-hidden />
       )}

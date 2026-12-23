@@ -1,0 +1,1616 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 45e46f2..1c247c5 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -28,7 +28,6 @@ import stat
+ import subprocess
+ import sys
+ import time
+-import unicodedata
+ import uuid
+ try:
+     import tomllib
+@@ -801,6 +800,7 @@ _RUN_SCOPED_CREDENTIAL_ENV_KEYS = tuple(
+ )
+ _MAX_TELEMETRY_LINE_BYTES = 1024 * 1024
+ _ACTIVE_RUN_STATUS_LOCK = Lock()
++_CODEX_RENEWAL_LOCK = Lock()  # (two renewals brought home at once: one after the other, the newest stays)
+ _ACTIVE_RUN_TERMINAL_STATES = frozenset(
+     {"completed", "failed", "timeout", "paused", "interrupted", "terminated"}
+ )
+@@ -879,16 +879,13 @@ _TELEMETRY_TOKEN_PATTERNS = {
+ 
+ # The owner's own sign-in on this host, as _inject_private_subscription_auth selects it (never a token projected for
+ # one Worker, nor a login kept in the Worker's own private folder)
+-_OWNER_SIGN_IN_SOURCES = frozenset({"owner_managed", "keychain_access_token", "explicit_access_token"})
++_OWNER_SIGN_IN_SOURCES = frozenset({"owner_managed", "explicit_access_token"})
+ 
+ 
+-def _owner_setup_environment(env: dict[str, str], *, keychain_token: bool = False) -> None:
++def _owner_setup_environment(env: dict[str, str]) -> None:
+     """The owner's own home, user and Claude Code folder, as this service itself runs (the Worker's private session
+     folder is left): Claude Code then reads the owner's settings, plugins, skills, agents and servers as it does by
+-    itself. keychain_token: the access token read from the owner's own keychain is not handed over; with the owner's
+-    home, user and folder Claude Code reaches that sign-in itself and renews it there, and the account's own skills
+-    come with it (a bare access token leaves them out). Any other credential selection is unchanged (an explicit
+-    token is the operator's choice)."""
++    itself. The credential selection is unchanged (an explicit token is the operator's choice)."""
+     from .provider_accounts import _owner_identity
+ 
+     home = Path(str(os.environ.get("HOME") or ""))
+@@ -896,10 +893,6 @@ def _owner_setup_environment(env: dict[str, str], *, keychain_token: bool = Fals
+         raise RuntimeErrorBase("The owner's home is unavailable for the owner's Claude Code setup")
+     identity = _owner_identity()
+     env.update(HOME=str(home), USER=identity["USER"], LOGNAME=identity["LOGNAME"])
+-    if keychain_token:
+-        for name in ("CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_OAUTH_REFRESH_TOKEN", "CLAUDE_CODE_OAUTH_SCOPES"):
+-            env.pop(name, None)
+-        env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] = ""  # (the owner's default store, as owner_managed selects it)
+     folder = str(os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+     if folder:
+         env["CLAUDE_CONFIG_DIR"] = folder
+@@ -1085,12 +1078,9 @@ def _host_claude_read_only_supported() -> bool:
+     return _claude_read_only_help_supports(_host_claude_help_text(binary))
+ 
+ 
+-_CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials"
+-
+-_CLAUDE_ACCESS_TOKEN_EXPIRY_BUFFER_MS = 60_000
+-# A named account's access token is handed to a Worker only with this much life left: the Worker cannot renew it, and a
+-# run that outlives it fails as a lost sign-in, which marks the account for reconnection.
+-_CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS = 30 * 60_000
++# Claude Code's sign-in is its own: this service never reads it, neither the login Keychain's item nor its file. It asks
++# `claude auth status`, and a Worker's Claude Code reaches the sign-in where it is kept, and renews it there.
++_CLAUDE_STATUS_TIMEOUT_S = 5
+ 
+ def _usable_claude_oauth_token(value: object) -> str:
+     token = str(value or "").strip()
+@@ -1101,89 +1091,14 @@ def _usable_claude_oauth_token(value: object) -> str:
+ def _usable_explicit_claude_oauth_token() -> str:
+     return _usable_claude_oauth_token(os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"))
+ 
+-def _claude_keychain_credential(
+-    *, subprocess_runner=None, service: str = _CLAUDE_KEYCHAIN_SERVICE, account: str = ""
+-) -> dict[str, object] | None:
+-    """A Claude Code login Keychain item, read only: None when there is none (or no login Keychain is reachable)."""
+-    if sys.platform != "darwin" or not shutil.which("security"):
+-        return None
+-    runner = subprocess_runner or subprocess.run
+-    try:
+-        completed = runner(
+-            ["security", "find-generic-password", *(["-a", account] if account else []), "-s", service, "-w"],
+-            check=False,
+-            stdout=subprocess.PIPE,
+-            stderr=subprocess.DEVNULL,
+-            text=True,
+-            timeout=5,
+-        )
+-        credential = json.loads(completed.stdout) if completed.returncode == 0 else None
+-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+-        return None
+-    return credential if isinstance(credential, dict) else None
+-
+-def _read_claude_keychain_oauth(*, subprocess_runner=None) -> dict[str, object]:
+-    credential = _claude_keychain_credential(subprocess_runner=subprocess_runner) or {}
+-    oauth = credential.get("claudeAiOauth")
+-    return oauth if isinstance(oauth, dict) else {}
+-
+-def _claude_account_credential(storage_dir: str, *, subprocess_runner=None) -> dict[str, object]:
+-    """A named account's sign-in where Claude Code keeps it on macOS for its storage folder: the login Keychain item
+-    named for that folder (the first 8 hex digits of the SHA-256 of its NFC path), under the user's name as Claude
+-    Code takes it, first; that folder's own .credentials.json only when there is no such item. Read only, never
+-    copied; {} when neither holds one. An item whose sections Claude Code sealed elsewhere has no claudeAiOauth."""
+-    import pwd
+-
+-    folder = unicodedata.normalize("NFC", storage_dir)
+-    user = os.environ.get("USER") or pwd.getpwuid(os.getuid()).pw_name
+-    if not re.fullmatch(r"[a-zA-Z0-9._-]+", user):
+-        user = "claude-code-user"
+-    item = _claude_keychain_credential(
+-        subprocess_runner=subprocess_runner,
+-        service=f"{_CLAUDE_KEYCHAIN_SERVICE}-{hashlib.sha256(folder.encode()).hexdigest()[:8]}",
+-        account=user,
+-    )
+-    if item is not None:
+-        return item
+-    path = Path(folder) / ".credentials.json"
+-    try:
+-        metadata = path.lstat()
+-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.geteuid() or metadata.st_size > 1_048_576:
+-            return {}
+-        credential = json.loads(path.read_text(encoding="utf-8"))
+-    except (OSError, UnicodeError, json.JSONDecodeError):
+-        return {}
+-    return credential if isinstance(credential, dict) else {}
+-
+-def _claude_oauth_scopes(oauth: dict[str, object]) -> str:
+-    scopes = oauth.get("scopes")
+-    if isinstance(scopes, list) and scopes and all(
+-        isinstance(scope, str) and re.fullmatch(r"[\x21\x23-\x5b\x5d-\x7e]+", scope) for scope in scopes
+-    ):
+-        return " ".join(scopes)
+-    return ""
+-
+-def _claude_keychain_access_token_is_fresh(
+-    oauth: dict[str, object], *, now_ms: int | None = None, buffer_ms: int = _CLAUDE_ACCESS_TOKEN_EXPIRY_BUFFER_MS
+-) -> bool:
+-    access_token = str(oauth.get("accessToken") or "").strip()
+-    if not access_token:
+-        return False
+-    try:
+-        expires_at = float(oauth.get("expiresAt"))
+-    except (TypeError, ValueError):
+-        return False
+-    if not expires_at or not math.isfinite(expires_at):
+-        return False
+-    current_ms = int(time.time() * 1000) if now_ms is None else now_ms
+-    return expires_at > current_ms + buffer_ms
+-
+ def _claude_cli_managed_auth_available(
+     binary: str,
+     *,
+     child_env: dict[str, str] | None,
+     subprocess_runner=None,
+-) -> bool:
++) -> bool | None:
++    """Whether Claude Code itself says it is signed in. None: it gave no answer (none in time on a busy Mac, ended or
++    not started for the moment), which is never taken for "signed out"."""
+     if child_env is None:
+         return False
+     resolved_binary = str(binary or "").strip()
+@@ -1201,13 +1116,15 @@ def _claude_cli_managed_auth_available(
+             stdout=subprocess.PIPE,
+             stderr=subprocess.DEVNULL,
+             text=True,
+-            timeout=5,
++            timeout=_CLAUDE_STATUS_TIMEOUT_S,
+             env=dict(child_env),
+         )
+-        payload = json.loads(completed.stdout) if completed.returncode == 0 else {}
+-    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError):
+-        return False
+-    return isinstance(payload, dict) and payload.get("loggedIn") is True
++        said = json.loads(completed.stdout)["loggedIn"]  # (signed out, it says so and ends with 1)
++    except (FileNotFoundError, PermissionError):
++        return False  # (no program to run)
++    except (OSError, subprocess.SubprocessError, ValueError, LookupError, TypeError):
++        return None
++    return said if isinstance(said, bool) else None
+ 
+ def _native_cli_status_env() -> dict[str, str]:
+     """A status probe needs the CLI owner selectors, never service credentials. An instance whose operator gave
+@@ -1263,21 +1180,28 @@ def _claude_host_auth_available(
+         return _claude_cli_managed_auth_available(
+             binary, child_env=probe_env,
+             subprocess_runner=subprocess_runner,
+-        )
++        ) is not False
+     if child_env and _usable_claude_oauth_token(child_env.get("CLAUDE_CODE_OAUTH_TOKEN")):
+         return True
+     if _usable_explicit_claude_oauth_token():
+         return True
+-    keychain_oauth = _read_claude_keychain_oauth(
+-        subprocess_runner=subprocess_runner
+-    )
+-    if _claude_keychain_access_token_is_fresh(keychain_oauth):
+-        return True
+     return _claude_cli_managed_auth_available(
+         binary,
+         child_env=child_env,
+         subprocess_runner=subprocess_runner,
+-    )
++    ) is not False
++
++def _point(link: Path, target: Path) -> None:
++    """`link` leads to `target`, in place of whatever file or link was there, with no moment without one."""
++    if link.is_symlink() and link.readlink() == target:
++        return
++    fresh = link.with_name(f".auth-{uuid.uuid4().hex}")
++    fresh.symlink_to(target)
++    try:
++        os.replace(fresh, link)
++    finally:
++        fresh.unlink(missing_ok=True)
++
+ 
+ def _atomic_write_private_text(path: Path, text: str) -> None:
+     """Publish private runtime state without exposing partial cross-process reads."""
+@@ -12563,13 +12487,117 @@ raise SystemExit(exit_code)
+         if native_installed_owner_id() is not None:
+             self._link_native_codex_auth(target_codex_home)
+             return
+-        source_auth = self._source_host_codex_home() / "auth.json"
+-        if not source_auth.exists() or not source_auth.is_file():
++        # The owner's log-in file stays the only one. Codex writes a renewal to the file behind the link, so a Worker's
++        # renewal is the owner's too and the other way round; a copy would keep a renewal token that the other side has
++        # already used up, and would stay in the Worker's folder after a sign-out.
++        source_auth = (self._source_host_codex_home() / "auth.json").absolute()
++        target_auth = target_codex_home / "auth.json"
++        if target_codex_home.resolve() == source_auth.parent.resolve():
++            return
++        if not source_auth.is_file():
++            target_auth.unlink(missing_ok=True)  # (signed out there: nothing of that sign-in stays here)
+             return
++        shared = self._shared_codex_auth()
+         target_codex_home.mkdir(parents=True, exist_ok=True)
+-        target_auth = target_codex_home / "auth.json"
+-        shutil.copy2(source_auth, target_auth)
+-        target_auth.chmod(0o600)
++        try:
++            self._take_back_codex_renewal([target_auth, shared])
++        except OSError as exc:  # (the only good renewal stays where it is, and this Worker runs on it)
++            logger.warning("A renewed Codex log-in cannot be kept yet (%s)", type(exc).__name__)
++            if target_auth.exists():
++                return
++        else:
++            _point(shared, source_auth)
++        _point(target_auth, shared)
++
++    def _shared_codex_auth(self) -> Path:
++        """Every Worker's link leads to this one, and this one to the owner's log-in. `xperfect stop` takes it away
++        (scripts/host.py): the Workers' links then lead nowhere, and an earlier release, which copies the owner's file
++        there and refuses a link to that same file, starts them as before."""
++        return self.base_dir.absolute() / ".codex-auth"
++
++    def _end_codex_auth_copies(self) -> None:
++        """Earlier releases copied the owner's log-in file into the folder of every Worker, whatever program it runs:
++        each such copy becomes the link, also for a Worker that never runs again. Before that a renewal one of them
++        holds goes back to the owner."""
++        copies = []
++        for worker in self.base_dir.glob("host_*_runtime/workers/*"):
++            place = worker / "home" / ".codex"
++            try:  # (a folder that leads somewhere else is not ours, and only a file can be a copy)
++                if (all(stat.S_ISDIR(folder.lstat().st_mode) for folder in (worker, place.parent, place))
++                        and stat.S_ISREG((place / "auth.json").lstat().st_mode)):
++                    copies.append(place / "auth.json")
++            except OSError:
++                pass
++        shared = self._shared_codex_auth()
++        try:  # (a file in the shared link's place: an earlier release has run here again, and copied through it)
++            self._take_back_codex_renewal([*copies, shared])
++            source = (self._source_host_codex_home() / "auth.json").absolute()
++            _point(shared, source) if source.is_file() else shared.unlink(missing_ok=True)
++        except OSError as exc:  # (tried again at the next start; the copies stay until then)
++            logger.warning("Codex log-in copies stay for now (%s)", type(exc).__name__)
++            return
++        for path in copies:
++            try:
++                self._copy_host_codex_auth(path.parent)
++            except OSError as exc:
++                logger.warning("A Codex log-in copy stays (%s)", type(exc).__name__)
++
++    def _taken_back(self) -> Path:
++        """Where a renewal is written on its way into the owner's log-in: one name for this service."""
++        service = uuid.uuid5(uuid.NAMESPACE_URL, str(self.base_dir.absolute())).hex
++        return (self._source_host_codex_home() / "auth.json").resolve().with_name(f".auth-{service}")
++
++    def _take_back_codex_renewal(self, copies: list[Path]) -> None:
++        """The provider takes each renewal once. Renewed in a Worker's copy, the owner's own file was used up by it, and
++        their Codex asked them to sign in again. The newest copy of the same account and the same person, renewed after
++        the owner's file, takes its place; without a log-in there (signed out, or a key) nothing does."""
++
++        def read(path: Path) -> tuple[tuple[str, str], datetime, bytes] | None:
++            try:
++                handle = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
++                with os.fdopen(handle, "rb") as file:
++                    found = os.fstat(handle)
++                    if not stat.S_ISREG(found.st_mode) or found.st_uid != os.getuid() or found.st_size > 262_144:
++                        return None
++                    content = file.read()
++                data = json.loads(content)
++                tokens, renewed = data["tokens"], datetime.fromisoformat(data["last_refresh"])
++                claims = json.loads(base64.urlsafe_b64decode(tokens["id_token"].split(".")[1] + "=="))
++                person = (claims.get("https://api.openai.com/auth") or {}).get("chatgpt_user_id") or claims.get("sub")
++                if (tokens["refresh_token"] and tokens["account_id"] and person and renewed.tzinfo
++                        and renewed <= datetime.now(timezone.utc)):
++                    return (str(tokens["account_id"]), str(person)), renewed, content
++            except (OSError, ValueError, LookupError, TypeError, AttributeError, RecursionError):
++                pass
++            return None
++
++        held = [found for found in map(read, copies) if found]
++        if not held:
++            return
++        with _CODEX_RENEWAL_LOCK:
++            source = (self._source_host_codex_home() / "auth.json").resolve()
++            owner = read(source)
++            if owner is None:
++                return
++            newest = max((found for found in held if found[0] == owner[0]), key=lambda found: found[1], default=owner)
++            if newest[1] <= owner[1]:
++                return
++            fresh = self._taken_back()
++            fresh.unlink(missing_ok=True)  # (of a start that was cut off here)
++            try:  # (the owner's file stays whole until the new one stands whole on the disk)
++                with os.fdopen(os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as file:
++                    file.write(newest[2])
++                    file.flush()
++                    os.fsync(file.fileno())
++                if source.read_bytes() == owner[2]:  # (their own Codex has not written it meanwhile)
++                    os.replace(fresh, source)
++                    folder = os.open(source.parent, os.O_RDONLY)
++                    try:
++                        os.fsync(folder)
++                    finally:
++                        os.close(folder)
++            finally:
++                fresh.unlink(missing_ok=True)
+ 
+     def _link_native_codex_auth(self, target_codex_home: Path) -> None:
+         """Keep the CLI-owned credential file shared; worker authority stays isolated."""
+@@ -13430,7 +13458,7 @@ raise SystemExit(exit_code)
+         env: dict[str, str] = {}
+         # USER/LOGNAME are required for macOS Keychain-backed CLIs (e.g. claude-code's
+         # subscription auth resolves the keychain item by user); without them the worker
+-        # reports "Not logged in". Codex is unaffected because it uses a copied auth.json.
++        # reports "Not logged in". Codex is unaffected because its folder links the owner's auth.json.
+         for key in ("HOME", "PATH", "SHELL", "TERM", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME"):
+             value = os.environ.get(key)
+             if value:
+@@ -16374,6 +16402,8 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+         # compiler. Keep the runtime's own host-worker boundary capability-aware.
+         self.binary = _codex_binary_with_discoverable_companion(self.binary)
+         self._init_native_warm()
++        if create_directories and native_installed_owner_id() is None and not enterprise_authentication_enabled():
++            self._end_codex_auth_copies()
+         self._provider_control_cache_lock = Lock()
+         self._provider_control_cache: dict[
+             tuple[str, str], tuple[float, tuple[dict[str, object], dict[str, object]]]
+@@ -17461,9 +17491,9 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             selected = _native_cli_managed_auth_env(env)
+             probe_env = dict(selected)
+             probe_env.pop("CLAUDE_CONFIG_DIR", None)
+-            if not _claude_cli_managed_auth_available(
++            if _claude_cli_managed_auth_available(
+                 self.binary, child_env=probe_env
+-            ):
++            ) is False:
+                 raise ProviderAuthenticationMissingError(
+                     "Installed Claude Code login is unavailable; reconnect through the installed native owner.",
+                     binary=self.binary,
+@@ -17494,29 +17524,19 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             env["CLAUDE_CODE_OAUTH_TOKEN"] = explicit_access_token
+             return "explicit_access_token"
+ 
+-        keychain_oauth = _read_claude_keychain_oauth()
+-        if _claude_keychain_access_token_is_fresh(keychain_oauth):
+-            env["CLAUDE_CODE_OAUTH_TOKEN"] = str(keychain_oauth.get("accessToken") or "").strip()
+-            if scopes := _claude_oauth_scopes(keychain_oauth):
+-                env["CLAUDE_CODE_OAUTH_SCOPES"] = scopes
+-            return "keychain_access_token"
+-
+         env.pop("CLAUDE_CODE_OAUTH_TOKEN", None)
+-        if _claude_cli_managed_auth_available(self.binary, child_env=env):
+-            return "isolated_managed"
+-
+         owner_env = _native_cli_managed_auth_env(env)
+-        owner_home = str(owner_env.get("HOME") or "").strip()
+-        if (
+-            owner_home
+-            and Path(owner_home).is_absolute()
+-            and _claude_cli_managed_auth_available(self.binary, child_env=owner_env)
+-        ):
++        owner = _claude_cli_managed_auth_available(self.binary, child_env=owner_env)
++        if owner is not False:
+             # Select the native owner's credential store while retaining the
+             # worker's isolated session/config directory and capability ceiling.
++            # No answer in time selects it too: Claude Code then says itself
++            # whether it is signed in.
+             env.clear()
+             env.update(owner_env)
+             return "owner_managed"
++        if _claude_cli_managed_auth_available(self.binary, child_env=env):
++            return "isolated_managed"
+         raise ProviderAuthenticationMissingError(
+             "Claude Code authentication is unavailable for this host worker. "
+             "Run `claude auth login` for managed local authentication or provision a supported "
+@@ -17533,12 +17553,10 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+ 
+     def _inject_bound_account_auth(self, env: dict[str, str]) -> str:
+         """A named Claude account on the owner's own Mac, bound to this Worker by its storage folder. Its sign-in is
+-        where Claude Code keeps it (_claude_account_credential), which a Worker's private HOME does not reach: a fresh
+-        access token alone is handed to the Worker, which keeps its private HOME and renews nothing. With none fresh,
+-        the Worker's Claude Code reaches that same sign-in with the owner's HOME, USER and LOGNAME, as the owner's own
+-        login is reached (owner_managed), and renews it there as every Claude Code process on it does. A folder with no
+-        sign-in is left as it was. No refresh token is handed over and nothing is copied. "Fresh" here leaves the token
+-        at least _CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS, so a run does not outlive it as a lost sign-in."""
++        where Claude Code keeps it, which a Worker's private HOME does not reach: the Worker's Claude Code reaches it
++        with the owner's HOME, USER and LOGNAME, as the owner's own login is reached (owner_managed), and renews it
++        there as every Claude Code process on it does, under the lock Claude Code keeps in that folder. Nothing is
++        read, handed over or copied; an account that is signed out is said by Claude Code itself."""
+         from .provider_accounts import _owner_identity
+ 
+         folder = str(env.get("CLAUDE_SECURESTORAGE_CONFIG_DIR") or "")
+@@ -17546,16 +17564,6 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             env.pop(name, None)
+         if not folder or not Path(folder).is_absolute():
+             return "unselected"
+-        credential = _claude_account_credential(folder)
+-        oauth = credential.get("claudeAiOauth")
+-        oauth = oauth if isinstance(oauth, dict) else {}
+-        if _claude_keychain_access_token_is_fresh(oauth, buffer_ms=_CLAUDE_ACCOUNT_ACCESS_TOKEN_MIN_LIFE_MS):
+-            env["CLAUDE_CODE_OAUTH_TOKEN"] = str(oauth.get("accessToken") or "").strip()
+-            if scopes := _claude_oauth_scopes(oauth):
+-                env["CLAUDE_CODE_OAUTH_SCOPES"] = scopes
+-            return "account_access_token"
+-        if not credential:
+-            return "signed_out"
+         env.update(_owner_identity())
+         return "owner_managed"
+ 
+@@ -17866,7 +17874,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+                     )
+                 ):
+                     env["CLAUDE_CODE_OAUTH_SCOPES"] = projected_scopes
+-                if auth_source == "owner_managed":
++                if auth_source == "owner_managed" and native_installed_owner_id() is not None:
+                     # Select the native login without inheriting the owner's runtime settings.
+                     command.extend(["--setting-sources", ""])
+             elif not (
+@@ -17894,8 +17902,7 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             and _local_macos_claude_accounts()
+             and not (use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip())
+         ):
+-            if self._inject_bound_account_auth(env) == "owner_managed":
+-                command.extend(["--setting-sources", ""])
++            self._inject_bound_account_auth(env)
+         if selectors is not None:
+             command = apply_claude_context(command, selectors)
+         if host_claude_skill_policy_reason(bundle) is None:
+@@ -17917,7 +17924,13 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             custom_route=custom_route, api_key=bool(use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip()),
+         ):
+             command = _with_owner_setup(command)
+-            _owner_setup_environment(env, keychain_token=auth_source == "keychain_access_token")
++            _owner_setup_environment(env)
++        home, folder = os.environ.get("HOME"), env.get("CLAUDE_CONFIG_DIR")
++        if "--chrome" in command and folder and env.get("HOME") == home and Path(folder) != Path(
++                os.environ.get("CLAUDE_CONFIG_DIR") or f"{home}/.claude"):
++            # With --chrome Claude Code writes the browsers' link to itself into the owner's home at every start, and it
++            # would lead into this Worker's folder, in place of the owner's own.
++            command[command.index("--chrome")] = "--no-chrome"
+         return command, env
+ 
+     def _owner_setup_allowed(self, worker: dict, *, restricted: bool, read_only: bool, native_web_locked: bool,
+diff --git a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+index 1c48cd0..4cb24f3 100644
+--- a/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
++++ b/runtime_phase1/src/workers_projects_runtime/provider_accounts.py
+@@ -831,8 +831,7 @@ class ProviderSetupManager:
+             # A named Claude account on the owner's own Mac is selected by CLAUDE_CONFIG_DIR and
+             # CLAUDE_SECURESTORAGE_CONFIG_DIR alone; its sign-in is the login Keychain item Claude Code names
+             # for that folder. Sign-in, status and sign-out keep the owner's own HOME, USER and LOGNAME so
+-            # macOS finds that keychain. A host Worker on it keeps its private HOME, which does not reach
+-            # it: the service hands it that sign-in's access token (HostClaudeCodeRuntime._inject_bound_account_auth).
++            # macOS finds that keychain, and so does a host Worker on it (HostClaudeCodeRuntime._inject_bound_account_auth).
+             environment.update(_owner_identity())
+         else:
+             # Provider CLIs sometimes consult HOME even when their documented config-home override is
+diff --git a/runtime_phase1/tests/test_current_native_account.py b/runtime_phase1/tests/test_current_native_account.py
+index eeb0220..e09da0d 100644
+--- a/runtime_phase1/tests/test_current_native_account.py
++++ b/runtime_phase1/tests/test_current_native_account.py
+@@ -472,7 +472,6 @@ def test_real_host_command_builder_uses_lease_route_without_keychain_copy(host,t
+     monkeypatch.setenv('WPR_CLAUDE_CODE_ENABLE_CHROME','0')
+     runtime=HostClaudeCodeRuntime(base_dir=str(tmp_path/'native-work'))
+     monkeypatch.setattr(runtime,'_inject_private_subscription_auth',lambda *_:pytest.fail('generic account/keychain fallback'))
+-    monkeypatch.setattr('workers_projects_runtime.profile_runtime._read_claude_keychain_oauth',lambda *a,**k:pytest.fail('credential read'))
+     worker.update(workspace_root=str(tmp_path/'workspace'),model='opus')
+     with binder.bind(worker,runtime_name='claude-code',run_id='run',timeout_sec=1,abort_binding=lambda _:None) as bound:
+         command,env=runtime._build_command(bound,'Synthetic task',runtime._host_runtime_info(bound))
+diff --git a/runtime_phase1/tests/test_host_claude_mission_auth.py b/runtime_phase1/tests/test_host_claude_mission_auth.py
+index e699985..ae5206d 100644
+--- a/runtime_phase1/tests/test_host_claude_mission_auth.py
++++ b/runtime_phase1/tests/test_host_claude_mission_auth.py
+@@ -53,7 +53,7 @@ def test_host_mission_uses_existing_managed_login_and_only_its_mcp(mission, tmp_
+     assert env['CLAUDE_CONFIG_DIR'] == str(tmp_path / 'isolated/.claude')
+     assert env['CLAUDE_SECURESTORAGE_CONFIG_DIR'] == ''
+     assert 'CLAUDE_CODE_OAUTH_REFRESH_TOKEN' not in env
+-    assert command[command.index('--setting-sources') + 1] == ''
++    assert '--setting-sources' not in command  # (the folder is the Worker's own, and so are its settings)
+     assert command[command.index('--mcp-config') + 1] == (str(mcp) if mcp_present else '{"mcpServers":{}}')
+     assert '--strict-mcp-config' in command
+     assert '--chrome' in command
+@@ -187,7 +187,6 @@ def test_owner_login_keeps_retained_session_directory(mission, monkeypatch, tmp_
+     monkeypatch.setenv('HOME', str(owner))
+     monkeypatch.setattr(runtime_module, 'native_installed_owner_id', lambda: 'synthetic-owner' if installed else None)
+     monkeypatch.setattr(runtime_module, '_usable_explicit_claude_oauth_token', lambda: None)
+-    monkeypatch.setattr(runtime_module, '_read_claude_keychain_oauth', lambda: {})
+     probes=[]
+     def logged_in(_binary, *, child_env):
+         probes.append(dict(child_env))
+@@ -209,7 +208,6 @@ def test_unavailable_split_login_does_not_relocate_session(mission, monkeypatch,
+     runtime, _, _, isolated = mission
+     owner=tmp_path/'owner';owner.mkdir();monkeypatch.setenv('HOME',str(owner))
+     monkeypatch.setattr(runtime_module, '_usable_explicit_claude_oauth_token', lambda: None)
+-    monkeypatch.setattr(runtime_module, '_read_claude_keychain_oauth', lambda: {})
+     monkeypatch.setattr(runtime_module, '_claude_cli_managed_auth_available', lambda *_args, **_kwargs: False)
+     env=dict(isolated)
+     with pytest.raises(RuntimeErrorBase, match='authentication is unavailable'):
+diff --git a/runtime_phase1/tests/test_local_macos_claude_account_worker.py b/runtime_phase1/tests/test_local_macos_claude_account_worker.py
+index 6f5ce7b..ef509fa 100644
+--- a/runtime_phase1/tests/test_local_macos_claude_account_worker.py
++++ b/runtime_phase1/tests/test_local_macos_claude_account_worker.py
+@@ -1,10 +1,9 @@
+ """A named Claude account on the owner's own Mac, for its host Workers, after every renewal. Claude Code on macOS keeps a
+ sign-in in the login Keychain first, under the item named for its storage folder ("Claude Code-credentials-" and the
+ first 8 hex digits of the folder's SHA-256, under the user's name), and in that folder's .credentials.json only when the
+-Keychain cannot take it; once a Keychain write works, the file is deleted. A host Worker keeps its private HOME, where no
+-login Keychain is found. So the service reads the account's own sign-in as Claude Code keeps it and hands the Worker a
+-fresh access token alone; with none fresh, the Worker reaches that same sign-in as the owner's own login is reached and
+-Claude Code renews it there. No refresh token is handed over and nothing is copied.
++Keychain cannot take it; once a Keychain write works, the file is deleted. In a host Worker's private HOME no login
++Keychain is found. So the Worker's Claude Code reaches the account's own sign-in as the owner's own login is reached, and
++renews it there. The service reads neither the item nor the file, hands nothing over and copies nothing.
+ 
+ Stand-ins only: a `security` that keeps a made-up login Keychain found only under the owner's HOME, and a `claude` that
+ reads, renews and writes its sign-in in that order, against a made-up token server that rotates a refresh token when it
+@@ -265,8 +264,7 @@ def test_a_helper_renewal_leaves_the_worker_signed_in(mac, tmp_path, monkeypatch
+     _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+     ran = mac.claude(env)
+     assert ran.returncode == 0 and "answered on two" in ran.stdout, ran.stdout
+-    assert env["HOME"] != str(mac.owner), "the Worker keeps its private HOME"
+-    assert mac.runs()[-1]["how"] == "environment", "a fresh access token alone: the Worker renews nothing"
++    assert mac.runs()[-1]["how"] == "stored", "the helper's renewal is the Worker's too"
+ 
+ 
+ def test_a_sign_in_kept_in_the_keychain_works_for_the_worker_at_once(mac, tmp_path, monkeypatch):
+@@ -285,45 +283,44 @@ def test_a_sign_in_still_in_its_file_works_for_the_worker(mac, tmp_path, monkeyp
+     assert "answered on file" in mac.claude(env).stdout
+ 
+ 
+-def test_with_no_fresh_token_claude_code_renews_it_where_it_is_kept(mac, tmp_path, monkeypatch):
++def test_claude_code_renews_it_where_it_is_kept(mac, tmp_path, monkeypatch):
+     """Its access token ended (no helper ran for hours): the Worker's Claude Code reaches the account's own sign-in as
+-    the owner's own login is reached (owner_managed) and renews it in the Keychain, once; the next Worker gets the new
+-    access token alone. A helper renewing after it uses the newer sign-in, never the rotated one."""
++    the owner's own login is reached (owner_managed) and renews it in the Keychain, once; the next Worker finds it
++    renewed. A helper after it uses the newer sign-in, never the rotated one."""
+     folder = mac.folder("acct_stale")
+     mac.sign_in(folder, "stale", fresh=False)
+     command, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+     assert env["HOME"] == str(mac.owner) and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == str(folder)
+-    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and command[command.index("--setting-sources") + 1] == ""
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and "--setting-sources" not in command
+     assert "answered on stale" in mac.claude(env).stdout and mac.runs()[-1]["how"] == "renewed"
+     _, again, _, _ = worker_env(mac, tmp_path, folder, monkeypatch, name="wrk_next")
+-    assert again["HOME"] != str(mac.owner) and "answered on stale" in mac.claude(again).stdout
+-    assert mac.runs()[-1]["how"] == "environment"
++    assert "answered on stale" in mac.claude(again).stdout and mac.runs()[-1]["how"] == "stored"
+     assert "answered on stale" in mac.helper(folder).stdout and mac.runs()[-1]["how"] == "stored"
+ 
+ 
+-def test_a_token_too_near_its_end_is_renewed_where_it_is_kept(mac, tmp_path, monkeypatch):
+-    """A Worker cannot renew a token it is handed, and a run that outlives it fails as a lost sign-in: one with ten
+-    minutes left is not handed over; the Worker's Claude Code reaches the account's own sign-in instead."""
++def test_no_token_is_handed_to_a_worker_that_could_not_renew_it(mac, tmp_path, monkeypatch):
++    """A run that outlives a token it was handed fails as a lost sign-in: the Worker's Claude Code reaches the account's
++    own sign-in instead, also with ten minutes left."""
+     folder = mac.folder("acct_near")
+     mac.sign_in(folder, "near", life_ms=10 * 60_000)
+     command, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+     assert env["HOME"] == str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+-    assert command[command.index("--setting-sources") + 1] == ""
++    assert "--setting-sources" not in command
+ 
+ 
+ def test_with_no_user_name_set_the_item_is_found_under_the_system_one(mac, tmp_path, monkeypatch):
+-    """Claude Code takes USER, else the system's name for the user: the service looks under the same name."""
++    """Claude Code takes USER, else the system's name for the user: the Worker is given the same name."""
+     name = pwd.getpwuid(os.getuid()).pw_name
+     folder = mac.folder("acct_nouser")
+     mac.sign_in(folder, "nouser", user=name)
+     monkeypatch.delenv("USER", raising=False)
+     _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+-    assert env["HOME"] != str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" in env
++    assert env["USER"] == name and "answered on nouser" in mac.claude(env).stdout
+ 
+ 
+ def test_a_sealed_keychain_item_is_never_read_as_signed_out(mac, tmp_path, monkeypatch):
+     """Claude Code may move a large sign-in's sections into a second sealed item: the first then holds no claudeAiOauth.
+-    That is not fresh to the service, never "signed out": the Worker's Claude Code reads it where it is kept."""
++    The Worker's Claude Code reads it where it is kept; the service has nothing to say about it."""
+     folder = mac.folder("acct_sealed")
+     items = mac.items()
+     items[f"{OWNER_USER}|{item_name(folder)}"] = json.dumps({"keychainOverflow": {"slot": 1}})
+@@ -332,11 +329,10 @@ def test_a_sealed_keychain_item_is_never_read_as_signed_out(mac, tmp_path, monke
+     assert env["HOME"] == str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+ 
+ 
+-def test_an_account_never_signed_in_is_left_as_before(mac, tmp_path, monkeypatch):
++def test_an_account_never_signed_in_is_said_by_claude_code(mac, tmp_path, monkeypatch):
+     folder = mac.folder("acct_none")
+     _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+-    assert env["HOME"] != str(mac.owner) and "CLAUDE_CODE_OAUTH_TOKEN" not in env
+-    assert "Not logged in" in mac.claude(env).stdout
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and "Not logged in" in mac.claude(env).stdout
+ 
+ 
+ def test_two_added_accounts_are_never_mixed(mac, tmp_path, monkeypatch):
+@@ -346,7 +342,7 @@ def test_two_added_accounts_are_never_mixed(mac, tmp_path, monkeypatch):
+     _, env_a, _, _ = worker_env(mac, tmp_path, first, monkeypatch, name="wrk_a")
+     _, env_b, _, _ = worker_env(mac, tmp_path, second, monkeypatch, name="wrk_b")
+     assert "answered on a" in mac.claude(env_a).stdout and "answered on b" in mac.claude(env_b).stdout
+-    assert env_a["CLAUDE_CODE_OAUTH_TOKEN"] != env_b["CLAUDE_CODE_OAUTH_TOKEN"]
++    assert env_a["CLAUDE_SECURESTORAGE_CONFIG_DIR"] != env_b["CLAUDE_SECURESTORAGE_CONFIG_DIR"]
+     asked = [json.loads(line) for line in (mac.dir / "security.jsonl").read_text().splitlines()]
+     assert {row["service"] for row in asked if row["home"] == str(mac.owner)} >= {item_name(first), item_name(second)}
+     assert not any(row["service"] == "Claude Code-credentials" for row in asked), "never the owner's own item"
+@@ -355,7 +351,7 @@ def test_two_added_accounts_are_never_mixed(mac, tmp_path, monkeypatch):
+ def test_the_owners_own_account_is_unchanged(mac, tmp_path, monkeypatch):
+     chosen = []
+     monkeypatch.setattr(HostClaudeCodeRuntime, "_inject_private_subscription_auth",
+-                        lambda self, env: chosen.append(True) or "keychain_access_token")
++                        lambda self, env: chosen.append(True) or "owner_managed")
+     _, env, _, _ = worker_env(mac, tmp_path, None, monkeypatch)
+     assert chosen == [True]
+     assert not (mac.dir / "security.jsonl").exists(), "no account's item asked for the owner's own"
+@@ -366,7 +362,7 @@ def test_the_access_token_is_in_no_log_run_record_or_file(mac, tmp_path, monkeyp
+     token = mac.sign_in(folder, "quiet")
+     caplog.set_level("DEBUG")
+     _, env, worker, _ = worker_env(mac, tmp_path, folder, monkeypatch)
+-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == token and "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
++    assert token not in json.dumps(env) and "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
+     assert token not in caplog.text and token not in json.dumps(worker, default=str)
+     for path in (tmp_path / "runtime").rglob("*"):
+         if path.is_file():
+diff --git a/runtime_phase1/tests/test_native_installed_auth.py b/runtime_phase1/tests/test_native_installed_auth.py
+index e242ccc..9fd5e71 100644
+--- a/runtime_phase1/tests/test_native_installed_auth.py
++++ b/runtime_phase1/tests/test_native_installed_auth.py
+@@ -122,7 +122,6 @@ def test_native_direct_worker_cannot_consume_another_owners_login(installed, tmp
+ def test_native_claude_uses_cli_auth_before_any_raw_token_projection(installed, tmp_path, monkeypatch):
+     _, home, _ = installed
+     runtime = profile_runtime.HostClaudeCodeRuntime(base_dir=str(tmp_path / "workers"))
+-    monkeypatch.setattr(profile_runtime, "_read_claude_keychain_oauth", lambda **_: pytest.fail("must not read Keychain tokens"))
+     monkeypatch.setattr(profile_runtime, "_usable_explicit_claude_oauth_token", lambda: pytest.fail("must not project tokens"))
+     seen = []
+     def status(binary, *, child_env, **kwargs):
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 607f909..981bb52 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -5604,7 +5604,7 @@ def test_host_codex_runtime_default_prompt_has_one_canonical_owner(tmp_path, mon
+         assert not (workspace_dir / filename).exists()
+ 
+ 
+-def test_host_codex_runtime_copies_auth_without_optional_bootstrap_bundle(tmp_path, monkeypatch):
++def test_host_codex_runtime_links_auth_without_optional_bootstrap_bundle(tmp_path, monkeypatch):
+     runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "data"))
+     runtime.binary = "/bin/echo"
+     _patch_host_codex_requirement_probe(monkeypatch)
+@@ -5639,7 +5639,7 @@ def test_host_codex_runtime_copies_auth_without_optional_bootstrap_bundle(tmp_pa
+     assert json.loads(target_auth.read_text()) == {
+         "OPENAI_API_KEY": "synthetic-test-key"
+     }
+-    assert stat.S_IMODE(target_auth.stat().st_mode) == 0o600
++    assert target_auth.is_symlink() and target_auth.samefile(source_codex_home / "auth.json")
+ 
+ 
+ def test_host_codex_runtime_never_copies_host_auth_in_enterprise_mode(tmp_path, monkeypatch):
+@@ -5807,7 +5807,7 @@ def test_host_runtime_materializes_project_mcp_bootstrap_with_owner_only_files(t
+     assert stat.S_IMODE((private_project / ".claude" / "settings.local.json").stat().st_mode) == 0o600
+     assert stat.S_IMODE((private_project / ".codex" / "config.toml").stat().st_mode) == 0o600
+     assert stat.S_IMODE((worker_codex_home / "config.toml").stat().st_mode) == 0o600
+-    assert stat.S_IMODE((worker_codex_home / "auth.json").stat().st_mode) == 0o600
++    assert (worker_codex_home / "auth.json").is_symlink()
+ 
+ 
+ @pytest.mark.parametrize("enabled, denied", [(True, False), (False, False), (None, False), (True, True)])
+@@ -12156,7 +12156,7 @@ def test_host_claude_workspace_access_allows_only_this_runs_coordinator_tools(tm
+ 
+ 
+ @pytest.mark.parametrize("chrome_enabled", ["0", "1"])
+-def test_host_claude_private_config_receives_subscription_auth_without_copying_user_config(
++def test_host_claude_private_config_reaches_subscription_auth_without_copying_user_config(
+     tmp_path, monkeypatch, chrome_enabled
+ ):
+     monkeypatch.setenv("WPR_CLAUDE_CODE_CONVERSATION_AUTO_MEMORY", "false")
+@@ -12172,22 +12172,8 @@ def test_host_claude_private_config_receives_subscription_auth_without_copying_u
+     )
+ 
+     def fake_run(command, **_kwargs):
+-        assert command[:4] == ["security", "find-generic-password", "-s", "Claude Code-credentials"]
+-        return subprocess.CompletedProcess(
+-            command,
+-            returncode=0,
+-            stdout=json.dumps(
+-                {
+-                    "claudeAiOauth": {
+-                        "accessToken": "synthetic-access-token",
+-                        "refreshToken": "synthetic-refresh-token",
+-                        "expiresAt": int((time.time() + 3600) * 1000),
+-                        "scopes": ["user:profile", "user:inference", "synthetic:future"],
+-                    }
+-                }
+-            ),
+-            stderr="",
+-        )
++        assert command[-2:] == ["auth", "status"], "the program is asked, never its Keychain item"
++        return subprocess.CompletedProcess(command, returncode=0, stdout=json.dumps({"loggedIn": True}), stderr="")
+ 
+     monkeypatch.setattr(
+         "workers_projects_runtime.profile_runtime.subprocess.run", fake_run
+@@ -12213,66 +12199,28 @@ def test_host_claude_private_config_receives_subscription_auth_without_copying_u
+         runtime._host_runtime_info(worker),
+     )
+ 
+-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "synthetic-access-token"
+-    assert env["CLAUDE_CODE_OAUTH_SCOPES"] == "user:profile user:inference synthetic:future"
+-    assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
++    assert not [name for name in env if name.startswith("CLAUDE_CODE_OAUTH")]
++    assert env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+     assert env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+-    assert ("--chrome" in command) == (chrome_enabled == "1")
++    assert "--chrome" not in command and ("--no-chrome" in command) == (chrome_enabled == "1"), "not from this Worker's folder"
+     assert "--strict-mcp-config" in command
+     assert json.loads(command[command.index("--settings") + 1])["autoMemoryEnabled"] is False
+     assert not (life / ".claude").exists()
+ 
+ 
+-@pytest.mark.parametrize(
+-    ("scopes", "expected"),
+-    [
+-        (None, None),
+-        ([], None),
+-        ("user:profile user:inference", None),
+-        (["user:profile", 1], None),
+-        ([""], None),
+-        (["user:inference user:profile"], None),
+-        ([" user:profile"], None),
+-        (["user:profile\n"], None),
+-        (["user:profile\x00"], None),
+-        (["user:pr\u00f6file"], None),
+-        (["user:inference"], "user:inference"),
+-        (["synthetic:unknown"], "synthetic:unknown"),
+-        (["user:profile", "user:inference"], "user:profile user:inference"),
+-    ],
+-)
+-def test_host_claude_fresh_access_projects_only_valid_same_record_scopes(
+-    tmp_path, monkeypatch, scopes, expected
+-):
++def test_host_claude_selects_the_owners_sign_in_and_drops_every_stray_token(tmp_path, monkeypatch):
+     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+     monkeypatch.setenv("CLAUDE_CODE_OAUTH_SCOPES", "synthetic:unselected-parent")
+-    monkeypatch.setattr(
+-        profile_runtime_module,
+-        "_read_claude_keychain_oauth",
+-        lambda: {
+-            "accessToken": "synthetic-selected-access",
+-            "expiresAt": int((time.time() + 3600) * 1000),
+-            "scopes": scopes,
+-        },
+-    )
+-
+-    def reject_managed_probe(*_args, **_kwargs):
+-        raise AssertionError("Fresh selected auth must not invoke another native boundary")
+-
+-    monkeypatch.setattr(
+-        profile_runtime_module, "_claude_cli_managed_auth_available", reject_managed_probe
+-    )
++    monkeypatch.setattr(profile_runtime_module, "_claude_cli_managed_auth_available", lambda *_args, **_kwargs: True)
+     runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "private-state"))
+     env = {
+         "CLAUDE_CODE_OAUTH_SCOPES": "synthetic:orphaned-metadata",
+         "CLAUDE_CODE_OAUTH_REFRESH_TOKEN": "synthetic-unselected-refresh",
+     }
+ 
+-    assert runtime._inject_private_subscription_auth(env) == "keychain_access_token"
++    assert runtime._inject_private_subscription_auth(env) == "owner_managed"
+ 
+-    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "synthetic-selected-access"
+-    assert env.get("CLAUDE_CODE_OAUTH_SCOPES") == expected
+-    assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
++    assert not [name for name in env if name.startswith("CLAUDE_CODE_OAUTH")]
+ 
+ 
+ def test_host_claude_private_auth_prefers_explicit_environment_tokens(tmp_path, monkeypatch):
+@@ -12465,7 +12413,7 @@ def test_host_claude_help_cache_follows_the_exact_installed_binary(tmp_path, mon
+ 
+ 
+ 
+-def test_host_claude_expired_keychain_token_without_managed_auth_fails_before_run(
++def test_host_claude_without_a_sign_in_fails_before_run(
+     tmp_path, monkeypatch
+ ):
+     monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
+@@ -12478,21 +12426,6 @@ def test_host_claude_expired_keychain_token_without_managed_auth_fails_before_ru
+     status_envs: list[dict[str, str]] = []
+ 
+     def fake_run(command, **kwargs):
+-        if command[0] == "security":
+-            return subprocess.CompletedProcess(
+-                command,
+-                returncode=0,
+-                stdout=json.dumps(
+-                    {
+-                        "claudeAiOauth": {
+-                            "accessToken": "synthetic-expired-access",
+-                            "refreshToken": "synthetic-refresh",
+-                            "expiresAt": int((time.time() - 60) * 1000),
+-                        }
+-                    }
+-                ),
+-                stderr="",
+-            )
+         status_envs.append(dict(kwargs["env"]))
+         return subprocess.CompletedProcess(
+             command,
+@@ -12519,66 +12452,20 @@ def test_host_claude_expired_keychain_token_without_managed_auth_fails_before_ru
+     message = str(exc_info.value)
+     assert "claude setup-token" in message
+     assert "claude auth login" in message
+-    assert "synthetic-expired-access" not in message
+-    assert "synthetic-refresh" not in message
+     failure = classify_runtime_error(exc_info.value, runtime_name="claude-code")
+     assert failure.failure_class == "provider_auth_missing"
+     assert failure.structured is True
+     assert len(status_envs) == 2
+     assert status_envs[0]["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+     assert status_envs[1]["CLAUDE_CONFIG_DIR"] == status_envs[0]["CLAUDE_CONFIG_DIR"]
+-    assert status_envs[1]["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
++    assert status_envs[0]["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+     assert "CLAUDE_CODE_OAUTH_TOKEN" not in status_envs[0]
+     assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in status_envs[0]
+     assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in status_envs[1]
+ 
+ 
+ 
+-@pytest.mark.parametrize("keychain_payload", ["not-json", json.dumps({})])
+-def test_host_claude_unusable_keychain_payload_fails_closed_without_managed_auth(
+-    tmp_path, monkeypatch, keychain_payload
+-):
+-    monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
+-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+-    monkeypatch.delenv("CLAUDE_CODE_OAUTH_REFRESH_TOKEN", raising=False)
+-    monkeypatch.setattr("workers_projects_runtime.profile_runtime.sys.platform", "darwin")
+-    monkeypatch.setattr(
+-        "workers_projects_runtime.profile_runtime.shutil.which", lambda binary: f"/usr/bin/{binary}"
+-    )
+-
+-    def fake_run(command, **_kwargs):
+-        if command[0] == "security":
+-            return subprocess.CompletedProcess(
+-                command,
+-                returncode=0,
+-                stdout=keychain_payload,
+-                stderr="",
+-            )
+-        return subprocess.CompletedProcess(
+-            command,
+-            returncode=1,
+-            stdout=json.dumps({"loggedIn": False}),
+-            stderr="",
+-        )
+-
+-    monkeypatch.setattr("workers_projects_runtime.profile_runtime.subprocess.run", fake_run)
+-    runtime = HostClaudeCodeRuntime(base_dir=str(tmp_path / "private-state"))
+-    worker = {
+-        "worker_id": "wrk_claude_unusable_keychain",
+-        "trusted_run_lane": "conversation",
+-        "profile": "claude-code",
+-        "execution_mode": "host",
+-        "workspace_root": str(tmp_path / "Life"),
+-        "model": "opus",
+-        "bootstrap_bundle_json": json.dumps({"run_mode": "conversation"}),
+-    }
+-
+-    with pytest.raises(RuntimeErrorBase, match="claude setup-token"):
+-        runtime._build_command(worker, "Talk naturally.", runtime._host_runtime_info(worker))
+-
+-
+-
+-def test_host_claude_malformed_managed_auth_status_fails_closed_under_child_env(
++def test_host_claude_malformed_managed_auth_status_is_not_signed_out(
+     tmp_path, monkeypatch
+ ):
+     monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
+@@ -12591,8 +12478,6 @@ def test_host_claude_malformed_managed_auth_status_fails_closed_under_child_env(
+     status_envs: list[dict[str, str]] = []
+ 
+     def fake_run(command, **kwargs):
+-        if command[0] == "security":
+-            return subprocess.CompletedProcess(command, returncode=1, stdout="", stderr="")
+         status_envs.append(dict(kwargs["env"]))
+         return subprocess.CompletedProcess(
+             command,
+@@ -12613,19 +12498,18 @@ def test_host_claude_malformed_managed_auth_status_fails_closed_under_child_env(
+         "bootstrap_bundle_json": json.dumps({"run_mode": "conversation"}),
+     }
+ 
+-    with pytest.raises(RuntimeErrorBase, match="claude setup-token"):
+-        runtime._build_command(worker, "Talk naturally.", runtime._host_runtime_info(worker))
++    _, env = runtime._build_command(worker, "Talk naturally.", runtime._host_runtime_info(worker))
+ 
+-    assert len(status_envs) == 2
+-    assert status_envs[0]["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+-    assert status_envs[1]["CLAUDE_CONFIG_DIR"] == status_envs[0]["CLAUDE_CONFIG_DIR"]
+-    assert status_envs[1]["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
++    assert len(status_envs) == 1  # (Claude Code says itself, in the run, whether it is signed in)
++    assert env["CLAUDE_CONFIG_DIR"] == status_envs[0]["CLAUDE_CONFIG_DIR"]
++    assert env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
++    assert env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+ 
+ 
+ 
+ @pytest.mark.parametrize("session_key", [None, "synthetic-resume-session"])
+ @pytest.mark.parametrize("mcp_present", [False, True])
+-def test_host_claude_expired_access_uses_owner_managed_refresh_without_refresh_token(
++def test_host_claude_uses_the_owners_sign_in_where_it_is_kept(
+     tmp_path, monkeypatch, session_key, mcp_present
+ ):
+     monkeypatch.setenv("WPR_CLAUDE_CODE_CONVERSATION_AUTO_MEMORY", "false")
+@@ -12645,28 +12529,12 @@ def test_host_claude_expired_access_uses_owner_managed_refresh_without_refresh_t
+     status_envs: list[dict[str, str]] = []
+ 
+     def fake_run(command, **kwargs):
+-        if command[0] == "security":
+-            return subprocess.CompletedProcess(
+-                command,
+-                returncode=0,
+-                stdout=json.dumps(
+-                    {
+-                        "claudeAiOauth": {
+-                            "accessToken": "synthetic-expired-access",
+-                            "refreshToken": "synthetic-owner-refresh",
+-                            "expiresAt": int((time.time() - 60) * 1000),
+-                            "scopes": ["user:profile", "user:inference"],
+-                        }
+-                    }
+-                ),
+-                stderr="",
+-            )
+         assert command[-2:] == ["auth", "status"]
+         status_envs.append(dict(kwargs["env"]))
+         return subprocess.CompletedProcess(
+             command,
+-            returncode=0 if len(status_envs) == 2 else 1,
+-            stdout=json.dumps({"loggedIn": len(status_envs) == 2}),
++            returncode=0,
++            stdout=json.dumps({"loggedIn": True}),
+             stderr="",
+         )
+ 
+@@ -12704,8 +12572,8 @@ def test_host_claude_expired_access_uses_owner_managed_refresh_without_refresh_t
+     assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+     assert "CLAUDE_CODE_OAUTH_SCOPES" not in env
+     assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
+-    assert command[command.index("--setting-sources") + 1] == ""
+-    assert "--chrome" in command
++    assert "--setting-sources" not in command  # (its settings folder is its own)
++    assert "--no-chrome" in command and "--chrome" not in command  # (the browsers' link would lead into that folder)
+     assert "--strict-mcp-config" in command
+     assert command[command.index("--mcp-config") + 1] == (
+         str(mcp_path) if mcp_present else '{"mcpServers":{}}'
+@@ -12716,14 +12584,12 @@ def test_host_claude_expired_access_uses_owner_managed_refresh_without_refresh_t
+     assert command[command.index("--append-system-prompt-file") + 1] == str(authority_path)
+     assert ("--resume" in command) is bool(session_key)
+     assert status_envs[0]["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+-    assert status_envs[1]["HOME"] == str(tmp_path / "owner-home")
+-    assert status_envs[1]["CLAUDE_CONFIG_DIR"] == status_envs[0]["CLAUDE_CONFIG_DIR"]
+-    assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in status_envs[1]
++    assert status_envs[0]["HOME"] == str(tmp_path / "owner-home")
++    assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in status_envs[0]
+     assert "CLAUDE_CODE_OAUTH_SCOPES" not in status_envs[0]
+-    assert "CLAUDE_CODE_OAUTH_SCOPES" not in status_envs[1]
+-    assert "ANTHROPIC_API_KEY" not in status_envs[1]
+-    assert status_envs[1]["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+-    assert status_envs[1] == env
++    assert "ANTHROPIC_API_KEY" not in status_envs[0]
++    assert status_envs[0]["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
++    assert status_envs == [env], "asked once, and the run gets what was asked with"
+ 
+ 
+ 
+@@ -13585,10 +13451,8 @@ def _owner_setup_build(tmp_path, monkeypatch, source, bundle, *, conversation=Fa
+     def selected(env):  # (each answer of the real selection, leaving the environment as it leaves it)
+         if source == "owner_managed":
+             env.update(HOME=str(owner), CLAUDE_SECURESTORAGE_CONFIG_DIR="")
+-        elif source in {"keychain_access_token", "explicit_access_token", "projected_access_token"}:
++        elif source in {"explicit_access_token", "projected_access_token"}:
+             env["CLAUDE_CODE_OAUTH_TOKEN"] = "synthetic-access"
+-            if source == "keychain_access_token":
+-                env.update(CLAUDE_CODE_OAUTH_SCOPES="user:inference", CLAUDE_SECURESTORAGE_CONFIG_DIR="/private-store")
+         return source
+ 
+     monkeypatch.setattr(runtime, "_inject_private_subscription_auth", selected)
+@@ -13602,12 +13466,12 @@ def _owner_setup_build(tmp_path, monkeypatch, source, bundle, *, conversation=Fa
+ def test_owner_setup_is_off_by_default(tmp_path, monkeypatch):
+     command, env = _owner_setup_build(tmp_path, monkeypatch, "owner_managed", {})
+ 
+-    assert command[command.index("--setting-sources") + 1] == ""
++    assert "--setting-sources" not in command
+     assert "--strict-mcp-config" in command
+     assert env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+ 
+ 
+-@pytest.mark.parametrize("source", ["owner_managed", "keychain_access_token", "explicit_access_token"])
++@pytest.mark.parametrize("source", ["owner_managed", "explicit_access_token"])
+ @pytest.mark.parametrize("owner_folder", [False, True])
+ def test_owner_setup_starts_a_task_worker_as_claude_code_starts_by_itself(tmp_path, monkeypatch, source, owner_folder):
+     if owner_folder:
+@@ -13625,11 +13489,8 @@ def test_owner_setup_starts_a_task_worker_as_claude_code_starts_by_itself(tmp_pa
+     assert env["HOME"] == str(tmp_path / "owner-home")
+     assert env.get("CLAUDE_CONFIG_DIR") == (str(tmp_path / "owner-claude") if owner_folder else None)
+     assert env["USER"] and env["LOGNAME"]  # (as the owner's own login is reached)
+-    # A token read from the owner's keychain is not handed over (a bare token leaves the account's own skills out):
+-    # Claude Code reaches that sign-in itself in the owner's default store. An explicit token is the operator's.
++    # Claude Code reaches the owner's sign-in itself in its default store. An explicit token is the operator's.
+     assert (env.get("CLAUDE_CODE_OAUTH_TOKEN") == "synthetic-access") is (source == "explicit_access_token")
+-    if source == "keychain_access_token":
+-        assert "CLAUDE_CODE_OAUTH_SCOPES" not in env and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+ 
+ 
+ @pytest.mark.parametrize("source,case", [
+diff --git a/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py b/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py
+new file mode 100644
+index 0000000..5d1a1ad
+--- /dev/null
++++ b/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py
+@@ -0,0 +1,532 @@
++"""Claude Code and Codex keep their own sign-ins; this service reads and copies neither.
++
++Claude Code: whatever runs on the owner's own account, or on one the owner added, reaches that sign-in by itself where
++Claude Code keeps it, and renews it there. The service only asks `claude auth status`. Codex: a Worker's own Codex folder
++holds a link to the owner's log-in file, never a copy, so a renewal by either side is the other's too.
++
++Stand-ins only (test_local_macos_claude_account_worker's made-up Mac): its `security` writes down who asked for what."""
++from __future__ import annotations
++
++import base64
++import errno
++import json
++import os
++import shutil
++import signal
++import stat
++import subprocess
++import sys
++import threading
++import time
++from pathlib import Path
++
++import pytest
++
++from test_local_macos_claude_account_worker import HOUR_MS, OWNER_USER, Mac, mac, worker_env  # noqa: F401
++from workers_projects_runtime import profile_runtime as runtime_module
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime, HostCodexCliRuntime
++
++OWN = "Claude Code-credentials"  # (the owner's own item: no folder in its name)
++
++
++def own_sign_in(mac: Mac, *, fresh: bool = True) -> str:
++    """The owner's own sign-in, as Claude Code leaves it with no folder chosen."""
++    known = json.loads((mac.dir / "server.json").read_text())
++    known["n"] += 1
++    access, refresh = f"acc-own-{known['n']}", f"ref-own-{known['n']}"
++    expires = time.time() * 1000 + (8 * HOUR_MS if fresh else -HOUR_MS)
++    known["access"][access] = {"account": "own", "exp": expires}
++    known["refresh"][refresh] = "own"
++    (mac.dir / "server.json").write_text(json.dumps(known))
++    items = mac.items()
++    items[f"{OWNER_USER}|{OWN}"] = json.dumps({"claudeAiOauth": {
++        "accessToken": access, "refreshToken": refresh, "expiresAt": expires, "scopes": ["user:inference"]}})
++    (mac.dir / "keychain.json").write_text(json.dumps(items))
++    (mac.owner / ".claude").mkdir(exist_ok=True)
++    return access
++
++
++@pytest.fixture
++def asked(mac, monkeypatch):  # noqa: F811
++    """Every program this service itself starts: the command lines, as given."""
++    seen, real = [], subprocess.run
++
++    def run(command, *args, **more):
++        seen.append([str(part) for part in command])
++        return real(command, *args, **more)
++
++    monkeypatch.setattr(runtime_module.subprocess, "run", run)
++    return seen
++
++
++def keychain(seen):
++    return [line for line in seen if Path(line[0]).name == "security"]
++
++
++@pytest.mark.parametrize("fresh", [True, False])
++@pytest.mark.parametrize("added", [False, True])
++def test_the_service_never_asks_the_keychain_and_the_run_is_signed_in(mac, asked, tmp_path, monkeypatch, added, fresh):  # noqa: F811
++    folder = None
++    if added:
++        folder = mac.folder("acct_named")
++        mac.sign_in(folder, "named", fresh=fresh)
++    else:
++        own_sign_in(mac, fresh=fresh)
++    command, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch)
++    assert keychain(asked) == [], "a sign-in was read by the service"
++    assert "CLAUDE_CODE_OAUTH_TOKEN" not in env and "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
++    assert env["HOME"] == str(mac.owner) and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == (str(folder) if added else "")
++    assert env["CLAUDE_CONFIG_DIR"] == str(folder) if added else env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "runtime"))
++    assert "--setting-sources" not in command, "the folder's own settings and skills count; the owner's are not in this Worker's folder"
++    assert "--chrome" not in command and "--no-chrome" in command, "the browsers' link would lead into this Worker's folder"
++    ran = mac.claude(env)
++    assert ("answered on " + ("named" if added else "own")) in ran.stdout, ran.stdout
++    assert mac.runs()[-1]["how"] == ("stored" if fresh else "renewed")
++
++
++@pytest.mark.parametrize("added", [False, True])
++def test_a_job_before_a_renewal_and_one_after_it_are_both_signed_in(mac, asked, tmp_path, monkeypatch, added):  # noqa: F811
++    """The one that was lost on the first renewal: the owner's own Claude Code, a quick helper and two Workers in turn."""
++    folder = mac.folder("acct_eight") if added else None
++    if added:
++        mac.sign_in(folder, "eight")
++    else:
++        own_sign_in(mac)
++    mine = {"CLAUDE_CONFIG_DIR": str(folder), "CLAUDE_SECURESTORAGE_CONFIG_DIR": str(folder)} if added else {}
++    how = []
++    for turn in range(3):
++        _, env, _, _ = worker_env(mac, tmp_path, folder, monkeypatch, name=f"wrk_{turn}")
++        assert "answered on" in mac.claude(env).stdout
++        how.append(mac.runs()[-1]["how"])
++        items = mac.items()  # (eight hours go by: only the access token ends)
++        key = next(iter(items))
++        kept = json.loads(items[key])
++        kept["claudeAiOauth"]["expiresAt"] = time.time() * 1000 - 1
++        (mac.dir / "keychain.json").write_text(json.dumps({key: json.dumps(kept)}))
++        if turn == 1:
++            assert "answered on" in mac.claude(mac.env(**mine)).stdout, "the owner's own Claude Code, after the Worker's renewal"
++            assert mac.runs()[-1]["how"] == "renewed"
++    assert how == ["stored", "renewed", "stored"], "the Worker renews for the owner, and the owner for the next Worker"
++    assert keychain(asked) == []
++
++
++def test_two_starts_share_the_folder_claude_code_locks_a_renewal_in(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    """Claude Code locks a renewal in its storage folder: the owner's ~/.claude, or the added account's own folder. Were
++    it each Worker's private one, two runs could use up one refresh token between them."""
++    own_sign_in(mac)
++    _, one, _, _ = worker_env(mac, tmp_path, None, monkeypatch, name="wrk_one")
++    _, two, _, _ = worker_env(mac, tmp_path, None, monkeypatch, name="wrk_two")
++    place = lambda env: env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] or str(Path(env["HOME"]) / ".claude")  # noqa: E731
++    assert place(one) == place(two) == str(mac.owner / ".claude")
++    assert one["CLAUDE_CONFIG_DIR"] != two["CLAUDE_CONFIG_DIR"], "each run keeps its own session folder"
++
++
++def slow_claude(mac: Mac, seconds: float) -> None:
++    path = mac.bin / "claude"
++    path.write_text(path.read_text().replace("args = sys.argv[1:]\n", f"args = sys.argv[1:]\nif args[:2] == ['auth', 'status']: time.sleep({seconds})\n", 1))
++
++
++def test_no_answer_in_time_is_not_signed_out(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    """A busy Mac: Claude Code has not said in time whether it is signed in. The run starts, and Claude Code says it."""
++    own_sign_in(mac)
++    slow_claude(mac, 3)
++    monkeypatch.setattr(runtime_module, "_CLAUDE_STATUS_TIMEOUT_S", 0.5)
++    _, env, _, _ = worker_env(mac, tmp_path, None, monkeypatch)
++    assert env["HOME"] == str(mac.owner) and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
++    assert "answered on own" in mac.claude(env).stdout
++    HostClaudeCodeRuntime(base_dir=str(tmp_path / "again"))._inject_private_subscription_auth(mac.env())
++
++
++def test_the_browsers_link_is_for_the_owners_own_folder(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    """A run with the owner's own Claude Code setup keeps their browser; no other writes into their browsers' folders."""
++    own_sign_in(mac)
++    monkeypatch.setenv("WPR_CLAUDE_CODE_OWNER_SETUP", "1")
++    monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
++    command, env, _, _ = worker_env(mac, tmp_path, None, monkeypatch)
++    assert "--chrome" in command and "CLAUDE_CONFIG_DIR" not in env and env["HOME"] == str(mac.owner)
++
++
++@pytest.mark.parametrize("does, said", [
++    ("kill -9 $$", None), ("exit 1", None), ("echo busy; exit 1", None), ("echo '{}'", None), ("echo '[]'", None),
++    ("echo '{\"loggedIn\": false}'; exit 1", False), ("echo '{\"loggedIn\": true}'", True), ("", False)])
++def test_only_its_own_word_counts_as_signed_out(tmp_path, monkeypatch, does, said):
++    """Ended by this Mac, or failed without a word: no answer. A program that is not there runs nothing."""
++    monkeypatch.setattr(runtime_module, "_CLAUDE_STATUS_TIMEOUT_S", 60)  # (a busy Mac's own "no answer" is another case)
++    program = tmp_path / "claude"
++    if does:
++        program.write_text(f"#!/bin/sh\n{does}\n")
++        program.chmod(0o700)
++    assert runtime_module._claude_cli_managed_auth_available(str(program), child_env={"PATH": "/usr/bin:/bin"}) is said
++
++
++def test_a_program_that_cannot_start_for_a_moment_is_not_signed_out():
++    def busy(*_args, **_kwargs):
++        raise BlockingIOError(errno.EAGAIN, "Resource temporarily unavailable")
++
++    assert runtime_module._claude_cli_managed_auth_available("/bin/sh", child_env={}, subprocess_runner=busy) is None
++
++
++def test_signed_out_is_still_said_before_a_run(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setattr(runtime_module, "_CLAUDE_STATUS_TIMEOUT_S", 60)
++    with pytest.raises(runtime_module.ProviderAuthenticationMissingError, match="authentication is unavailable"):
++        worker_env(mac, tmp_path, None, monkeypatch)
++    assert keychain(asked) == []
++
++
++def test_an_added_account_that_is_signed_out_never_answers_on_the_owners(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    own_sign_in(mac)
++    _, env, _, _ = worker_env(mac, tmp_path, mac.folder("acct_out"), monkeypatch)
++    assert "Not logged in" in mac.claude(env).stdout and keychain(asked) == []
++
++
++# ---- Codex ------------------------------------------------------------------------------------------------------------
++
++LOGIN = '{"tokens": {"access_token": "made-up-access-%d", "refresh_token": "made-up-refresh-%d"}}'
++
++
++@pytest.fixture
++def codex(tmp_path, monkeypatch):
++    home = tmp_path / "owner" / ".codex"
++    home.mkdir(parents=True)
++    (home / "auth.json").write_text(LOGIN % (1, 1))
++    (home / "auth.json").chmod(0o600)
++    monkeypatch.setenv("CODEX_HOME", str(home))
++    monkeypatch.setattr(runtime_module, "native_installed_owner_id", lambda: None)
++    monkeypatch.setattr(runtime_module, "enterprise_authentication_enabled", lambda: False)
++    worker = tmp_path / "homes" / "wrk" / ".codex"
++    return HostCodexCliRuntime(base_dir=str(tmp_path / "runtime")), home, worker
++
++
++def renew(home: Path, n: int) -> None:
++    """As Codex 0.179 writes its file: the link is followed first, then the real file is replaced whole."""
++    real = Path(os.path.realpath(home / "auth.json"))
++    fresh = real.with_name(".auth.new")
++    fresh.write_text(LOGIN % (n, n))
++    fresh.chmod(0o600)
++    fresh.rename(real)
++
++
++@pytest.mark.parametrize("mode", [0o700, 0o755])
++def test_a_worker_holds_a_link_and_a_renewal_by_either_side_is_the_others(codex, mode):
++    runtime, home, worker = codex
++    home.chmod(mode)
++    runtime._copy_host_codex_auth(worker)
++    assert (worker / "auth.json").is_symlink() and stat.S_IMODE(home.stat().st_mode) == mode
++    renew(worker, 2)
++    assert "refresh-2" in (home / "auth.json").read_text(), "the owner's own Codex has the Worker's renewal"
++    renew(home, 3)
++    runtime._copy_host_codex_auth(worker)
++    assert "refresh-3" in (worker / "auth.json").read_text() and (worker / "auth.json").is_symlink()
++    assert not (home / "auth.json").is_symlink()
++
++
++def test_a_copy_from_an_earlier_release_goes_away(codex):
++    runtime, home, worker = codex
++    worker.mkdir(parents=True)
++    (worker / "auth.json").write_text(LOGIN % (0, 0))
++    runtime._copy_host_codex_auth(worker)
++    assert (worker / "auth.json").is_symlink() and "refresh-1" in (worker / "auth.json").read_text()
++
++
++def test_copies_of_workers_that_never_run_again_go_at_the_services_start(codex, monkeypatch):
++    """An earlier release left one in every Worker's folder."""
++    runtime, home, _ = codex
++    base = runtime.base_dir
++    copies = [runtime.workers_dir / f"wrk_{n}" / "home" / ".codex" / "auth.json" for n in range(3)]
++    for copy in copies:
++        copy.parent.mkdir(parents=True)
++        copy.write_text(LOGIN % (0, 0))
++    HostCodexCliRuntime(base_dir=str(base), create_directories=False)
++    assert not any(copy.is_symlink() for copy in copies), "somebody only looks: nothing is touched"
++    HostCodexCliRuntime(base_dir=str(base))
++    assert all(copy.is_symlink() and "refresh-1" in copy.read_text() for copy in copies)
++    for copy in copies:
++        copy.unlink()
++        copy.write_text(LOGIN % (0, 0))
++    (home / "auth.json").unlink()
++    HostCodexCliRuntime(base_dir=str(base))
++    assert not any(os.path.lexists(copy) for copy in copies), "signed out: no copy stays either"
++
++
++def log_in(n: int, day: int, account: str = "made-up-account", person: str = "made-up-person") -> str:
++    said = base64.urlsafe_b64encode(json.dumps({"sub": person}).encode()).decode().rstrip("=")
++    return json.dumps({"auth_mode": "chatgpt", "tokens": {"id_token": f"e30.{said}.e30", "access_token": f"made-up-access-{n}",
++        "refresh_token": f"made-up-refresh-{n}", "account_id": account}, "last_refresh": f"2026-12-{day:02}T08:00:00.123456789Z"})
++
++
++@pytest.mark.parametrize("case, kept", [
++    ("renewed in a copy", 7), ("the owner's is newer", 1), ("another account", 1),
++    ("another person of that account", 1), ("nobody named", 1), ("a key, no account", 1),
++    ("a folder that is no log-in", 1), ("a link to somewhere else", 1), ("no end of brackets", 1),
++    ("a day that has not come", 1), ("signed out", None)])
++def test_a_renewal_an_earlier_release_left_in_a_copy_is_the_owners_again(codex, tmp_path, case, kept):
++    """A Worker of an earlier release renewed the log-in in its own copy, which used up the owner's file. Coming from
++    there nobody signs in again: the renewal goes where the log-in belongs, once, and every copy becomes the link."""
++    runtime, home, _ = codex
++    base = runtime.base_dir  # (a Worker of any kind had one)
++    copies = [base / f"host_{kind}_runtime" / "workers" / f"wrk_{n}" / "home" / ".codex" / "auth.json"
++              for n, kind in enumerate(("codex_cli", "claude_code", "grok_build", "claude_code"))]
++    (home / "auth.json").write_text(log_in(1, 20 if case == "the owner's is newer" else 10))
++    for n, copy in enumerate(copies):
++        copy.parent.mkdir(parents=True)
++        copy.write_text(log_in(1, 10))
++    copies[1].write_text("{ not whole")
++    copies[2].write_text(log_in(6, 11))
++    copies[3].write_text(log_in(7, 12, "somebody-else" if case == "another account" else "made-up-account",
++                                "somebody-else" if case == "another person of that account" else "made-up-person"))
++    if case.startswith("another"):
++        copies[2].write_text(log_in(1, 10))
++    elif case == "nobody named":
++        for copy in (home / "auth.json", *copies):
++            copy.write_text(copy.read_text().replace("id_token", "no_token"))
++    elif case == "a key, no account":
++        (home / "auth.json").write_text('{"OPENAI_API_KEY": "made-up-key-1"}')
++    elif case == "a folder that is no log-in":
++        copies[2].write_text(log_in(1, 10)); copies[3].unlink(); copies[3].mkdir()
++    elif case == "a link to somewhere else":
++        elsewhere = tmp_path / "elsewhere.json"; elsewhere.write_text(log_in(9, 25))
++        copies[2].write_text(log_in(1, 10)); copies[3].unlink(); copies[3].symlink_to(elsewhere)
++    elif case == "a day that has not come":
++        copies[2].write_text(log_in(1, 10)); copies[3].write_text(log_in(7, 12).replace("2026", "2099"))
++    elif case == "no end of brackets":
++        copies[2].write_text(log_in(1, 10)); copies[3].write_text("[" * 200_000)
++    elif case == "signed out":
++        (home / "auth.json").unlink()
++    (home / "auth.json").exists() and (home / "auth.json").chmod(0o600)
++    for _ in range(2):  # (the second start changes nothing)
++        HostCodexCliRuntime(base_dir=str(base))
++        if kept is None:
++            assert not (home / "auth.json").exists() and not any(os.path.lexists(copy) for copy in copies), "signed out stays signed out"
++            continue
++        assert f"-{kept}\"" in (home / "auth.json").read_text()
++        assert stat.S_IMODE((home / "auth.json").stat().st_mode) == 0o600 and not (home / "auth.json").is_symlink()
++        assert sorted(p.name for p in home.iterdir()) == ["auth.json"], "nothing half written is left"
++        for copy in copies[:3]:
++            assert copy.is_symlink() and copy.read_text() == (home / "auth.json").read_text()
++        assert not list(base.glob("host_*/workers/*/home/.codex/.auth-*")), "no half made link is left"
++
++
++def test_a_renewal_that_cannot_be_kept_yet_stays_where_it_is(codex):
++    """The owner's folder takes no file for the moment: the only good renewal is not replaced, its Worker runs on it, and
++    the next start that can keeps it. What a start cut off half way left in the owner's folder goes too."""
++    runtime, home, worker = codex
++    (home / "auth.json").write_text(log_in(1, 10))
++    worker.mkdir(parents=True)
++    (worker / "auth.json").write_text(log_in(7, 12))
++    home.chmod(0o500)
++    try:
++        again = HostCodexCliRuntime(base_dir=str(runtime.base_dir))
++        again._copy_host_codex_auth(worker)
++        assert not (worker / "auth.json").is_symlink() and "refresh-7" in (worker / "auth.json").read_text()
++    finally:
++        home.chmod(0o700)
++    again._taken_back().write_text("cut off here")
++    again._copy_host_codex_auth(worker)
++    assert (worker / "auth.json").is_symlink() and "refresh-7" in (home / "auth.json").read_text()
++    assert [path.name for path in home.iterdir()] == ["auth.json"]
++
++
++@pytest.mark.parametrize("ran_before", [True, False])
++def test_the_shared_renewal_of_an_earlier_release_that_cannot_be_kept_yet_stays_too(codex, ran_before):
++    """The earlier release copied through the shared link, so all its Workers renewed in that one file."""
++    runtime, home, worker = codex
++    (home / "auth.json").write_text(log_in(1, 10))
++    shared = runtime._shared_codex_auth()
++    shared.unlink(missing_ok=True)
++    shared.write_text(log_in(7, 12))
++    if ran_before:
++        worker.mkdir(parents=True)
++        (worker / "auth.json").symlink_to(shared)
++    home.chmod(0o500)
++    try:
++        again = HostCodexCliRuntime(base_dir=str(runtime.base_dir))
++        again._copy_host_codex_auth(worker)
++        assert "refresh-7" in (worker / "auth.json").read_text() and not shared.is_symlink()
++    finally:
++        home.chmod(0o700)
++    again._copy_host_codex_auth(worker)
++    assert shared.is_symlink() and "refresh-7" in (home / "auth.json").read_text() == (worker / "auth.json").read_text()
++
++
++def test_two_workers_that_bring_a_renewal_in_the_same_moment(codex, monkeypatch):
++    """Both write through one half written file: one after the other, and the newest stays."""
++    runtime, home, _ = codex
++    (home / "auth.json").write_text(log_in(1, 10))
++    workers = [runtime.workers_dir / f"wrk_{n}" / "home" / ".codex" for n in range(2)]
++    for n, worker in enumerate(workers):
++        worker.mkdir(parents=True)
++        (worker / "auth.json").write_text(log_in(6 + n, 11 + n))
++    real = os.fsync
++    monkeypatch.setattr(runtime_module.os, "fsync", lambda handle: (time.sleep(0.2), real(handle))[1])
++    threads = [threading.Thread(target=runtime._copy_host_codex_auth, args=(worker,)) for worker in workers]
++    for thread in threads:
++        thread.start()
++    for thread in threads:
++        thread.join(30)
++    assert "refresh-7" in (home / "auth.json").read_text() and [path.name for path in home.iterdir()] == ["auth.json"]
++    assert all((worker / "auth.json").is_symlink() for worker in workers), "none was put off"
++
++
++def test_the_owners_own_program_writing_in_that_moment_wins(codex, monkeypatch):
++    runtime, home, worker = codex
++    (home / "auth.json").write_text(log_in(1, 10))
++    worker.mkdir(parents=True)
++    (worker / "auth.json").write_text(log_in(7, 12))
++    real = os.fsync
++
++    def meanwhile(handle):  # (once, before the look at their file: a later write would only cover up a lost one)
++        monkeypatch.setattr(runtime_module.os, "fsync", real)
++        (home / "auth.json").write_text(log_in(8, 13))
++        return real(handle)
++
++    monkeypatch.setattr(runtime_module.os, "fsync", meanwhile)
++    runtime._copy_host_codex_auth(worker)
++    assert "refresh-8" in (home / "auth.json").read_text() and [path.name for path in home.iterdir()] == ["auth.json"]
++
++
++def test_a_folder_that_is_a_link_is_never_followed(codex, tmp_path):
++    """A Worker's folder leads somewhere else, to another account's home: nothing there is read or changed."""
++    runtime, home, _ = codex
++    (home / "auth.json").write_text(log_in(1, 10))
++    kept = log_in(9, 20)
++    for n, inside in enumerate((Path("."), Path("home"), Path("home/.codex"))):
++        other = tmp_path / f"other-{n}"
++        real = other / Path("home/.codex").relative_to(inside) if inside != Path(".") else other / "home/.codex"
++        real.mkdir(parents=True)
++        (real / "auth.json").write_text(kept)
++        place = runtime.workers_dir / f"wrk_{n}" / inside
++        place.parent.mkdir(parents=True, exist_ok=True)
++        place.symlink_to(other)
++    HostCodexCliRuntime(base_dir=str(runtime.base_dir))
++    left = [path for path in tmp_path.glob("other-*/**/auth.json")]
++    assert len(left) == 3 and all(not path.is_symlink() and path.read_text() == kept for path in left)
++    assert "refresh-1" in (home / "auth.json").read_text()
++
++
++def test_thousands_of_copies_go_at_once_and_a_start_cut_off_goes_on(codex, monkeypatch):
++    runtime, home, _ = codex
++    base, count = runtime.base_dir, 3000
++    (home / "auth.json").write_text(log_in(1, 10))
++    (home / "auth.json").chmod(0o600)
++    copies = [base / f"host_{('codex_cli', 'claude_code')[n % 2]}_runtime" / "workers" / f"wrk_{n}" / "home/.codex/auth.json"
++              for n in range(count)]
++    for n, copy in enumerate(copies):
++        copy.parent.mkdir(parents=True)
++        copy.write_text(log_in(*((7, 12) if n == 1234 else (1, 10))))
++    real, done = os.replace, []
++
++    def cut(*args, **more):
++        if len(done) == 1000:
++            raise KeyboardInterrupt
++        done.append(1)
++        return real(*args, **more)
++
++    monkeypatch.setattr(os, "replace", cut)
++    with pytest.raises(KeyboardInterrupt):
++        HostCodexCliRuntime(base_dir=str(base))
++    monkeypatch.setattr(os, "replace", real)
++    assert "refresh-7" in (home / "auth.json").read_text() and 0 < sum(copy.is_symlink() for copy in copies) < count
++    began = time.monotonic()
++    HostCodexCliRuntime(base_dir=str(base))
++    seconds = time.monotonic() - began
++    print(f"{count - 999} copies in {seconds:.2f} s")
++    assert all(copy.is_symlink() for copy in copies) and "refresh-7" in (home / "auth.json").read_text()
++    assert seconds < 20, "a start does not wait for them"
++    began = time.monotonic()
++    HostCodexCliRuntime(base_dir=str(base))
++    print(f"the next start looks through {count} links in {time.monotonic() - began:.2f} s")
++
++
++SUPERVISOR = """
++import importlib.util, sys
++from pathlib import Path
++spec = importlib.util.spec_from_file_location("host", sys.argv[1]); host = importlib.util.module_from_spec(spec); spec.loader.exec_module(host)
++state = Path(sys.argv[2]); state.mkdir(mode=0o700, exist_ok=True); (state / "logs").mkdir(exist_ok=True)
++if sys.argv[3] == "stop":
++    host.stop_services(state)
++else:  # (the real supervisor, over three programs that only wait)
++    host.commands = lambda *_: {name: ["/bin/sleep", "60"] for name in ("api", "ui", "mcp")}
++    host.probe = lambda *_: {"api": True, "ui": True, "mcp": True}
++    host.role_environment = lambda *_: {"PATH": "/usr/bin:/bin"}
++    host.configuration = lambda _state: {"ports": {}, "env": {}}
++    host.environment = lambda *_: {"PATH": "/usr/bin:/bin"}
++    host.ensure_assertion_keys = lambda *_: ""
++    host.serve(state)
++"""
++
++
++@pytest.mark.parametrize("end", ["stopped", "killed, then stopped"])
++def test_an_earlier_release_can_start_the_workers_again(codex, tmp_path, end):
++    """Somebody goes back. An earlier release copies the owner's file into a Worker's folder, and a link to that same file
++    ends its start. While the service is stopped no Worker's link leads to it."""
++    runtime, home, _ = codex
++    state = tmp_path / "state"
++    base = state / "data"
++    host = [sys.executable, "-B", "-c", SUPERVISOR, str(Path(__file__).resolve().parents[2] / "scripts" / "host.py"), str(state)]
++    folders = [base / f"host_{kind}_runtime/workers/wrk_1/home/.codex" for kind in ("codex_cli", "claude_code")]
++    (home / "auth.json").write_text(log_in(1, 10))
++
++    def earlier_release_lays(folder: Path) -> None:
++        shutil.copy2(home / "auth.json", folder / "auth.json")
++        (folder / "auth.json").chmod(0o600)
++
++    supervisor = subprocess.Popen([*host, "serve"], stdout=subprocess.DEVNULL, start_new_session=True)
++    try:
++        for _ in range(200):
++            if (state / "startup.json").exists():
++                break
++            time.sleep(0.05)
++        assert json.loads((state / "startup.json").read_text())["status"] == "ready"
++        service = HostCodexCliRuntime(base_dir=str(base))
++        for folder in folders:
++            service._copy_host_codex_auth(folder)
++            with pytest.raises(shutil.SameFileError):
++                earlier_release_lays(folder)
++        if end != "stopped":
++            os.killpg(supervisor.pid, signal.SIGKILL)
++            supervisor.wait()
++        subprocess.run([*host, "stop"], check=True, stdout=subprocess.DEVNULL, timeout=30)
++        assert supervisor.wait(timeout=10) is not None
++    finally:
++        if supervisor.poll() is None:
++            supervisor.kill()
++    assert (home / "auth.json").read_text() == log_in(1, 10) and not os.path.lexists(base / ".codex-auth")
++    for folder in folders * 2:  # (each start of a Worker lays it again)
++        earlier_release_lays(folder)
++        assert "refresh-1" in (folder / "auth.json").read_text()
++    assert not (home / "auth.json").is_symlink() and "refresh-1" in (home / "auth.json").read_text()
++    # A Worker of the earlier release renews there, and then this one comes again.
++    renewed = Path(os.path.realpath(folders[0] / "auth.json"))
++    renewed.write_text(log_in(7, 12))
++    HostCodexCliRuntime(base_dir=str(base))
++    assert "refresh-7" in (home / "auth.json").read_text() and (base / ".codex-auth").is_symlink()
++    assert all("refresh-7" in (folder / "auth.json").read_text() for folder in folders)
++
++
++def test_signed_out_leaves_no_log_in_behind_and_a_new_one_is_found(codex):
++    runtime, home, worker = codex
++    worker.mkdir(parents=True)
++    (worker / "auth.json").write_text(LOGIN % (0, 0))
++    (home / "auth.json").unlink()
++    runtime._copy_host_codex_auth(worker)
++    assert not os.path.lexists(worker / "auth.json"), "signed out there is signed out here"
++    (home / "auth.json").write_text(LOGIN % (5, 5))
++    runtime._copy_host_codex_auth(worker)
++    assert "refresh-5" in (worker / "auth.json").read_text()
++
++
++def test_the_owners_own_link_is_followed(codex):
++    """Somebody keeps their Codex log-in elsewhere and links it: it stays as it is, and is reached."""
++    runtime, home, worker = codex
++    kept = home.parent / "kept.json"
++    (home / "auth.json").rename(kept)
++    (home / "auth.json").symlink_to(kept)
++    runtime._copy_host_codex_auth(worker)
++    assert "refresh-1" in (worker / "auth.json").read_text() and (home / "auth.json").is_symlink()
++
++
++def test_the_folder_a_worker_shares_with_the_owner_is_left_alone(codex):
++    """A Worker whose Codex folder is the owner's own: its file is the log-in itself, never a copy to take away."""
++    runtime, home, _ = codex
++    runtime._copy_host_codex_auth(home)
++    assert not (home / "auth.json").is_symlink() and "refresh-1" in (home / "auth.json").read_text()
+diff --git a/scripts/host.py b/scripts/host.py
+index e57a33c..27b6a31 100644
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -364,6 +364,13 @@ def probe(config: dict, instance: str, env: dict) -> dict:
+     return result
+ 
+ 
++def let_go_of_sign_in(state: Path) -> None:
++    """While xPerfect is stopped its Workers' folders lead to no Codex log-in: an earlier release can lay its own."""
++    link = state / "data" / ".codex-auth"
++    if link.is_symlink():
++        link.unlink(missing_ok=True)
++
++
+ def shutdown(children: dict) -> None:
+     for child in children.values():
+         if child.poll() is None:
+@@ -457,6 +464,7 @@ def serve(state: Path) -> None:
+         error = str(exc)
+     finally:
+         shutdown(children)
++        let_go_of_sign_in(state)
+         Path(sock_path).unlink(missing_ok=True)
+         if error:
+             write_json(state / "startup.json", {"status": "failed", "error": error})
+@@ -471,6 +479,7 @@ def stop_services(state: Path) -> None:
+                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+             except BlockingIOError:
+                 raise RuntimeError("Startup or shutdown is still in progress. Retry shortly; no other process was stopped")
++            let_go_of_sign_in(state)  # (a service that was killed could not)
+         print("xPerfect is stopped.")
+         return
+     deadline = time.monotonic() + 25

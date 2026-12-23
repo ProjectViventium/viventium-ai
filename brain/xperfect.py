@@ -20,6 +20,7 @@ job that waits says why (reason)."""
 import logging
 import asyncio
 import contextlib
+import errno
 import functools
 import hashlib
 import ipaddress
@@ -27,8 +28,11 @@ import hmac
 import json
 import os
 import re
+import socket
 import stat
+import subprocess
 import time
+import unicodedata
 import weakref
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -37,6 +41,7 @@ import httpx
 from core.update_http import AsyncClient as MaintenanceClient
 
 from core import attachments
+from core.accounts import PROGRAM
 
 log = logging.getLogger("xperfect")
 DONE = {"completed", "failed", "cancelled", "interrupted", "needs_input", "blocked"}
@@ -94,7 +99,7 @@ ROOM_WAIT = 120.0  # s: the most a run of Light's own waits for room (never more
 # test, a probe, an eval, the bench) never makes Workers there: they would run on their real accounts and records.
 LIVE_APIS = {8866, 8876}
 LIVE_STATES = {"state-cloud", "state-local"}
-GROK_APPROVAL_EXPIRED = "The Grok Worker stopped because its approval request expired."
+GROK_APPROVAL_EXPIRED = "The job stopped because its request ran out before it was answered."
 APPROVAL_PREVIEW_VERSION = 4
 GROK_START_STOPS = {
     "provider_auth_timeout": "Grok authentication did not answer in time. Try the job again.",
@@ -120,6 +125,29 @@ class PlaceBusy(RuntimeError):
 class Unreachable(RuntimeError):
     """xPerfect did not answer for a minute while a job was followed: its work may still be running and its result may
     still come (a restarting xPerfect is not a failed job). The caller decides what to say; the job is not failed here."""
+
+
+def hers() -> bool:
+    """Whether this is a part of their live Light, which vx started (VX_RUNTIME=live): tests, probes and the bench never are."""
+    return os.environ.get("VX_RUNTIME") == "live"
+
+
+_back: subprocess.Popen | None = None  # (this process's own ./vx keep workers, while it is at work)
+
+
+def bring_back() -> subprocess.Popen:
+    """Her Workers started again at once, for a job that waits: ./vx keep workers, the keeper's own way with its gates and
+    the one lock of every start, so beside an update, a restart or a start at work it waits, looks again and starts
+    nothing twice. One at a time here: jobs asked for together wait for the same one. A session of its own, its words in
+    a file: it ends what it began also when the call that asked is over."""
+    global _back
+    if _back is None or _back.poll() is not None:
+        from core.state import log_file
+        from settings.store import ROOT, clean_env
+        with log_file("workers-asked.log") as said:
+            _back = subprocess.Popen(["/bin/bash", str(ROOT / "vx"), "keep", "workers"], cwd=ROOT, env=clean_env(),
+                                     stdin=subprocess.DEVNULL, stdout=said, stderr=said, start_new_session=True)
+    return _back
 
 
 class SteerRefused(RuntimeError):
@@ -262,6 +290,7 @@ ROUTE_DOWN = {"provider_rate_limited", "provider_quota_exhausted", "provider_aut
               "provider_temporarily_unavailable", "provider_response_failed", "provider_response_deadline_exceeded",
               "provider_progress_stalled", "provider_model", "provider_readiness", "provider_native",
               "model_configuration_required",  # (the chosen model is not there for this account: another route may have it)
+              *PROGRAM,  # (its program is not there, or gave no answer at its start: another AI's may, core/accounts)
               "provider_forbidden",  # (a run its provider refused with its typed 403: forbidden(); a turn: patch 0038)
               *GROK_START_STOPS}  # xPerfect emits these auth codes only before prompting Grok.
 
@@ -468,14 +497,14 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
         header["Tool namespace"] = namespace
     if kind == "edit":
         if diffs and "path" in args and list(diffs) != [args["path"]]:
-            return summary, "The native target does not match the file changes.", False
+            return summary, "The request names one file and changes another.", False
         changes = _approval_edits(operation, targets, diffs, args)
         if not changes:
-            return summary, "The change can't be shown." if targets else "The Worker did not provide a target.", False
+            return summary, "The change can't be shown." if targets else "The request names no file.", False
     elif kind == "execute":
         command = args.get("command")
         if not isinstance(command, str) or not command.strip():
-            return summary, "The Worker did not provide a command.", False
+            return summary, "The request holds no command.", False
         # block_until_ms (grok-build): how long the tool waits for the command, shown as given.
         wait = args.get("block_until_ms")
         if (operation not in ("execute", "run_terminal_command") or diffs or targets
@@ -518,6 +547,75 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
     return summary, "The effect can't be shown exactly.", False
 
 
+# What of an exact preview a person reads under Details, by its name there ("": it needs none), in the order it stands.
+_READING = {"Command": "", "Address": "", "Target": "File", "Change": "", "Before": "Before", "Old text": "Before",
+            "After": "After", "New text": "After", "Tool message": "Said by the program, not checked", "Working folder": "Folder"}
+_READING_ON = {"Runs in background": "It goes on in the background.", "Replace all": "Everywhere in this file."}
+
+
+def _in_folder(path: str, folder: str) -> str:
+    """A file's name inside a folder, when its whole path surely lies there as it is written and the short name reads
+    like no other place (~, a space before a slash); else its path as it came."""
+    inside = path[len(folder) + 1:] if folder.strip("/") and path.startswith(folder + "/") else ""
+    elsewhere = inside.startswith("~") or inside != inside.lstrip() or {"", ".", ".."} & set(inside.split("/"))
+    return path if elsewhere else inside
+
+
+def _in_codes(text: str, name: bool) -> str:
+    """The same with each sign written out that may only look like another one (a letter of another alphabet, a slash
+    that is none); "" if there is none. In a command and an address that is every sign that is not plain. In a file's
+    name a western letter that is plain to see stays (é, ø, ß), also as macOS writes it: the letter, then its accent."""
+    unusual = _UNUSUAL if name else _NOT_PLAIN
+    def whole(pair: re.Match) -> str:
+        one = unicodedata.normalize("NFC", pair[0])
+        return one if len(one) == 1 and not unusual.match(one) else pair[0]
+    if name:
+        text = re.sub("[A-Za-z][\u0300-\u036f]", whole, text)
+    return unusual.sub(lambda sign: f"\\u{{{ord(sign[0]):x}}}", text) if unusual.search(text) else ""
+
+
+_NOT_PLAIN = re.compile("[^\x00-\x7f]")
+_UNUSUAL = re.compile("[^\x00-\x7f\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u00ff]")
+_ODD_SPACE = re.compile("[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
+
+
+def approval_reading(details: str, complete: bool, request: str, own_folder: str = "") -> list[list[str]]:
+    """What stands under Details of a request, for a person: [its name, its text] of all it would do (a sentence is a
+    name without a text), from its exact preview. Left out is only what changes nothing here: the tool's own name and
+    kind, what the program calls the request (its title, its description) and its answers, how long it waits, and the
+    folder made for this job (own_folder), also where a file in it is named by its whole path. What the eye cannot tell
+    of a command, an address or a name stands there once more in codes; of a file's text its odd spaces are told, and the
+    page writes out what hides or turns it and a letter of another alphabet in a Latin word. One that cannot be shown
+    says why, and stands below as it came."""
+    if not complete:
+        return [[details, ""], *([["", request]] if request else [])]
+    header, *parts = _parse_approval(details)
+    rows = []
+    # The job's own folder too, when a name starts from it and leaves it.
+    leaves = any(isinstance(name := part.get("Target"), str) and name[:1] != "/" and ".." in name.split("/") for part in parts)
+    for part in (*parts, {} if own_folder and not leaves else {"Working folder": header.get("Working folder")}):
+        shown = {}
+        for label, name in _READING.items():
+            text = part.get(label)
+            if not isinstance(text, str) or not text and name != "After":
+                continue
+            if name == "File":
+                text = _in_folder(text, own_folder)
+            if name in ("File", "Folder"):  # (a name stays one line, in the way the page writes a sign out)
+                text = text.replace("\\", "\\\\").replace("\n", "\\u{a}").replace("\t", "\\u{9}")
+            row = [{"File diff": "Change in the file"}.get(text, text), ""] if label == "Change" else [name, text] if text else [f"{name} (empty)", ""]
+            shown[name or label] = row  # (the same text under two labels, checked to be the same: once)
+        for name, row in shown.items():
+            rows.append(row)
+            if name in ("Command", "Address", "File", "Folder"):
+                if codes := _in_codes(row[1], name in ("File", "Folder")):
+                    rows.append(["The same, with its unusual signs as codes", codes])
+            elif name in ("Before", "After") and _ODD_SPACE.search(row[1]):
+                rows.append(["Some spaces in this text are not ordinary ones.", ""])
+        rows += [[words, ""] for label, words in _READING_ON.items() if part.get(label) is True]
+    return rows
+
+
 def _asked_address(call: dict) -> str:
     """The web address a request that can be allowed opens, wherever the request carries it; "" for any other."""
     meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
@@ -527,16 +625,31 @@ def _asked_address(call: dict) -> str:
 
 
 def approval_sentence(call: dict, complete: bool) -> str:
-    """A short question's action, from typed fields only; private contents stay in Details."""
+    """A request in one sentence, as the job's own notes keep it for her mind."""
+    return f"The Worker wants to {_approval_wish(call, complete)}."
+
+
+def approval_ask(call: dict, complete: bool) -> str:
+    """The same as the person reads it, on this Mac or on a phone: she asks, for they asked her and have never met a Worker."""
+    wish = _approval_wish(call, complete)
+    return f"I'd like to {_ASKED.get(wish, wish)}."
+
+
+_ASKED = {"run a command on this Mac": "run a command on your Mac", "use a tool whose effect cannot be shown":
+          "use a tool, but I can't show you what it would do, so it can only be denied"}
+
+
+def _approval_wish(call: dict, complete: bool) -> str:
+    """What a request would do, from typed fields only; private contents stay in Details."""
     if not complete:
-        return "The Worker wants to use a tool whose effect cannot be shown."
+        return "use a tool whose effect cannot be shown"
     meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
     operation = meta.get("name") or call.get("name") or call.get("kind")
     args = {**(call.get("rawInput") or {}), **(meta.get("input") or {})}
     if operation in ("execute", "run_terminal_command"):
-        return "The Worker wants to run a command on this Mac."
+        return "run a command on this Mac"
     if operation == "web_fetch":
-        return f"The Worker wants to open a web page on {_web_site(_asked_address(call))}."
+        return f"open a web page on {_web_site(_asked_address(call))}"
     paths = [args.get("path") or args.get("file_path")]
     paths += [block.get("path") for block in call.get("content") or [] if block.get("type") == "diff"]
     names = list(dict.fromkeys(Path(path).name for path in paths if isinstance(path, str)))
@@ -547,9 +660,9 @@ def approval_sentence(call: dict, complete: bool) -> str:
     content = args.get("content")
     if operation in ("write", "edit") and isinstance(content, str):
         lines = len(content.splitlines())
-        return f"The Worker wants to save {target} with {lines} {'line' if lines == 1 else 'lines'}."
+        return f"save {target} with {lines} {'line' if lines == 1 else 'lines'}"
     action = "read" if operation in ("read", "read_file") else "change"
-    return f"The Worker wants to {action} {target}."
+    return f"{action} {target}"
 
 
 def _approval_request(pending: dict, workspace: str) -> tuple[str, str, bool, str]:
@@ -815,6 +928,11 @@ def found_down(token: str, failure_class: str, until=None) -> None:
         found.down(token, failure_class, until=until)
 
 
+def still_open(routes: list[str], token: str, failure_class: str) -> list[str]:
+    """The routes left to try after this one failed so: a program that cannot run serves none of its accounts."""
+    return [t for t in routes if failure_class not in PROGRAM or parts(t)[0] != parts(token)[0]]
+
+
 def found_up(token: str) -> None:
     """Such a job was done on this route: that account answers. On the chat's own sign-in it ends a miss that a job
     found, never one her own mind found (her next turn on it says that)."""
@@ -834,6 +952,8 @@ def ready(token: str) -> bool:
     if token == "grok-build" and access == "0":  # (turned off for Workers: _worker refuses it)
         return False
     if _chats_out(token):
+        return False
+    if token != LOCAL and found.program_out(token):
         return False
     if token == LOCAL or not found.resting(token):
         return True
@@ -1035,6 +1155,7 @@ def _facts(run: dict) -> dict:
 
 ROOM_WHY = {"family_lane": "every Worker place here is in use", "mutation_scope": "another project is running on this "
             "computer, and projects here run one at a time", "account": "this account's runs are all in use",
+            "provider_account_busy": "this account's runs are all in use",
             "tenant": "every run allowed here is in use", "resource_pressure": "this Mac is short of memory or disk",
             "host_capacity": "this Mac is busy", "host_worker_busy": "this Worker is busy"}  # by xPerfect's class
 
@@ -1113,6 +1234,18 @@ def recorded_only(goal: dict) -> bool:
     """A goal xPerfect holds as recorded and not given to a Worker: its state "accepted", no Worker, no run. In
     xPerfect's own words an accepted goal is not a running job: nothing works on it until a dispatch gives it a run."""
     return goal.get("state") == "accepted" and not goal.get("worker_id") and not goal.get("run_id")
+
+
+def kept_for_room(goal: dict) -> bool:
+    """A goal whose dispatch xPerfect refused for room (a ROOM class), with no run yet: not refused for good. xPerfect
+    keeps it and gives it its run by itself at one of its next looks (its recover_dispatches), so its job waits. (A backup
+    refused so for a moment was told as failed; its Worker did the work seconds later, and nobody was told.)"""
+    return goal.get("state") == "blocked" and not goal.get("run_id") and goal.get("blocker") in ROOM
+
+
+def over(goal: dict) -> bool:
+    """Whether nothing of a goal runs any more or will by itself."""
+    return goal.get("state") in DONE and not kept_for_room(goal)
 
 
 def _reported(turns: list[dict], *, answered: bool = True) -> set[str] | None:
@@ -1229,7 +1362,7 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     asking = [g for g in goals if g.get("state") == "needs_input"]
     if asking:
         return {"state": "needs_input", "goals": asking}
-    if any(_pending(t) for t in turns) or any(g.get("state") not in DONE for g in goals):
+    if any(_pending(t) for t in turns) or not all(over(g) for g in goals):
         return None
     last = turns[-1]
     # (with no report of the coordinator's, the Workers' own results stand: a job none of whose goals completed, one of
@@ -1318,6 +1451,13 @@ class XPerfect:
         self.reporting = reports(local)
         self.recovery_every = recovery_every(local)  # (a goal only recorded is closed after CLOSE_CYCLES of these)
 
+    def gone(self) -> bool:
+        """Nothing runs here: this place's own port on this Mac refuses at once. A place that is slow, busy or answers with
+        an error is there."""
+        with socket.socket() as asked:
+            asked.settimeout(0.5)
+            return asked.connect_ex((self.http.base_url.host, self.http.base_url.port or 80)) == errno.ECONNREFUSED
+
     async def _call(self, method: str, path: str, body: dict | None = None) -> dict:
         real = _HANDLE.sub(r"\1", path)  # (a job's handle on her one coordinator: its conversation's own address)
         if real != path and re.fullmatch(r"/v1/coordinator/conversations/[^/?]+/stop", real):
@@ -1398,8 +1538,9 @@ class XPerfect:
     async def routes(self, order: list[str]) -> list[str]:
         """Every way a job can run, in order: for each harness, its sign-ins in their order on the Accounts page
         (core/accounts.ordered: this Mac's own, then each account you connected, until they move one); none you turned off. LOCAL (the Worker on this Mac) stays as it is. A route Light
-        last found needing a log-in or at its limit, and still resting (core/accounts.resting), goes after all the
-        others, in the same order: tried only when they are not there or fail."""
+        last found needing a log-in or at its limit, and still resting (core/accounts.resting), or whose program could not
+        be used (core/accounts.program_out), goes after all the others, in the same order: tried only when they are not
+        there or fail."""
         from core import accounts as found
         off, accounts, out = turned_off(), await self.accounts(), []
         for harness in order:
@@ -1410,7 +1551,7 @@ class XPerfect:
                 continue
             mine = [route(harness, str(a["account_id"])) for a in accounts if a.get("provider") == PROVIDER[harness]]
             out += [t for t in found.ordered([harness, *mine]) if t not in off]
-        resting = {t for t in out if t != LOCAL and (found.resting(t) or _chats_out(t))}
+        resting = {t for t in out if t != LOCAL and (found.resting(t) or _chats_out(t) or found.program_out(t))}
         return [t for t in out if t not in resting] + [t for t in out if t in resting]
 
     async def submit(self, job: str, request: str, brief: str, profile: str = "", again: bool = False,
@@ -1511,7 +1652,7 @@ class XPerfect:
         refused, conflicts, pauses, goal = None, 0, list(STEER_PAUSES), {}
         while True:
             goals = [g for g in (await self.job(conversation)).get("goals") or []
-                     if g.get("state") not in DONE and not recorded_only(g)]
+                     if not over(g) and not recorded_only(g)]
             if not goals:
                 raise RuntimeError("its work is not running any more")
             if refused is not None:  # (read again: was the goal the change was for a run xPerfect steers, and is it still?)
@@ -1552,7 +1693,7 @@ class XPerfect:
         if approval is not None:
             choice = {"Allow once": "allow_once", "Deny": "reject_once"}.get(words)
             if approval["conversation"] != conversation or choice not in approval["choices"]:
-                raise RuntimeError("That reply does not match the Worker's approval request.")
+                raise RuntimeError("That answer does not belong to this request.")
             fingerprint = approval.get("request_hash")
             if choice == "allow_once" and (approval.get("preview_complete") is not True
                                            or approval.get("preview_version") != APPROVAL_PREVIEW_VERSION
@@ -1614,7 +1755,7 @@ class XPerfect:
                                                                                           f"answer-{key}-goal")}]})
         got = await self._call("POST", f"/v1/coordinator/conversations/{conversation}/dispatch",
                                {"goal_id": goal, "worker_id": kept["worker_id"], "instruction": kept["instruction"]})
-        if not got.get("run_id"):  # (accepted but not started: not done)
+        if not got.get("run_id") and not kept_for_room(got):  # (accepted but not started: not done; kept for room: it waits)
             raise RuntimeError(f"xPerfect did not start the answer ({got.get('blocker') or got.get('state') or 'no run'})")
         return goal
 
@@ -1835,11 +1976,16 @@ class XPerfect:
             raise RuntimeError(f"xPerfect refused the Grok Worker's owner grant ({response.status_code}): {response.text[:300]}")
         return True
 
-    async def workspace(self, worker: str) -> str:
+    async def placed(self, worker: str) -> dict:
+        """A Worker as xPerfect holds it: "workspace_dir" is the folder it runs in, "workspace_root" the one it was given
+        (none: xPerfect made one for its job). {} when it does not answer."""
         try:
-            return (await self._call("GET", f"/v1/workers/{worker}")).get("workspace_dir") or ""
+            return await self._call("GET", f"/v1/workers/{worker}")
         except (httpx.HTTPError, RuntimeError):
-            return ""
+            return {}
+
+    async def workspace(self, worker: str) -> str:
+        return (await self.placed(worker)).get("workspace_dir") or ""
 
     async def deliverables(self, goal: dict, refused: list[str] | None = None) -> list[dict] | None:
         """File identities from the run's publication record, as xPerfect lists them for the run's attempt
@@ -1919,8 +2065,11 @@ class XPerfect:
             digest = item.get("sha256")
             if relative.parts and not relative.is_absolute() and ".." not in relative.parts \
                     and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+                # (where the file itself lies, when that entry is xPerfect's own copy of it: told to her, never read)
+                source = item.get("source_path")
+                source = source if isinstance(source, str) and source.isprintable() and Path(source).is_absolute() else ""
                 files.append({"workspace": str(workspace), "workspace_identity": identity,
-                              "relative": relative.as_posix(), "sha256": digest})
+                              "relative": relative.as_posix(), "sha256": digest, **({"source": source} if source else {})})
         return files
 
     async def held(self, conversation: str, turn: str, blocker) -> bool:
@@ -1954,12 +2103,14 @@ class XPerfect:
 
     async def working(self, conversation: str) -> bool:
         snap = await self.job(conversation)
-        return any(_pending(t) for t in snap.get("turns") or []) or any(
-            g.get("state") not in DONE for g in snap.get("goals") or [])
+        return any(_pending(t) for t in snap.get("turns") or []) or not all(over(g) for g in snap.get("goals") or [])
 
     async def _goal_wait(self, goal: dict) -> dict | None:
         """Whether this goal's own run waits for room, and why (its run record): {"state": "waiting", "reason", "facts",
-        "goal_id"}, else None."""
+        "goal_id"}, else None. A goal kept for room has no run yet: its class says why."""
+        if kept_for_room(goal):
+            facts = {"class": goal["blocker"]}
+            return {"state": "waiting", "reason": reason(facts), "facts": facts, "goal_id": goal.get("goal_id")}
         if goal.get("state") != "queued" or not goal.get("run_id"):
             return None
         try:
@@ -2017,16 +2168,19 @@ class XPerfect:
                 if (len(matching) == 1 and isinstance(matching[0], str) and matching[0]
                         and ids.count(matching[0]) == 1):
                     choices[kind] = matching[0]
-            workspace = await self.workspace(worker)
-            summary, details, can_allow, full_request = _approval_request(
-                item, workspace if isinstance(workspace, str) else "")
+            place = await self.placed(worker)
+            workspace = where if isinstance(where := place.get("workspace_dir"), str) else ""
+            own_folder = workspace if "workspace_root" in place and not place["workspace_root"] else ""
+            summary, details, can_allow, full_request = _approval_request(item, workspace)
             if not can_allow:
                 choices.pop("allow_once", None)
             digest = hashlib.sha256(full_request.encode("ascii")).hexdigest() if full_request else None
             address = _asked_address(native["toolCall"]) if can_allow else ""
             return {"state": "needs_input", "output_text": summary, "approval_details": details,
                     "approval_request": full_request,
+                    "approval_reading": approval_reading(details, can_allow, full_request, own_folder),
                     "approval_sentence": approval_sentence(native.get("toolCall") or {}, can_allow),
+                    "approval_ask": approval_ask(native.get("toolCall") or {}, can_allow),
                     "approval_address": address,
                     "approval": {"conversation": conversation, "worker_id": worker, "run_id": run,
                                  "attempt_id": attempt, "request_id": request_id, "goal_id": goal["goal_id"],
@@ -2103,7 +2257,8 @@ class XPerfect:
                 snap = {**snap, "goals": [g for g in snap.get("goals") or [] if g.get("goal_id") == goal_id]}
             goals = snap.get("goals") or []
             observed(snap)
-            queued = [g for g in goals if g.get("state") == "queued" and g.get("failure_class") in CAPACITY_WAIT]
+            queued = [g for g in goals if kept_for_room(g)
+                      or (g.get("state") == "queued" and g.get("failure_class") in CAPACITY_WAIT)]
             now_held = {(g.get("goal_id"), g.get("run_id")) for g in queued} | (
                 {("turn", held["turn_id"])} if held else set())
             if held and ("turn", held["turn_id"]) not in waiting_now:  # (its message not read yet: it waits for room)
@@ -2126,7 +2281,7 @@ class XPerfect:
                 # (a job sat 3 minutes behind Claude's limit, then failed): that is the route down too.
                 if goal.get("failure_class") in ROUTE_DOWN and goal.get("state") in ("queued", "claimed"):
                     return await self._route_down(goal["failure_class"], goal)
-                if goal.get("state") in ("failed", "blocked"):
+                if goal.get("state") in ("failed", "blocked") and over(goal):
                     failure = goal.get("failure_class") or (await self._call(
                         "GET", f"/v1/coordinator/conversations/{conversation}/goals/{goal['goal_id']}/result?max_chars=200")).get("failure_class")
                     if failure in ROUTE_DOWN:
@@ -2139,7 +2294,7 @@ class XPerfect:
                     if offer := await self._grok_approval(conversation, goal, seen_approval, held_open):
                         return offer
             ended = {(g.get("goal_id"), g.get("run_id"), g.get("active_attempt_id")) for g in goals} if all(
-                g.get("state") in DONE for g in goals) else set()
+                over(g) for g in goals) else set()
             if ended != finished:
                 finished, quiet_since = ended, time.time() if ended else None
             wait_for_report = self.reporting and not own_words

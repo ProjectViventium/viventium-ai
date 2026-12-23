@@ -1052,6 +1052,7 @@ class Telegram:
                 return True
             texts, heard, voice = [], [], False  # (his words and his files, in the order sent: core/attachments.message)
             silent = True  # (nothing in these messages but voice notes with no words in them)
+            as_heard = False  # (words of a voice note of his were heard)
             missed, received, status = [], asyncio.Event(), None  # (his files that did not arrive, with their messages)
             clock = lambda: getattr(self.bot, "clock", time.monotonic)()  # noqa: E731 (the files' clock: a turn with files)
             if any(_media(msg) or _voice(msg) for msg in msgs):
@@ -1101,6 +1102,7 @@ class Telegram:
                         note("heard", seconds=round(time.time() - started, 2), text=words)
                         # Marked, in this turn and in the history: she heard them ("I'm text only" to a voice note).
                         texts.append(words if ours else "(voice note) " + words)
+                        as_heard = as_heard or not ours
                     texts.append(said)
             finally:
                 received.set()
@@ -1153,7 +1155,8 @@ class Telegram:
             await self._sync_voice_tool()
             turn_ctx = self.queen.chat_ctx.copy()
             turn_ctx.items = [item for item in turn_ctx.items if item.id != words.id]
-            spoken_back = voice and voice_on()  # (the voice switch off: her answer is text)
+            # (the voice switch off, or none of his voice heard: her answer is text, and nothing tells her that she heard it)
+            spoken_back = as_heard and voice_on()
             # (the runtime acts on his own words only, never on what a file says)
             text = attachments.said(words)
             await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id,

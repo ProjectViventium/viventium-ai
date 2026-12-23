@@ -70,7 +70,9 @@ def _news(kept: dict) -> list[tuple[str, dict, list]]:
     for name, came in first.items():
         had = kept.get(name) or {}
         known = {m["id"] for m in had.get("models", ())} | set(had.get("gone") or ())
-        new = [{k: v for k, v in m.items() if k not in ("default", "tiers") or not had} for m in came["models"] if m["id"] not in known]
+        # (beside what the program itself has said here, when it has: a choice, and never one that stands at once)
+        new = [{**{k: v for k, v in m.items() if k not in ("default", "tiers") or not had}, **({"aside": True} if had else {})}
+               for m in came["models"] if m["id"] not in known]
         out += [(name, came, new)] if new else []
     return out
 
@@ -78,6 +80,20 @@ def _news(kept: dict) -> list[tuple[str, dict, list]]:
 def model(program: str, model_id: str) -> dict:
     """What this program says of this model; {} when it does not name it."""
     return next((m for m in (programs().get(program) or {}).get("models") or () if m.get("id") == model_id), {})
+
+
+def had(program: str, model_id: str, version: str, account: object, listed: list, home: object = None) -> bool:
+    """Whether this program named this model here before to the very sign-in it says it has now (account, its own answer): what
+    it does not name now, it took back. Not where another sign-in had it, nor where the program is older than the one that
+    named it, nor where it only names (listed) what is built into it, its server out of reach (home: its own, as it says)."""
+    ask = asker()  # (the kept list itself: what this version came with beside it was no one's yet)
+    kept = ask.read(file()).get(program) or {} if ask else {}
+    if not ask or not (whose := ask._whose(account)) or whose != kept.get("whose") \
+            or ask.codex_answer(listed, True, whose, home)["built_in"]:
+        return False
+    listed = any(m["id"] == model_id and not m.get("aside") for m in kept.get("models") or ())
+    return (listed or bool((kept.get("gone", {}).get(model_id) or {}).get("sure"))) \
+        and ask.numbers(version) >= ask.numbers(kept.get("version") or "")
 
 
 def fast_tier(provider: str, model_id: str, env=None) -> str:
@@ -125,7 +141,7 @@ def begin(kept: Path) -> None:
             ask.keep(kept, name, {**came, "whole": name != "claude-code"}, came["version"])
 
 
-def keep(program: str, said: object, version: str = "") -> threading.Thread:
+def keep(program: str, said: object, version: str = "", home: object = None) -> threading.Thread:
     """An answer her chat already has joins the list, off the conversation's own thread; whatever is wrong with it, the
     conversation goes on and the list stays."""
     kept = file()  # (named here: what starts now is written where it belongs, whatever changes meanwhile)
@@ -133,7 +149,7 @@ def keep(program: str, said: object, version: str = "") -> threading.Thread:
     def work() -> None:
         try:
             if ask := asker():
-                answer = ask.claude_answer(said) if program == "claude-code" else ask.codex_answer(said)
+                answer = ask.claude_answer(said) if program == "claude-code" else ask.codex_answer(said, home=home)
                 begin(kept)
                 ask.keep(kept, program, answer, version)
         except Exception:  # noqa: BLE001
@@ -154,7 +170,7 @@ def refresh_soon(older_than: float = FRESH) -> bool:
     global _started
     if os.environ.get("VX_SETTINGS_OFFLINE") or time.monotonic() - _started < 60 or not (found := asker()):
         return False
-    if 0 <= time.time() - found.asked_at(file()) < older_than:
+    if 0 <= time.time() - found.asked_at(file()) < how_old(older_than):
         return False
     _started = time.monotonic()
     subprocess.Popen(["/usr/bin/nice", "-n", "15", sys.executable, "-m", "core.offered"], cwd=CODE, stdin=subprocess.DEVNULL,
@@ -162,10 +178,33 @@ def refresh_soon(older_than: float = FRESH) -> bool:
     return True
 
 
+def how_old(seconds: float) -> float:
+    """How old the kept list may be: as old as asked, but 0.0 where Codex's sign-in was written since the programs were
+    last asked. Another account can have another list."""
+    from core.chatgpt_sign_in import codex_home
+    try:
+        return 0.0 if os.stat(codex_home() / "auth.json").st_mtime > asker().asked_at(file()) else seconds
+    except (OSError, AttributeError):
+        return seconds
+
+
+def _not_connected() -> dict:
+    """The programs that are left alone now, as the asker takes it. Grok's, until its plan or its key is connected here: it
+    has no way to say whether anyone is signed in (core/harness_status), and to ask it anything is to start it on the
+    person's own sign-in. Not known is not connected."""
+    try:
+        from settings import runtime
+        if runtime.own_signed_in("grok_mind") or runtime.has_key("XAI_API_KEY", dict(os.environ)):
+            return {}
+    except Exception:  # noqa: BLE001
+        pass
+    return {"grok-build": os.devnull}
+
+
 def ask(older_than: float = 0.0) -> dict:
     """Every program here asked for its models, and the list kept: {program: "" or why it gave no list}."""
     begin(file())
-    return found.refresh(file(), local=_local(), older_than=older_than) if (found := asker()) else {}
+    return found.refresh(file(), programs=_not_connected(), local=_local(), older_than=older_than) if (found := asker()) else {}
 
 
 def _local() -> str:
@@ -182,4 +221,4 @@ def _local() -> str:
 
 if __name__ == "__main__":
     os.umask(0o077)
-    print(time.strftime("%F %T"), "models", ask(FRESH))
+    print(time.strftime("%F %T"), "models", ask(how_old(FRESH)))

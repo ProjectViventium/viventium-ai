@@ -108,7 +108,7 @@ const markOf = (room: string) => createHash('sha256').update(room).digest('hex')
 
 /** Whether that room is hers: her agent waits in it for a return (route.ts KEPT), or is on her way to it. */
 export async function hers(room: string): Promise<boolean> {
-  if ((await since(`${markOf(room)}.coming`)) < 90_000) return true;
+  if ((await since(`${markOf(room)}.coming`)) < 210_000) return true;
   return (await rooms().listParticipants(room)).some((one) => one.kind === AGENT);
 }
 

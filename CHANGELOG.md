@@ -2,6 +2,107 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 163 · 23 December 2026
+
+A new Mac is ready to talk sooner, and Viventium AI no longer signs you out of Codex.
+
+- A new Mac? Press Connect once. The sign-in page opens as soon as it can, the rest gets ready while you sign in.
+- macOS asks about your folders while you set up, not in the middle of a job.
+- After its very first hello, Talk turns on by itself if Viventium AI can already hear you. Simply answer.
+- Chat and Workers now offer the same models of your accounts, in the same order. New ones appear by themselves.
+- Something needs your OK? Viventium AI asks you in plain words, and Details shows what it would do.
+- No room for a longer job right now? It waits until there is, and then you get its result.
+
+### Also in this release
+
+- Talk turns on by itself only that one time. It goes off again when you answer by typing, when you tap it, or after a
+  while without a word.
+- Once local speech is ready, Talk in the menu bar keeps your first words, also when you speak right after the press.
+- A finished job's result can come sooner.
+- A longer job that could not begin on a busy Mac starts again by itself, also while you watch it.
+- A program for longer jobs that is slow to answer on a busy Mac no longer counts as missing. If it cannot run, your
+  backup takes the job, if you have one.
+- You ask for a longer job while the part that does it is not running? It starts by itself, and your job begins.
+- You added a second Claude account? Its sign-in should now renew itself during a longer job.
+- Grok as your only account? The thoughts of the Subconscious work now, without looking things up.
+- A reminder comes while you work in another app? Your Mac now shows it, or Telegram brings it if you connected that.
+- You allowed your calendar? Ask about tomorrow right after setup, and its events are in the answer.
+- Your Wi-Fi goes off while you type, or while you talk from the menu bar? The conversation now holds. On a Mac with 32
+  GB of memory or more, the model on your Mac then answers.
+- A key pasted with a space or a line break works now.
+- The first window stays still. A row changes only when there is an answer, or when you press something.
+- You come with a job of your own? Viventium AI starts with it, without a tour.
+- Your Mac has 32 GB of memory or more, and you connected an account? The conversation now opens while the big model for
+  your Mac still downloads.
+- Less has to download before the first conversation.
+- Grok as your only account? Viventium AI begins to get to know you as soon as you have signed in and allowed your
+  folders. The conversation does not wait for that.
+- You connected Grok, and your Claude or ChatGPT plan is out of usage in the first 24 hours after you set up? Viventium
+  AI now begins to get to know you all the same. Grok then gets the beginning of up to 12 recent notes at a time from
+  the folders you allow.
+- macOS asks for your microphone during setup only if Viventium AI can already listen on your Mac.
+- Your Mac has 8 GB of memory and is already set up? macOS asks once for Desktop and Downloads when you next open the
+  window.
+- Something of Viventium AI stops on your first day? It comes back by itself while the app is open, also before you have
+  restarted your Mac.
+- An update no longer gives up because a busy Mac was slow with its first answer.
+- On a small Mac that is busy, a conversation that needs long to begin now begins. Before, it was ended and started
+  over.
+- One account that can do longer jobs is enough. Settings no longer asks for another one for the Workers.
+- You ask where a finished file is? You hear the place where it was really saved.
+- Your Mac is offline, and you ask for something from the web? Viventium AI now says that it cannot look it up.
+- On a small Mac where hearing needs a key, a voice note gets its answer in writing, with the reason and what to add.
+- A picture that does not come no longer leaves a broken sign. It is asked for again until it is there.
+- Did you set Viventium AI's awake hours to end after midnight? It now checks in with you until then.
+- One unreadable character in what a longer job wrote? You still get its result now.
+- ChatGPT no longer offers the model you chose? The first one on your account's list answers until yours is back.
+  Settings tells you.
+- Did you ever use AssemblyAI to hear you, with your own key, and did it fail? The log on your Mac could then hold that
+  key. Viventium AI now takes it out and no longer writes it there. To be safe, make a new key at AssemblyAI, put it in
+  Settings and delete the old one.
+- Claude Code and Codex now use their own sign-in on your Mac, where they keep it. Viventium AI no longer copies the
+  Codex one.
+- On a busy Mac, a job on Claude no longer stops because Viventium AI thinks you are signed out.
+- The safety copy made before an update no longer holds a sign-in.
+- A power cut can damage the index with which Viventium AI searches its memory. When it finds such damage, it now makes
+  a new one from its notes.
+- Ask about one line in a long note, and Viventium AI now finds it more often.
+- The face of Viventium AI is there as soon as the window opens. It speaks of waiting only when that takes more than a
+  moment.
+- The Worker you ticked in Settings keeps its model, also after an update.
+- On a Mac with less than 32 GB of memory, Settings no longer picks a backup model that this Mac cannot run.
+- In a long conversation, the face may react a little later again. Making it quicker could make you wait longer for the
+  answer.
+- For Terminal: `./vx status` now says which parts your Mac does not use. Before, it called them down.
+- Known limits:
+  - ChatGPT as your only account on a Mac with less than 32 GB of memory? Feelings, the summaries of your talks and,
+    without Codex, the thoughts of the Subconscious wait until you connect Claude or Grok.
+  - On a very busy Mac, a longer job can still fail now and then. Ask for it once more.
+  - A longer job on a second Claude account that you added in Settings cannot use your Chrome. Of your own Claude folder
+    it has the skills, commands and agents, not your plugins, settings or CLAUDE.md.
+  - You began with ChatGPT, nobody could take on longer jobs, and you connected Grok later? Grok does them now, but
+    Settings does not show it as ticked yet, and a tick there is refused.
+  - Did your Mac lose power in the middle of an update? Give Viventium AI some time, more on a busy Mac. It sorts that
+    out by itself.
+  - Grok can be slow at busy hours. If it takes too long to begin, Viventium AI tells you. Then ask again.
+  - Has the hello already begun? Let it finish before you speak. On your Mac, what you say during it is not heard yet.
+  - Talk in the menu bar does not keep your first words while local speech is still getting ready.
+  - Does getting ready take long after you pressed Talk? Press Talk again and repeat what you said.
+  - On a call with online hearing, a long time offline can still end the call. Close the window and open it again.
+  - Grok as your only account? The deeper feeling usually shows on the face a little later.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - You may still hear one result twice now and then, or see the link to a file twice.
+  - On an older version, and this update has not come? Close the window, then open Viventium AI once more.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then
+    twice for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - On a busy Mac, a face you pick can take a moment to show on the other device. The last one you picked stays.
+  - A reminder can come late.
+  - Your Wi-Fi goes off while you talk in the window? The change to the model on your Mac can still take a while.
+
 ## 0.5.3 · release 161 · 23 December 2026
 
 You restarted your Mac while an update was waiting? Viventium AI now starts without waiting for it.
@@ -419,7 +520,7 @@ The first full release of Viventium AI.
 - Deep Memory looks through what you said and kept while Viventium AI answers, and what it finds comes in beside its
   answer.
 - Its memory's index loads in the background when it starts.
-- Its memory search also reaches your older Viventium history.
+- Its memory search also reaches your older history.
 
 ### One conversation, with work beside it
 
@@ -765,7 +866,7 @@ follows background work through to the end.
   answer comes, you know why. It replaces the line that showed after a turn kept quiet.
 - A Stop button in the chat: while Viventium AI is thinking or answering, the send button becomes Stop (with nothing
   typed). It ends that answer at once; work already handed off goes on.
-- The line "Viventium is an AI." under the message box is gone.
+- The line under the message box is gone.
 - Settings: Brain has "View live" (its live brain) beside "Speed and smarts".
 - The menu-bar panel says what each control is: Listen only is "Listen but don't talk"; Local is "Run everything
   locally: maximum privacy, works fully offline"; Hybrid is "Hybrid: a good balance of privacy, speed and

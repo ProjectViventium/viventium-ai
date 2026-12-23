@@ -1,0 +1,711 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 14ac67d..d48fdc0 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -3987,6 +3987,8 @@ class BaseCliWorkerRuntime:
+             self.workers_dir.mkdir(parents=True, exist_ok=True)
+         self.binary = os.environ.get(self.binary_env_var, self.binary_name)
+         self._process_lock = Lock()
++        self._workspace_locks: dict[str, Lock] = {}
++        self._workspaces_given_to_runs: set[str] = set()
+         self._active_processes: dict[str, subprocess.Popen[str]] = {}
+         self._stop_reasons: dict[tuple[str, str | None, str], str] = {}
+         self._live_telemetry_lock = Lock()
+@@ -4970,6 +4972,17 @@ class BaseCliWorkerRuntime:
+                     )
+                 if not safe_payload.get("process_start_identity"):
+                     process_start_identity = self._process_start_identity(process_pid)
++                    # An empty look says nothing about a program this process started and
++                    # still holds: look again before its start is judged.
++                    for _ in range(2):
++                        if (
++                            process_start_identity
++                            or spawned_process is None
++                            or spawned_process.poll() is not None
++                        ):
++                            break
++                        time.sleep(0.2)
++                        process_start_identity = self._process_start_identity(process_pid)
+                     if process_start_identity:
+                         safe_payload["process_start_identity"] = process_start_identity
+         if "instruction" in safe_payload:
+@@ -7247,24 +7260,17 @@ class BaseCliWorkerRuntime:
+                 except (TypeError, ValueError):
+                     expected_pid = 0
+                     expected_group = 0
+-                expected_identity = str(
+-                    expected_session.get("process_start_identity") or ""
+-                ).strip()
+                 if (
+                     spawned_process is None
+                     or spawned_process.pid != expected_pid
+                     or expected_pid <= 0
+-                    or not expected_identity
+                 ):
+                     raise RuntimeErrorBase(
+                         "The exact host startup process identity is ambiguous."
+                     )
++                # A program this process started and has not reaped keeps its PID, so its
++                # own handle names it exactly, also when no look at its start answers.
+                 if spawned_process.poll() is None:
+-                    current_identity = self._process_start_identity(expected_pid)
+-                    if current_identity != expected_identity:
+-                        raise RuntimeErrorBase(
+-                            "The exact host startup process identity changed."
+-                        )
+ 
+                     def signal_exact(sig: signal.Signals) -> None:
+                         try:
+@@ -7272,19 +7278,35 @@ class BaseCliWorkerRuntime:
+                                 os.killpg(expected_group, sig)
+                             else:
+                                 os.kill(expected_pid, sig)
+-                        except ProcessLookupError:
++                        except (ProcessLookupError, PermissionError):
++                            # It ended meanwhile; only the wait below proves that.
+                             return
+ 
+-                    signal_exact(signal.SIGTERM)
+-                    try:
+-                        spawned_process.wait(timeout=5)
+-                    except subprocess.TimeoutExpired:
++                    # A later try comes from the pass that also renews every lease, and has
++                    # given its grace already: it does not wait for a polite end again.
++                    if expected_session.get("termination_unconfirmed") is not True:
++                        signal_exact(signal.SIGTERM)
++                        try:
++                            spawned_process.wait(timeout=5)
++                        except subprocess.TimeoutExpired:
++                            pass
++                    if spawned_process.poll() is None:
+                         signal_exact(signal.SIGKILL)
+-                        spawned_process.wait(timeout=2)
++                        try:
++                            spawned_process.wait(timeout=2)
++                        except subprocess.TimeoutExpired:
++                            pass
+                 if spawned_process.poll() is None:
+                     raise RuntimeErrorBase(
+                         "The exact host startup process did not stop."
+                     )
++                end_native_tree = getattr(self, "_end_refused_start_native_tree", None)
++                if callable(end_native_tree) and not end_native_tree(
++                    worker_id, expected_session
++                ):
++                    raise RuntimeErrorBase(
++                        "What the refused startup had claimed did not stop."
++                    )
+                 if not self._clear_process(
+                     worker_id, expected_process=spawned_process
+                 ):
+@@ -7304,6 +7326,13 @@ class BaseCliWorkerRuntime:
+                         str(expected_session.get("host_slot_token") or "").strip() or None
+                     ))
+         except Exception as exc:
++            if expected_session.get("termination_unconfirmed") is not True:
++                logger.warning(
++                    "Run %s is held: its refused start could not be proven ended (%s). "
++                    "Every lease pass tries again.",
++                    str(expected_session.get("run_id") or ""),
++                    exc,
++                )
+             self._mark_rejected_run_start_unconfirmed(
+                 worker_id, expected_session
+             )
+@@ -7410,6 +7439,30 @@ class BaseCliWorkerRuntime:
+             return False
+         return str(getattr(inspection, "status", "") or "") == "confirmed_absent"
+ 
++    def _end_held_run_start(self, worker_id: str, run_id: str) -> bool:
++        """Try again to end a refused host start whose program this process still holds."""
++
++        session = self._read_active_session(worker_id)
++        with self._process_lock:
++            process = self._active_processes.get(worker_id)
++        if (
++            process is None
++            or not session
++            or session.get("termination_unconfirmed") is not True
++            or str(session.get("run_id") or "") != run_id
++            or str(session.get("container_id") or "").strip()
++        ):
++            return False
++        try:
++            self._cleanup_rejected_run_start(
++                worker_id=worker_id,
++                expected_session=session,
++                spawned_process=process,
++            )
++        except RunStartupRejectedError:
++            return False
++        return True
++
+     def cleanup_unconfirmed_run_start(
+         self,
+         worker: dict,
+@@ -7420,12 +7473,17 @@ class BaseCliWorkerRuntime:
+ 
+         A replacement active-session file is never cleanup authority. Docker is
+         targeted by immutable container id + exact screen/run identity; host mode
+-        is targeted by PID start identity. Absence of that old generation is a
+-        successful cleanup proof, while ambiguity fails closed.
++        is targeted by this process's own handle, else by PID start identity.
++        Absence of that old generation is a successful cleanup proof, while
++        ambiguity fails closed.
+         """
+ 
+         worker_id = str(worker.get("worker_id") or "").strip()
+         expected_run_id = str(run_id or "").strip()
++        if worker_id and expected_run_id and self._end_held_run_start(
++            worker_id, expected_run_id
++        ):
++            return True
+         identity_kind = str(lease_identity.get("identity_kind") or "").strip()
+         try:
+             expected_pid = int(lease_identity.get("pid") or 0)
+@@ -13275,7 +13333,30 @@ raise SystemExit(exit_code)
+                 "private_project_dir": str(private_project),
+                 "native_private_project": str(private_project)}
+ 
++    def _workspace_is_a_runs(self, worker: dict) -> bool:
++        """This call carries no run's own id, and the worker has been given a run before."""
++        return not worker.get("_active_run_id") and bool(
++            worker.get("last_run_id") or str(worker["worker_id"]) in self._workspaces_given_to_runs
++        )
++
+     def _materialize_workspace(self, worker: dict, workspace: Path) -> None:
++        # The one way to a worker's files. A run writes them with what only that run is given
++        # (its own tools). Every other call (a live view, a terminal, Files, a resume) knows the
++        # stored worker alone and would take them away again: from the worker's first run on it
++        # writes none of them. One that is writing before that is waited for by the first run.
++        worker_id = str(worker["worker_id"])
++        with self._workspace_locks.setdefault(worker_id, Lock()):
++            if worker.get("_active_run_id"):
++                self._workspaces_given_to_runs.add(worker_id)
++            elif self._workspace_is_a_runs(worker):
++                workspace.mkdir(parents=True, exist_ok=True)
++                return
++            else:
++                self._write_worker_workspace(worker, workspace)
++                return
++        self._write_worker_workspace(worker, workspace)
++
++    def _write_worker_workspace(self, worker: dict, workspace: Path) -> None:
+         root = self._host_workspace_root(worker)
+         root.mkdir(parents=True, exist_ok=True)
+         if not os.access(root, os.W_OK):
+@@ -14073,10 +14154,21 @@ raise SystemExit(exit_code)
+ 
+     def reconcile_worker(self, worker: dict) -> RuntimeInfo:
+         worker_id = str(worker["worker_id"])
+-        pid = self._active_pid(worker_id)
++        # The session first: a start of this process has its handle before its session.
++        active_session = self._read_active_session(worker_id)
++        with self._process_lock:
++            own = self._active_processes.get(worker_id)
++        own_is_live = own is not None and own.poll() is None
++        pid = own.pid if own_is_live else self._active_pid(worker_id)
+         if pid:
+-            active_session = self._read_active_session(worker_id)
+-            if active_session:
++            # A run may be queued again after a refused start only because its program
++            # cannot have acted. So a refused start is never let go, and one this process
++            # made itself is let go by that start alone, once it is confirmed.
++            if (
++                active_session
++                and active_session.get("termination_unconfirmed") is not True
++                and not own_is_live
++            ):
+                 try:
+                     self._release_durable_host_process(active_session)
+                 except (OSError, RuntimeErrorBase) as exc:
+@@ -14085,7 +14177,11 @@ raise SystemExit(exit_code)
+                         extra={"worker_id": worker_id, "error": str(exc)},
+                     )
+         with self._process_lock:
+-            if pid:
++            if own_is_live or worker_id in self._host_slot_tokens():
++                # A run this process makes takes and gives back its place itself. By now it
++                # may have ended: a look changes nothing of it, in either direction.
++                pass
++            elif pid:
+                 lane = self._host_capacity_lane(worker)
+                 active = self._host_active_slots().get(lane)
+                 if not active or active == worker_id:
+@@ -14251,6 +14347,22 @@ raise SystemExit(exit_code)
+             return None
+         return child if isinstance(child, dict) else False
+ 
++    def _end_refused_start_native_tree(
++        self, worker_id: str, session: dict[str, object]
++    ) -> bool:
++        """End what a refused start holds beside its supervisor; True only with proof.
++
++        It was never let go, so that is at most a warm program it had claimed. A
++        native child on record would contradict this and must be gone as well.
++        """
++
++        child = self._session_native_child(worker_id, session)
++        return (
++            self._stop_external_native_generation(worker_id, session)
++            and child is not False
++            and (child is None or self._end_recorded_native_child(child))
++        )
++
+     def _native_child_proven_gone(self, child: dict[str, object]) -> bool:
+         try:
+             pid = int(child.get("pid") or 0)
+@@ -15941,7 +16053,8 @@ raise SystemExit(exit_code)
+         url: str | None = None,
+         run_id: str | None = None,
+     ) -> dict[str, object]:
+-        info = self.ensure_worker_ready(worker)
++        # (a button pressed on a run's own account comes with that run's id, and is a look too)
++        info = self.ensure_worker_ready({**worker, "_active_run_id": ""})
+         notes = {
+             "terminal": "Host-native workers expose terminal takeover through the local terminal target.",
+             "files": "Opened the host workspace in the system file browser.",
+@@ -16886,6 +16999,8 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+ 
+     def ensure_worker_ready(self, worker: dict) -> RuntimeInfo:
+         info = HostNativeCliMixin.ensure_worker_ready(self, worker)
++        if self._workspace_is_a_runs(worker):
++            return info
+         # An explicit local host Codex worker has an isolated CODEX_HOME, so it
+         # needs the same owner-local login baseline even when no optional MCP,
+         # personality, or developer-instruction bundle was supplied.  Automatic
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index c6232b1..9bd3402 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -6358,7 +6358,9 @@ class WorkersProjectsService:
+                 min_value=0,
+                 max_value=10000,
+             )
+-        return _bounded_int_env("GLASSHIVE_MAX_CAPACITY_RETRY_ATTEMPTS", 6, min_value=0, max_value=1000)
++        attempts = _bounded_int_env("GLASSHIVE_MAX_CAPACITY_RETRY_ATTEMPTS", 6, min_value=0, max_value=1000)
++        # A start refused again and again is no passing trouble: its caller hears so soon.
++        return min(attempts, 3) if failure_class == "service_startup_fenced" else attempts
+ 
+     def _runtime_capacity_error(self, worker: dict) -> RuntimeErrorBase | None:
+         checker = getattr(self.runtime, "worker_capacity_error", None)
+@@ -6424,7 +6426,7 @@ class WorkersProjectsService:
+             run.get("capacity_retry_count" if capacity_wait else "retry_attempts")
+             or 0
+         ) + 1
+-        max_attempts = self._capacity_retry_max_attempts()
++        max_attempts = self._capacity_retry_max_attempts(failure_class)
+         indefinite_wait_classes = {
+             "host_capacity",
+             "host_worker_busy",
+@@ -21912,7 +21914,8 @@ class WorkersProjectsService:
+         identity_reader = getattr(self.runtime, "host_process_identity", None)
+         absence_reader = getattr(self.runtime, "host_process_absence", None)
+         for lease in self.store.list_stale_host_run_leases(
+-            heartbeat_before=threshold.isoformat()
++            heartbeat_before=threshold.isoformat(),
++            executor_id=str(getattr(self, "_executor_id", "") or ""),
+         ):
+             worker = self.store.get_worker(str(lease.get("worker_id") or ""))
+             if self._lease_is_fenced_by_lifecycle_claim(worker, lease):
+@@ -22144,9 +22147,11 @@ class WorkersProjectsService:
+                 self.runtime, "cleanup_unconfirmed_run_start", None
+             )
+             cleaned = False
+-            if captured_identity and callable(cleanup):
++            if callable(cleanup):
+                 try:
+-                    cleaned = cleanup(worker, run_id, captured_identity) is True
++                    # Without a recorded identity only the runtime's own live handle
++                    # can still name that generation.
++                    cleaned = cleanup(worker, run_id, captured_identity or {}) is True
+                 except Exception:
+                     cleaned = False
+ 
+@@ -22174,6 +22179,19 @@ class WorkersProjectsService:
+             )
+             if recovered is None:
+                 return "unchanged"
++            if int(recovered.get("retry_attempts") or 0) > self._capacity_retry_max_attempts(
++                "service_startup_fenced"
++            ):
++                self._requeue_retryable_run(
++                    worker,
++                    recovered,
++                    RuntimeErrorBase("Its start was refused again and again."),
++                    failure_fields={
++                        "failure_class": "service_startup_fenced",
++                        "failure_retryable": 1,
++                        "failure_structured": 1,
++                    },
++                )
+             self._scheduler_wake_event.set()
+             return "released"
+         finally:
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+index e693eed..e4ce00f 100644
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -17753,16 +17753,25 @@ class Store:
+         self,
+         *,
+         heartbeat_before: str,
++        executor_id: str = "",
+     ) -> list[dict[str, Any]]:
++        """Leases nobody renews, and those of a refused start ``executor_id`` still holds.
++
++        An executor renews the lease of a start it could not prove ended, so that lease
++        never goes stale while it lives; its cleanup is due on every pass all the same,
++        or the run would be held for as long as that executor runs.
++        """
++
+         with self._connect() as conn:
+             rows = conn.execute(
+                 """
+                 SELECT * FROM host_run_leases
+                 WHERE status = 'active'
+-                  AND (heartbeat_at <= ? OR expires_at <= ?)
++                  AND (heartbeat_at <= ? OR expires_at <= ?
++                       OR (startup_state = 'termination_unconfirmed' AND executor_id = ?))
+                 ORDER BY heartbeat_at ASC, lease_id ASC
+                 """,
+-                (heartbeat_before, utc_now()),
++                (heartbeat_before, utc_now(), executor_id),
+             ).fetchall()
+         return self._rows(rows)
+ 
+diff --git a/runtime_phase1/tests/test_unconfirmed_run_start.py b/runtime_phase1/tests/test_unconfirmed_run_start.py
+new file mode 100644
+index 0000000..2391062
+--- /dev/null
++++ b/runtime_phase1/tests/test_unconfirmed_run_start.py
+@@ -0,0 +1,329 @@
++"""A host start that cannot be confirmed is ended with proof, and its run is taken up again: never left, never twice.
++
++The whole path is real (service, lease, supervisor and its start gate); only the program is a stand-in that writes one
++line each time it acts."""
++from __future__ import annotations
++
++import os
++import sys
++import threading
++import time
++
++import pytest
++
++import workers_projects_runtime.profile_runtime as runtime_module
++import workers_projects_runtime.service as service_module
++from workers_projects_runtime.profile_runtime import HostCodexCliRuntime
++from workers_projects_runtime.service import WorkersProjectsService
++from workers_projects_runtime.store import Store
++
++
++@pytest.fixture(params=['conversation', 'mission'])
++def started(request, tmp_path, monkeypatch):
++    """One queued run on a runtime whose looks at a program's start a test can blank."""
++    lane = request.param
++    monkeypatch.setenv('GLASSHIVE_RETRY_BASE_DELAY_S', '0.1')
++    monkeypatch.setattr(service_module.shutil, 'disk_usage', lambda _path: service_module.shutil._ntuple_diskusage(100, 50, 50))
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / 'runtime'))
++    acted, script = tmp_path / 'acted', tmp_path / 'program.py'
++    script.write_text(f'open({str(acted)!r}, "a").write("acted\\n")\nprint("synthetic result")\n')
++    monkeypatch.setattr(runtime, 'preflight_worker_profile', lambda *_a, **_k: None)
++    monkeypatch.setattr(runtime, 'ensure_worker_ready', lambda worker: runtime._host_runtime_info(worker))
++    monkeypatch.setattr(runtime, '_native_provider_authority_receipt', lambda *_a, **_k: None)
++    monkeypatch.setattr(runtime, '_command_stdin_text', lambda *_a, **_k: None)
++    monkeypatch.setattr(runtime, '_build_command', lambda *_a: ([sys.executable, str(script)], {}))
++    monkeypatch.setattr(runtime, '_parse_output', lambda _w, out, _err, _info: (None, out))
++    store = Store(str(tmp_path / 'runtime.db'))
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False)
++    project = store.create_project('owner-a', 'Synthetic', 'One start', 'codex-cli')
++    worker = store.create_worker(project_id=project['project_id'], owner_id='owner-a', name='Synthetic', role='worker',
++                                 profile='codex-cli', backend='', runtime='codex-cli', model='synthetic-model',
++                                 execution_mode='host', trusted_run_lane=lane, workspace_root=str(tmp_path / 'workspace'),
++                                 bootstrap_bundle={'run_mode': lane})
++    workspace = runtime._host_workspace_dir(worker)
++    workspace.mkdir(parents=True, exist_ok=True)
++    worker = store.update_worker(worker['worker_id'], workspace_dir=str(workspace))
++    if lane == 'conversation':
++        store.upsert_provider_session(tenant_id='local', owner_id='owner-a', conversation_id='conv', agent_id='agent',
++                                      model_id='codex-cli:synthetic-model', project_id=project['project_id'],
++                                      worker_id=worker['worker_id'], workspace_dir=str(workspace), access_mode='workspace')
++
++    class Started:
++        def __init__(self):
++            self.store, self.service, self.runtime, self.worker = store, service, runtime, worker
++
++        def blank(self, looks):
++            """The next looks at a program's start find nothing, though the program lives."""
++            real, left = runtime._process_start_identity, [looks]
++            def look(pid):
++                if left[0] > 0:
++                    left[0] -= 1
++                    return ''
++                return real(pid)
++            monkeypatch.setattr(runtime, '_process_start_identity', look)
++
++        def run(self):
++            self.run_id = service.assign_run(worker['worker_id'], 'Synthetic work')['run_id']
++            return self.run_id
++
++        def until(self, state, seconds=15):
++            end = time.monotonic() + seconds
++            while time.monotonic() < end and self.now()['state'] != state:
++                time.sleep(0.05)
++            return self.now()
++
++        def now(self, run_id=''):
++            run_id = run_id or self.run_id
++            run, lease = store.get_run(run_id), store.get_active_host_run_lease_for_run(run_id) or {}
++            return {'state': run['state'], 'held': lease.get('startup_state'),
++                    'starts': [attempt['state'] for attempt in store.list_run_attempts(run_id)],
++                    'acted': len(acted.read_text().splitlines()) if acted.exists() else 0, 'error': run['error_text']}
++
++    at = Started()
++    try:
++        yield at
++    finally:
++        service.shutdown()
++        process = runtime._active_processes.get(worker['worker_id'])
++        if process is not None and process.poll() is None:  # (a stand-in this test started and still holds)
++            process.kill()
++            process.wait(timeout=5)
++
++
++ONCE = {'state': 'completed', 'held': None, 'starts': ['completed'], 'acted': 1, 'error': ''}
++TAKEN_UP_AGAIN = {**ONCE, 'starts': ['retry_queued', 'completed']}  # (the refused start never reached its program)
++
++
++def test_an_ordinary_start_acts_once(started):
++    started.run()
++    assert started.until('completed') == ONCE
++
++
++def test_one_empty_look_at_a_living_program_refuses_nothing(started):
++    started.blank(1)
++    started.run()
++    assert started.until('completed') == ONCE
++
++
++def test_a_start_no_look_could_see_is_ended_and_its_run_taken_up_again(started):
++    started.blank(3)
++    started.run()
++    assert started.until('completed') == TAKEN_UP_AGAIN
++
++
++@pytest.mark.parametrize('looks', [1, 3, 4])
++def test_the_next_run_of_the_same_worker_never_waits_behind_a_refused_start(started, monkeypatch, looks):
++    if looks == 4:  # (this one is not proven ended at once: the next lease pass does it)
++        tree, tries = started.runtime._end_refused_start_native_tree, []
++        monkeypatch.setattr(started.runtime, '_end_refused_start_native_tree', lambda *at: tries.append(1) or (len(tries) > 1 and tree(*at)))
++    started.blank(looks)
++    first, second = started.run(), started.run()
++    if looks == 4:
++        end = time.monotonic() + 10
++        while time.monotonic() < end and started.now(first)['held'] != 'termination_unconfirmed':
++            time.sleep(0.02)
++        started.service._heartbeat_host_run_leases_once()
++    started.until('completed')
++    end = time.monotonic() + 10
++    while time.monotonic() < end and started.now(first)['state'] != 'completed':
++        time.sleep(0.05)
++    assert started.now(first) == {**(ONCE if looks == 1 else TAKEN_UP_AGAIN), 'acted': 2}
++    assert started.now(second) == {**ONCE, 'acted': 2}
++
++
++@pytest.mark.parametrize('program', ['alive', 'dead', 'slow to end'])
++def test_a_start_that_is_refused_for_good_ends_as_failed_soon(started, monkeypatch, program):
++    ready, tree, tries = started.runtime._wait_for_durable_host_supervisor, started.runtime._end_refused_start_native_tree, []
++    def killed(process, **where):
++        ready(process, **where)
++        process.kill()
++        process.wait(timeout=5)
++    if program == 'dead':
++        monkeypatch.setattr(started.runtime, '_wait_for_durable_host_supervisor', killed)
++    if program == 'slow to end':  # (each start is proven ended only by the pass after it)
++        monkeypatch.setattr(started.runtime, '_end_refused_start_native_tree',
++                            lambda *at: tries.append(1) or (len(tries) % 2 == 0 and tree(*at)))
++    started.blank(10**6)
++    started.run()
++    end = time.monotonic() + 30
++    while time.monotonic() < end and started.now()['state'] != 'failed':
++        started.service._heartbeat_host_run_leases_once()
++        time.sleep(0.1)
++    now = started.now()
++    assert (now['state'], now['held'], now['acted'], len(now['starts'])) == ('failed', None, 0, 4), now
++    assert started.store.get_run(started.run_id)['failure_user_message'] == 'This work could not finish. You can retry it.'
++    told = [event['event_type'] for event in started.store.list_events(started.worker['worker_id'])]
++    assert told.count('run.failed') == 1, told
++
++
++@pytest.mark.parametrize('started', ['conversation'], indirect=True)
++def test_a_refused_start_that_lives_on_is_never_doubled_and_ends_on_a_later_pass(started, monkeypatch, caplog):
++    kill, deaf = os.killpg, [True]
++    monkeypatch.setattr(os, 'killpg', lambda group, sig: None if deaf[0] and sig else kill(group, sig))
++    started.blank(4)  # (three at the start, one when it is fenced: nothing on the lease names the program)
++    started.run()
++    held = {'state': 'settling', 'held': 'termination_unconfirmed', 'starts': ['settling'], 'acted': 0, 'error': ''}
++    assert started.until('settling') == held
++    assert not started.store.get_active_host_run_lease_for_run(started.run_id)['pid']
++    process = started.runtime._active_processes[started.worker['worker_id']]
++    assert process.poll() is None  # (the first one lives)
++    started.runtime.reconcile_worker(started.store.get_worker(started.worker['worker_id']))
++    time.sleep(0.5)
++    assert started.now() == held  # (not let go, and no second one)
++    said = [record.getMessage() for record in caplog.records if 'could not be proven ended' in record.getMessage()]
++    assert len(said) == 1 and started.run_id in said[0] and 'did not stop' in said[0], caplog.text
++    deaf[0] = False
++    started.service._heartbeat_host_run_leases_once()
++    assert process.poll() is not None
++    assert started.until('completed') == TAKEN_UP_AGAIN
++
++
++def test_a_look_at_the_worker_never_lets_a_start_go_before_it_is_confirmed(started, monkeypatch):
++    publish = started.runtime._run_start_observer
++    def looked_at_first(start):
++        started.runtime.reconcile_worker(started.store.get_worker(started.worker['worker_id']))
++        time.sleep(1.5)  # (time enough to act, had the look let it go)
++        return publish(start)
++    monkeypatch.setattr(started.runtime, '_run_start_observer', looked_at_first)
++    started.blank(3)
++    started.run()
++    assert started.until('completed') == TAKEN_UP_AGAIN
++
++
++@pytest.mark.parametrize('end', ['refused', 'done'])
++@pytest.mark.parametrize('seen', ['alive', 'ended'])
++def test_a_look_at_the_worker_while_its_run_ends_takes_nothing_from_that_run(started, monkeypatch, seen, end):
++    runtime, worker_id = started.runtime, started.worker['worker_id']
++    looks, saw, ended = [], threading.Event(), threading.Event()
++    def look():
++        looks.append(runtime.reconcile_worker(started.store.get_worker(worker_id)))
++    looker = threading.Thread(target=look)
++    def at(name, before, after=lambda: None):  # once, around this step of the run itself
++        real, done = getattr(runtime, name), []
++        def step(*args, **how):
++            if done or threading.current_thread() is looker:
++                return real(*args, **how)
++            done.append(1)
++            before()
++            try:
++                return real(*args, **how)
++            finally:
++                after()
++        monkeypatch.setattr(runtime, name, step)
++    def goes_on():
++        ended.set()
++        looker.join(10)
++    ending = '_cleanup_rejected_run_start' if end == 'refused' else '_finalize_owned_host_generation'
++    if seen == 'ended':  # (its program is gone, its session and its place are not yet given back)
++        at('_clear_active_session' if end == 'refused' else ending, look)
++    else:  # (the look sees the living program, and goes on only once that run gave everything back)
++        read = runtime._read_active_session
++        def reads(worker):
++            session = read(worker)
++            if threading.current_thread() is looker:
++                saw.set()
++                ended.wait(10)
++            return session
++        monkeypatch.setattr(runtime, '_read_active_session', reads)
++        at(ending if end == 'refused' else '_release_durable_host_process', lambda: (looker.start(), saw.wait(5)),
++           goes_on if end == 'refused' else lambda: None)
++        if end == 'done':
++            at(ending, lambda: None, goes_on)
++    if end == 'refused':
++        started.blank(3)
++    started.run()
++    assert started.until('completed') == (ONCE if end == 'done' else TAKEN_UP_AGAIN) and looks
++    assert not runtime._host_active_slots() and not runtime._host_worker_lanes() and not runtime._host_slot_tokens()
++
++
++LOOKS = {
++    'live': lambda runtime, worker, run: runtime.describe_worker(worker),
++    'terminal of the run': lambda runtime, worker, run: runtime.run_terminal_target(worker, run).command[2],
++    'terminal': lambda runtime, worker, run: runtime.terminal_target(worker).command[2],
++    'files': lambda runtime, worker, run: runtime.desktop_action(worker, 'files', run_id=run['run_id']),
++    'button': lambda runtime, worker, run: runtime.desktop_action({**worker, '_active_run_id': run['run_id']}, 'codex'),
++    'ready': lambda runtime, worker, run: runtime.ensure_worker_ready(worker),  # (a resume)
++    'prepared': lambda runtime, worker, run: runtime.prepare_worker_workspace(worker),
++}
++
++
++@pytest.mark.parametrize('look', ['before', *LOOKS, 'early row', 'after a restart'])
++def test_a_look_at_the_worker_leaves_what_its_run_was_given(started, monkeypatch, look):
++    runtime, worker_id, seen, shown = started.runtime, started.worker['worker_id'], [], []
++    bundle, write, release = (getattr(runtime, name) for name in (
++        '_bootstrap_bundle_for_worker', '_write_worker_workspace', '_release_durable_host_process'))
++    monkeypatch.setattr(runtime, 'ensure_worker_ready', type(runtime).ensure_worker_ready.__get__(runtime))
++    own = {name: 'for this run alone' for name in ('developer_instructions', 'agents_md')}  # (never on the stored worker)
++    monkeypatch.setattr(runtime, '_bootstrap_bundle_for_worker',
++                        lambda worker: {**bundle(worker), **(own if worker.get('_active_run_id') else {})})
++    opened, process = [], runtime_module.subprocess.run
++    monkeypatch.setattr(runtime_module.subprocess, 'run', lambda args, *rest, **options: opened.append(args[1])
++                        if args[0] == 'open' else process(args, *rest, **options))
++    early = started.store.get_worker(worker_id)  # (its stored row before it was ever given a run)
++    def looks():
++        run = {} if look == 'before' else started.store.get_run(started.run_id)
++        shown.append(LOOKS.get(look, LOOKS['live'])(runtime, early if look == 'early row' else started.store.get_worker(worker_id), run))
++    looker, writing, written = threading.Thread(target=looks), threading.Event(), threading.Event()
++    def given():
++        places = runtime._home_dir(worker_id), runtime._host_workspace_dir(started.worker)
++        return sorted(str(path) for place in places for path in place.rglob('*')
++                      if path.is_file() and own['agents_md'] in path.read_text(errors='ignore'))
++    def writes(worker, workspace):
++        if threading.current_thread() is looker:  # (the look has begun to write when the run's start comes)
++            assert look == 'before'
++            writing.set()
++            written.wait(5)
++        write(worker, workspace)
++        written.set()
++    def let_go(session):  # (its files are written, its program has not read them yet)
++        if look != 'before':
++            seen.append(given())
++            if look == 'after a restart':  # (all this process remembers of its runs is gone, the run lives)
++                runtime._workspaces_given_to_runs.clear()
++            looker.start()
++        looker.join(10)
++        seen.append(given())
++        release(session)
++    monkeypatch.setattr(runtime, '_write_worker_workspace', writes)
++    monkeypatch.setattr(runtime, '_release_durable_host_process', let_go)
++    if look == 'before':
++        looker.start()
++        assert writing.wait(5)
++    started.run()
++    assert started.until('completed') == ONCE
++    assert all(seen) and seen[0] == seen[-1], seen
++    assert len(shown) == 1 and ('stdout.log' in shown[0] if 'terminal' in look else True), shown
++    assert opened == ([str(runtime._host_workspace_dir(started.worker))] if look == 'files' else [])
++
++
++def test_a_slow_look_at_one_worker_holds_up_no_other(started, monkeypatch):
++    runtime, worker, write, writing, go_on = started.runtime, started.worker, started.runtime._write_worker_workspace, threading.Event(), threading.Event()
++    def slow(looked_at, workspace):
++        if looked_at['worker_id'] == 'other':
++            writing.set()
++            go_on.wait(20)
++        write(looked_at, workspace)
++    monkeypatch.setattr(runtime, '_write_worker_workspace', slow)
++    other = {**worker, 'worker_id': 'other', 'workspace_dir': worker['workspace_dir'] + '-other', 'last_run_id': None}
++    looker = threading.Thread(target=lambda: runtime.describe_worker(other))
++    looker.start()
++    assert writing.wait(5)
++    starter = threading.Thread(target=lambda: runtime._materialize_workspace(
++        {**worker, '_active_run_id': 'own'}, runtime._host_workspace_dir(worker)))
++    starter.start()
++    starter.join(10)
++    assert not starter.is_alive() and looker.is_alive()
++    go_on.set()
++    looker.join(10)
++    assert os.path.isdir(other['workspace_dir'])  # (a worker that never ran gets its folder at the first look)
++
++
++@pytest.mark.parametrize('warm', [False, True])
++def test_a_refused_start_gives_back_the_warm_program_it_had_claimed(started, monkeypatch, warm):
++    stopped, confirm, refused = [], started.store.confirm_host_run_start, []
++    monkeypatch.setattr(started.runtime, '_external_native_generation_gone', lambda *_a: not warm or bool(stopped))
++    monkeypatch.setattr(started.runtime, '_stop_external_native_generation', lambda *_a: stopped.append(1) or True)
++    monkeypatch.setattr(started.store, 'confirm_host_run_start',
++                        lambda **start: confirm(**start) if refused else refused.append(1))
++    started.run()
++    assert started.until('completed') == TAKEN_UP_AGAIN

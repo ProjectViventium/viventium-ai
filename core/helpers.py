@@ -202,7 +202,7 @@ def _once_a_minute(name: str, look):
 def _there(kind: str) -> bool:
     """Whether this helper is connected here, told without asking it: what cannot be told counts as there."""
     if kind == "mac":
-        return bool(os.environ.get("MEMORY_URL"))
+        return bool(os.environ.get("MEMORY_URL")) and not mac_coming()
     if kind == "openai":
         return bool(_openai_access()[1]) and chosen("OPENAI_API_KEY")
     if kind == "xai_plan":
@@ -214,6 +214,12 @@ def _there(kind: str) -> bool:
         from settings import runtime
         return not runtime.known_out("claude")  # (what setup or Settings last found; a sign-in made there counts at once)
     return True
+
+
+def mac_coming() -> bool:
+    """Whether this Mac's model is still being downloaded beside her (vx model_beside): asked now, it could only refuse."""
+    from settings import install
+    return install.coming(os.environ.get("MEMORY_MODEL") or "qwen3.6:latest")
 
 
 def online() -> bool:
@@ -266,6 +272,9 @@ def first_sign_in() -> tuple[str, str]:
 
 def _uses_sign_ins(kind: str) -> bool:
     return kind == "claude"
+
+
+OWN_SIGN_IN = ("xai_plan", "chatgpt_plan")  # (helpers on the sign-in her chat has)
 
 
 def _plan_step(kind: str, account: str | None) -> bool:
@@ -323,7 +332,7 @@ def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = 
         think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None) -> Answer:
     """One answer from the first helper that gives one, asked in his order. messages: OpenAI-style [{role, content}],
     system first. think: it thinks before it answers (a summary of your Life must be true; a one-word check must be
-    quick). fast: a quick check during a call (this Mac's helper is then kept loaded for the next one).
+    quick). fast: a quick check during a call.
     effort: the exact thinking effort a card chose (low … max, or none), given to every helper as its own setting
     (Claude's effort, OpenAI's reasoning effort, this Mac's reasoning effort); unset, each helper's usual level.
     only: these of his helpers, in his order (unset: all of them). The Subconscious asks the online ones here and this
@@ -397,8 +406,10 @@ def json_object(text: str):
 
 
 async def ask_async(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = False,
-                    think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None) -> Answer:
-    """Cancellable online helpers for background parts. The same order, health and receipts as ask()."""
+                    think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None,
+                    plans: bool = False) -> Answer:
+    """Cancellable online helpers for background parts. The same order, health and receipts as ask(). plans: only those on
+    a sign-in, never a key they pay for nor an endpoint of their own (a thought moved here from a Worker's plan)."""
     answer = Answer(budget=wait)
     deadline = time.monotonic() + wait
     if effort:
@@ -408,6 +419,8 @@ async def ask_async(messages: list[dict], *, max_tokens: int, wait: float, json_
     sign_ins = (await accounts.during_question_async(_sign_ins, default=[""])
                 if any(_uses_sign_ins(k) for k, _ in chain) else [""])
     order = _steps(chain, sign_ins)
+    if plans:
+        order = [step for step in order if step[0] in OWN_SIGN_IN or _plan_step(step[0], step[2])]
     for kind, model, account, end in _timed_steps(order, deadline):
         name, said = _step_names(kind, model, account)
         left = deadline - time.monotonic()
@@ -534,7 +547,8 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
     As her mind on it (brain/queen._GrokPlan): the sign-in's current token for each request, never sent on to another
     address; a refused one asked once more with a fresh one; turned off, nothing is sent; how it was found is kept on
     her account; and nothing said of a failure but its class. Its server answers 403 for words it will not read too: with
-    tells False a refusal is not kept on her account here (brain/first_look; her mind's own next request finds it)."""
+    tells False no refusal of a request is kept on her account here (brain/first_look, which asks older models too; her
+    mind's own next request finds it)."""
     import httpx2
     import openai
     from core import grok_sign_in as sign_in
@@ -608,11 +622,12 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
     except (openai.APITimeoutError, TimeoutError) as error:
         raise _unavailable(error) from None
     except openai.APIStatusError as error:
-        if tells or error.status_code != 403:
+        if tells:
             _grok_found(error.status_code)
         raise _unavailable(error) from None
     except Exception:  # noqa: BLE001 (it broke off, could not be read, or this Mac failed: the next helper is asked)
-        _grok_found(-1)
+        if tells:
+            _grok_found(-1)
         raise Unavailable("unreachable") from None
     _grok_found(None)
     return text
@@ -954,7 +969,9 @@ def _openai(model: str, messages: list[dict], max_tokens: int, wait: float, json
 def _mac(model: str, messages: list[dict], max_tokens: int, wait: float, json_out: bool, think: bool,
          fast: bool = False, effort: str = "") -> str:
     """This Mac's helper server (MEMORY_URL), as before: no thinking, the same model the questions were measured on.
-    Asked during a call it is kept loaded (Ollama's keep_alive), so the next quick check finds it warm."""
+    How long the model then stays loaded is that server's own rule (vx, ten idle minutes), so the next quick check of a
+    call finds it warm, and its memory (about 22 GB) comes back to this Mac afterwards. No request says otherwise: one
+    "for good" would outlive its call."""
     import openai
     if not os.environ.get("MEMORY_URL"):
         raise Unavailable("not_here", lasting=True)
@@ -964,7 +981,7 @@ def _mac(model: str, messages: list[dict], max_tokens: int, wait: float, json_ou
             reply = client.chat.completions.create(
                 model=model, messages=messages, max_tokens=max_tokens + (8000 if think else 0),
                 **(MAC_THINKING if thinking else {"temperature": 0}),
-                extra_body={"reasoning_effort": effort or ("high" if think else "none"), **({"keep_alive": -1} if fast else {})},
+                extra_body={"reasoning_effort": effort or ("high" if think else "none")},
                 **({"response_format": {"type": "json_object"}} if json_out else {}))
     except openai.APITimeoutError:
         raise Unavailable("timeout") from None

@@ -1,0 +1,63 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 87315b5..b49c6f4 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -2742,7 +2742,16 @@ class CoordinatorService:
+                 # re-dispatch; only crash recovery and capacity blockers replay here.
+                 if goal["blocker"] and goal["blocker"] not in _RETRYABLE_ADMISSION_CODES:
+                     continue
+-                results.append(self.dispatch(tenant, owner, conversation_id, Dispatch.model_validate_json(goal["dispatch_json"])))
++                try:
++                    results.append(self.dispatch(tenant, owner, conversation_id, Dispatch.model_validate_json(goal["dispatch_json"])))
++                except (CoordinatorWorkerBlocked, CoordinatorScopeError) as exc:
++                    # Its Worker was closed or removed while the goal waited (for room, or after a crash): nothing can
++                    # start it any more. Kept as the goal's blocker, as a refusal of its first dispatch is, so its
++                    # client ends it instead of waiting for ever; and the conversation's other goals still get their turn.
++                    with self.store._connect() as conn:
++                        conn.execute("UPDATE coordinator_goals SET blocker=? WHERE conversation_id=? AND goal_id=? AND run_id=''",
++                                     (_safe_blocker_code(exc), conversation_id, goal["goal_id"]))
++                    results.append(self.goal_snapshot(tenant, owner, conversation_id, goal["goal_id"]))
+                 continue
+             # Stop can win between the service reservation and goal attachment. Recover
+             # only an existing reservation; never create new work for a stopped intent.
+diff --git a/runtime_phase1/tests/test_coordinator_existing_worker.py b/runtime_phase1/tests/test_coordinator_existing_worker.py
+index ccd562f..2599177 100644
+--- a/runtime_phase1/tests/test_coordinator_existing_worker.py
++++ b/runtime_phase1/tests/test_coordinator_existing_worker.py
+@@ -202,6 +202,36 @@ def test_unattached_receipt_recovery_and_hold_fences(existing,race):
+     with core.store._connect() as conn: assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]==1
+ 
+ 
++@pytest.mark.parametrize('gone', ['terminated','removed'])
++def test_a_goal_kept_for_room_whose_worker_is_gone_ends_and_the_next_one_still_starts(existing,gone):
++    core,cid,worker_id,command=existing
++    class Full(RuntimeError): code='host_capacity'
++    project_id=core.store.get_worker(worker_id)['project_id']
++    other=core.store.create_worker(project_id,'owner','Alex','Second expert','openclaw-general','openclaw','openclaw-stub','stub-model')
++    core.store.update_worker(other['worker_id'],state='idle')
++    core.accept_turn('local','owner',cid,'turn-2','A second goal.',[Goal(id='second',text='Use the other expert')])
++    assign=core.service.assign_run
++    def full(*args,**kwargs): raise Full()
++    core.service.assign_run=full
++    for wanted in (command,Dispatch(goal_id='second',worker_id=other['worker_id'],instruction='Second work')):
++        kept=core.dispatch('local','owner',cid,wanted)
++        assert (kept['state'],kept['blocker'],kept['run_id'])==('blocked','host_capacity','')
++    assert [g['blocker'] for g in core.recover_dispatches('local','owner',cid)]==['host_capacity']*2  # (still no room: both wait)
++
++    core.service.assign_run=assign
++    if gone=='terminated': core.store.update_worker(worker_id,state='terminated')
++    else:
++        with core.store._connect() as conn: conn.execute("UPDATE workers SET catalog_state='removed' WHERE worker_id=?",(worker_id,))
++    first,second=core.recover_dispatches('local','owner',cid)
++    assert (first['goal_id'],first['state'],first['run_id'])==('followup','blocked','')
++    assert first['blocker']==('worker_unavailable' if gone=='terminated' else 'CoordinatorScopeError')
++    assert second['goal_id']=='second' and second['run_id'] and not second['blocker']
++    # Settled for good: the next looks leave it alone, and nothing of it was started.
++    assert core.recover_dispatches('local','owner',cid)==[]
++    assert core.goal_snapshot('local','owner',cid,'followup')['blocker']==first['blocker']
++    with core.store._connect() as conn: assert conn.execute('SELECT COUNT(*) FROM runs').fetchone()[0]==1
++
++
+ def test_exact_library_version_bind_precedes_start(existing):
+     core,cid,worker_id,_=existing
+     selection={'refs':[{'item_id':'item','version_id':'version-old'}],'upload_ids':['upload'],

@@ -5,8 +5,8 @@ writes into their Life folder one summary per conversation (Memory/Conversations
 
 Always on, with no switch (installing her is the yes, so it has no switch), for every install;
 only ACQUAINT=off (a test run's own) holds it, and nothing else here changes then. On Hybrid its first pass starts during setup, at the clock's
-first look once her Workers are up, and reads its route's newest few (FIRST_BATCH), so her first line can name what it
-found (brain/greeting.py writes her line again with it, and the end of setup waits for it at most LEARN_WAIT).
+first look once her Workers are up, and reads its route's newest few (FIRST_BATCH), so her first turns can know what it
+found. Nothing waits for it: her first line needs nothing learned (brain/greeting.py).
 
 Who reads what: each pass is one route, and a route is one provider. Claude's histories go to a Claude
 Worker, Codex's and ChatGPT's to a Codex Worker (each already holds them), Grok's and everything else to the Worker on
@@ -242,8 +242,8 @@ def setup_begun() -> bool:
 
 
 def first_pass() -> bool:
-    """The first pass on Hybrid, started during setup once her Workers are up (her first line is written again with
-    what it learns, brain/greeting) or at .first-ready: it reads in the background while setup ends and the first greeting plays, on an
+    """The first pass on Hybrid, started during setup once her Workers are up (what it learns
+    is in her first turns once it is there) or at .first-ready: it reads in the background while setup ends and the first greeting plays, on an
     online Worker that shares nothing with her voice. Only that one pass; every later pass keeps away from a call and a
     live turn. On the Local profile there is none: its Worker would share this Mac's model with her voice."""
     return (FIRST_DURING_GREETING and os.environ.get("WORKERS", "local") != "local"
@@ -1359,7 +1359,7 @@ LOOK_AGAIN = 10 * 60  # s after a pass that found nothing it may do, before the 
 
 def begun() -> bool:
     """Whether its first pass may come (stat only, every look of the clock): on Hybrid, once setup has begun the first
-    conversation (setup_begun: the Workers read online while setup runs, so her first line can name what they found);
+    conversation (setup_begun: the Workers read online while setup runs, so her first turns can know what they found);
     on the Local profile, only after the first conversation, once no call is on (its Worker needs this Mac's model,
     which serves her voice during a call). An install from before .first-ready counts once it has a conversation."""
     from core import relationship

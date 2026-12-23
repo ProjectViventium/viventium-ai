@@ -137,7 +137,8 @@ def answer(*, attended=False) -> int:
         state = status["state"]
         if state == "connected":
             models = status.get("models")
-            if models is not None and os.environ.get("QUEEN_MODEL") not in models:
+            model = os.environ.get("QUEEN_MODEL")
+            if models is not None and model not in models and not chatgpt_sign_in.connection.instead_of(model):
                 state = "model_unavailable"
             elif not attended or not live_setup():
                 print("connected")

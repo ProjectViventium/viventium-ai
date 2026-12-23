@@ -554,6 +554,7 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
             found.found_in(f"plan:{name}", began)
             if waiting:  # (a sign-in started on its row and now signed in: a new sign-in, so its refusal or limit no
                 found.up(f"plan:{name}", seen=began)  # longer holds; tried among the first again, as an added account's)
+                found.program_again(next((h for h, plan in found.PLANS.items() if plan == name), ""))
     if unavailable and name in known:  # (no answer this time: the last one stands, only not fresh; readers that trust a
         ok, plan = known[name]["ok"], known[name].get("plan", "")  # minute never read a slow tool as signed out)
     with _cache_lock:
@@ -894,6 +895,16 @@ def check_existing_plan() -> bool:
 def chatgpt_status() -> dict:
     """ChatGPT's sign-in as the page shows it (asked once per look: the page names it in several places)."""
     return dict(asked(("chatgpt",), _chatgpt_status))
+
+
+def chatgpt_instead(model: str) -> dict:
+    """What ChatGPT answers with where it took this model back from the sign-in chat uses ({}: nothing, or not known)."""
+    from core import chatgpt_sign_in as sign_in
+
+    try:
+        return {} if OFFLINE else sign_in.connection.instead_of(model)
+    except (OSError, ValueError, sign_in.SignInError):
+        return {}
 
 
 def _chatgpt_status() -> dict:

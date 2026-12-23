@@ -310,14 +310,15 @@ def first_conversation(*, claim: bool = True) -> dict | None:
     return setup
 
 
-def show_control(name: Control) -> None:
-    """Ask the native panel to point to a control. The ask cannot change its value."""
+def show_control(name: Control, tour: str = "") -> None:
+    """Ask the native panel to point to a control. The ask cannot change its value. tour: which showing it belongs to; a
+    panel the person has closed is not opened again for the same one."""
     if name not in get_args(Control):
         raise ValueError("Unknown menu-bar control")
     draft = CONTROL.with_suffix(".tmp")
     with _locked():
         with state.closed_file(draft) as file:
-            json.dump({"id": uuid.uuid4().hex, "control": name, "at": time.time()}, file)
+            json.dump({"id": uuid.uuid4().hex, "control": name, "tour": tour, "at": time.time()}, file)
         os.replace(draft, CONTROL)
 
 

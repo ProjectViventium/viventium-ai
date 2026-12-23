@@ -1,9 +1,9 @@
 // Viventium's one small native program: the mark in the menu bar and its panel, the window that says what is happening
 // while she starts or sets up, and (started with --keep, by launchd, when Viventium starts with this Mac) the keeper that
-// runs `./vx keep` every two minutes. One file, AppKit only. vx builds it once, as the app "Viventium AI" in your
-// Applications folder, and starts it with the project folder. It knows nothing about Viventium's parts: it reads
-// `./vx status`, runs `./vx up` / `./vx down`, asks `./vx settings menu` what its panel shows and changes it there, and
-// starts a subscription's own sign-in with `./vx subscriptions NAME`, as you would.
+// runs `./vx keep` every two minutes (while none runs, the copy that is open does). One file, AppKit only. vx builds it
+// once, as the app "Viventium AI" in your Applications folder, and starts it with the project folder. It knows nothing
+// about Viventium's parts: it reads `./vx status`, runs `./vx up` / `./vx down`, asks `./vx settings menu` what its panel
+// shows and changes it there, and starts a subscription's own sign-in with `./vx subscriptions NAME`, as you would.
 //
 // Opening the app starts Viventium:
 // opened like any app (Applications, Launchpad, Spotlight, the Dock), it starts her when she rests, and sets her up the
@@ -430,6 +430,12 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     }
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "appearance", trusted(message.frameInfo), let theme = message.body as? String else { return }
+        // Her very first hello was said: her page asks whether Talk may go on by itself (call/ui/lib/first-hello.ts). Only
+        // with this window in front, the microphone allowed already, and none in use by any program: else nothing is said.
+        if theme == "hello" {
+            if ready, put == nil, NSApp.isActive, win?.isKeyWindow == true, microphoneNow() == "allowed", !microphoneTaken() { send("hear") }
+            return
+        }
         apply(theme)
     }
     private func load() {
@@ -1228,7 +1234,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "6f259fe57300467916e2b86238b4802445cc228f8f58b7b22787a7608fdc1505 packaged",  // release 157
                                  "a377c407aa3571314921a9c8b759606ea952085c264820308840a3e25affc0da packaged",  // release 158
                                  "012182b0fc0bc2cb0659deb20b2194d9a9583d6db53bafb1c8b319554b8abd31 packaged",  // release 159
-                                 "27180317e1bdc3e3cee3ff87b3200d29578b0c44ddb0707923217540545c0b0d packaged"  // release 160
+                                 "27180317e1bdc3e3cee3ff87b3200d29578b0c44ddb0707923217540545c0b0d packaged",  // release 160
+                                 "57a723ce724ae0336d7d211b4d427ef03aa683cc13019d9d4114d3761b51ceef packaged"  // release 161
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -1270,6 +1277,18 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
 }
 
 /// Copy the release payload once, without writing into the app bundle or replacing a user's runtime.
+func folderFailed(_ error: Error) -> Never {
+    NSApp.setActivationPolicy(.regular)
+    NSApp.activate(ignoringOtherApps: true)
+    let alert = NSAlert()
+    alert.messageText = "Viventium AI could not set up its folder"
+    alert.informativeText = (error as? CocoaError)?.code == .fileWriteFileExists
+        ? "This folder cannot be used safely. Your existing files have been kept."
+        : "Check the free space on this Mac and open Viventium AI again."
+    alert.runModal()
+    exit(1)
+}
+
 func installPackagedRuntime() throws {
     guard !requiresManualInstall(at: installed) else { throw CocoaError(.fileWriteFileExists) }
     var held = try installLock(true)
@@ -1413,13 +1432,15 @@ func vx(_ args: [String], input: String? = nil, started: ((Process) -> Void)? = 
 }
 
 /// One round of `./vx keep`. False when macOS would not let it read the project folder.
-func keep() -> Bool {
-    let (said, _, allowed) = vx(["keep"])
+func keep(started: ((Process) -> Void)? = nil) -> Bool {
+    let (said, _, allowed) = vx(["keep"], started: started)
     FileHandle.standardOutput.write(said.data(using: .utf8)!)  // (launchd sends it to logs/keep.log)
-    let note: [String: Any] = ["blocked": !allowed, "at": Int(Date().timeIntervalSince1970), "root": root,
+    // (the copy that is open has no such log, and never writes that one: vx open_at_login reads it as launchd's)
+    if !keeping, let first = said.split(whereSeparator: \.isNewline).first { note(String(first)) }
+    let kept: [String: Any] = ["blocked": !allowed, "at": Int(Date().timeIntervalSince1970), "root": root,
                                "pid": ProcessInfo.processInfo.processIdentifier, "source": appSource]
     try? FileManager.default.createDirectory(at: keptFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-    if let data = try? JSONSerialization.data(withJSONObject: note) { try? data.write(to: keptFile, options: .atomic) }
+    if let data = try? JSONSerialization.data(withJSONObject: kept) { try? data.write(to: keptFile, options: .atomic) }
     return allowed
 }
 
@@ -2428,6 +2449,7 @@ extension Bar {
 // only on a click on a voice mode, and only once macOS allows the microphone; it ends on chat only, on Quit, with this
 // app, and by itself (call/mac_voice.py says when).
 import AVFoundation
+import CoreAudio
 
 let microphoneSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
 
@@ -2438,6 +2460,20 @@ func microphoneNow() -> String {
     case .notDetermined: return "ask"
     default: return "refused"
     }
+}
+
+/// Whether any program takes sound from a microphone now, as macOS lists it (a call in another app too). Reading it opens none.
+func microphoneTaken() -> Bool {
+    func read(_ of: AudioObjectID, _ what: AudioObjectPropertySelector, _ into: inout [UInt32]) -> Bool {
+        var at = AudioObjectPropertyAddress(mSelector: what, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var size = UInt32(0)
+        guard AudioObjectGetPropertyDataSize(of, &at, 0, nil, &size) == noErr else { return false }
+        into = [UInt32](repeating: 0, count: Int(size) / 4)
+        return AudioObjectGetPropertyData(of, &at, 0, nil, &size, &into) == noErr
+    }
+    var programs = [UInt32](), on = [UInt32]()
+    guard read(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyProcessObjectList, &programs) else { return true }
+    return programs.contains { read($0, kAudioProcessPropertyIsRunningInput, &on) && on.first ?? 0 != 0 }
 }
 
 /// macOS's own question for this app's microphone (asked once; after that it answers at once), answered on the main thread.
@@ -2474,7 +2510,7 @@ struct CatchUpAccess {
     var folders: (@escaping () -> Void) -> Void = { done in
         guard !packaged else { return done() }
         DispatchQueue.global(qos: .utility).async {
-            for name in ["Documents", "Desktop", "Downloads"] {
+            for name in contextFolders {
                 _ = try? FileManager.default.contentsOfDirectory(atPath: home.appendingPathComponent(name).path)
             }
             DispatchQueue.main.async { done() }
@@ -2699,6 +2735,8 @@ struct SetupAccount: Decodable, Equatable {
     var mind: String?
 
     var canCancel: Bool { signingIn == true && mind == connect }
+    /// Its own program is not on this Mac yet (a look said so): a Connect pressed meanwhile gets it (getProgram).
+    var lacksProgram: Bool { installed == false && use != nil && mind != connect }
     /// Claude Code and Codex: their own tool waits for the browser, with no word and no end of its own.
     var ownTool: Bool { installed == true && use != nil && mind != connect }
 
@@ -2708,6 +2746,9 @@ struct SetupAccount: Decodable, Equatable {
 
     // A temporarily unavailable chat account still belongs beside the other chat choices.
     var isChatPlan: Bool { carriesMind == true || !background }
+
+    /// Grok, while it is not on: its row and its Connect are there however many others are on already.
+    var staysInView: Bool { connect == "grok_mind" && signedIn != true && disabled != true }
 
     var holdsKey: Bool {
         isChatPlan && disabled != true && (waitingForPlan || needsLogin == true || (signedIn == true && !canStartChat))
@@ -2732,6 +2773,36 @@ struct SetupAccount: Decodable, Equatable {
         guard installed == true else { return "Getting ready" }
         // The provider's own tool waits in its login command. App-managed approvals report when the browser opens.
         return use != nil || signingIn == true ? "Finish in browser" : "Connecting…"
+    }
+}
+
+/// How getting the program goes that a pressed Connect waits for (vx subscriptions NAME --get, whose exits are
+/// core/downloads.py's).
+struct ProgramWait {
+    var id: String?
+    let token = UUID()  // (an answer that comes after its press was taken back finds another one here)
+    var run: Process?
+    var atWork = false, tries = 0, again: TimeInterval = 0
+    var says = "Getting ready"
+
+    /// One try ended: nil when it is here or is tried again by itself (`says` how it stands), else why it cannot be had.
+    mutating func ended(_ code: Int, at now: TimeInterval) -> String? {
+        run = nil
+        atWork = false
+        tries += 1
+        let next: TimeInterval
+        switch code {
+        case 0: (says, next) = ("Getting ready", 5)  // (here: the look that follows says so)
+        case 28: (says, next) = ("Needs 10 GB free", 10)
+        case 75: (says, next) = ("Getting ready", 60)  // (its server asked for a pause)
+        case 65, 80: return "The download could not be verified."
+        case 69, 76, 77: return "The download is not available now."
+        case 74: return "The download could not be saved."
+        case 78: return "Its program could not start."
+        default: (says, next) = ("Getting ready", [1, 5, 15, 30][min(tries, 4) - 1])  // (another try is ours, never theirs)
+        }
+        again = now + next
+        return nil
     }
 }
 
@@ -2774,7 +2845,7 @@ func setupRows(_ accounts: [SetupAccount], checked: Bool, more: Bool, busy: Set<
     }
     let linked = Set(accounts.compactMap { $0.via })
     let rows = accounts.filter { row in
-        active(row) || ((row.isChatPlan || !linked.contains(row.connect)) &&
+        active(row) || row.staysInView || ((row.isChatPlan || !linked.contains(row.connect)) &&
             (row.signedIn == true || row.setupSwitchable || row.keySaved == true || row.waitingForPlan))
     }
     return (rows, rows.count < accounts.count, false, false)
@@ -2785,39 +2856,54 @@ func setupPlain(_ account: SetupAccount, _ plain: Bool) -> Bool {
     plain && account.signedIn != true && account.needsLogin != true && account.keySaved != true
 }
 
-/// The first look is automatic. Ask for a connection only once it is needed.
-/// The setup window still says it is checking this Mac (its title is the welcome, not a choice yet).
-func setupStillChecking(_ accounts: [SetupAccount], looking: Bool, checked: Bool) -> Bool {
-    if looking { return true }
-    if accounts.contains(where: { $0.signingIn == true }) || (checked && setupHasChatAccount(accounts)) { return false }
-    return !checked || accounts.contains(where: { $0.isChatPlan && $0.waitingForPlan })
+/// The accounts as the window draws them. A look that could not tell (a slow Keychain, a program that answers late) changes
+/// nothing a person sees: a row nobody pressed stays as it was `last` drawn. What may start her, open a page or use a
+/// saved key reads the accounts themselves, where such a row is still `checking`.
+func setupDrawn(_ accounts: [SetupAccount], last: [String: SetupAccount] = [:], pressed: Set<String> = []) -> [SetupAccount] {
+    accounts.map { now in
+        guard now.checking == true, now.disabled != true, now.signingIn != true, !pressed.contains(now.id) else { return now }
+        // (the first drawing, or its switch just turned on: as that look says it)
+        var row = last[now.id].flatMap { $0.disabled == true ? nil : $0 } ?? now
+        row.keySaved = now.keySaved
+        row.checking = nil
+        row.checkDelayed = nil
+        return row
+    }
 }
 
-func setupHeading(_ accounts: [SetupAccount], looking: Bool, local: Bool, checked: Bool) -> (String, String) {
+/// This Mac was looked at once for every chat account: each was found or not. A look that gave no answer in its time is not
+/// back. Read from the accounts themselves: a drawn row (setupDrawn) does not say that its look is still open.
+func setupLooked(_ accounts: [SetupAccount], checked: Bool) -> Bool {
+    checked && !accounts.contains { $0.isChatPlan && $0.checking == true && $0.disabled != true }
+}
+
+/// The first look is automatic. Ask for a connection only once it is needed.
+func setupHeading(_ accounts: [SetupAccount], looking: Bool, local: Bool, checked: Bool, looked: Bool = true) -> (String, String) {
     if looking {  // (what it looks for, by name)
         let names = accounts.filter(\.isChatPlan).map(\.product)
         return ("Welcome to Viventium AI", names.count < 2 ? "Checking this Mac…"
             : "Checking this Mac for \(names.dropLast().joined(separator: ", ")) and \(names[names.count - 1])…")
     }
-    if setupStillChecking(accounts, looking: false, checked: checked) {
-        return ("Welcome to Viventium AI", "Still checking this Mac.")
-    }
     if accounts.contains(where: { $0.signingIn == true }) {
-        return ("Finish signing in", "Finish in your browser.")
+        return ("Finish signing in", "")  // (where: on the account's own row, connectionProgress)
     }
     if checked && setupHasChatAccount(accounts) { return ("Your AI accounts", "Add more anytime in Settings.") }
     if accounts.contains(where: { $0.isChatPlan && $0.signedIn == true && $0.disabled != true && !$0.waitingForPlan }) {
         return ("Your AI accounts", local ? "Use this Mac or choose another plan." : "Choose another plan for chat.")
     }
+    // (until this Mac has been looked at, nobody knows yet whether there is anything to connect)
+    if !looked { return ("Connect your AI", "Accounts found on this Mac turn on by themselves.") }
     // (someone with no account yet gets one on its page. The same words on every size of Mac)
-    return ("Connect your AI", local ? "Optional. Use an existing account in your browser."
-                                     : "One is enough. Sign in or get a plan.")
+    return ("Connect your AI", local ? "Optional." : "Sign in or get a plan.")
 }
 /// The other accounts and the keys, one click away: its name, as Settings has it.
 let setupMoreWords = "More choices"
 
 /// How long the setup window waits for this Mac's first look before it shows chat choices.
 let setupLookMost: TimeInterval = 10
+/// How long a Connect pressed early is kept once no start is getting its program, or while the program is here and does
+/// not answer yet (its first answer took 25 s on a slow Mac).
+let setupPressMost: TimeInterval = 60
 
 /// A row's switch: a subscription found signed in on this Mac has one, on unless turned off in Settings.
 func setupSwitch(_ account: SetupAccount) -> Bool? {
@@ -2945,8 +3031,12 @@ final class Face: NSView {
     private var showProgress = false
     var act: ((String) -> Void)?
     var submitKey: ((String, String) -> Void)?
+    var getting = "Getting ready"  // (how the program a pressed Connect waits for comes along: ProgramWait)
     private var keyField: NSSecureTextField?
     private var keyName: String?
+    private var drawn = [String: SetupAccount]()  // (each account as last drawn: setupDrawn)
+    private var keyOffered = false
+    private var looked = false  // (that first look was made: a slow answer later never takes the window's words back)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -2996,9 +3086,15 @@ final class Face: NSView {
     }
 
     func show(_ moment: Moment, accounts: [SetupAccount] = [], local: Bool = false,
-              pending: Set<String> = [], errors: [String: String] = [:], key: String? = nil,
+              pending: Set<String> = [], queued: Set<String> = [], errors: [String: String] = [:], key: String? = nil,
               waiting: Bool = false, checked: Bool = false, more: Bool = false, looking: Bool = false,
-              elapsed: Bool = false, openingConversation: Bool = false) {
+              openingConversation: Bool = false, openingLine: String = "") {
+        let unread = accounts.contains { $0.waitingForPlan }
+        looked = looked || setupLooked(accounts, checked: checked)
+        let accounts = setupDrawn(accounts, last: drawn, pressed: pending)
+        if moment == .accounts && !looking {
+            for row in accounts where row.checking != true && row.signingIn != true { drawn[row.id] = row }
+        }
         let sameField = key != nil && key == keyName
         if !sameField { keyField = nil }
         keyName = key
@@ -3007,22 +3103,25 @@ final class Face: NSView {
         stack.addArrangedSubview(mark)
         stack.setCustomSpacing(12, after: mark)
         let busy = pending.union(errors.keys).union(accounts.filter { key != nil && $0.key == key }.map(\.id))
-        let shown = setupRows(accounts, checked: checked, more: more, busy: busy, elapsed: elapsed)
-        let searching = moment == .accounts && (looking || shown.discovering)
-        let movingOn = openingConversation && waiting && moment == .accounts && !searching && busy.isEmpty
-            && !accounts.contains { $0.signingIn == true }
+        let shown = setupRows(accounts, checked: checked, more: more, busy: busy)
+        let searching = moment == .accounts && looking
+        // (an account is on and her start goes on: the window says so until her page. What went wrong on another row does
+        // not hide it; a sign-in still open, or a key being typed, comes first)
+        let connected = checked && setupHasChatAccount(accounts)
+        let movingOn = (connected || openingConversation) && waiting && moment == .accounts && !searching
+            && (busy.isEmpty || (connected && pending.isEmpty && key == nil)) && !accounts.contains { $0.signingIn == true }
         var (title, detail) = words(moment)
         if moment == .opening {
             (title, detail) = ("Welcome to Viventium AI", "Getting this Mac ready…")
         } else if moment == .accounts {
-            (title, detail) = setupHeading(accounts, looking: searching, local: local, checked: checked)
+            (title, detail) = setupHeading(accounts, looking: searching, local: local, checked: checked, looked: looked)
             if movingOn {
                 if !setupHasChatAccount(accounts) { title = "Welcome to Viventium AI" }
-                detail = "Opening Viventium AI…"
+                detail = openingConversation ? (openingLine.isEmpty ? "Opening Viventium AI…" : openingLine) : "Getting this Mac ready…"
             }
         }
         if !title.isEmpty { stack.addArrangedSubview(label(title, size: 23, weight: .semibold, wide: 380)) }
-        if let detail {
+        if let detail, !detail.isEmpty {
             let line = label(detail, size: 13, color: soft, wide: 380)
             if searching || movingOn || moment == .opening {
                 let spinner = NSProgressIndicator()
@@ -3046,8 +3145,8 @@ final class Face: NSView {
             list.spacing = 5
             list.widthAnchor.constraint(equalToConstant: 404).isActive = true
             for account in shown.rows {
-                list.addArrangedSubview(accountRow(account, pending: pending.contains(account.id), error: errors[account.id],
-                                                   plain: setupPlain(account, shown.plain)))
+                list.addArrangedSubview(accountRow(account, pending: pending.contains(account.id), queued: queued.contains(account.id),
+                                                   error: errors[account.id], plain: setupPlain(account, shown.plain || (shown.plus && account.staysInView))))
                 if !account.key.isEmpty && key == account.key && account.keySaved != true {
                     list.addArrangedSubview(secureInput(account))
                 }
@@ -3065,7 +3164,8 @@ final class Face: NSView {
                 list.addArrangedSubview(label(message, size: 12, color: soft, wide: 400))
                 list.addArrangedSubview(ActionButton("Try again") { [weak self] in self?.act?("again") })
             } else if checked && !waiting && pending.isEmpty && key == nil && accounts.contains(where: { $0.keySaved == true })
-                        && !accounts.contains(where: { $0.waitingForPlan || $0.canStartChat || $0.holdsKey }) {
+                        && !accounts.contains(where: { $0.waitingForPlan || $0.canStartChat || $0.holdsKey }) && (keyOffered || !unread) {
+                keyOffered = true  // (offered only once every plan has answered; a slow look later does not take it away)
                 list.addArrangedSubview(ActionButton("Retry with saved API key (pay per use)", quiet: true) { [weak self] in self?.act?("saved-key") })
             }
             if let preceding = stack.arrangedSubviews.last { stack.setCustomSpacing(18, after: preceding) }
@@ -3109,7 +3209,7 @@ final class Face: NSView {
         layoutSubtreeIfNeeded()
     }
 
-    private func accountRow(_ account: SetupAccount, pending: Bool, error: String?, plain: Bool = false) -> NSView {
+    private func accountRow(_ account: SetupAccount, pending: Bool, queued: Bool, error: String?, plain: Bool = false) -> NSView {
         var actions = [NSView]()
         if !pending && !account.waitingForPlan {
             if let notice = account.planNotice {
@@ -3124,7 +3224,8 @@ final class Face: NSView {
             if account.keySaved == true { actions.append(confirmed("API key")) }
         }
         if actions.isEmpty || (account.keySaved == true && account.signedIn != true && account.disabled != true) {
-            if account.checking == true && account.signingIn != true {
+            // (pressed: the row says so to the end, through a check that is slow to answer; one that came to nothing: Retry)
+            if account.checking == true && account.signingIn != true && !pending && (error == nil || account.signedIn == true) {
                 if account.checkDelayed == true {
                     let retry = ActionButton("Check again") { [weak self] in self?.act?("recheck:\(account.id)") }
                     retry.setAccessibilityLabel("Check \(account.product) again")
@@ -3133,8 +3234,8 @@ final class Face: NSView {
                     actions.append(label("Checking…", size: 12, color: soft, wide: 90))
                 }
             } else if pending || account.signingIn == true {
-                actions.append(label(account.connectionProgress, size: 12, color: soft, wide: 115))
-                if account.canCancel || (pending && account.ownTool) {
+                actions.append(label(queued ? (account.lacksProgram ? getting : "Getting ready") : account.connectionProgress, size: 12, color: soft, wide: 115))
+                if queued || account.canCancel || (pending && account.ownTool) {
                     let cancel = ActionButton("Cancel", quiet: true) { [weak self] in self?.act?("cancel-signin:\(account.id)") }
                     cancel.setAccessibilityLabel("Cancel \(account.product) sign-in")
                     actions.append(cancel)
@@ -3390,22 +3491,10 @@ func keepAnswers(_ more: [String: Any]) {
     if let data = try? JSONSerialization.data(withJSONObject: answers, options: [.sortedKeys]) { writeWhole(path, data) }
 }
 
-/// The installer's own tier table, before Python or the selected profile is available.
-/// Life needs Documents. Other folders only serve the optional local reader.
-func contextFolders(_ saved: [String: String], memory: UInt64, resources: String, enabled: Bool) -> [String] {
-    guard let documents = saved["Documents"] else { return ["Documents"] }
-    guard documents == "granted", enabled else { return [] }
-    var reader = false
-    for line in resources.split(whereSeparator: \.isNewline) {
-        let fields = line.split(whereSeparator: \.isWhitespace)
-        guard fields.count == 4, fields[0].hasPrefix("small-") || fields[0] == "local",
-              let minimum = UInt64(fields[1]), let model = UInt64(fields[3]) else { continue }
-        if memory / 1_073_741_824 < minimum { break }
-        reader = model > 0
-        if fields[0] == "local" { break }
-    }
-    return reader ? ["Desktop", "Downloads"] : []
-}
+/// The folders this app asks macOS for at setup, on every Mac, one after the other: Life lives in Documents, and any job
+/// can save to the Desktop or to Downloads. One refused never keeps the next from being asked: she works without it, so
+/// the question left out would come in the middle of a job.
+let contextFolders = ["Documents", "Desktop", "Downloads"]
 
 /// One directory entry is sufficient to exercise macOS's own access check. Do not
 /// enumerate the person's files on the UI thread or redirect a grant through a link.
@@ -3549,6 +3638,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var accounts = [SetupAccount]()
     var pendingAccounts = Set<String>()
     var cancellingAccounts = Set<String>()
+    var program = ProgramWait()  // (the program a queued Connect waits for: getProgram)
     var queuedAccounts = Set<String>()
     var checkDeadlines = [String: TimeInterval]()
     var accountsChecked = false  // (this Mac looked at once: the window shows what it found, with one + for the rest)
@@ -3559,6 +3649,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var editingKey: String?
     var firstWindow = false
     var openingConversation = false
+    /// While the first window waits on her start: the line of the last step it reached (never an earlier one), and the
+    /// one word said if a step stands long (once a start, never over a question or an error).
+    var openingLine = "", openingStep = -1, openingLong: Timer?, openingLongSaid = false
     var turningOff = false
     /// Her icon clicked while Quit is still stopping her: she needs 15 to 20 s for it, and macOS gives that click to this
     /// copy, which leaves. (Seen: quit, clicked 21 s later, and no window came.) So she is opened again right after.
@@ -3601,10 +3694,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var startWaits = false  // (an account arrived meanwhile: her start follows once nothing holds it)
     /// The person can still be at a sign-in in the browser: nothing of hers takes the front. A closed tab is never
     /// reported, so this ends three minutes after that sign-in opened.
-    var approvalRecent: Bool {
+    var approvalRecent: Bool { recent(openApprovals) }
+    func recent(_ approvals: Set<String>) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        return openApprovals.contains { now - (approvalBegan[$0] ?? now) < 180 }
+        return approvals.contains { now - (approvalBegan[$0] ?? now) < 180 }
     }
+    /// A sign-in page can stand in the browser (a press that is only kept opened none).
+    var signInPageOpen: Bool { firstWindow && recent(openApprovals.subtracting(queuedAccounts)) }
     /// The same, for her start: another account connected here starts her at once.
     var approvalHolds: Bool { approvalRecent && !connectedHere }
     var canRunLocal: Bool {
@@ -3645,6 +3741,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     // later wins; a place's change is saved apart, since its check may take minutes)
     var shown: Bool { popover.isShown || shownForCheck }
     var starter: Process?  // (the start this app made: Quit stops it whole)
+    var roundRun: Process?  // (the round of ./vx keep at work: Quit stops it whole too)
+    var ran = false  // (she was up while this copy ran: keepsMeanwhile)
     var poweringOff = false  // (macOS said this Mac logs out, restarts or shuts down: watchPowerOff)
     var setupInput: Pipe?
     var pageSaid: Int?  // (how much stood in this copy's page at the last look: ifFreeToMove)
@@ -3671,6 +3769,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var voiceCut = false  // (ended whole by this app's look: as the program's own MOVED end)
     var voiceNext: String?  // (a voice mode chosen while it was still ending: started once it has gone)
     var voiceAccess = dry ? VoiceAccess.forCheck() : VoiceAccess()
+    var talksHere = true  // (she can talk on this Mac, as Settings has it; where not yet, setup asks for no microphone)
     var catchingUp = false
     var calendarGivenAtLaunch = false  // (read before the first look: acquaintLook clears a grant macOS forgot)
     var voiceBack = false  // (this run of her voice here came back by itself: a restart is not a hand-over)
@@ -3686,6 +3785,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var pageAfterMoment = false  // (setup's window closed in this build's one moment: her page opens once it is done)
     var voiceTries = 0, voiceTryAt = Date.distantPast  // (runs since one last went live; when the next may start)
     var waitingForHearing = false
+    var voiceHears = false  // (her voice here has its microphone open since the press, the call still being made)
     var voiceLiveAt: Date? = nil, voiceWhy = ""  // (this run: when her agent first followed its microphone; its last words)
     var outside: Any?
     var watching: Timer?  // (a stop the window waits out: space freed, a sign-in made)
@@ -3724,6 +3824,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     // One installer for the launch, automatic retries and a second Finder open. Only a requested
     // window comes forward. A silent update may replace the payload without opening a window.
+    var firstCopy = false  // (nothing of hers is on this Mac yet: applicationDidFinishLaunching makes her folder)
     var preparingApp = false
     var startedOn: String?  // (the version her last start here began on)
     var waitedOn: String?  // (the version whose failed start was already waited out once)
@@ -3780,7 +3881,27 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         return true
     }
 
+    /// The very first open: her folder is made while her window already stands. All the rest of a launch comes after it.
+    func firstInstall(_ copy: @escaping () throws -> Void, then go: @escaping () -> Void) {
+        preparingApp = true
+        openAfterPreparation = true  // (opened once more meanwhile: this window)
+        say(.opening)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let failed = Result { try copy() }
+            DispatchQueue.main.async {
+                if case .failure(let error) = failed { folderFailed(error) }
+                self.preparingApp = false
+                self.openAfterPreparation = false
+                go()
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
+        if firstCopy {
+            firstCopy = false
+            return firstInstall(installPackagedRuntime) { self.applicationDidFinishLaunching(note) }
+        }
         // An empty saved answer means a previously granted calendar was forgotten by this build.
         let prior = readJSON("\(acquaintFolder)/permissions.json")["calendar"] as? String
         calendarGivenAtLaunch = prior == "granted" || prior == ""
@@ -3798,6 +3919,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         popover.contentViewController = holder
         popover.behavior = .transient
         popover.delegate = self
+        if !opened { readTalks() }  // (a copy that opens her: opening)
         // Opened again by a person while this runs (the Dock, Launchpad, Spotlight): her page, or her start.
         DistributedNotificationCenter.default().addObserver(forName: openNote, object: openNoteObject, queue: .main) { note in
             if note.object as? String == openNoteObject { self.openAsked(attended: note.userInfo?["pagePrepared"] as? Bool != true) }
@@ -3859,21 +3981,29 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             self.refresh()
             self.acquaintLook()  // (the calendar note, as macOS allows it)
         }
-        guard keeping else { return }
         var rounding = false  // (one ./vx keep at a time, as refresh: a round still at work when the next is due skips it)
         let round = {
-            guard !self.turningOff, !rounding else { return }
+            guard keeping || self.keepsMeanwhile, !self.turningOff, !rounding else { return }
             rounding = true
             DispatchQueue.global().async {
                 if packaged, !keepsInPlace(at: installed, source: appSource) {
                     return DispatchQueue.main.async { rounding = false }
                 }
-                let allowed = keep()
-                DispatchQueue.main.async { rounding = false; self.blocked = !allowed; self.refresh() }
+                let allowed = keep { run in DispatchQueue.main.async { self.roundRun = run } }
+                DispatchQueue.main.async { rounding = false; self.roundRun = nil; self.blocked = !allowed; self.refresh() }
             }
         }
-        round()
+        if keeping { round() }
         Timer.scheduledTimer(withTimeInterval: 120, repeats: true) { _ in round() }
+    }
+
+    /// Whether this copy brings back a part of her that stopped, as the keeper does, though it is not the keeper: only
+    /// while none runs (macOS reads the login file at the next login: vx open_at_login; or opening at login is off), once
+    /// she was up while this copy ran, and never beside a start, a window or a question of its own. The dev copy never.
+    /// (Never `firstWindow` here: it stays true when setup's window is closed and she is opened from the mark.)
+    var keepsMeanwhile: Bool {
+        ran && instance != "dev" && !attendingOpen && !waitingForAccess && starter == nil && installer == nil
+            && window?.isVisible != true && !otherCopies().contains(where: \.keeper)
     }
 
     // Her mark is there whenever she runs, unless switched off in Settings (logs/menubar.off), and always while
@@ -3949,6 +4079,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             look.recoveryFailed = status.contains("restore blocked: yes")
             pending = asking(status)
             connected = awaitingAnswer(status)
+            if up || connected { ran = true }
         }
         item?.button?.image = mark(dim: !up, dot: markDot.color != nil)
         showDot()
@@ -3964,12 +4095,16 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             markDot.autoresizingMask = [.width, .height]
             button.addSubview(markDot)
         }
-        let mode = up ? liveVoice() : nil
+        let mode = voiceNow()
         let had = markDot.color != nil
         markDot.color = mode.flatMap { voiceDots[$0] }
         button.setAccessibilityValue(["ears": "Talk", "wing": "Quiet", "listen": "Listen"][mode ?? ""] ?? "Chat only")
         if had != (markDot.color != nil) { button.image = mark(dim: !up, dot: markDot.color != nil) }
     }
+
+    /// The mode a microphone of this Mac is open in: her own status says it, and until her ears are on it, her voice here
+    /// (its first words kept from the press: call/mac_voice.py FirstWords).
+    func voiceNow() -> String? { up ? liveVoice() ?? voiceMode(ears: voiceHears, mode: look.mode) : nil }
 
     /// Every look at her (five seconds): while the panel is open, or a place asked for waits on a sign-in, what the panel
     /// shows is asked again, never a copy redrawn ("Switches after this call" stayed after it switched).
@@ -4030,7 +4165,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         onScreen = false
         dropReady()
         voiceReadyEnded = false
-        tour.reset()  // (a click closes her tour at once, rings still to come too)
+        tour.reset()  // (a click closes her tour at once, rings still to come too, and it opens no second time)
         panel.clearExplanation()
         if let outside { NSEvent.removeMonitor(outside) }
         outside = nil
@@ -4055,6 +4190,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 settings.recoveryReason = self.look.recoveryReason
                 settings.recoveryFailed = self.look.recoveryFailed
                 self.look = settings
+                self.talksHere = settings.voiceAvailable
                 if self.voice != nil && !self.voiceStopping { self.look.ears = true }  // (her voice here is on, before
                 if self.microphoneRefused && self.voiceAccess.now() == "allowed" { self.microphoneRefused = false }
             }
@@ -4102,8 +4238,19 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         }
     }
 
+    /// A press on something in the panel ends her tour: its light goes, and the panel is one they opened themselves.
+    func endTour() {
+        guard highlight != nil else { return }
+        tour.reset()
+        highlight = nil
+        tourOpened = false
+        popover.behavior = .transient
+        if popover.isShown { draw() }
+    }
+
     func act(_ what: String) {
         guard !repairing else { return }
+        endTour()
         switch what {
         case "ears", "wing", "listen":  // (a voice mode, one tap: its mode, then her voice here; the mode on, tapped
             let mode = what == "ears" ? "talk" : what  // again: chat only)
@@ -4151,6 +4298,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             recheckAccount(String(item.dropFirst(8)))
         case let item where item.hasPrefix("cancel-signin:"):
             let id = String(item.dropFirst("cancel-signin:".count))
+            if queuedAccounts.contains(id) {  // (no page is open yet: only the press is taken back)
+                withdrawQueued()
+                getProgram()  // (its program's download ends with it)
+                return say(.accounts)
+            }
             guard let account = accounts.first(where: { $0.id == id && ($0.canCancel || $0.ownTool) }),
                   cancellingAccounts.insert(id).inserted else { return }
             if account.ownTool {  // (its own tool waits, started here: ended here, and connect() says the rest)
@@ -4179,7 +4331,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 guard let self else { return }
                 // Compare the saved switch with the last confirmed row, just like an outside change.
                 if saved {
-                    if on, let account = self.accounts.first(where: { $0.use == line }) { self.chose(account) }
+                    if on {
+                        self.withdrawQueued()
+                        if let account = self.accounts.first(where: { $0.use == line }) { self.chose(account) }
+                    }
                     self.readAccounts()
                     return
                 }
@@ -4190,7 +4345,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             }
         case let key where key.hasPrefix("key:"):
             editingKey = String(key.dropFirst(4))
-            if let editingKey { withdrawQueued(key: editingKey) }
+            withdrawQueued()  // (no sign-in page opens over a key being typed, whichever account's it is)
             say(.accounts)
             face.focusKey()
         case "key-cancel":
@@ -4199,6 +4354,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         case "page":
             if turningOff {
                 openedWhileLeaving = true
+            } else if (up || connected) && !firstWindow && !MainActor.assumeIsolated({ MacWorkspace.shared.visible })
+                        && (attendingOpen || (!foldersUnasked.isEmpty && attendOpen(inMenu: true))) {
+                openConversation()  // (what a build before did not ask for is asked first, never in a job)
             } else if up || connected {
                 go(URL(string: page)!)
             } else { begin() }
@@ -4323,6 +4481,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func saveKey(_ name: String, _ value: String) {
         guard let account = accounts.first(where: { $0.key == name }) else { return }
         accountErrors[account.id] = nil
+        withdrawQueued()
         // Setup takes no key while an approval may still arrive, and this key is the person's choice: as by Cancel.
         let open = accounts.filter { $0.mind == $0.connect && openApprovals.contains($0.id) }
         DispatchQueue.global().async {
@@ -4336,6 +4495,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     }
                     self.connectedHere = true
                     self.freeSetup()
+                    self.readTalks()  // (a key can bring her voice: setup's own moment then asks for the microphone)
                     self.connectionChanged()
                 } else {
                     let message = result.said.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4347,13 +4507,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     /// Withdraw only unsent requests. A browser approval belongs to the provider until it ends.
-    func withdrawQueued(key: String? = nil) {
-        let ids = key.map { name in Set(accounts.filter { $0.key == name }.map { $0.id }) } ?? queuedAccounts
-        pendingAccounts.subtract(queuedAccounts.intersection(ids))
-        queuedAccounts.subtract(ids)
+    func withdrawQueued() {
+        queuedAccounts.forEach { checkDeadlines[$0] = nil }  // (its row offers Connect again)
+        pendingAccounts.subtract(queuedAccounts)
+        queuedAccounts = []
     }
 
-    /// Keep the normal two-second checks. A late answer can still find a subscription, never open a stale request.
+    /// Keep the normal two-second checks. A late answer can still find a subscription, never open a stale request:
+    /// one kept past its time ends here, its row says so and offers it again.
     func trackChecks(_ rows: [SetupAccount]) -> [SetupAccount] {
         let now = ProcessInfo.processInfo.systemUptime
         let present = Set(rows.map { $0.id })
@@ -4363,12 +4524,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         return rows.map { item in
             var row = item
             let id = row.id
-            // Preparing a missing tool is a separate wait. An unanswered lookup never extends its own deadline.
-            if starter != nil && queuedAccounts.contains(id) && row.installed != true && row.checking != true {
-                checkDeadlines[id] = now + setupLookMost
+            let most = queuedAccounts.contains(id) ? setupPressMost : setupLookMost
+            // Preparing a missing tool is a separate wait, as long as a start is at work or goes on by itself; so is a
+            // question of macOS still open. An unanswered lookup never extends its own deadline.
+            if queuedAccounts.contains(id) && (waitingForAccess || ((starter != nil || watching?.isValid == true) && row.installed != true)) {
+                checkDeadlines[id] = now + most
             }
-            let deadline = checkDeadlines[id] ?? (now + setupLookMost)
-            if now >= deadline && queuedAccounts.remove(id) != nil { pendingAccounts.remove(id) }
+            let deadline = checkDeadlines[id] ?? (now + most)
+            if now >= deadline && queuedAccounts.remove(id) != nil {
+                pendingAccounts.remove(id)
+                accountErrors[id] = "Could not connect."
+            }
             let unresolved = row.checking == true || (row.installed != true && checkDeadlines[id] != nil)
             if unresolved && row.disabled != true && row.signingIn != true {
                 checkDeadlines[id] = deadline
@@ -4382,6 +4548,39 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         }
     }
 
+    /// The program a queued Connect needs comes at once, with a start at work or without one, and the press waits as long
+    /// as that takes. A download that broke off goes on by itself; one that cannot be had ends the press with its reason. A
+    /// press taken back ends it, and what came down so far stays for the next one.
+    func getProgram() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let account = turningOff ? nil : accounts.first { queuedAccounts.contains($0.id) && $0.lacksProgram }
+        if program.id != account?.id {
+            program.run?.terminate()
+            program = ProgramWait(id: account?.id)
+        }
+        guard let account else { return }
+        checkDeadlines[account.id] = now + setupPressMost
+        guard !program.atWork, now >= program.again else { return }
+        program.atWork = true
+        let wait = program.token
+        DispatchQueue.global().async {
+            let code = vx(["subscriptions", account.connect, "--get"]) { run in
+                DispatchQueue.main.async { if self.program.token == wait { self.program.run = run } else { run.terminate() } }
+            }.code
+            DispatchQueue.main.async {
+                guard self.program.token == wait else { return }
+                if let why = self.program.ended(Int(code), at: ProcessInfo.processInfo.systemUptime) {
+                    self.queuedAccounts.remove(account.id)
+                    self.pendingAccounts.remove(account.id)
+                    self.checkDeadlines[account.id] = nil
+                    self.accountErrors[account.id] = why
+                }
+                if self.firstWindow && self.moment == .accounts { self.say(.accounts) }
+                if code == 0 { self.readAccounts() }
+            }
+        }
+    }
+
     func recheckAccount(_ id: String) {
         guard firstWindow, let i = accounts.firstIndex(where: { $0.id == id && $0.checkDelayed == true }) else { return }
         checkDeadlines[id] = ProcessInfo.processInfo.systemUptime + setupLookMost
@@ -4391,6 +4590,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func readAccounts() {
+        getProgram()
         guard !turningOff, firstWindow || accounts.contains(where: { $0.signingIn == true }), look.recoveryReason.isEmpty else { return }
         if deferredOpen && firstWindow && !approvalRecent && canOpenConversation && window?.isVisible == true {
             return openConversation()
@@ -4454,27 +4654,36 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 let open = self.openApprovals, now = ProcessInfo.processInfo.systemUptime
                 self.approvalBegan = self.approvalBegan.filter { open.contains($0.key) }
                 for id in open where self.approvalBegan[id] == nil { self.approvalBegan[id] = now }
-                for account in ready where self.queuedAccounts.contains(account.id) {
-                    // A connection or approval can arrive while the first look is still in progress.
-                    guard account.signedIn == true || account.signingIn == true
-                        || (account.installed == true && account.checking != true) else { continue }
-                    self.queuedAccounts.remove(account.id)
-                    self.pendingAccounts.remove(account.id)
-                    if account.signedIn == true { self.chose(account) }  // (Connect was pressed; it was signed in already)
-                    self.connect(account)
-                }
+                self.openKept()
+                if self.firstWindow && !self.setupPassDone { self.contextAtSetup() }  // (questions a sign-in page held back)
                 if changed && self.moment == .accounts { self.say(.accounts) }
                 if arrived || ((approving || self.startWaits) && ready.contains { $0.canStartChat }) { self.connectionChanged() }
             }
         }
     }
 
+    /// A Connect pressed early goes on once its program is here and answers, and macOS asks nothing more.
+    func openKept() {
+        for account in accounts where queuedAccounts.contains(account.id) {
+            // A connection or approval can arrive while the first look is still in progress.
+            guard (account.signedIn == true && account.checking != true) || account.signingIn == true
+                || (account.installed == true && account.checking != true && !waitingForAccess) else { continue }
+            queuedAccounts.remove(account.id)
+            pendingAccounts.remove(account.id)
+            if account.signedIn == true { chose(account) }  // (Connect was pressed; it was signed in already)
+            connect(account)
+        }
+    }
+
     func connect(_ account: SetupAccount) {
-        guard account.signedIn != true, account.signingIn != true, account.disabled != true,
+        // (a row that could not be read stands as it was last drawn, with its Connect: that press is kept too)
+        guard account.signedIn != true || account.checking == true, account.signingIn != true, account.disabled != true,
               !cancellingAccounts.contains(account.id), pendingAccounts.insert(account.id).inserted else { return }
-        if account.installed != true || account.checking == true {
+        withdrawQueued()  // (the later press wins: an earlier one still waiting opens nothing by surprise)
+        if firstWindow { screenShown(moment, checking: false) }  // (macOS's questions first, never over a sign-in page)
+        if account.installed != true || account.checking == true || waitingForAccess {
             queuedAccounts.insert(account.id)
-            checkDeadlines[account.id] = ProcessInfo.processInfo.systemUptime + setupLookMost
+            checkDeadlines[account.id] = ProcessInfo.processInfo.systemUptime + setupPressMost
             if moment == .accounts { say(.accounts) }
             readAccounts()
             return
@@ -4493,6 +4702,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         approvalLocks[account.id] = approval
         connectedHere = false
         if moment == .accounts { say(.accounts) }
+        if firstWindow { giveWay(account.id) }
         DispatchQueue.global().async {
             let result = vx(command) { run in
                 DispatchQueue.main.async { if self.pendingAccounts.contains(account.id) { self.approvalRuns[account.id] = run } }
@@ -4526,16 +4736,27 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     ]
                     let outcome = chatgptState ?? result.said.trimmingCharacters(in: .whitespacesAndNewlines)
                     self.accountErrors[account.id] = ended || outcome == "cancelled" ? nil : (known[outcome] ?? "Could not connect.")
+                    self.backFromBrowser(account.id)
                 }
                 if self.firstWindow && self.moment == .accounts { self.say(.accounts) }
             }
         }
     }
 
-    /// The yes was given in the browser: her window is in front again by itself. Not over other work the person has gone
-    /// on to, nor while another sign-in is still open there.
+    /// The sign-in page asks to compare a code: her window goes behind as that page comes in front, or after 10 s where a
+    /// browser never says so. Until then it says what is on its way.
+    func giveWay(_ id: String, looks: Int = 40) {
+        guard openApprovals.contains(id), !turningOff else { return }
+        if browserInFront() || looks == 0 { window?.orderBack(nil) } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in self?.giveWay(id, looks: looks - 1) }
+        }
+    }
+
+    /// The sign-in in the browser has ended, with a yes, a no or Cancel: her window is in front again by itself. Not over
+    /// other work the person has gone on to, nor while another sign-in is still open there.
     func backFromBrowser(_ done: String) {
-        guard !turningOff, openApprovals.subtracting([done]).isEmpty, let window, window.isVisible, browserInFront() else { return }
+        guard !turningOff, openApprovals.subtracting([done]).isEmpty, let window, window.isVisible,
+              browserInFront() || NSApp.isActive else { return }  // (or it is this app's own turn, its window behind)
         window.orderFrontRegardless()  // (macOS may keep the browser the active app: her window is seen all the same)
         window.makeKeyAndOrderFront(nil)
         comeForward()
@@ -4578,6 +4799,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var lookingAtFolders = false
     var pageWaitsForFolders = false
     var attendingOpen = false
+    var opensInMenu = false  // (asked for in this copy's own menu: her window opens here, and this copy stays: finishOpen)
     /// A first setup's folder asks begin at its first real screen ("Connect your AI" with its rows, or her page once
     /// answered), never over the window that is still checking: the same folders in the same order, each asked once.
     var foldersMayAsk = false
@@ -4592,7 +4814,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     /// A keeper can arrive while the copy opened in Finder is still setting up. Only one
     /// copy may respond to the same foreground open. No stale lock survives a crash.
-    func attendOpen() -> Bool {
+    func attendOpen(inMenu: Bool = false) -> Bool {
         guard !turningOff else { return false }
         guard packaged, !dry, instance != "dev" else { return true }
         if permissionOwner == nil {
@@ -4606,6 +4828,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             }
             permissionOwner = owner
         }
+        if !attendingOpen { opensInMenu = inMenu }
         attendingOpen = true
         contextAtSetup()
         return true
@@ -4613,24 +4836,25 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     func endOpenAccess() {
         attendingOpen = false
+        opensInMenu = false
         pageWaitsForFolders = false
         guard let owner = permissionOwner, !waitingForAccess else { return }
         permissionOwner = nil
         Darwin.close(owner)
     }
 
+    var foldersUnasked: [String] {
+        let answered = readJSON("\(acquaintFolder)/permissions.json")["folders"] as? [String: String] ?? [:]
+        return contextFolders.filter { answered[$0] == nil }
+    }
+
     /// Only an attended setup or the first explicit open of a copy that missed this
     /// setup step. A recorded refusal is an answer. Resume an interrupted sequence
     /// from the first unanswered folder, without holding up downloads or sign-in.
     func contextAtSetup() {
-        guard attendingOpen, !turningOff, !waitingForAccess, foldersMayAsk || !firstWindow else { return }
+        guard attendingOpen, !turningOff, !waitingForAccess, foldersMayAsk || !firstWindow, !signInPageOpen else { return }
         let path = "\(acquaintFolder)/permissions.json"
-        let folders = readJSON(path)["folders"] as? [String: String] ?? [:]
-        let resources = (try? String(contentsOfFile: "\(root)/profiles/resources.tsv", encoding: .utf8)) ?? ""
-        let enabled = ProcessInfo.processInfo.environment["ACQUAINT"] != "off"
-        let available = contextFolders(folders, memory: ProcessInfo.processInfo.physicalMemory,
-                                       resources: resources, enabled: enabled)
-        guard let name = available.first(where: { folders[$0] == nil }) else { return restAtSetup() }
+        guard let name = foldersUnasked.first else { return restAtSetup() }
         lookingAtFolders = true
         DispatchQueue.global(qos: .utility).async {
             let allowed = self.listFolder(name)
@@ -4677,7 +4901,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             self.pageWaitsForFolders = false
             self.pageWaitsForCalendar = false
             self.pageAfterMoment = false
-            if waiting && !self.turningOff { self.openConversation() }
+            guard !self.turningOff else { return }
+            self.openKept()  // (the sign-in page pressed for meanwhile, before hers)
+            if waiting { self.openConversation() }
         }
     }
 
@@ -4725,6 +4951,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         guard trackFirstWindow() else { return }
         if attended && !attendOpen() { return }
         if firstWindow { say(.opening) }
+        readTalks()
         DispatchQueue.global().async {
             let (said, _, allowed) = vx(["status"])
             let resource = Bundle.main.url(forResource: "SetupAccounts", withExtension: "json")
@@ -4855,14 +5082,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func finishOpen() {
+        // (the copy an update started has no arguments either, and it stays: its own menu never ends it)
+        let goes = packaged && (opened || updatesOnOpen || adoptingOpen) && !dry && !opensInMenu
         endOpenAccess()
         guard !turningOff else { return }
         #if canImport(Sparkle)
-        if packaged && (opened || updatesOnOpen || adoptingOpen) && !dry &&
-            silentUpdates.installsBeforeLeaving({ [weak self] in self?.finishOpen() }) { return }
+        if goes && silentUpdates.installsBeforeLeaving({ [weak self] in self?.finishOpen() }) { return }
         #endif
         window?.orderOut(nil)
-        if packaged && (opened || updatesOnOpen || adoptingOpen) && !dry {
+        if goes {
             // This copy goes now, so her window is opened by the copy that stays (--page), with her mark or without it
             // (switched off: the window alone). Opened here, it would never show: queued, then gone with this copy.
             let host = Process()
@@ -4912,6 +5140,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         starting = Date()
         startedOn = releaseStamp()
         openingConversation = false
+        openingLine = ""; openingStep = -1; openingLong?.invalidate(); openingLong = nil; openingLongSaid = false
         signedInWhileStarting = false
         let liveSetup = firstWindow && window?.isVisible == true
         say(firstWindow ? .accounts : .starting)
@@ -4939,6 +5168,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func started(_ code: Int32, said: String, why: String, last: String) {
         guard !turningOff else { return }
         starting = nil
+        openingLong?.invalidate(); openingLong = nil
         show(said)
         starter = nil
         let voice = voiceAfterStart && !firstWindow
@@ -4971,7 +5201,23 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func heard(_ said: String) {
         if said == "stage: starting", firstWindow, starting != nil, moment == .accounts, !openingConversation {
             openingConversation = true
-            say(.accounts)
+        }
+        // (the first window, waiting: each step her start already says gets its own true line, and it never goes back)
+        let steps = [("stage: starting", "Getting your Workers ready…"), ("workers: ready", "Waking her up…"),
+                     ("ui: started", "Opening Viventium AI…")]
+        if openingConversation, let step = steps.firstIndex(where: { said.hasPrefix($0.0) }), step > openingStep {
+            openingStep = step
+            openingLine = steps[step].1
+            openingLong?.invalidate()
+            openingLong = Timer.scheduledTimer(withTimeInterval: 45, repeats: false) { [weak self] _ in
+                guard let self, !self.openingLongSaid, self.openingConversation, self.starting != nil, self.moment == .accounts,
+                      self.accountErrors.isEmpty, self.editingKey == nil, !self.accounts.contains(where: { $0.signingIn == true })
+                else { return }
+                self.openingLongSaid = true
+                self.openingLine = "The first time takes the longest…"
+                self.say(.accounts)
+            }
+            if moment == .accounts { say(.accounts) }
         }
         let stages: [(String, CGFloat)] = [
             ("download: the system tools", 0.12), ("download: the Workers", 0.23),
@@ -5113,6 +5359,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let before = self.moment
         if changed && moment != .manualUpdate { note("window: \(words(moment).title)") }
         self.moment = moment
+        // (before her own Python is here nothing can look at this Mac: the choices at once, and they stay)
+        if moment == .accounts && !FileManager.default.isExecutableFile(atPath: "\(root)/.venv/bin/python") { accountsWaited = true }
         // (until this Mac's first look is back, at most 10 s: her mark, the title and its line, and no account row)
         let looking = moment == .accounts && !accountsChecked && !accountsWaited && !approvalInProgress
             && accountErrors.isEmpty && editingKey == nil && !moreAccounts
@@ -5130,11 +5378,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                        elapsed: false).discovering {
             accountsWaited = true
         }
-        face.show(moment, accounts: accounts, local: canRunLocal, pending: pendingAccounts,
+        face.getting = program.says
+        face.show(moment, accounts: accounts, local: canRunLocal, pending: pendingAccounts, queued: queuedAccounts,
                   errors: accountErrors, key: editingKey,
                   waiting: starting != nil || moment == .opening || (downloadTries == 1 && watching?.isValid == true),
                   checked: accountsChecked, more: moreAccounts,
-                  looking: looking, elapsed: accountsWaited, openingConversation: openingConversation)
+                  looking: looking || (moment == .accounts && accountsChecked && !accountsWaited),  // (still discovering)
+                  openingConversation: openingConversation, openingLine: openingLine)
         face.submitKey = { [weak self] name, value in self?.saveKey(name, value) }
         let size = face.fittingSize
         let new = window == nil
@@ -5184,8 +5434,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let discovering = moment == .accounts && setupRows(accounts, checked: accountsChecked, more: moreAccounts,
                                                            busy: pendingAccounts.union(accountErrors.keys),
                                                            elapsed: accountsWaited).discovering
-        screenShown(moment, checking: looking || discovering
-                        || (moment == .accounts && setupStillChecking(accounts, looking: false, checked: accountsChecked)))
+        screenShown(moment, checking: looking || discovering)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -5199,6 +5448,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         endOpenAccess()
         deferredOpen = false
         withdrawQueued()
+        getProgram()  // (nothing waits for a program now: its download ends)
         closeSetupInput()
         watching?.invalidate()
         networkWait?.cancel()
@@ -5323,6 +5573,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func rest(sessionEnds: Bool = false) {
         if !stopping(starter) { note("a start would not stop") }
         starter = nil
+        stopping(roundRun)  // (it may be starting her: never waited out)
         _ = vx(sessionEnds ? ["down", "--session-ends"] : ["down"])
     }
 
@@ -5572,6 +5823,7 @@ extension Bar {
         if let loaded = voiceLoaded {
             var words: [String: Any] = ["back": voiceBack]
             words["over"] = voiceOverEnv()
+            words["early"] = keepsFirstWords(mode)
             loaded.say(String(decoding: try! JSONSerialization.data(withJSONObject: words, options: .sortedKeys), as: UTF8.self))
             if !loaded.saving { loaded.say("saved") }
             rename(voiceLog + ".ready", voiceLog)
@@ -5579,7 +5831,7 @@ extension Bar {
             voiceInput = loaded.input
             return note("her voice here: starting, loaded already")
         }
-        guard let made = spawnVoice(devices, ready: false) else {
+        guard let made = spawnVoice(devices, ready: false, early: keepsFirstWords(mode)) else {
             note("her voice here would not start")
             look.ears = false
             if voiceBack { afterVoice(1) } else { told = "Her voice could not start. Try again in a moment." }
@@ -5591,7 +5843,11 @@ extension Bar {
         note("her voice here: starting" + (voiceBack ? " (back by itself)" : ""))
     }
 
-    func spawnVoice(_ devices: String, ready: Bool) -> (run: Process, input: Pipe)? {
+    /// Whether what they say from this press on is kept until the call stands (call/mac_voice.py FirstWords): in Talk and
+    /// Listen, as on the page; never at a come-back by itself, nor over a call of the page here, which hears them already.
+    func keepsFirstWords(_ mode: String) -> Bool { !voiceBack && voiceTapOver.isEmpty && ["talk", "listen"].contains(mode) }
+
+    func spawnVoice(_ devices: String, ready: Bool, early: Bool = false) -> (run: Process, input: Pipe)? {
         guard let command = vxCommand(["voice"]) else { return nil }
         let run = Process(), input = Pipe(), out = Pipe()
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)  // (a line to one just gone: an error here)
@@ -5605,6 +5861,7 @@ extension Bar {
         env["VX_PAGE"] = page  // (it asks for its place as her page on this Mac asks)
         env["VX_MAC_VOICE_BACK"] = voiceBack ? "1" : nil  // (back by itself: never over a call)
         env["VX_MAC_VOICE_OVER"] = voiceOverEnv()  // (his tap: the page calls it may take over, read again there)
+        env["VX_MAC_VOICE_EARLY"] = early ? "1" : nil
         run.environment = env
         run.standardInput = input
         run.standardOutput = out
@@ -5639,9 +5896,15 @@ extension Bar {
 
     func heardVoice(_ said: [String: Any]) {
         switch said["state"] as? String {
+        case "hearing":
+            guard voice != nil && !voiceStopping else { return }
+            voiceHears = true
+            return showDot()
         case "preparing":
             guard voice != nil && !voiceStopping else { return }
             waitingForHearing = true
+            voiceHears = false
+            showDot()
         case "joined":  // (in its room, before its microphone: from now on his newer choice elsewhere ends it)
             guard let room = said["room"] as? String, voice != nil else { return }
             waitingForHearing = false
@@ -5654,6 +5917,7 @@ extension Bar {
             return
         case "live":
             voiceLiveAt = Date()  // (her agent follows its microphone: a try counts as a working one after a minute)
+            voiceHears = false  // (her own status says it from here)
             voiceTapped = false  // (his tap done: a later end comes back as a restart does, never over a call)
             note("her voice here: live" + ((said["seconds"] as? Double).map { " in \($0) s" } ?? ""))
         case "took":  // (his page's microphone there went off at its ask: on again, his page's newer choice)
@@ -5670,6 +5934,7 @@ extension Bar {
     func voiceEnded(_ run: Process, code: Int32) {
         guard voice === run else { return }
         waitingForHearing = false
+        voiceHears = false
         let asked = voiceStopping  // (this app asked it to end: what this app decided stands)
         let code = voiceCut && !asked ? 3 : code  // (ended whole at his newer choice: it stays off, as it would have)
         note("her voice here: ended, status \(code)\(asked ? ", as this app asked" : "")")
@@ -5843,7 +6108,8 @@ extension Bar {
                 access.folders { self.catchingUp = false; done() }
             }
         }
-        guard access.microphone() == "ask" else {
+        // (no voice on this Mac yet: nothing to ask the microphone for; the first tap on one asks, hearHim)
+        guard (talksHere || voiceHeld != nil) && access.microphone() == "ask" else {
             try? build.write(toFile: mark, atomically: true, encoding: .utf8)
             then()
             return heldVoiceAnswered(access.microphone() == "allowed")
@@ -5857,9 +6123,17 @@ extension Bar {
         }
     }
 
+    /// Whether she can talk on this Mac, by the rule Settings shows voice by (vx voice-here: also before her Python is here).
+    func readTalks() {
+        DispatchQueue.global().async {
+            let talks = !vx(["voice-here"]).said.contains("voice: no")
+            DispatchQueue.main.async { self.talksHere = talks }
+        }
+    }
+
     // A replacement can keep its build number while macOS loses the grant. A refusal is not missing.
     func permissionMissing(_ access: CatchUpAccess, _ calendar: AcquaintAccess) -> Bool {
-        packaged && attendingOpen && (access.microphone() == "ask" ||
+        packaged && attendingOpen && ((talksHere && access.microphone() == "ask") ||
             (calendarGivenAtLaunch && acquaintSettings().days && calendar.calendarPending()))
     }
 
@@ -5978,7 +6252,7 @@ if let at = flag("--catch-up-dry"), at + 1 < CommandLine.arguments.count {
     access.folders = { done in
         guard order else { print("folders read"); return done() }
         DispatchQueue.global().async {
-            for name in ["Documents", "Desktop", "Downloads"] { print("folder \(name) read") }
+            for name in contextFolders { print("folder \(name) read") }
             DispatchQueue.main.async { done() }
         }
     }
@@ -6063,27 +6337,31 @@ func panelNow(starting: Bool = false) -> (Now, Look) {
     return (now, look)
 }
 
-/// Her tour in the panel (state/core/asks/control.json: {"id", "at", "control" or "controls"}): each ring she asks for
-/// is held at least `tourHold` seconds, in the order asked, also after her file is cleared; one she still asks for when
-/// its time is up stays while she does (her voice: as long as she speaks), at most 30 s; then none, and the panel closes
-/// if the tour opened it. A cue more than 3 s old when first seen is not a new ring. (Once, in typed chat her
+/// Her tour in the panel (state/core/asks/control.json: {"id", "at", "tour", "control" or "controls"}): each ring she asks
+/// for is held at least `tourHold` seconds, in the order asked, also after her file is cleared; one she still asks for when
+/// its time is up stays while she does (until the person writes or speaks), at most `tourMost` seconds; then none, and the
+/// panel closes if the tour opened it. A press ends it: on something in the panel, which then stays open as one they opened
+/// themselves, or anywhere else, which closes it. Once over, the same tour lights and opens nothing again. A cue more than
+/// 3 s old when first seen is not a new ring. (Once, in typed chat her
 /// file was cleared at once, and Quiet rang 0.7 s, Settings 1.5 s.) A ring's time counts from when the panel shows it,
 /// not from when it is asked: the panel takes about half a second to open (recorded: Quiet seen 2.5 s);
 /// a ring the panel has not shown `tourShowWait` seconds after it was asked counts from then.
 let tourHold: TimeInterval = 3
 let tourShowWait: TimeInterval = 2
+let tourMost: TimeInterval = 120  // (30 s was over before a person had read her lines and answered: 36 s)
 
 struct TourCue: Equatable {
     let id: String
     let name: String
     let at: Double
+    var tour = ""  // (which of her showings it belongs to)
 }
 
 func tourCue(_ data: Data) -> TourCue? {
     guard let cue = try? JSONSerialization.jsonObject(with: data) as? [String: Any], let id = cue["id"] as? String,
           let at = cue["at"] as? Double,
           let name = (cue["controls"] as? [String])?.joined(separator: ",") ?? cue["control"] as? String else { return nil }
-    return TourCue(id: id, name: name, at: at)
+    return TourCue(id: id, name: name, at: at, tour: cue["tour"] as? String ?? "")
 }
 
 struct TourRings {
@@ -6092,19 +6370,21 @@ struct TourRings {
     private var shownAt: Double?
     private var queue: [TourCue] = []
     private var seen: String?
+    private var last = "", over = ""  // (the tour of the last ring, and the one that is over)
 
     /// One look (every 0.2 s): what her file asks now, nil when there is none. The control lit after it, nil for none.
     mutating func step(now: Double, cue: TourCue?) -> String? {
         if let cue, cue.id != seen {
             seen = cue.id
-            if (0..<3).contains(now - cue.at) {
+            if (0..<3).contains(now - cue.at) && (cue.tour.isEmpty || cue.tour != over) {
+                last = cue.tour
                 if showing == nil { showing = cue; since = now; shownAt = nil } else { queue.append(cue) }
             }
         }
         guard let lit = showing else { return nil }
         let start = shownAt ?? since + tourShowWait
         let held = now - start >= tourHold
-        if held && (!queue.isEmpty || cue?.id != lit.id || now - start >= 30) {
+        if held && (!queue.isEmpty || cue?.id != lit.id || now - start >= tourMost) {
             showing = queue.isEmpty ? nil : queue.removeFirst()
             since = now
             shownAt = nil
@@ -6119,6 +6399,7 @@ struct TourRings {
     }
 
     mutating func reset() {
+        over = last
         showing = nil
         shownAt = nil
         queue = []
@@ -6231,21 +6512,24 @@ func labelWords(_ view: NSView) -> [String] {
 }
 
 // `viventium-menubar ROOT --tour-dry [OPEN]`: the rings her tour shows for the cues on its input, one per line ("SECONDS ID
-// CONTROL", or "SECONDS -" when her file is cleared), looked at every 0.2 s for 12 s: each change of ring as
+// CONTROL [TOUR]", "SECONDS -" when her file is cleared, "SECONDS press" when the person presses), looked at every 0.2 s
+// until 12 s after the last: each change of ring as
 // "SECONDS CONTROL" ("SECONDS -" for none; a check that needs no screen, from the same TourRings the panel follows).
 // OPEN: the seconds a closed panel takes to appear once a ring opens it (none: at once); an open panel shows a ring at
 // the look that lights it.
 if let at = flag("--tour-dry") {
     let opens = CommandLine.arguments.count > at + 1 ? Double(CommandLine.arguments[at + 1]) ?? 0 : 0
-    var cues = [(Double, TourCue?)]()
+    var cues = [(Double, TourCue?)](), presses = [Double]()
     for line in (String(data: FileHandle.standardInput.readDataToEndOfFile(), encoding: .utf8) ?? "").split(separator: "\n") {
         let words = line.split(separator: " ").map(String.init)
         guard let at = words.first.flatMap(Double.init) else { continue }
-        cues.append((at, words.count > 2 ? TourCue(id: words[1], name: words[2], at: at) : nil))
+        if words.count > 1 && words[1] == "press" { presses.append(at); continue }
+        cues.append((at, words.count > 2 ? TourCue(id: words[1], name: words[2], at: at, tour: words.count > 3 ? words[3] : "") : nil))
     }
     var rings = TourRings(), file: TourCue? = nil, lit: String? = nil, appears: Double? = nil, onScreen = false
-    for tick in 0...60 {
+    for tick in 0...(60 + Int((cues.last?.0 ?? 0) * 5)) {
         let now = Double(tick) * 0.2
+        if presses.contains(where: { $0 <= now + 0.0001 && $0 > now - 0.2 + 0.0001 }) { rings.reset() }
         for (at, cue) in cues where at <= now + 0.0001 && at > now - 0.2 + 0.0001 { file = cue }
         let next = rings.step(now: now, cue: file)
         if next == nil { onScreen = false; appears = nil } else if !onScreen && appears == nil { appears = now + opens }
@@ -6368,6 +6652,7 @@ if let at = flag("--act"), CommandLine.arguments.count > at + 1 {
         clicked.buildMoment.folders = { done in done() }
         clicked.buildMomentCalendar.calendarPending = { false }
         clicked.buildMomentForCheck = true
+        clicked.talksHere = said["VX_VOICE"] != "no"
     }
     switch CommandLine.arguments[at + 1] {
     case "back": clicked.resumeVoice()  // (the two-second look: her voice here back by itself, or not)
@@ -6384,6 +6669,17 @@ if let at = flag("--act"), CommandLine.arguments.count > at + 1 {
     case let took where took.hasPrefix("took:"):  // (the program took his page's call there: its line)
         clicked.heardVoice(["state": "took", "room": String(took.dropFirst(5))])
         print("over: " + clicked.voiceTapOver.sorted().joined(separator: ","))
+    case "hears":  // (the program's lines from the press to its end: the dot's mode after each)
+        let run = Process()  // (a stand-in, never run)
+        clicked.voice = run
+        clicked.up = true
+        var modes: [String] = []
+        for state in ["joining", "hearing", "preparing", "hearing", "live", "hearing"] {
+            clicked.heardVoice(["state": state])
+            modes.append(clicked.voiceNow() ?? "none")
+        }
+        clicked.voiceEnded(run, code: 0)
+        print("dot: " + (modes + [clicked.voiceNow() ?? "none"]).joined(separator: " "))
     case "tap-look":  // (the two-second look at his page's calls his tap goes over)
         print(clicked.tapStillHis() ? "his tap, over: " + clicked.voiceTapOver.sorted().joined(separator: ",") : "a come-back")
     case "back-as", "live-back-as":  // (the two-second look: back as his tap, or as a restart's come-back)
@@ -6620,17 +6916,19 @@ if let at = flag("--setup-rows-dry"), CommandLine.arguments.count > at + 2 {
     let given = setupAccounts(FileHandle.standardInput.readDataToEndOfFile()) ?? []
     let looking = CommandLine.arguments[at + 1] == "L", checked = CommandLine.arguments[at + 1] == "1"
     let local = CommandLine.arguments.count > at + 3 && CommandLine.arguments[at + 3] == "1"
-    let shown = setupRows(given, checked: checked, more: CommandLine.arguments[at + 2] == "1", busy: [], elapsed: false)
-    let heading = setupHeading(given, looking: looking || shown.discovering, local: local, checked: checked)
+    let more = CommandLine.arguments[at + 2] == "1", drawn = setupDrawn(given)
+    let searching = looking || setupRows(given, checked: checked, more: more, busy: [], elapsed: false).discovering
+    let shown = setupRows(drawn, checked: checked, more: more, busy: [])
+    let heading = setupHeading(drawn, looking: searching, local: local, checked: checked,
+                               looked: setupLooked(given, checked: checked))
     print(heading.0)
     print(heading.1)
-    if looking { exit(0) }
+    if searching { exit(0) }
     for account in shown.rows {
         let control = account.signingIn == true ? account.connectionProgress
-            : account.waitingForPlan ? (account.checkDelayed == true ? "Check again" : "Checking…")
             : account.planNotice ?? setupSwitch(account).map { $0 ? "switch on" : "switch off" } ?? (account.signedIn == true ? "Subscription"
             : account.needsLogin == true ? "Reconnect" : account.keySaved == true ? "API key · Connect plan" : "Connect")
-        let plain = setupPlain(account, shown.plain)
+        let plain = setupPlain(account, shown.plain || (shown.plus && account.staysInView))
         print([account.product, (plain ? nil : setupDetail(account)) ?? "-", control].joined(separator: " · ")
               + (plain || account.key.isEmpty || control != "Connect" ? "" : " · or API key"))
     }
@@ -6773,20 +7071,11 @@ if opened && !updateRelaunch && !(packaged && requiresManualInstall(at: installe
         try? host.run()
         exit(0)
     }
-    if packaged {
-        do {
-            try installPackagedRuntime()
-        } catch {
-            app.setActivationPolicy(.regular)
-            app.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "Viventium AI could not set up its folder"
-            alert.informativeText = (error as? CocoaError)?.code == .fileWriteFileExists
-                ? "This folder cannot be used safely. Your existing files have been kept."
-                : "Check the free space on this Mac and open Viventium AI again."
-            alert.runModal()
-            exit(1)
-        }
+    // (nothing of hers here, no first conversation yet, no other copy: this is the copy that stays, its window first)
+    bar.firstCopy = packaged && !FileManager.default.fileExists(atPath: installed.path) && !here(".first-ready")
+        && otherCopies().isEmpty
+    if packaged && !bar.firstCopy {
+        do { try installPackagedRuntime() } catch { folderFailed(error) }
     }
 }
 // One app, one mark, for this installation (oneApp): old builds end; otherwise the one running stays, and a person's

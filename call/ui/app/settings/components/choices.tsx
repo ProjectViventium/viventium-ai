@@ -2,6 +2,7 @@
 
 import { Clapperboard, Image as ImageIcon } from 'lucide-react';
 import type { Change, Option, Settings, Where } from '../lib/api';
+import { refusedKey } from '../lib/needed';
 import { Check, Disc, GroupHead, Play, Segmented, useChoiceKeys } from './glass';
 import { Install } from './install';
 
@@ -160,13 +161,6 @@ function land(id?: string, route?: string, arriving = false) {
     el.removeAttribute('data-called');
     target.removeAttribute('data-called');
   }, 2400);
-}
-
-export function refusedKey(option: Option, settings: Settings) {
-  return (
-    option.where === 'key' &&
-    settings.accounts.some((a) => a.id === option.account && a.key.state === 'refused')
-  );
 }
 
 export function Missing({ option, refused }: { option: Option; refused?: boolean }) {

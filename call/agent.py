@@ -50,7 +50,7 @@ from core import live as conversation  # noqa: E402
 from core import page_sound, tooltrace  # noqa: E402
 from core.downloads import voice_notice  # noqa: E402
 from core.offloop import OrderedIO  # noqa: E402
-from call.no_network import reach_this_mac  # noqa: E402
+from call.no_network import reach_this_mac, stays  # noqa: E402
 from call.voice_key import VoiceKey  # noqa: E402
 from call import soul  # noqa: E402
 from speech import live as live_voice  # noqa: E402
@@ -198,6 +198,7 @@ MOST_CALLS = max(1, int(os.environ.get("VX_MOST_CALLS", "3")))  # (talking at on
 AWAY_AFTER = 25 * 60
 HEARING_STAYS = 120  # s: how long her hearing, once woken, is left as it is (call/ears.py wake)
 SPEAKS_FIRST = 0.4  # s: how long her greeting waits for somebody who speaks right at their tap (they_speak_first)
+HELLO_QUIET = 60.0  # s: Talk on by itself after her very first hello, with no word of theirs: off again (hears_answer)
 NO_WORDS = 3.0  # s: and, once a sound at the tap is over, for words in it
 GREETING_REST = 600  # s: a greeting written while her page opens that failed is not tried again sooner (a mind at its limit)
 TOLD_LATE = 5  # s: LiveKit tells her of a page that is back, and shows no track, up to 3 s after it is
@@ -330,9 +331,10 @@ async def her_request(request: JobRequest) -> None:
 
 
 server = Her(setup_fnc=prewarm, host="127.0.0.1", port=int(os.environ.get("AGENT_PORT", "8870")),
-             # Under load the SDK's 10s default can kill every process during prewarm, and 30 s ended two that then
-             # needed 29 s more (an update on a busy Mac). vx waits for her as long as this part lives (wait_agent).
-             initialize_process_timeout=60,
+             # A start that is ended begins again from nothing. 10 s (the SDK's), 30 and 60 each ended one that was only
+             # slow, the last on an 8 GB Mac again and again, so she never came. Three minutes: one that hangs still ends.
+             # Whoever waits for a start waits longer (tests/slow_start_test.py: her page, vx wait_agent).
+             initialize_process_timeout=180,
              load_threshold=FULL, load_fnc=her_load, num_idle_processes=min(SPARE, MOST_CONVERSATIONS))
 
 
@@ -678,12 +680,14 @@ class PhoneStart:
 
 
 async def show_worker_approval(participant, note, text: str, history: str, *, recipients: list[str],
-                               native_request: str = "", approval: dict | None = None) -> None:
+                               native_request: str = "", details: list | None = None,
+                               approval: dict | None = None) -> None:
     """Display the approval as literal text and keep only its summary in the log."""
     if not recipients:
         return  # LiveKit would broadcast to the room.
     if native_request or approval:
-        text = json.dumps({"text": text, "request": native_request, **({"approval": approval} if approval else {})})
+        text = json.dumps({"text": text, "request": native_request, **({"details": details} if details else {}),
+                           **({"approval": approval} if approval else {})})
     await participant.send_text(text, topic="lk.chat",
                                 attributes={"viv.approval": "3" if approval else "2" if native_request else "1"},
                                 destination_identities=recipients)
@@ -909,14 +913,15 @@ async def call(ctx: JobContext) -> None:
                 and not put_away(p) and p.connection_quality != rtc.ConnectionQuality.QUALITY_LOST
                 ] + [page for page in unlisted() if mac_participant(page)]
 
-    async def show_approval(remote: str, history: str, *, local_text: str, native_request: str, approval: dict) -> bool:
+    async def show_approval(remote: str, history: str, *, local_text: str, native_request: str, approval: dict,
+                            details: list | None = None) -> bool:
         if not approval_recipients():
             # A paired phone can deny, but never receives the private request or an Allow control.
             recipients = [p.identity for p in ctx.room.remote_participants.values() if not put_away(p)
                           if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT]
-            instruction = "\nApprove in Viventium AI on this Mac." if "allow_once" in approval["choices"] else ""
+            instruction = "\nTo allow it, open Viventium AI on your Mac." if "allow_once" in approval["choices"] else ""
             await show_worker_approval(ctx.room.local_participant, note,
-                                       history + instruction, history,
+                                       remote.partition("\n\n")[0] + instruction, history,  # (what she asks, without its code)
                                        recipients=recipients + unlisted(),
                                        approval={**approval, "choices": ["reject_once"]})
             relationship.append("assistant", history, channel_now(), call_id=ctx.room.name)
@@ -928,7 +933,7 @@ async def call(ctx: JobContext) -> None:
         if not recipients:
             return False
         await show_worker_approval(ctx.room.local_participant, note, local_text, history, recipients=recipients,
-                                   native_request=native_request, approval=approval)
+                                   native_request=native_request, details=details, approval=approval)
         relationship.append("assistant", history, channel_now(), call_id=ctx.room.name)
         return True
 
@@ -962,7 +967,7 @@ async def call(ctx: JobContext) -> None:
     # on: her hearing and voice are on (his microphone is). greeted: she has greeted aloud in this room. opened: the
     # room's own opening (her greeting or quiet arrival) has begun, so a microphone turned on later greets by itself.
     # heard: when he last switched his microphone or brought the page back in view (away; his words: worded["his"]);
-    # hidden: the page says it is out of view ("viv.seen").
+    # hidden: the page says it is out of view ("viv.seen"); used: it says that it is the window in use.
     voice = {"on": False, "greeted": False, "opened": False, "heard": time.time(), "hidden": False}
 
     def channel_now() -> str:
@@ -1530,7 +1535,8 @@ async def call(ctx: JobContext) -> None:
             note("microphone", on=on, **({} if ears is not None and mouth is not None else {"voice_parts": False}))
             told_menu()  # (the menu bar's Ears is this microphone: core/live.py)
             if not on:
-                voice["waits"] = False  # (a call that waited for a place: said again if he turns it on again)
+                # (a call that waited for a place: said again if he turns it on again; and Talk that went on by itself
+                voice["waits"] = voice["itself"] = False  # after her first hello is over: from here only his own press)
         if on and (ears is None or mouth is None):  # (no voice parts here: typing goes on; said once per microphone)
             if not voice.get("told"):
                 voice["told"] = True
@@ -1743,6 +1749,10 @@ async def call(ctx: JobContext) -> None:
 
     async def seen(reader, identity: str) -> None:  # the page in view or not ("visible", "hidden", "away": call-mode.tsx useSeen)
         said = (await reader.read_all()).strip()
+        if said in ("used", "unused"):  # (the window in use, or in view beside the app he works in: for his moments, looks)
+            if identity == linked() or linked() is None:
+                voice["used"] = said == "used"
+            return
         hidden = said != "visible"
         if identity == linked() or linked() is None:
             voice["hidden"] = hidden
@@ -1972,6 +1982,11 @@ async def call(ctx: JobContext) -> None:
     await asyncio.to_thread(no_network)
     if not await somebody():
         return
+    staying = asyncio.create_task(stays(ctx.room, lambda: note("no_network")))  # (Wi-Fi turned off from here on)
+
+    async def stop_staying() -> None:
+        staying.cancel()
+    ctx.add_shutdown_callback(stop_staying)
     greeting_ready()  # (her page is here: beside her start, never waited for)
     await session.start(room=ctx.room, agent=queen, room_options=options)
     first_words.keep(session, ctx.room, late=his.microphone())
@@ -2121,6 +2136,50 @@ async def call(ctx: JobContext) -> None:
     def quiet() -> bool:  # (nobody has said anything here yet, and she is not speaking)
         return not said_here["any"] and session.user_state != "speaking" and session.current_speech is None
 
+    async def hears_answer() -> None:
+        """Her very first hello was said aloud to its end: the person can answer it aloud, so the microphone opens for
+        them. The page on this Mac turns Talk on by itself, once, if it may
+        (call/ui/lib/first-hello.ts: her window in front, macOS's microphone allowed already, nothing pressed yet). No word
+        of theirs for HELLO_QUIET after her last one, and it goes off again, as it does at once when they type instead; once
+        they have answered aloud, only when nothing came from them for AWAY_AFTER, as she counts them gone. Asked off once,
+        never again: their own press, off or to Quiet or Listen, ends this."""
+        page = linked()
+        if (whose(page) != "page" or ears is None or mouth is None or voice.get("mic") or voice.get("hidden")
+                or voice.get("put") or not at_page() or await mode_now() != "talk"):
+            return
+        if any(c["room"] != ctx.room.name and (c.get("ears") or c.get("call"))
+               for c in await asyncio.to_thread(conversation.conversations)):  # (another call has the microphone)
+            return
+        voice["itself"] = True
+        try:
+            answer = await ctx.room.local_participant.perform_rpc(destination_identity=page, method="viv.hello", payload="",
+                                                                  response_timeout=30.0)
+        except Exception as e:  # noqa: BLE001 (its answer was lost: watched all the same, if it is on)
+            answer = type(e).__name__
+        note("hello_unmuted", answer=answer)
+        if answer not in ("on", "off") and not voice.get("mic"):
+            await asyncio.sleep(2)  # (its microphone may still be on its way here)
+        if answer == "off" or (answer != "on" and not voice.get("mic")):  # (it did not go on: from here only their own press)
+            voice["itself"] = False
+            return
+        still = time.time()
+        while voice.get("itself") and not voice.get("ended"):
+            await asyncio.sleep(1)
+            if queen.call_mode != "talk":
+                voice["itself"] = False
+                return
+            if session.agent_state in ("thinking", "speaking"):
+                still = time.time()
+            answered = first_words.heard and "his" in worded
+            most = AWAY_AFTER if answered else HELLO_QUIET
+            if session.user_state == "speaking" or getattr(ears, "asked", 0):  # (heard out; a sound with no words is not that)
+                most *= 2
+            typed = "his" in worded and not first_words.heard  # (an answer of hers already begun is still said to its end)
+            if voice.get("itself") and (typed or time.time() - (max(still, worded["his"]) if answered else still) > most):
+                note("hello_quiet", answered=answered, typed=typed)
+                await menu_asked({"ears": False})  # (the page turns it off, as the menu bar's own ask does)
+                voice["itself"] = False
+
     async def first_hello(setup: dict) -> None:
         """Her first greeting, once its sound can be heard (core/page_sound.py): the setup is only looked at until she
         speaks, then claimed, so a page closed while she waits leaves the whole greeting for the next room."""
@@ -2134,7 +2193,7 @@ async def call(ctx: JobContext) -> None:
             setup["profile_name"] = await asyncio.to_thread(grok_sign_in.profile_name)
         if not setup.get("mac_name") and os.environ.get("QUEEN") == "chatgpt_plan":
             setup["profile_name"] = (await asyncio.to_thread(chatgpt_sign_in.connection.status)).get("name")
-        speak = mouth is not None and await mode_now() == "talk"
+        speak, heard = mouth is not None and await mode_now() == "talk", ""
         if speak:  # (a written greeting needs no sound)
             heard = await page_sound.page_sound(ask_sound, sound_on, lambda: not quiet(), note)
             note("greeting_sound", answer=heard)
@@ -2150,6 +2209,12 @@ async def call(ctx: JobContext) -> None:
         def finished(speech):
             session.output.set_audio_enabled(voice["on"])
             note("greeting_finished", speech=speech.id, interrupted=speech.interrupted)
+            # (its sound played to the end, never only its words: a voice that failed opens no microphone)
+            said = queen._first_audio is not None and 0 < len(queen.first_segments) <= queen._first_index
+            if speak and heard == "on" and not speech.interrupted and said:
+                task = asyncio.create_task(hears_answer())
+                moving.add(task)
+                task.add_done_callback(moving.discard)
 
         opening.add_done_callback(finished)
 
@@ -2171,7 +2236,8 @@ async def call(ctx: JobContext) -> None:
         talking call before a typed chat before Telegram; one asked to be told elsewhere goes there), and the clock's
         moments for the channel he is on (core/clock), the same shared path as Telegram's. While he is connected to the
         call and she cannot tell everything (his microphone muted, Quiet, Listen), it tells his results only: the
-        call's mode says how (result_voice), and his moments go where they went before."""
+        call's mode says how (result_voice), and his moments go where they went before. A page in use where nobody
+        types for a while takes no result, and says a moment that no other channel would tell him."""
         try:
             stop = await jobs.listen(rung.set)
         except OSError as e:  # (no ear: its 20 s look still takes them)
@@ -2192,21 +2258,23 @@ async def call(ctx: JobContext) -> None:
             try:
                 here, local_page = can_tell(), bool(approval_recipients())
                 results = here or in_the_call()
+                shown = (not (here or voice["on"] or voice["hidden"] or voice.get("apart")) and voice.get("used", False)
+                         and screen())
                 # (its file lock and disk off the call's loop, in order with every other status write: on a busy disk the
                 # lock's own folder check held her loop for 552 ms in the middle of a call)
-                if results:
-                    await disk.run(jobs.here, channel_now(), results_only=not here)
+                if results or shown:
+                    await disk.run(jobs.here, channel_now() if results else "", results_only=results and not here,
+                                   page=shown)
                 else:
                     await disk.run(jobs.gone)
-                    if not local_page:
-                        continue
-                ready, running = await workers.resume(queen, page_approvals=local_page, approvals_only=not results)
-                if not results:
-                    continue
-                await queen._running(running)
-                for job, result in ready:
-                    queen.tell(job, result)
-                if here and hasattr(clock, "wake_due"):
+                if results or local_page:
+                    ready, running = await workers.resume(queen, page_approvals=local_page, approvals_only=not results)
+                if results:
+                    await queen._running(running)
+                    for job, result in ready:
+                        queen.tell(job, result)
+                # (a page nobody types on leaves a moment to the channel he is on, another page he types on among them)
+                if (here or shown and not await asyncio.to_thread(jobs.present)) and hasattr(clock, "wake_due"):
                     await clock.wake_due_async(queen, channel_now())
             except Exception as e:  # noqa: BLE001 (never in the call's way)
                 note("error", source="telling", error=str(e)[:200])

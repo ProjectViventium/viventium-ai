@@ -177,6 +177,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [shown, setShown] = useState<{ url: string; name: string }>();
+  const [undrawn, setUndrawn] = useState(''); // (its bytes are no picture after all: its link alone, as for any other file)
   // A valid old ID can be reused under a different filename. Only the agent's
   // byte stream identifies this file. Never save an alias without showing its name.
   const [actual, setActual] = useState<{ url: string; name: string }>();
@@ -319,12 +320,13 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     );
   return (
     <span ref={holder} className={isPicture ? 'inline-block max-w-full' : undefined}>
-      {shown && (
+      {shown && shown.url !== undrawn && (
         // eslint-disable-next-line @next/next/no-img-element -- (her file's own bytes, on this page only)
         <img
           src={shown.url}
           alt={shown.name}
           className="mb-1 block max-h-80 max-w-full rounded-lg object-contain"
+          onError={() => setUndrawn(shown.url)}
         />
       )}
       {actual && <span role="status">{children} (this link points to </span>}

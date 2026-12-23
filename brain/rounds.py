@@ -180,6 +180,7 @@ class Place:
     asks: str = ""  # the effort it is asked with when `effort` cannot say it (her quick helpers' own levels), else ""
     on_mac: str = ""  # the card's own effort on this Mac's model (its mac_effort), else ""
     judge: bool = False  # Deep Memory's judge (by the numbers of its finds): on this Mac, _judged
+    plans: bool = False  # only helpers on a sign-in, or this Mac: never a key they pay for (by_helpers)
 
     def word(self) -> dict:
         return {"kind": self.kind, "chose": self.chose, "effort": self.effort, "harness": self.harness, "name": self.name}
@@ -272,6 +273,50 @@ def coordinator_place(coordinator: dict, env=None) -> Place:
         chose = next((o["id"] for o in catalog.PARTS["hands"]["options"]
                       if o["where"] == "plan" and o["harness"] == harness), MAC)
     return place(chose, coordinator.get("effort") or "low", env)
+
+
+def unsigned(where: Place, how: str, ran: dict) -> bool:
+    """No Worker had a sign-in for this thought: each route said so, by its typed class or its program's own status
+    (signed_out), and the last word was that too. One at a limit, out of reach, without room or out of time is there and
+    comes back. Grok connected in the app alone is such a Mac: a Worker gets that sign-in only for a job the person asked
+    for, so with it alone she had no Subconscious at all."""
+    from core import accounts
+    tried = [why for _, why in ran.get("tried") or ()]
+    return where.kind == "worker" and bool(tried) and all(accounts.kind(why) == "sign_in" for why in (how, *tried))
+
+
+def by_helpers(where: Place, effort: str) -> Place:
+    """Her quick helpers in place of a Worker nobody is signed in to, for this one thought: what was chosen stays so. Only
+    those on a sign-in, or this Mac's: a thought that cost nothing before is never moved to a key they pay for."""
+    from dataclasses import replace
+    return replace(place(HELPERS, effort), chose=where.chose, plans=True)
+
+
+ASK_AGAIN = 3600.0  # seconds a Grok sign-in found missing for a run nobody asked for is not looked for again
+
+
+def _signed_out(token: str, failed: bool = False) -> bool:
+    """Whether nobody is signed in to this route's program on this Mac, never from a provider's words. Grok's own sign-in:
+    found missing within ASK_AGAIN, and none made on the page since (core/accounts.ALONE). Claude Code and Codex: their own
+    status answer (settings/runtime), asked when one of their runs failed, or when it was last found signed out, so one
+    made in the Terminal counts at once: 0.1 to 0.3 s in place of a Worker started to fail. A Codex nobody ever signed in
+    to ends its run as one its provider stopped, so its class alone cannot tell."""
+    from core import accounts
+    if token in accounts.ALONE:
+        last = {} if failed else accounts.last_found(token, accounts.states()) or {}
+        return last.get("state") == "sign_in" and time.time() - float(last.get("seen") or 0) < ASK_AGAIN
+    from settings import runtime
+    name = accounts.PLANS.get(token)  # (an account they added has its own check, xPerfect's)
+    if not name or not (failed or runtime.known_out(name)):
+        return False
+    return not runtime.signed_in(name) and runtime.known_out(name)
+
+
+async def _nobody(token: str, failed: bool = False) -> bool:
+    """_signed_out, never in the way: no answer within 10 s, or none at all, is not signed out."""
+    with contextlib.suppress(Exception):
+        return await asyncio.wait_for(asyncio.to_thread(_signed_out, token, failed), 10.0)
+    return False
 
 
 def _local_recall(cortex: dict, env=None) -> bool:
@@ -641,7 +686,8 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
     body = {"model": os.environ.get("MEMORY_MODEL") or "qwen3.6:latest",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": ""}],
             "max_tokens": max_tokens + (room if where.effort != "none" else 0), **(sampling or {"temperature": temperature}),
-            "extra_body": {"reasoning_effort": where.effort or "none", "keep_alive": -1},
+            # (no word on how long the model stays: one "for good" outlives its request, and that server lets it go by itself)
+            "extra_body": {"reasoning_effort": where.effort or "none"},
             **({"response_format": {"type": "json_object"}} if json_out else {})}
     deadline = time.monotonic() + wait
 
@@ -709,7 +755,7 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
     if online:
         think = card not in QUICK
         exact = exact_helpers()
-        kwargs = {"effort": card} if exact and card else {}
+        kwargs = {**({"effort": card} if exact and card else {}), **({"plans": True} if where.plans else {})}
         call = asyncio.create_task(helpers.ask_async([{"role": "system", "content": system},
                                                       {"role": "user", "content": _said_now(user)}],
                                     max_tokens=max_tokens, wait=max(1.0, deadline - time.monotonic()),
@@ -774,7 +820,8 @@ def _effort_on(harness: str, effort: str) -> str:
 
 async def _worker(where: Place, system: str, user, name: str, wait: float, busy, quiet,
                   ran: dict, beside: bool = False, still=None) -> tuple[str, str]:
-    """A run of its own on a harness (and its sign-in), at the card's effort; on its route's limit, the next route once.
+    """A run of its own on a harness (and its sign-in), at the card's effort; on its route's limit, the next route once
+    (a route nobody is signed in to is no try: the one after it is asked too).
     The whole run, from making its Worker to its answer, keeps to `wait`; a run that outlives it is interrupted before
     this returns (it never runs on, on their sign-in, holding a place their next job needs). No room within its time
     (xPerfect's typed answer, PlaceBusy): no thought, recorded with what was full. beside (a round's cortices): each a
@@ -798,9 +845,20 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
     except Exception as e:  # noqa: BLE001 (no xPerfect here: no thought)
         return "", f"no_xperfect:{type(e).__name__}"
     busy_place = getattr(xperfect, "PlaceBusy", None)  # (xPerfect's typed answer, where it is there)
+    # (its route down, or its program not on this Mac yet: its own status says whether anybody is signed in to it)
+    asks_status = {*xperfect.ROUTE_DOWN, "runtime_dependency_missing"}
     why = "no_route"
     deadline = time.monotonic() + wait
-    for token in order[:2]:
+    tries = 0
+    for token in order:
+        if tries == 2:
+            break
+        if await _nobody(token):  # (known so, and still so: no Worker is started to find it again, and it is no try)
+            why = "provider_auth_missing"
+            ran.setdefault("tried", []).append([token, why])
+            ran["route"] = ""
+            continue
+        tries += 1
         if not await _held_off(lambda: busy is not None and busy(), deadline):
             return "", "timeout"
         if token == xperfect.LOCAL:  # the Worker on this Mac stands by last: this Mac's model
@@ -875,8 +933,15 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
                 return failed("your_work")
             if busy_place is not None and isinstance(e, busy_place):
                 return failed(f"place_busy:{getattr(e, 'capacity_class', '') or 'full'}")
-            await own_sign_in(token, xperfect.failure_class_of(e) or "unknown")
-            return failed(type(e).__name__)
+            refused = xperfect.failure_class_of(e) or "unknown"
+            if accounts.kind(refused) == "down" and await _nobody(token, failed=True):  # (often without a class of its own)
+                refused = "provider_auth_missing"
+            await own_sign_in(token, refused)
+            if accounts.kind(refused) != "sign_in":
+                return failed(type(e).__name__)
+            failed(why := refused)
+            tries -= 1  # (nobody is signed in there: no try, the next route)
+            continue
         finally:
             if (part := _PART.get()) is not None:
                 part["run"] = None  # (its run is over: no more words go into it)
@@ -913,9 +978,12 @@ async def _worker(where: Place, system: str, user, name: str, wait: float, busy,
             await own_sign_in(token)
             return outcome["output_text"], "ok"
         why = outcome["failure_class"] or outcome["state"]
+        if accounts.kind(why) == "down" and why in asks_status and await _nobody(token, failed=True):
+            why = "provider_auth_missing"
         await own_sign_in(token, why)
         failed(why)  # no route answered yet; failure alone is not fallback use
-        if outcome["failure_class"] not in xperfect.ROUTE_DOWN:
+        tries -= accounts.kind(why) == "sign_in"  # (nobody is signed in there: no try)
+        if why not in xperfect.ROUTE_DOWN:
             break
     return "", why
 
@@ -1689,7 +1757,7 @@ class Subconscious:
         """The coordinator reads the one prompt and names the cortices to run. Failing or too slow: none of the cards
         with a "When" run this turn (the ones without still do). `turn`: the Turn (or, as before, its talk)."""
         turn = turn if isinstance(turn, Turn) else Turn(words="", reply="", talk=turn, number=0)
-        where, began, ran = coordinator_place(coordinator), time.monotonic(), {}
+        where, began, ran, before = coordinator_place(coordinator), time.monotonic(), {}, {}
         if where.kind == "none":  # (a Worker type that does not exist: said so, before anything is looked up for it)
             text, how = "", "no_such_worker"
         else:
@@ -1700,23 +1768,38 @@ class Subconscious:
                 text = conversation(now.talk, "the one to judge", self.kept(had), turn_room(where), now.count, seen)
                 read["refs"] = [now.refs[i] for i in seen if i < len(now.refs) and now.refs[i]]
                 return text
-            with self._steerable("Subconscious coordinator", turn, []):
-                text, how = await ask(where, page.merged(coordinator, every), user, name="Subconscious coordinator",
-                                      max_tokens=200, wait=CHOOSE_WAIT.get(where.kind, CHOOSE_WAIT["mac"]),
-                                      busy=self.busy, quiet=self.quiet, ran=ran,
-                                      still=lambda: self.stands(read.get("refs", [])))
+            async def asked_there() -> tuple[str, str]:
+                with self._steerable("Subconscious coordinator", turn, []):
+                    return await ask(where, page.merged(coordinator, every), user, name="Subconscious coordinator",
+                                     max_tokens=200, wait=CHOOSE_WAIT.get(where.kind, CHOOSE_WAIT["mac"]),
+                                     busy=self.busy, quiet=self.quiet, ran=ran,
+                                     still=lambda: self.stands(read.get("refs", [])))
+            text, how = await asked_there()
+            if unsigned(where, how, ran):
+                where, before = by_helpers(where, coordinator.get("effort") or "low"), dict(ran)
+                text, how = await asked_there()
         ids = picked(text, asked) if how == "ok" else []
         self.record("subconscious", event="coordinator", ms=round((time.monotonic() - began) * 1000),
                     where=ran.get("name", where.name), effort=ran.get("effort", where.effort), chose=where.chose,
                     route=ran.get("route", ""), how=how, picked=ids, said=(text or "")[:200],
-                    **({"usage": ran["usage"]} if ran.get("usage") else {}), **failed_before(ran),
+                    **({"usage": ran["usage"]} if ran.get("usage") else {}), **failed_before(before, ran),
                     **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}))  # (its wait for a place: part of ms)
         return [c for c in asked if c["id"] in ids]
 
     async def think(self, cortex: dict, state: dict, turn: Turn, had: list | tuple = (), judging=None) -> Thought | None:
         """One cortex: its Then (after what every cortex is told), on its own place, with the conversation and the
-        thoughts she already had in it."""
-        where, began = cortex_place(cortex), time.monotonic()
+        thoughts she already had in it. Where no Worker has a sign-in for it (unsigned), by her quick helpers, all it
+        reads made anew for them: they have no tools, and are never told what the person asked to forget."""
+        where, began, before = cortex_place(cortex), time.monotonic(), {}
+        thought = await self._think(cortex, state, turn, had, judging, where, began, before)
+        if before:
+            thought = await self._think(cortex, state, turn, had, judging, by_helpers(where, cortex["effort"]), began, before)
+        return thought
+
+    async def _think(self, cortex: dict, state: dict, turn: Turn, had: list | tuple, judging, where: Place, began: float,
+                     before: dict) -> Thought | None:
+        """think() on this place. before: what was tried already; filled here, with nothing recorded, when no Worker had
+        a sign-in for it."""
         fields = {"id": cortex["id"], "name": cortex["name"], "where": where.name, "effort": where.effort,
                   "chose": where.chose, "turn": turn.number}
         if cortex["hands_back"] == "feelings":  # Emotional reaction: Feelings' own prompt, on the card's place
@@ -1740,6 +1823,9 @@ class Subconscious:
                                       wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran0,
                                       beside=True)
             calls += 1
+            if unsigned(where, how, ran0):
+                before.update(ran0)
+                return None
             looks = searches_of(text) if how == "ok" else []
             fields.update(searches=looks, route=ran0.get("route", ""))
             if looks and judging is not None:
@@ -1748,7 +1834,7 @@ class Subconscious:
                 self.record("subconscious", event="cortex", state="nothing" if how == "ok" else "failed", how=how,
                             why="nothing to look for" if how == "ok" else "its question of what to look for failed",
                             ms=round((time.monotonic() - began) * 1000), calls=calls, **fields,
-                            **({"usage": ran0["usage"]} if ran0.get("usage") else {}), **failed_before(ran0))
+                            **({"usage": ran0["usage"]} if ran0.get("usage") else {}), **failed_before(before, ran0))
                 return None
         if cortex.get("searches") == "memory":  # the memory search first, and its finds with the conversation
             from core import memory
@@ -1791,6 +1877,9 @@ class Subconscious:
                                   name=f"Cortex: {cortex['name']}", max_tokens=900,
                                   wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran,
                                   beside=True, still=lambda: self.stands(read.get("refs", [])))
+        if unsigned(where, how, ran):
+            before.update(ran)
+            return None
         words, ms = thought_of(text) if how == "ok" else "", round((time.monotonic() - began) * 1000)
         calls += 1
         unfound = bare = ""
@@ -1806,7 +1895,7 @@ class Subconscious:
         fields.update(where=ran.get("name", where.name), effort=ran.get("effort", where.effort), route=ran.get("route", ""),
                       **({"owned": True} if ran.get("owned") else {}), **({"unframed": ran["unframed"]} if ran.get("unframed") else {}),
                       **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}),
-                      **failed_before(ran0, ran))
+                      **failed_before(before, ran0, ran))
         self.record("subconscious", event="cortex", state="thought" if words else "nothing" if how == "ok" else "failed",
                     how=how, ms=ms, words=words[:300], calls=calls, **({"finds": len(found)} if found else {}), **fields, **({"usage": ran["usage"]} if ran.get("usage") else {}),
                     **({"why": "its thought named none of its finds", "unfound": unfound[:300]} if unfound else {}),

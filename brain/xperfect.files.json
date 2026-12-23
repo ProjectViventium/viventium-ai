@@ -1306,11 +1306,11 @@
     },
     "runtime_phase1/src/workers_projects_runtime/allowed_ai_policy.py": {
       "executable": false,
-      "sha256": "e0bc6cfe31b38422622411f7e2c34a2d9965215a95cdb0d10468106fe5878191"
+      "sha256": "8340018760a9d497c772604b5ad22860538f78909292b8a890b4e6fdd7db330b"
     },
     "runtime_phase1/src/workers_projects_runtime/api.py": {
       "executable": false,
-      "sha256": "2d8568228da2bca0dc18e49f906dca2e44b756cbc3d35eabe5887f68568ac08e"
+      "sha256": "a37a2620435103e81af7d15c749fba467f5d51c2c2a8d5914058fad60f4edcf0"
     },
     "runtime_phase1/src/workers_projects_runtime/application_boundary.py": {
       "executable": false,
@@ -1354,7 +1354,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/codex_native_warm.py": {
       "executable": false,
-      "sha256": "83323061781baaddf3e9c669e2bc40411c8d3c37ad92e5418ae6b906794b2d1e"
+      "sha256": "73c03d6e4e67951e231c4583dcc50c67485647cc44c86cbdc8e3d8261861e56c"
     },
     "runtime_phase1/src/workers_projects_runtime/codex_plugins.py": {
       "executable": false,
@@ -1374,7 +1374,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/conversation_provider.py": {
       "executable": false,
-      "sha256": "1fad648f8f9f7028120b43cd79c571491ca5e4e5edbb4982c86c6579921eb57b"
+      "sha256": "5597c61b8141e72212385157bdd2d0ae0818d4391d91766a9af8c36be3f75e97"
     },
     "runtime_phase1/src/workers_projects_runtime/coordination_toolset.py": {
       "executable": false,
@@ -1382,7 +1382,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator.py": {
       "executable": false,
-      "sha256": "a18a589606dc81203e495e469697ffba1e4d3777008cf416123d7d0f457e6ec7"
+      "sha256": "7946d5bce7b8a28def5aa72131cf80e0ec554d3ce504c47640220d425f1d254c"
     },
     "runtime_phase1/src/workers_projects_runtime/coordinator_api.py": {
       "executable": false,
@@ -1446,15 +1446,15 @@
     },
     "runtime_phase1/src/workers_projects_runtime/failure_classification.py": {
       "executable": false,
-      "sha256": "0d10e7aa7936256a353a6b77b13663fc663de687a0ee189a21c9a840f409fbb9"
+      "sha256": "f1a54ff4b87c445ed8d157a6a0594357d18ce17fabd34d9aaaed453cdb4c0829"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp.py": {
       "executable": false,
-      "sha256": "985d86c7fbfb130ec5c0302a98eb204ae888de2920ce6c10b28dd231492c7ad6"
+      "sha256": "a0635bf976760966842e8d54b9c959a29ad0c4f0dee76d9e3251095acf706313"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py": {
       "executable": false,
-      "sha256": "69da9f3d15fabf0b2567bb6625cd01fc3684e6d1aca9d4f2e93819c04967f63b"
+      "sha256": "8e004c56fb8c97b9534162026c8a46ed4c9f0b2bbab4d44a9657cac4729d3588"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_artifact.py": {
       "executable": false,
@@ -1482,7 +1482,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_runtime.py": {
       "executable": false,
-      "sha256": "47882b48a29db0d44553c234b1040fe707464bd67c155dfdccc5aa7b1bb06191"
+      "sha256": "ed60686a1f78da065c2c44bbdfe2f3eaed26bfa35274ebef5371ac9c98932ad7"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_websocket.py": {
       "executable": false,
@@ -1554,7 +1554,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_input.py": {
       "executable": false,
-      "sha256": "0479db2343bc7b0f0e305a5e598eec0b58f6a8bd9fc588722c529f4710ec385a"
+      "sha256": "1ddd21963db7778a23664a3d01188eb26e8212e69c8af7ffeaae5915f585e5f3"
     },
     "runtime_phase1/src/workers_projects_runtime/native_key_reader.py": {
       "executable": false,
@@ -1578,7 +1578,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_models.py": {
       "executable": false,
-      "sha256": "2137275fd8f4ef636ee49550dfb701417dec104285f7619218b94ce4e276a8c1"
+      "sha256": "de09b9778e5c87fe3c06c9c8d4652373c68480af15e40c10548791593999e55e"
     },
     "runtime_phase1/src/workers_projects_runtime/native_plugin_assets.py": {
       "executable": false,
@@ -1602,7 +1602,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/openclaw_runtime.py": {
       "executable": false,
-      "sha256": "50e352345ba62798e8a614f076204d6ac9e09152a6ddcac37d69751284e53812"
+      "sha256": "3d8efbfb2b4f82214796952b4eab26148a24d4cc6ca2b399bb2c74de591e0f96"
     },
     "runtime_phase1/src/workers_projects_runtime/operator_urls.py": {
       "executable": false,
@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "8e361a30564073ae5304eba20be0421510be9ffc3e25e8f0aaef6c733c5c7b29"
+      "sha256": "c392cd508fd8d96533fe181aeac417fa1dc56144c2706dbf2b0ed214fd9b360e"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -1690,7 +1690,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/provider_accounts.py": {
       "executable": false,
-      "sha256": "743d204f1ad8dc870a99d6b20c5adac67848d5bb17ec8c62edf7256ae20cf0c2"
+      "sha256": "4dd50ff0f90bd9e45dba21326cd9c01d7cb036acadbfcda3907b979898d00028"
     },
     "runtime_phase1/src/workers_projects_runtime/provider_credential_artifacts.py": {
       "executable": false,
@@ -1742,7 +1742,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/runtime_requirements.py": {
       "executable": false,
-      "sha256": "c82629d201f7b2a9258fc51e43bff157dadcae81ea74379e60e9655ebebe10d5"
+      "sha256": "beb68869a6aaa66da845bff5f4de4f8d0b3cade70c5c15f3feb234ae473448d7"
     },
     "runtime_phase1/src/workers_projects_runtime/schedule_mcp.py": {
       "executable": false,
@@ -1770,7 +1770,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/service.py": {
       "executable": false,
-      "sha256": "ed8347560f284861d181506d147b576a3642f18cb279cf25f22026e0931fc30d"
+      "sha256": "7093e92364d16e18263d7070ed15a19869ba430845c4c7e4e2f83e3e5d7f1f48"
     },
     "runtime_phase1/src/workers_projects_runtime/service_assertions.py": {
       "executable": false,
@@ -2130,11 +2130,11 @@
     },
     "runtime_phase1/src/workers_projects_runtime/store.py": {
       "executable": false,
-      "sha256": "d07b86fc410a31f14cc554383bcf07e7032d816a0437abd03a72f4d996aeedef"
+      "sha256": "2a69c32be7ccde3b05c0af0c2aa0e265f76c14ba18d905377d1b850e1181cdf9"
     },
     "runtime_phase1/src/workers_projects_runtime/terminal_takeover.py": {
       "executable": false,
-      "sha256": "87786b38f26f559ccc9de4d2f17e7e48fec4c9d04e9e4d82e369fbcab937c172"
+      "sha256": "48f9d2495f2e38fc203cae1fd6a39d5981575847d4885e0ff4bc454c7d94036c"
     },
     "runtime_phase1/src/workers_projects_runtime/upload_projection.py": {
       "executable": false,
@@ -2287,6 +2287,10 @@
     "runtime_phase1/tests/storage_quota/test_xfs_backend.py": {
       "executable": false,
       "sha256": "ec4bf9a0c8b48d309065664943e5753c05a3cbbda02851fa5bec10c1b3c2a854"
+    },
+    "runtime_phase1/tests/test_a_named_account_has_the_owners_skills.py": {
+      "executable": false,
+      "sha256": "9c1afcdea18e44946bc18997599ce0f65ba2f8bd8c14952d9d7c124e610e6c4f"
     },
     "runtime_phase1/tests/test_account_api.py": {
       "executable": false,
@@ -2534,7 +2538,7 @@
     },
     "runtime_phase1/tests/test_coordinator_existing_worker.py": {
       "executable": false,
-      "sha256": "3760cf64392d2ef3e1edbb92b5570810c904f0f625cc52deda9e606698ee3f70"
+      "sha256": "fad7163b22215148e7ba61cda6c09d46266760594eed607f041acada8959ffd6"
     },
     "runtime_phase1/tests/test_coordinator_result_files.py": {
       "executable": false,
@@ -2558,7 +2562,7 @@
     },
     "runtime_phase1/tests/test_current_native_account.py": {
       "executable": false,
-      "sha256": "a2eaa12d034447efee57ba65a7458135b74ce304e5abec7cc124753749b5eaa2"
+      "sha256": "cd2ae1522f33e5c29ce4b3a23e410784dec3370654570a96755779007df9b9a3"
     },
     "runtime_phase1/tests/test_current_native_environment.py": {
       "executable": false,
@@ -2702,7 +2706,7 @@
     },
     "runtime_phase1/tests/test_grok_native_edit_files.py": {
       "executable": false,
-      "sha256": "d9fef33d2807a914a4f504c0990119a1f3f72e46d55b6213fe9c901bb6d5aa5b"
+      "sha256": "07182a19325ccf169171774f14e9af25ed32bc227de8c08c394c930067e57a6e"
     },
     "runtime_phase1/tests/test_grok_projection.py": {
       "executable": false,
@@ -2730,7 +2734,7 @@
     },
     "runtime_phase1/tests/test_host_claude_mission_auth.py": {
       "executable": false,
-      "sha256": "3f8d21bff83930a6aee574422029cc003bd1bab96ccab136dc615dac9c629da7"
+      "sha256": "7659f4a7c8f4ac963d4ad3117ee20635b3ff60016bc4a11e87155de9bb8f197c"
     },
     "runtime_phase1/tests/test_host_claude_native_mcp.py": {
       "executable": false,
@@ -2802,7 +2806,7 @@
     },
     "runtime_phase1/tests/test_local_macos_claude_account_worker.py": {
       "executable": false,
-      "sha256": "d197879017576c6782d97856e851f6b9580bbea8db313b9729866605a7302287"
+      "sha256": "2e9863aacfae400e2d2c7b4e8999ab2620562f29baf641ed391535bfdd1f473c"
     },
     "runtime_phase1/tests/test_local_qa_control.py": {
       "executable": false,
@@ -2902,7 +2906,7 @@
     },
     "runtime_phase1/tests/test_native_installed_auth.py": {
       "executable": false,
-      "sha256": "42d529092fba50f0d02a92a4c354407f86f315e4e24edc819d98990327d9a4f8"
+      "sha256": "518d771f59ab2b16c2f338f8b82eef813dbcc499def806919e85e73d2340fe10"
     },
     "runtime_phase1/tests/test_native_live_projection.py": {
       "executable": false,
@@ -2922,7 +2926,7 @@
     },
     "runtime_phase1/tests/test_native_models.py": {
       "executable": false,
-      "sha256": "c56d0f7bd7aad8b740409cf4772dec570f40f53abdfffe0a29d8eaed72e9133d"
+      "sha256": "a80ca663d4cb20039c40758dc05eb97e8dd2e376a1532037f2b2c621e2e0e2c3"
     },
     "runtime_phase1/tests/test_native_output_file_carrier.py": {
       "executable": false,
@@ -3028,6 +3032,10 @@
       "executable": false,
       "sha256": "4feba1b56c9acbb3cba84ec79e633723a5ee22c639f17f47f40e79c4c32ba814"
     },
+    "runtime_phase1/tests/test_output_that_is_not_text.py": {
+      "executable": false,
+      "sha256": "ca74044823bc0bc7abee5da925e7e51555652133f7d842e94abeec460717002f"
+    },
     "runtime_phase1/tests/test_owner_grok_grant.py": {
       "executable": false,
       "sha256": "83907e32766a0e44b016834c531a70c228aec818cf7b5ca3ddcf09f688c03eda"
@@ -3090,7 +3098,7 @@
     },
     "runtime_phase1/tests/test_profile_runtime.py": {
       "executable": false,
-      "sha256": "b9204d49bda4acfc1ae1e341a0638309551debdf84eebec638f4f8fc5c2ce094"
+      "sha256": "12832de58bae4e568ab70a98fd5559af7b2e65c4bb3f2b865685bfb523637a8d"
     },
     "runtime_phase1/tests/test_provider_account_notice.py": {
       "executable": false,
@@ -3178,7 +3186,7 @@
     },
     "runtime_phase1/tests/test_run_output_files.py": {
       "executable": false,
-      "sha256": "e2803fce2bcaf23399d78e28474600e85e110912ec7301f035eacf8469d87229"
+      "sha256": "58457916f0cd21a6514d53b2107e319445cf93dea95932664bb0017b96b16472"
     },
     "runtime_phase1/tests/test_runtime_consumer_reliability.py": {
       "executable": false,
@@ -3186,7 +3194,7 @@
     },
     "runtime_phase1/tests/test_runtime_requirements_configuration.py": {
       "executable": false,
-      "sha256": "cbda5362f6f56db3e4beb1ce00e0ee965a1bfc39c757daf3f6de40499de66c60"
+      "sha256": "ff6b83aebd7e8f928e669f92d6caf00e1245bf24aa25e02df16e87588205cac3"
     },
     "runtime_phase1/tests/test_schedule_files.py": {
       "executable": false,
@@ -3219,6 +3227,14 @@
     "runtime_phase1/tests/test_scoped_cancellation_lifecycle.py": {
       "executable": false,
       "sha256": "d537209d037f1be0db9ecd43362057a6cf8010093d1e59f9ed20d55e6ec0f682"
+    },
+    "runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py": {
+      "executable": false,
+      "sha256": "98b39072ad9d08123f9abe2cf36bb8c2833c311813ff2ddd1589c7dcc8e26b9e"
+    },
+    "runtime_phase1/tests/test_slow_programs.py": {
+      "executable": false,
+      "sha256": "249f11fe436514741b79bf0c31a9381f4afab257e4b00aa8aec504980223a32f"
     },
     "runtime_phase1/tests/test_snapshot_read_contention.py": {
       "executable": false,
@@ -3283,6 +3299,14 @@
     "runtime_phase1/tests/test_terminal_callback_recovery.py": {
       "executable": false,
       "sha256": "8354e3734600527818a48b94433ea6ea5596b08014b30c301fd1cd8066ce17e8"
+    },
+    "runtime_phase1/tests/test_terminal_look_ends.py": {
+      "executable": false,
+      "sha256": "eebf57f14408c549c8249a68e3c122ba292ddf20ed2c33d1f9a74f858e2b49ae"
+    },
+    "runtime_phase1/tests/test_unconfirmed_run_start.py": {
+      "executable": false,
+      "sha256": "adf924d3495bf03d42cbdd81ec728b6383ccb901903c020fdb9c4d8b9f454371"
     },
     "runtime_phase1/tests/test_upload_root_reprojection.py": {
       "executable": false,
@@ -3398,7 +3422,7 @@
     },
     "scripts/host.py": {
       "executable": false,
-      "sha256": "4334f9f05db680caf3e36c45d05f68675bf6b95f00bc1a78cb0efeda21d0b9de"
+      "sha256": "c29779685db680cbc9c5c8c144bea82244a71a4ffef11e0d39e25d281f9b401d"
     },
     "scripts/render-capability-comparison.py": {
       "executable": false,
@@ -3418,7 +3442,7 @@
     },
     "tests/test_host_activation.py": {
       "executable": false,
-      "sha256": "cca9cecbe2bf389e522eb362d6a7c9b5d18d25e14b68c9b1daccae8eebb76bfe"
+      "sha256": "f53e19bd1d42c327754550723a5840a8124eae02cacda7351e6aa4939e94c0f3"
     },
     "tests/test_linux_restore.py": {
       "executable": false,
@@ -3652,6 +3676,36 @@
     },
     "xperfect-0075-a-caller-that-hangs-up-never-ends-the-service.patch": {
       "sha256": "f525f3b23c8fc03208938b52c6a8247c25d4f1360ee83e4f782d2e24ee1de072"
+    },
+    "xperfect-0076-a-chosen-model-that-is-gone.patch": {
+      "sha256": "ec596647d75aa0ce6aece4ab66991940ae9655daced2e81413932d70170f3a75"
+    },
+    "xperfect-0077-bytes-that-are-no-text-never-end-the-service.patch": {
+      "sha256": "3b6f257ca23605fe8462607f02413cc1eb3860cde70edf51d322c8ee4e9d2bc2"
+    },
+    "xperfect-0078-each-program-keeps-its-own-sign-in.patch": {
+      "sha256": "cd62e484c055a618a0064481c24bed472636cfeeefdfe2ed7d9fed0086d7a379"
+    },
+    "xperfect-0079-a-start-that-could-not-be-seen-never-holds-its-run.patch": {
+      "sha256": "d9008bc00277300c35f04570cffa724847404888b129bd663872b5b125dc2479"
+    },
+    "xperfect-0080-a-job-whose-program-printed-bytes-that-are-no-text-keeps-its-ending.patch": {
+      "sha256": "24c381a7b00b5d06608149e56fd0a6a2ddf56a4aff5613c4b381af810e03fbea"
+    },
+    "xperfect-0081-where-a-selected-file-lies-is-listed-beside-its-copy.patch": {
+      "sha256": "96ecf283fe3cd9113313098d046b5a4346142114f693325331846bff9185a4d8"
+    },
+    "xperfect-0082-a-goal-kept-for-room-ends-when-its-worker-is-gone.patch": {
+      "sha256": "186fa50b0839ec84738ab668e25d4b11d043de08e5bcf6f4a38b22006ade4a93"
+    },
+    "xperfect-0083-a-look-at-a-running-job-ends-with-all-it-started.patch": {
+      "sha256": "fd54f6281d59dec74d3a4a4a7f555a880579aef1b330786ef3fc486228b5eaef"
+    },
+    "xperfect-0084-an-added-account-has-the-persons-skills.patch": {
+      "sha256": "8e04fe060f4bef1729c9b9b2bc2857bb9aa129014a8b9da4bdadaffa7b7584a3"
+    },
+    "xperfect-0085-a-program-slow-to-answer-is-not-missing.patch": {
+      "sha256": "1b73f2ddf110bc5b76c2808aa69ba976f14aa0dec81631ee554bdfb009879872"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

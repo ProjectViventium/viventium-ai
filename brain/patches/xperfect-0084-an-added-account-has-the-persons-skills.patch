@@ -1,0 +1,129 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 1c247c5..8e76827 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -17567,6 +17567,15 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         env.update(_owner_identity())
+         return "owner_managed"
+ 
++    def _owner_catalog(self, worker: dict) -> Path | None:
++        """The owner's own skills, agents and commands for a Worker on a named account, whose own folder has none of
++        them: a private folder with a link to each, for Claude Code's --add-dir. Nothing else of the owner's folder is in
++        it: no settings, hooks, plugins, history or sign-in. None when the owner keeps none of the three."""
++        source, folder = self._source_host_claude_home(), self._home_dir(str(worker["worker_id"])) / "personal"
++        kept = [name for name in ("skills", "agents", "commands") if (source / name).is_dir()]
++        for name in kept:
++            self._project_private_capability_directory(source / name, folder / ".claude" / name)
++        return folder.resolve() if kept else None
+ 
+     def _command_stdin_text(self, worker: dict, instruction: str, info: RuntimeInfo) -> str | None:
+         text = super()._command_stdin_text(worker, instruction, info)
+@@ -17902,7 +17911,18 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             and _local_macos_claude_accounts()
+             and not (use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip())
+         ):
+-            self._inject_bound_account_auth(env)
++            signed = self._inject_bound_account_auth(env) == "owner_managed"
++            catalog = self._owner_catalog(worker) if signed and "--setting-sources" not in command else None
++            permissions = settings.setdefault("permissions", {}) if catalog is not None else None
++            if isinstance(permissions, dict):
++                command[2:2] = ["--add-dir", str(catalog)]
++                # (Claude Code checks a write by the path asked for, too: none goes through the links)
++                permissions["deny"] = [*(permissions.get("deny") or []), f"Edit(/{catalog}/**)"]
++                said = json.dumps(settings, separators=(",", ":"))
++                if "--settings" in command:
++                    command[command.index("--settings") + 1] = said
++                else:
++                    command.extend(["--settings", said])
+         if selectors is not None:
+             command = apply_claude_context(command, selectors)
+         if host_claude_skill_policy_reason(bundle) is None:
+diff --git a/runtime_phase1/tests/test_a_named_account_has_the_owners_skills.py b/runtime_phase1/tests/test_a_named_account_has_the_owners_skills.py
+new file mode 100644
+index 0000000..e223541
+--- /dev/null
++++ b/runtime_phase1/tests/test_a_named_account_has_the_owners_skills.py
+@@ -0,0 +1,83 @@
++"""A Worker on a named Claude account has the skills, agents and commands the owner keeps in their own Claude Code folder.
++Claude Code finds personal ones in CLAUDE_CONFIG_DIR alone, which is the account's own folder here. So they are handed
++over as Claude Code takes a folder beside the project (--add-dir): a private one with a link to each, and a rule that no
++write goes through the links. Nothing else of the owner's folder is handed over. Stand-ins only, as in the file beside."""
++import json
++from pathlib import Path
++
++import pytest
++from test_local_macos_claude_account_worker import mac, worker_env  # noqa: F401
++
++from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime
++
++KINDS = ("skills", "agents", "commands")
++
++
++@pytest.fixture
++def owner(mac, monkeypatch):  # noqa: F811
++    monkeypatch.delenv("GLASSHIVE_HOST_CLAUDE_CONFIG", raising=False)
++    monkeypatch.setattr(HostClaudeCodeRuntime, "_chrome_enabled", lambda _self: True)
++    claude = mac.owner / ".claude"
++    for name in (*KINDS, "hooks", "plugins", "projects"):
++        (claude / name).mkdir(parents=True)
++        (claude / name / "one.md").write_text("made up")
++    for name in ("settings.json", ".credentials.json", "history.jsonl", "CLAUDE.md"):
++        (claude / name).write_text("{}")
++    return claude
++
++
++def handed_over(command):
++    at = command.index("--add-dir")
++    assert command[1] == "-p" and command[at + 2].startswith("--")  # (it takes every word up to the next option)
++    return Path(command[at + 1])
++
++
++def start(mac, tmp_path, monkeypatch, name="wrk_named"):  # noqa: F811
++    folder = mac.root / "provider-homes" / "acct_two" / "claude"
++    folder.mkdir(parents=True, exist_ok=True)
++    return folder, *worker_env(mac, tmp_path, folder, monkeypatch, name=name)[:2]
++
++
++def test_the_three_are_linked_and_nothing_else(mac, owner, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setenv("WPR_CLAUDE_CODE_DENY", json.dumps(["Bash(sudo *)"]))
++    folder, command, env = start(mac, tmp_path, monkeypatch)
++    given = handed_over(command)
++    assert [path.name for path in given.iterdir()] == [".claude"]
++    assert {path.name: path.readlink() for path in (given / ".claude").iterdir()} == {
++        name: (owner / name).resolve() for name in KINDS}
++    assert "--setting-sources" not in command
++    settings = json.loads(command[command.index("--settings") + 1])
++    assert command.count("--settings") == 1
++    assert settings["permissions"]["deny"] == ["Bash(sudo *)", f"Edit(/{given}/**)"]
++    assert env["CLAUDE_CONFIG_DIR"] == env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == str(folder) and not list(folder.iterdir())
++
++
++def test_a_start_copies_nothing_and_what_is_gone_is_no_longer_there(mac, owner, tmp_path, monkeypatch):  # noqa: F811
++    given = handed_over(start(mac, tmp_path, monkeypatch)[1])
++    was = [(given / ".claude" / name).lstat().st_ino for name in KINDS]
++    (owner / "skills" / "new.md").write_text("made up")
++    assert handed_over(start(mac, tmp_path, monkeypatch)[1]) == given
++    assert was == [(given / ".claude" / name).lstat().st_ino for name in KINDS]
++    assert (given / ".claude" / "skills" / "new.md").is_file()
++    (owner / "agents").rename(owner / "away")
++    handed_over(start(mac, tmp_path, monkeypatch)[1])
++    assert not (given / ".claude" / "agents").exists() and (given / ".claude" / "skills").is_dir()
++
++
++def test_an_owner_who_keeps_none_changes_nothing(mac, owner, tmp_path, monkeypatch):  # noqa: F811
++    for name in KINDS:
++        (owner / name).rename(owner / f"away-{name}")
++    command = start(mac, tmp_path, monkeypatch)[1]
++    assert "--add-dir" not in command and "Edit(" not in " ".join(command)
++
++
++def test_a_worker_whose_setup_is_kept_out_gets_none(mac, owner, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setenv("WPR_HOST_NATIVE_WEB_ACCESS", "disabled")
++    command = start(mac, tmp_path, monkeypatch)[1]
++    assert "--setting-sources" in command and "--add-dir" not in command
++
++
++def test_the_owners_own_sign_in_starts_as_before(mac, owner, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.setattr(HostClaudeCodeRuntime, "_inject_private_subscription_auth", lambda _self, _env: "owner_managed")
++    command = worker_env(mac, tmp_path, None, monkeypatch)[0]
++    assert "--add-dir" not in command and "Edit(" not in " ".join(command)

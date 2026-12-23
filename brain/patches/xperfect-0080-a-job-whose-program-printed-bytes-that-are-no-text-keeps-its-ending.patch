@@ -1,0 +1,271 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+index e5c554b..1edae67 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+@@ -943,7 +943,7 @@ class GrokBuildRuntime(BaseCliWorkerRuntime):
+ 
+     def _stdout_has_complete_response(self, stdout_path):
+         try:
+-            events = list(self._events(stdout_path.read_text()))
++            events = list(self._events(stdout_path.read_text(errors="replace")))
+         except OSError:
+             return False
+         results = [event for event in events if event.get('type') == 'grok.result']
+@@ -985,7 +985,7 @@ class HostGrokBuildRuntime(GrokNativeWarmMixin, HostNativeCliMixin, GrokBuildRun
+         if transcript is None:
+             return
+         try:
+-            if transcript[0].read_text() != stdout:
++            if transcript[0].read_text(errors="replace") != stdout:
+                 return
+         except OSError:
+             return
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 2eee516..804c712 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -6308,8 +6308,8 @@ class BaseCliWorkerRuntime:
+             except OSError:
+                 return None
+             exit_code = 0
+-        stdout = stdout_path.read_text() if stdout_path.exists() else ""
+-        stderr = stderr_path.read_text() if stderr_path.exists() else ""
++        stdout = stdout_path.read_text(errors="replace") if stdout_path.exists() else ""
++        stderr = stderr_path.read_text(errors="replace") if stderr_path.exists() else ""
+         effective_run_id = str(run_id or active_session.get("run_id") or "").strip()
+         usage, telemetry = self._record_run_metrics(worker["worker_id"], effective_run_id, stdout, **({"attempt_id": str(worker["_run_attempt_id"])} if worker.get("_run_attempt_id") else {}))
+         if exit_code != 0:
+@@ -6902,8 +6902,8 @@ class BaseCliWorkerRuntime:
+         except Exception as exc:
+             if isinstance(exc, WorkerDetachedError):
+                 raise
+-            stdout = host_stdout.read_text() if host_stdout.exists() else ""
+-            stderr = host_stderr.read_text() if host_stderr.exists() else ""
++            stdout = host_stdout.read_text(errors="replace") if host_stdout.exists() else ""
++            stderr = host_stderr.read_text(errors="replace") if host_stderr.exists() else ""
+             self._record_run_metrics(worker_for_run["worker_id"], effective_run_id, stdout, **({"attempt_id": str(worker_for_run["_run_attempt_id"])} if worker_for_run.get("_run_attempt_id") else {}))
+             stop_reason = "timeout" if "timed out" in str(exc).lower() else "error"
+             evidence_path = _write_evidence_for_run(
+@@ -6975,8 +6975,8 @@ class BaseCliWorkerRuntime:
+             [self.sandbox.workspace_mount, container_run_root],
+             worker=worker_for_run,
+         )
+-        stdout = host_stdout.read_text() if host_stdout.exists() else ""
+-        stderr = host_stderr.read_text() if host_stderr.exists() else ""
++        stdout = host_stdout.read_text(errors="replace") if host_stdout.exists() else ""
++        stderr = host_stderr.read_text(errors="replace") if host_stderr.exists() else ""
+ 
+         with stdout_path.open("a") as handle:
+             if stdout:
+@@ -7703,7 +7703,7 @@ class BaseCliWorkerRuntime:
+         """Tail native JSONL and durably publish session identity as soon as it appears."""
+ 
+         offset = max(0, int(initial_offset or 0))
+-        buffered = ""
++        buffered = b""  # Bytes, made text a whole line at a time: a write may end inside a character.
+         line_sequence = 0
+         file_identity: tuple[int, int] | None = None
+ 
+@@ -7841,17 +7841,17 @@ class BaseCliWorkerRuntime:
+         with NativeLogNotifications(stdout_path) as log_notifications:
+             while True:
+                 log_notifications.prepare()
+-                chunk = ""
++                chunk = b""
+                 try:
+-                    with stdout_path.open("r") as handle:
++                    with stdout_path.open("rb") as handle:
+                         stat_result = os.fstat(handle.fileno())
+                         current_identity = (stat_result.st_dev, stat_result.st_ino)
+                         if file_identity is not None and current_identity != file_identity:
+                             offset = 0
+-                            buffered = ""
++                            buffered = b""
+                         if stat_result.st_size < offset:
+                             offset = 0
+-                            buffered = ""
++                            buffered = b""
+                         file_identity = current_identity
+                         handle.seek(offset)
+                         chunk = handle.read()
+@@ -7860,10 +7860,10 @@ class BaseCliWorkerRuntime:
+                     pass
+                 if chunk:
+                     buffered += chunk
+-                    complete = buffered.split("\n")
++                    complete = buffered.split(b"\n")
+                     buffered = complete.pop()
+                     for line in complete:
+-                        observe_line(line.strip())
++                        observe_line(line.decode(errors="replace").strip())
+                     observer = self._native_event_observer
+                     if callable(observer) and run_id and attempt_id:
+                         try:
+@@ -7877,7 +7877,7 @@ class BaseCliWorkerRuntime:
+                             logger.exception("Native output wake failed for worker %s run %s", worker_id, run_id)
+                 if stop_event.is_set():
+                     if buffered.strip():
+-                        observe_line(buffered.strip())
++                        observe_line(buffered.decode(errors="replace").strip())
+                     return
+                 log_notifications.wait(stop_event)
+ 
+@@ -13608,8 +13608,8 @@ raise SystemExit(exit_code)
+         stdout_path = Path(raw_stdout_path) if raw_stdout_path else None
+         stderr_path = Path(raw_stderr_path) if raw_stderr_path else None
+         exit_path = Path(raw_exit_path) if raw_exit_path else None
+-        stdout = stdout_path.read_text() if stdout_path and stdout_path.is_file() else ""
+-        stderr = stderr_path.read_text() if stderr_path and stderr_path.is_file() else ""
++        stdout = stdout_path.read_text(errors="replace") if stdout_path and stdout_path.is_file() else ""
++        stderr = stderr_path.read_text(errors="replace") if stderr_path and stderr_path.is_file() else ""
+         self._record_run_metrics(worker["worker_id"], run_id, stdout, **({"attempt_id": str(worker["_run_attempt_id"])} if worker.get("_run_attempt_id") else {}))
+         exit_code: int | None = None
+         if exit_path and exit_path.is_file():
+@@ -15266,7 +15266,7 @@ raise SystemExit(exit_code)
+             try:
+                 self._record_run_metrics(
+                     worker["worker_id"], effective_run_id,
+-                    raw_stdout.read_text() if raw_stdout.exists() else "",
++                    raw_stdout.read_text(errors="replace") if raw_stdout.exists() else "",
+                     **({"attempt_id": str(worker["_run_attempt_id"])} if worker.get("_run_attempt_id") else {}),
+                 )
+             except (OSError, ValueError):
+@@ -15288,8 +15288,8 @@ raise SystemExit(exit_code)
+                 )
+ 
+         exit_code = self._final_host_exit_code(exit_path, exit_code)
+-        stdout = raw_stdout.read_text() if raw_stdout.exists() else ""
+-        stderr = raw_stderr.read_text() if raw_stderr.exists() else ""
++        stdout = raw_stdout.read_text(errors="replace") if raw_stdout.exists() else ""
++        stderr = raw_stderr.read_text(errors="replace") if raw_stderr.exists() else ""
+         self._finalize_stop_reason(str(worker["worker_id"]), run_id=effective_run_id,
+                                    attempt_id=str((owned_session or {}).get("attempt_id") or ""))
+         if exit_code != 0:
+@@ -15578,8 +15578,8 @@ raise SystemExit(exit_code)
+                         stderr_handle.flush()
+                     except OSError:
+                         pass
+-                    timeout_stdout = raw_stdout.read_text() if raw_stdout.exists() else ""
+-                    timeout_stderr = raw_stderr.read_text() if raw_stderr.exists() else ""
++                    timeout_stdout = raw_stdout.read_text(errors="replace") if raw_stdout.exists() else ""
++                    timeout_stderr = raw_stderr.read_text(errors="replace") if raw_stderr.exists() else ""
+                     self._record_run_metrics(worker["worker_id"], effective_run_id, timeout_stdout, **({"attempt_id": str(worker["_run_attempt_id"])} if worker.get("_run_attempt_id") else {}))
+                     evidence_path = _write_evidence_for_run(
+                         worker=worker,
+@@ -15636,8 +15636,8 @@ raise SystemExit(exit_code)
+                 raise RuntimeErrorBase("Host mission ownership changed during cleanup")
+ 
+         exit_code = self._final_host_exit_code(exit_path, exit_code)
+-        stdout = raw_stdout.read_text() if raw_stdout.exists() else ""
+-        stderr = raw_stderr.read_text() if raw_stderr.exists() else ""
++        stdout = raw_stdout.read_text(errors="replace") if raw_stdout.exists() else ""
++        stderr = raw_stderr.read_text(errors="replace") if raw_stderr.exists() else ""
+         self._record_run_metrics(worker["worker_id"], effective_run_id, stdout, **({"attempt_id": str(worker["_run_attempt_id"])} if worker.get("_run_attempt_id") else {}))
+         try:
+             self._finalize_stop_reason(worker["worker_id"], run_id=effective_run_id,
+diff --git a/runtime_phase1/tests/test_output_that_is_not_text.py b/runtime_phase1/tests/test_output_that_is_not_text.py
+new file mode 100644
+index 0000000..5fa3902
+--- /dev/null
++++ b/runtime_phase1/tests/test_output_that_is_not_text.py
+@@ -0,0 +1,100 @@
++"""A Worker's program may print bytes that are no text: a file sent to the screen, a character cut in half. They are
++shown as the replacement character, and the run keeps its own ending: its result, or its own reason when it failed."""
++import subprocess
++from threading import Event, Thread
++
++import pytest
++from test_host_run_leases import _active_worker_and_run
++from test_profile_runtime import _mark_fake_host_supervisor_ready, _patch_host_codex_requirement_probe
++
++from workers_projects_runtime.grok_runtime import HostGrokBuildRuntime
++from workers_projects_runtime.profile_runtime import HostCodexCliRuntime
++from workers_projects_runtime.service import WorkersProjectsService
++from workers_projects_runtime.store import Store
++
++NOT_TEXT = b"\x89PNG\r\n\x1a\n\xff\xfe\x00 \xc3"
++PRINTED = (b'{"type":"item.completed","item":{"type":"command_execution","aggregated_output":"\xff\xfe \xe2\x82"}}\n'
++           + NOT_TEXT + b"\n")
++DONE = b'{"type":"item.completed","item":{"type":"agent_message","text":"FINAL REPORT:\\nDone \xc3\xa9"}}\n'
++
++
++def test_a_live_run_keeps_its_result(tmp_path, monkeypatch):
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "data"))
++    runtime.set_run_start_observer(lambda _payload: None)
++    runtime.binary = "/bin/echo"
++    _patch_host_codex_requirement_probe(monkeypatch)
++
++    class FakeProcess:
++        pid = 12345
++        returncode = 0
++        __class_getitem__ = classmethod(lambda cls, _kind: cls)  # (a module read during the run names Popen[str])
++
++        def __init__(self, command, **kwargs):
++            _mark_fake_host_supervisor_ready(list(command), self.pid)
++            for stream, printed in (("stdout", PRINTED + DONE), ("stderr", NOT_TEXT)):
++                kwargs[stream].buffer.write(printed)
++                kwargs[stream].flush()
++
++        def wait(self, timeout=None):
++            return 0
++
++        def poll(self):
++            return 0
++
++    monkeypatch.setattr(
++        "workers_projects_runtime.profile_runtime.subprocess.run",
++        lambda args, **kwargs: subprocess.CompletedProcess(
++            args, returncode=0, stdout="codex-cli 0.146.1\n" if "--version" in args else "", stderr=""))
++    monkeypatch.setattr("workers_projects_runtime.profile_runtime.subprocess.Popen", FakeProcess)
++    worker = {"worker_id": "wrk_not_text", "name": "Worker", "profile": "codex-cli", "execution_mode": "host",
++              "workspace_root": str(tmp_path / "workspaces")}
++
++    assert runtime.run_task(worker, "Synthetic task", run_id="run_not_text") == "Done é"
++
++
++@pytest.mark.parametrize(("exit_code", "stdout", "state"), [(0, PRINTED + DONE, "completed"), (3, PRINTED, "failed")],
++                         ids=["ended well", "failed"])
++def test_a_run_that_ended_while_the_service_was_down_is_taken(tmp_path, exit_code, stdout, state):
++    store = Store(str(tmp_path / "runtime.sqlite3"))
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "data"))
++    _project, worker, run = _active_worker_and_run(store, "not-text", execution_mode="host", run_state="running")
++    root = runtime._attempt_run_root(worker["worker_id"], run["run_id"], str(run["active_attempt_id"]))
++    root.mkdir(parents=True)
++    for name, printed in (("stdout.log", stdout), ("stderr.log", NOT_TEXT + b"made-up reason"),
++                          ("exit_code", str(exit_code).encode())):
++        (root / name).write_bytes(printed)
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False)
++    try:
++        service.reconcile_all_workers()
++        ended = store.get_run(run["run_id"])
++    finally:
++        service.shutdown()
++    assert ended["state"] == state
++    assert "codec" not in str(ended["error_text"])
++    if exit_code == 0:
++        assert ended["output_text"] == "Done é"
++
++
++def test_the_live_watch_reads_on(tmp_path):
++    """The watch is woken by each write, so it may also meet a character whose second half is not written yet."""
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "data"))
++    runtime._native_event_observer = lambda _event: written.set()
++    printed, stop, written, seen = tmp_path / "stdout.log", Event(), Event(), []
++    runtime._native_session_id_from_event_line = lambda line: seen.append(line)
++    half = len(PRINTED + DONE) - DONE[::-1].index(b"\xa9") - 1  # (between the two bytes of the last letter)
++    printed.write_bytes((PRINTED + DONE)[:half])
++    watch = Thread(target=runtime._observe_native_session_events,
++                   args=("wrk_not_text", printed, stop, "run_not_text", "attempt"), daemon=True)
++    watch.start()
++    written.wait(5)
++    with printed.open("ab") as rest:
++        rest.write((PRINTED + DONE)[half:])
++    stop.set()
++    watch.join(5)
++    assert seen[-1] == DONE.decode().strip()
++
++
++def test_grok_ended_is_seen_beside_bytes_that_are_no_text(tmp_path):
++    printed = tmp_path / "stdout.log"
++    printed.write_bytes(NOT_TEXT + b'\n{"type":"grok.result","stop_reason":"end_turn"}\n')
++    assert HostGrokBuildRuntime(base_dir=str(tmp_path / "data"))._stdout_has_complete_response(printed)

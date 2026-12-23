@@ -176,12 +176,13 @@ ask it to look up. Your history, notes and memory are files on your Mac either w
 Viventium AI sends no usage data. The AI program you connect may report its use to its maker.
 
 In more detail: the API keys you add are kept in the macOS Keychain. Sign-ins are kept there or in files on your Mac,
-depending on how you signed in. To use the Claude or Codex account already on your Mac, Viventium AI reads its saved
-sign-in, and makes its own copy of the Codex one.
+depending on how you signed in. To use the Claude or Codex account already on your Mac, Viventium AI lets Claude Code or
+Codex use its own saved sign-in, where it is kept. It makes no copy. It opens the Codex one itself for two things only:
+to see whose account it is, and to put back a newer sign-in that an earlier version had kept in its own copy.
 When a part is set to an online service, that
 service receives what the request needs, through your own account: your words for an online mind (with the time, and
 the time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
-Mac; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
+Mac and on the account you connected; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
 calendar), the text to speak for an online voice, the task and its files for an online Worker. On Telegram, your
 messages and its replies go through Telegram, as any chat there does; calling from a browser away from home,
 once you turn it on, reaches this Mac through your own Tailscale network, encrypted between your devices. Settings shows which parts are online,
@@ -206,17 +207,20 @@ macOS keeps Messages and Mail closed unless you give Viventium AI Full Disk Acce
 It is told to leave passwords, keys and sign-ins alone. With nothing stored in Claude Code or Codex, it still takes
 this one look, if a Claude or ChatGPT plan is connected.
 
-If Viventium AI runs on your Grok plan and no Claude or ChatGPT plan is connected, this first look is smaller, and only
-a Mac set up with release 160 or later gets it. It reads each folder you allow once: at setup, or later, when the first
-notes appear there or Grok becomes your only AI. Each time, Viventium AI picks up to 12 recent notes, documents and
-message exports in the Documents, Desktop and Downloads folders you allowed. A Mac with less than 16 GB of memory is
-asked for Documents only. It sends Grok the beginning of each, up to 8 KB of text, and the day it was last changed,
-without file names. From message exports it sends only what you wrote yourself. A file is skipped where the part it
-reads seems to hold a password, a key or a card number. If Grok does not answer, it tries at most three times. If Grok
-refuses the notes because of one of them, they go again in smaller parts and that note stays out. What comes back is up
-to 12 short lines about you, such as an appointment and its day. This look leaves your messages, your mail, your other
-apps and your conversations in Claude Code and Codex unread. If you allow no folder, nothing is read. A Mac that was set
-up with an earlier release reads and sends nothing here.
+If Viventium AI runs on your Grok plan and no Claude or ChatGPT plan is connected, or the one connected is out of usage
+in the first 24 hours after you set up, a smaller first look comes first, and only a Mac set up with release 160 or
+later gets it. It reads each folder you allow once: at setup, or later, when the first notes appear there or Grok
+becomes your only AI. Each time, Viventium AI picks up to 12 recent notes, documents and message exports in the
+Documents, Desktop and Downloads folders you allowed. It sends Grok the beginning of each, up to 8 KB of text, and the
+day it was last changed, without file names. From message exports it sends only what you wrote yourself. A file is
+skipped where the part it reads seems to hold a password, a key or a card number. It asks up to three of your plan's
+models at once and takes the first useful answer. If that fails, it tries again, each time later, at most six times for
+the same folders. If Grok refuses the notes because of one of them, they go again in smaller parts and that note stays
+out. What comes back is up to 12 short lines about you, such as an appointment and its day. This look leaves your
+messages, your mail, your other apps and your conversations in Claude Code and Codex unread. If you allow no folder,
+nothing is read. The same notes can go to both. A Claude or ChatGPT plan that has usage again, or that you connect
+later, can still take its own first look, as described above. That one goes through these folders too, and through your
+messages and mail where macOS lets it. A Mac that was set up with an earlier release reads and sends nothing here.
 
 On the Local setup, getting to know you runs fully on this Mac, and only then is your browser history read too. The
 notes it writes are files in your Life folder: a summary of each conversation, and what it learned about you. Your

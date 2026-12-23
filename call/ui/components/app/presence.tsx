@@ -128,6 +128,9 @@ export function usePresence(): Choice {
       later();
     }
     window.addEventListener(SOUL_SAVED, saved);
+    // Drawn at once from this window's own copy too: the Mac's answer can take a second. What was told since stays.
+    if (here)
+      setChoice((old) => (old === NONE ? { ...old, shown: soulBodyPreference.shown() } : old));
     if (here) look();
     if (here) document.addEventListener('visibilitychange', look);
     if (here) window.addEventListener(LOOK_AGAIN, look);

@@ -1056,7 +1056,7 @@ export default function LivePage() {
           {failed && following && (
             <p className="vlx-none" role="status">
               {traces
-                ? 'Showing the last saved view. Retrying…'
+                ? 'Showing the last saved view.'
                 : 'It could not be read. Is Viventium AI running?'}
             </p>
           )}
@@ -1064,7 +1064,7 @@ export default function LivePage() {
             <p className="vlx-none" role="status">
               {feelingsIssue === 'incomplete'
                 ? 'Some Feelings history could not be read.'
-                : 'Feelings history is unavailable. Retrying…'}
+                : 'Feelings history is unavailable right now.'}
             </p>
           )}
           {traces && !failed && !feelingsIssue && !traces.length && (

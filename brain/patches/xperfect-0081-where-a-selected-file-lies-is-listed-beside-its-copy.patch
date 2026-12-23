@@ -1,0 +1,67 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 45e46f2..4e44e2c 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -5172,7 +5172,8 @@ class BaseCliWorkerRuntime:
+             return {}
+ 
+     def published_output_files(self, worker: dict, run_id: str, attempt_id: str) -> list[dict]:
+-        """The files one attempt of a run published in its own manifest: their paths in the workspace, and digests.
++        """The files one attempt of a run published in its own manifest: their paths in the workspace, and digests;
++        for one its answer selected on the host also "source_path", the place it was taken from.
+ 
+         A caller reads a run's results here, never in this runtime's run folder."""
+         workspace = Path(str(worker.get("workspace_dir") or ""))
+@@ -5196,6 +5197,8 @@ class BaseCliWorkerRuntime:
+             relative = Path(name)
+             if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                 continue
++            # Where a file selected on the host itself lies: told beside its copy, never read here again.
++            source = {"source_path": str(Path("/") / relative)} if item.get("source_root") == "selected_host" else {}
+             if item.get("source_root", "workspace") != "workspace":
+                 # A file its answer selected from this Worker's $TMPDIR or the host was admitted and copied when the
+                 # run ended. That verified copy, never the original, is listed from the workspace under its own name.
+@@ -5215,7 +5218,7 @@ class BaseCliWorkerRuntime:
+                 except (OSError, ValueError) as error:
+                     logger.warning("a selected output file of run %s could not be listed (%s)", run_id, type(error).__name__)
+                     continue
+-            files.append({"path": relative.as_posix(), "sha256": digest})
++            files.append({"path": relative.as_posix(), "sha256": digest, **source})
+         return files
+ 
+     def _run_payload(
+diff --git a/runtime_phase1/tests/test_grok_native_edit_files.py b/runtime_phase1/tests/test_grok_native_edit_files.py
+index 5d02888..b49690c 100644
+--- a/runtime_phase1/tests/test_grok_native_edit_files.py
++++ b/runtime_phase1/tests/test_grok_native_edit_files.py
+@@ -115,6 +115,9 @@ def test_a_file_its_own_tool_wrote_is_taken_where_it_lies_without_a_copy(tmp_pat
+     assert [file['source_root'] for file in scope['output_files']] == ['selected_host']
+     assert scope['output_files'][0]['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
+     assert not scope['rejected_output_files']
++    # The caller is told where the person's own file lies, beside the copy it reads.
++    [listed] = runtime.published_output_files(worker, scope['run_id'], scope.get('attempt_id', ''))
++    assert listed['source_path'] == str(source) and listed['path'] != str(source)
+ 
+ 
+ @pytest.mark.skipif(not (getattr(os, 'O_SEARCH', 0) or getattr(os, 'O_PATH', 0)), reason='folders open only for reading here')
+diff --git a/runtime_phase1/tests/test_run_output_files.py b/runtime_phase1/tests/test_run_output_files.py
+index f22f2af..76407ee 100644
+--- a/runtime_phase1/tests/test_run_output_files.py
++++ b/runtime_phase1/tests/test_run_output_files.py
+@@ -59,6 +59,7 @@ def test_a_file_selected_from_the_workers_tmpdir_is_listed_as_its_own_copy(tmp_p
+         [listed] = runtime.published_output_files(worker, "run-current", "")
+         assert Path(listed["path"]).name == "packing list.md" and listed["sha256"] == hashlib.sha256(data).hexdigest()
+         assert (workspace / listed["path"]).read_bytes() == data
++        assert "source_path" not in listed  # (a temporary copy is no place a person knows)
+         (workspace / listed["path"]).write_text("changed in the workspace")
+     kept = next((runtime._run_root(worker["worker_id"], "run-current") / "output-files").iterdir())
+     kept.write_text("changed in the run's own folder")
+@@ -79,6 +80,8 @@ def test_files_selected_on_the_host_are_listed_by_name_and_the_originals_stay_un
+     assert sorted(Path(item["path"]).name for item in listed) == ["list.md", "same words.md"]
+     assert all((Path(info.workspace_dir) / item["path"]).read_bytes() == b"# Packing list\n" for item in listed)
+     assert sorted(path.name for path in folder.iterdir()) == ["list.md", "same words.md", "unselected.md"]
++    # The copy is what a caller reads; where the file itself lies is told beside it.
++    assert sorted(item["source_path"] for item in listed) == [str(folder / n) for n in ("list.md", "same words.md")]
+ 
+ 
+ def test_the_copies_are_small_enough_to_list_and_no_work_of_a_run(tmp_path, monkeypatch):

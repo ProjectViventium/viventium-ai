@@ -2,6 +2,7 @@
 import argparse
 import email.utils
 import errno
+import fcntl
 import hashlib
 import http.client
 import json
@@ -10,6 +11,7 @@ import os
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
@@ -363,12 +365,19 @@ def shared_tool(name):
 
 
 def tool_version(program):
-    try:
-        result = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=15,
-                                stdin=subprocess.DEVNULL)
-        return result.stdout.strip() if not result.returncode else ""
-    except (OSError, subprocess.SubprocessError, UnicodeError):
-        return ""
+    """What a command says its version is, "" when it fails. One that gave no answer in time is asked once more with a
+    longer wait before it counts as broken: these are programs of hundreds of MB, and the first start on a small, busy
+    Mac loads all of it."""
+    for wait in (15, 60):
+        try:
+            result = subprocess.run([program, "--version"], capture_output=True, text=True, timeout=wait,
+                                    stdin=subprocess.DEVNULL)
+            return result.stdout.strip() if not result.returncode else ""
+        except subprocess.TimeoutExpired:
+            continue
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            break
+    return ""
 
 
 def older_codex(version):
@@ -426,6 +435,17 @@ def harness(name):
 
 
 def install_harness(name):
+    if harness_ready(name, full=True):
+        return
+    # One writer of a program's files at a time: a start, a press on Connect, Settings and what comes later can all want
+    # it at once. The next one waits, then finds it whole or goes on from what is there. A lock ends with its process.
+    home().mkdir(parents=True, exist_ok=True)
+    with (home() / (name + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fetch_harness(name)
+
+
+def fetch_harness(name):
     if harness_ready(name, full=True):
         return
     try:
@@ -615,4 +635,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # (ended in the middle: a half-unpacked folder goes with it)
     sys.exit(main())

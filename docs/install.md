@@ -34,8 +34,7 @@ type in a ready conversation. Only that download waits for its service to allow 
 
 ## 3. Connect your AI
 
-While **Checking…** appears, Viventium AI is looking for an existing connection.
-If the check takes too long, **Check again** looks for a connection without starting sign-in.
+You can press **Connect** right away. If something still has to be prepared, the sign-in opens by itself afterwards.
 **Subscription** or an enabled switch means the account is already connected.
 If a plan is off or unavailable, you can choose a different plan.
 If the first plan cannot answer, connect another one. Setup can use it and keeps your saved preferences.
@@ -61,13 +60,18 @@ You can also add accounts later in Settings.
 
 <img src="images/connect.png" alt="Connect your AI with Claude, ChatGPT or Grok" width="460">
 
+Viventium AI can save the files you ask for in the folders you allow.
 During setup, macOS asks for your folders, your calendar and your microphone, one after the other. Choose **Allow** for
-the microphone to talk by voice. You can also type.
+the microphone to talk by voice. You can also type. On a Mac with 8 GB, macOS asks for the microphone when you first turn
+on voice.
 
 ## 4. Say hello
 
 When everything is ready, the conversation opens by itself. Viventium AI asks you one short question, by name, and waits.
-Type at the bottom and press **Send**. If your answer starts a task, Viventium AI gets to work.
+In the Mac window, when Viventium AI has said it aloud and macOS already allows your microphone, **Talk** then turns on
+by itself, this one time, so you can simply answer. Tap **Talk** to turn it off. If you type instead, or say nothing for
+about a minute, it turns off by itself.
+You can also type at the bottom and press **Send**. If your answer starts a task, Viventium AI gets to work.
 Otherwise, the V panel in the menu bar can highlight Settings and, when voice is available, Quiet.
 
 Look just above the message box for the selected model and plan. **Local** means chat uses a model on this Mac.
@@ -77,7 +81,7 @@ If you have two or more named inputs, use the arrow beside the microphone to cho
 Use the speaker to mute this page. Replies stay visible.
 Open **Settings** to follow the system appearance or choose a light or dark theme.
 
-The Mac window uses the microphone answer you gave macOS at setup, and asks nothing more.
+The Mac window uses the microphone answer you gave macOS, and asks nothing more.
 To change it, use **System Settings → Privacy & Security → Microphone**. A browser manages its own microphone permission.
 
 If a browser shows **Turn on sound**, click it to hear the greeting. If you muted playback, press the speaker again.
@@ -101,15 +105,19 @@ messages and mail if macOS lets it. macOS does not ask you about most of what th
 only the stored conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed unless you
 give Viventium AI Full Disk Access yourself in System Settings; it never asks for that. The first look needs 30 GB of
 free space and a connected Claude or ChatGPT plan, or the Local setup, where all of it stays on this Mac. If Viventium
-AI runs on your Grok plan and no Claude or ChatGPT plan is connected, a smaller first look takes its place, only on a
-Mac set up with release 160 or later. It reads each folder you allow once, at setup or when the first notes appear
-there: the beginning of up to 12 recent notes, documents and message exports at a time, up to 8 KB of text from each,
-goes to Grok with the day it was last changed (at most three times if it does not answer), without file names. From
-message exports it sends only what you wrote yourself. If you allow no folder, it reads nothing. A note Grok refuses to
-read is left out; the others go again in smaller parts. A file is skipped where the part it reads seems to hold a
-password, a key or a card number. A Mac that was set up with an earlier release reads and sends nothing here. This look
-leaves messages, mail, other apps and your Claude Code and Codex conversations unread. Browser history stays on this Mac
-and is read only when Viventium AI runs fully on this Mac.
+AI runs on your Grok plan and no Claude or ChatGPT plan is connected, or the one connected is out of usage in the first
+24 hours after you set up, a smaller first look comes first, only on a Mac set up with release 160 or later. It reads
+each folder you allow once, at setup or when the first notes appear there: the beginning of up to 12 recent notes,
+documents and message exports at a time, up to 8 KB of text from each, goes to Grok with the day it was last changed
+(to up to three of your plan's models at once; at most six times for the same folders, each later than the last, if it
+fails), without file names. From message exports it sends only what you wrote yourself. If you allow no folder, it
+reads nothing. The same notes can go to both. A Claude or ChatGPT plan that has usage again, or that you connect later,
+can still take its own first look, as described above. That one goes through these folders too, and through your
+messages and mail where macOS lets it. A note Grok refuses to read is left out; the others go again in smaller parts. A
+file is skipped where the part it reads seems to hold a password, a key or a card number. A Mac that was set up with an
+earlier release reads and sends nothing here. This look leaves messages, mail, other apps and your Claude Code and
+Codex conversations unread. Browser history stays on this Mac and is read only when Viventium AI runs fully on this
+Mac.
 
 ## Install from source
 

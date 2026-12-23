@@ -58,9 +58,15 @@ LOCK = STATE_ROOT / "core" / "coordinator-put.lock"  # one message at a time thr
 START_WAIT = 10.0  # a started turn's run, then its session, is waited for this long before a message goes as a turn
 POLL = 0.15
 NOWHERE = ("Her coordinator took this message in twice and placed it with no Worker, so nothing was done with it.")
-REFUSALS = accounts.LIMITED | accounts.SIGN_IN | accounts.REFUSED  # (her coordinator's own account refused)
+REFUSALS = accounts.LIMITED | accounts.SIGN_IN | accounts.REFUSED | accounts.PROGRAM  # (her coordinator's own account
+# refused, or its program cannot run)
 AIS = xperfect.COORDINATING  # the AIs her coordinator runs on (Grok's coordinating is not proven: never moved to)
 OUT_LOOK = 15.0  # s between looks for an account back while every one is out
+
+
+def rests(route: str) -> bool:
+    """Whether her coordinator is not put on this route now: its account rests, or its program did not start."""
+    return accounts.resting(route) or accounts.program_out(route)
 
 
 def handle(conversation: str, goal: str) -> str:
@@ -279,6 +285,9 @@ class One:
                 kept = record.get("conversation_id")
                 if not kept:
                     record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[], brief=brief())
+                    program = self._program()
+                    if program and xperfect.parts(route or program)[0] == program:
+                        record["chosen"] = program  # (the AI chosen to manage as it was made: _other_model)
                     if route:
                         record["routes"] = {**(record.get("routes") or {}), made: route}
             if kept:
@@ -295,9 +304,21 @@ class One:
         if route:
             harness, account = xperfect.parts(route)
             body.update({"account_id": account} if account else {})
-            if harness != saved().get("configured"):
+            if harness != (self._program() or saved().get("configured")):
                 body["profile"] = harness
         return body
+
+    def _set_to(self) -> str:
+        """The model this xPerfect is set to manage on ("codex-cli:<model>"), as vx coordinator wrote it; "" when it
+        cannot be read."""
+        try:
+            env = json.loads((self.xp.state / "config.json").read_text())["env"]
+            return str(json.loads(env["GLASSHIVE_COORDINATOR_CONFIG_JSON"])["model"])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return ""
+
+    def _program(self) -> str:
+        return self._set_to().partition(":")[0]
 
     async def _swap(self, old: str, route: str, why: str) -> str:
         """A new conversation of hers on this route in place of `old`, kept only once it is made (a refusal of the
@@ -345,7 +366,7 @@ class One:
         none turned off, never this Mac's Worker. (The refused one rests: down; once back, it is the first again.)"""
         lead = xperfect.parts(after)[0]
         order = [h for h in dict.fromkeys([lead, *xperfect.harnesses()]) if h in AIS]
-        return [t for t in await self.xp.routes(order) if xperfect.parts(t)[0] in AIS and not accounts.resting(t)]
+        return [t for t in await self.xp.routes(order) if xperfect.parts(t)[0] in AIS and not rests(t)]
 
     async def all_out(self) -> bool:
         """Whether a message put to her coordinator now would only be refused: the account her conversation runs on
@@ -353,7 +374,7 @@ class One:
         record = saved()
         kept = record.get("conversation_id", "")
         route = self._route(kept) if kept else record.get("configured", "")
-        return bool(route) and accounts.resting(route) and not await self._next(route)
+        return bool(route) and rests(route) and not await self._next(route)
 
     async def move(self, conversation: str, why: str, snap: dict) -> str:
         """Her conversation's own account refused (why: its typed class; snap: that conversation). Called with
@@ -379,7 +400,7 @@ class One:
             return target
         kept = saved().get("conversation_id", "")
         on = self._route(kept) if kept else ""
-        if kept and kept != conversation and kept not in refusals and not (on and accounts.resting(on)):
+        if kept and kept != conversation and kept not in refusals and not (on and rests(on)):
             target = kept  # (her conversation now runs on another account: that is where they go)
         else:
             if time.monotonic() < _OUT.get(conversation, 0.0):
@@ -419,17 +440,23 @@ class One:
                         given="" if isinstance(kept.get("words"), str) else str(kept.get("text") or ""))
         log.warning("her coordinator: goal %s put again in %s", gid, to)
 
-    def _other_model(self, snap: dict) -> bool:
-        """Whether another model of the same AI was chosen since this conversation was made: xPerfect keeps a conversation
-        on the model it began with, so the Settings page would name one and another manage. Read from what this xPerfect
-        is set to, never from the choice itself (a model it has no row for is not set: vx coordinator)."""
-        try:
-            env = json.loads((self.xp.state / "config.json").read_text())["env"]
-            chosen = str(json.loads(env["GLASSHIVE_COORDINATOR_CONFIG_JSON"])["model"])
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            return False
-        kept = str(snap.get("model") or "")
-        return kept != chosen and kept.partition(":")[0] == chosen.partition(":")[0]
+    def _other_model(self, conversation: str, snap: dict) -> bool:
+        """Whether another model was chosen since this conversation was made: xPerfect keeps a conversation on the model it
+        began with, so the Settings page would name one and another manage. Read from what this xPerfect is set to, never
+        from the choice itself (a model it has no row for is not set: vx coordinator). On another AI than the one set, it
+        was chosen since only when that is not the one chosen as it was made: an account's refusal moves her too (move),
+        and that is never undone here. (A record from before that was kept: the AI its moves were made from, else a
+        conversation no move made.)"""
+        chosen, kept, record = self._set_to(), str(snap.get("model") or ""), saved()
+        program = chosen.partition(":")[0]
+        if not chosen or kept.partition(":")[0] == program:
+            if chosen and record.get("chosen") != program:  # (on it already, by a move or by the choice before)
+                with jobs._locked(FILE) as now:
+                    now["chosen"] = program
+            return bool(chosen) and kept != chosen
+        if was := record.get("chosen") or record.get("configured"):
+            return was != program
+        return conversation not in (record.get("moved") or {}).values()
 
     async def ready(self) -> str:
         """Her conversation for a new message, chosen before its handle is kept: a new one first when hers is of another
@@ -455,13 +482,15 @@ class One:
     async def _roll_if_full(self, conversation: str, snap: dict) -> tuple[str, dict]:
         goals = snap.get("goals") or []
         busy = any(not _ended(t) for t in snap.get("turns") or []) or any(
-            g.get("state") not in xperfect.DONE and placed(g) not in ("", "joined") for g in goals)
-        other = self._other_model(snap)
+            not xperfect.over(g) and placed(g) not in ("", "joined") for g in goals)
+        other = self._other_model(conversation, snap)
         if busy or (len(goals) < ROLL_AT and not other):
             return conversation, snap
-        had = saved()
+        had, program = saved(), self._program()
+        # (another AI chosen: on this Mac's own sign-in of that one, never on the account the conversation before had)
+        route = program if other and program != str(snap.get("model") or "").partition(":")[0] else ""
         try:
-            conversation = await self._fresh(f"{len(goals)} goals, nothing in flight" + (", another model chosen" if other else ""))
+            conversation = await self._fresh(f"{len(goals)} goals, nothing in flight" + (", another model chosen" if other else ""), route)
         except (RuntimeError, httpx.TransportError) as e:  # (not made: hers still works, on the model it began with)
             log.warning("her coordinator: no new conversation (%s): %s stays", str(e)[:160], conversation)
             with jobs._locked(FILE) as record:

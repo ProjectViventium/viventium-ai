@@ -3,9 +3,11 @@
 import { useEffect, useRef } from 'react';
 import { type Participant, RoomEvent } from 'livekit-client';
 import { useSessionContext } from '@livekit/components-react';
+import { useConversationDraft } from '@/components/app/conversation-draft';
 import { useHearing } from '@/components/app/mind-line';
+import { answerAloud, inFront } from '@/lib/first-hello';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
-import { defaultInputInstead, wishMicrophone } from '@/lib/microphone-wish';
+import { choseMicrophone, defaultInputInstead, wishMicrophone } from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
 
@@ -18,6 +20,9 @@ export function useLive(onMode: (id: string) => void) {
   const blocked = useRef(hearing);
   blocked.current = hearing;
   mode.current = onMode;
+  const { message, files, isSending } = useConversationDraft();
+  const draft = useRef(false); // (they are typing: words or files not sent yet)
+  draft.current = Boolean(message || files.length || isSending);
   useEffect(() => {
     if (!room) return;
     const look = () => window.dispatchEvent(new Event(LOOK_AGAIN));
@@ -54,7 +59,28 @@ export function useLive(onMode: (id: string) => void) {
         // (a message that is not one of these is left alone)
       }
     });
+    // (her very first hello was said: Talk goes on by itself for the answer, once: lib/first-hello.ts)
+    const me = room.localParticipant;
+    room.registerRpcMethod('viv.hello', () =>
+      answerAloud({
+        free: () =>
+          !me.isMicrophoneEnabled &&
+          !choseMicrophone(me) &&
+          !draft.current &&
+          !document.hidden &&
+          !nativePair() &&
+          !window.vivSheet,
+        hearing: () => blocked.current,
+        front: () => inFront(window),
+        on: async () => {
+          wishMicrophone(me, true);
+          await me.setMicrophoneEnabled(true);
+          return me.isMicrophoneEnabled;
+        },
+      })
+    );
     return () => {
+      room.unregisterRpcMethod('viv.hello');
       room.off(RoomEvent.ParticipantAttributesChanged, there);
       room.unregisterTextStreamHandler('viv.live');
     };

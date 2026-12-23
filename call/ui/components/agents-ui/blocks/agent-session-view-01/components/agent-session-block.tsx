@@ -18,6 +18,7 @@ import {
   preferThread,
   readFaceSize,
   saveFaceSize,
+  talkedBefore,
 } from '@/components/app/conversation-state';
 import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
@@ -376,7 +377,7 @@ export function AgentSessionView_01({
             )}
           </div>
         )}
-        {!compact && idle && !preferThread(turns, false, false) && (
+        {!compact && idle && talkedBefore(earlier) && !preferThread(turns, false, false) && (
           <ConversationStarter recentPending={presence.recentPending} />
         )}
         <div>

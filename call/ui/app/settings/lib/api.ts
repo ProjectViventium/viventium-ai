@@ -24,7 +24,7 @@ export type Option = {
   alone?: boolean;
   pick?: boolean;
   instead?: string; // (a Worker) another model of that row's program: chosen in its place, never beside it
-  more?: boolean; // (a model its program offers beside the one it puts first: under More choices until it is chosen)
+  more?: boolean; // (an earlier model its program still offers: under More choices until it is chosen)
   unlisted?: boolean; // (a Worker program's own row whose model it has replaced or dropped: for its cards, not the list)
   fast?: { name: string; on: boolean; price?: string }; // (a plan's model with faster replies, by its program's own word)
   said?: string; // (the one thing to say of it where it is chosen)

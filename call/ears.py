@@ -49,7 +49,7 @@ def ears(made, note, where):
     **fields) writes her turns log; where() says whom her ears follow now ("page" or "leg")."""
     client = getattr(made, "_client", None)
     if os.environ.get("STT", "whisper_local") != "whisper_local" or client is None:
-        return made
+        return without_its_request(made)
     transcriptions = client.audio.transcriptions
 
     async def create(*, file, **asked):
@@ -64,6 +64,33 @@ def ears(made, note, where):
             return answer
 
     made._client = _As(client, audio=_As(client.audio, transcriptions=_As(transcriptions, create=create)))
+    return made
+
+
+def without_its_request(made):
+    """An online hearing whose failures say what failed, by name and status, never the request. LiveKit's own errors pass
+    as they are; any other one stops this hearing as before."""
+    if not getattr(getattr(made, "capabilities", None), "streaming", False):
+        return made
+    from livekit.agents import APIError
+    opened = made.stream
+
+    def stream(**asked):
+        hearing = opened(**asked)
+        run = hearing._run
+
+        async def named():
+            try:
+                return await run()
+            except APIError:
+                raise
+            except Exception as e:
+                raise ConnectionError(f"{type(e).__name__} {getattr(e, 'status', '')}".strip()) from None
+
+        hearing._run = named  # (LiveKit starts it once this has returned: stt.RecognizeStream)
+        return hearing
+
+    made.stream = stream
     return made
 
 

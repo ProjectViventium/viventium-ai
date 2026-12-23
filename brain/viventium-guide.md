@@ -2,15 +2,23 @@
 
 ## What it does
 
-Viventium AI is a personal AI that lives on your Mac, an extension of you. The conversation stays in one place when you switch between typing and talking. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while you keep talking.
+Viventium AI is a personal AI that lives on your Mac, an extension of you. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while your conversation goes on.
 
 ## Settings
 
-Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. Use Voice to select how it listens, speaks and sounds. The available choices depend on your Mac and the accounts you connected. In System, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings.
+Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In System, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings.
 
 ## Controls
 
-Click the V to open the menu-bar panel. Under Voice, a tap on Talk, Quiet or Listen starts that voice right there, with no page needed, and a tap on the lit one turns voice off. With voice off, you can keep typing. Talk is the regular spoken conversation, Quiet listens and replies when you address Viventium AI, and Listen listens without speaking. Use Quiet when you want a sidekick on a call. Turn off powers Viventium AI down until you open it again. The conversation has its own microphone and mode controls when voice is available.
+Click the V to open the menu-bar panel. Turn off powers Viventium AI down until you open it again.
+
+## Voice
+
+The conversation stays in one place when you switch between typing and talking. In Settings, use Voice to select how it listens, speaks and sounds. In the menu-bar panel, under Voice, a tap on Talk, Quiet or Listen starts that voice right there, with no page needed, and a tap on the lit one turns voice off. With voice off, you can keep typing. Talk is the regular spoken conversation, Quiet listens and replies when you address Viventium AI, and Listen listens without speaking. Use Quiet when you want a sidekick on a call. The conversation has its own microphone and mode controls.
+
+## Without a voice
+
+There is no voice on this Mac now, so the conversation is typed. A voice is set up in Settings, under Voice.
 
 ## Stored on this Mac
 

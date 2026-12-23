@@ -217,6 +217,7 @@ load_profile() {
   unset WORKER_GROK_SIGN_IN WORKERS_LISTED_ONLY
   unset QUEEN_FALLBACK_MODEL QUEEN_FALLBACK_URL MISSING_KEY
   unset HELPERS HELPERS_OPENAI_URL HELPERS_OPENAI_API_KEY_ITEM
+  unset MANAGER_MODEL_CLAUDE_CODE MANAGER_MODEL_CODEX_CLI MANAGER_MODEL_GROK_BUILD
   set -a; source "$ROOT/profiles/$profile.env"
   # A profile's paid backup is a default, never a choice: the user's own files below choose it again, with its mark
   # (settings/store.py NOT_CHOSEN and CHOSEN_ONLY, these lines)
@@ -281,6 +282,11 @@ load_keys() {  # Keys for the part about to use them: environment first, else th
     fi
   done
   load_helper_key
+  # A space or line break pasted with a key is no part of it: some programs refuse such a key and write it whole in their log.
+  for key in $KEYS HELPERS_OPENAI_API_KEY; do
+    value=${!key:-}
+    if [ -n "$value" ]; then export "$key=${value//[[:space:]]/}"; fi
+  done
 }
 
 load_helper_key() {  # Keep an OpenAI helper's private endpoint and its key together, even with another mind.
@@ -886,25 +892,40 @@ own_folders() {  # her state and logs accessible only to the user (core/state.py
 }
 
 key_proof() {  # before "Ready": LiveKit lets a token on Light's own key in, and the page signs its tokens with it
-  # (a part kept running from before could still hold another key). The secret goes in the environment only.
+  # (a part kept running from before could still hold another key). The secret goes in the environment only. No answer yet is
+  # no other key: it is asked again, three minutes at most (VX_KEY_WAIT). Before, a page that needed more than 20 s for its
+  # very first answer, on a busy 8 GB Mac, was taken for one on another key, and a whole update was taken back.
   LK_KEY="$LK_KEY" LK_SECRET="$LK_SECRET" UI_PORT="$UI_PORT" LIVEKIT_URL="${LIVEKIT_URL:-ws://127.0.0.1:7880}" \
     "$ROOT/.venv/bin/python" - <<'EOF'
-import json, os, sys, urllib.request
+import http.client, json, os, sys, time, urllib.error, urllib.request
 import jwt
 from livekit import api
 key, secret = os.environ["LK_KEY"], os.environ["LK_SECRET"]
 server = "http" + os.environ["LIVEKIT_URL"].removeprefix("ws")
 page = f"http://127.0.0.1:{os.environ['UI_PORT']}"
+until = time.monotonic() + float(os.environ.get("VX_KEY_WAIT") or 180)
+def ask(who, url, headers, seconds):
+    while True:
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data=b"{}", headers={
+                    "Content-Type": "application/json", **headers}), timeout=seconds) as reply:
+                return reply.read()
+        except urllib.error.HTTPError as refused:
+            if refused.code < 500:
+                raise
+        except (OSError, http.client.HTTPException):  # (not up yet, no answer in its time, or one broken off)
+            pass
+        if time.monotonic() > until:
+            sys.exit(f"  the call {who} did not answer in time")
+        time.sleep(1)
 try:
     token = api.AccessToken(key, secret).with_grants(api.VideoGrants(room_list=True)).to_jwt()
-    urllib.request.urlopen(urllib.request.Request(f"{server}/twirp/livekit.RoomService/ListRooms", data=b"{}",
-                           headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"}), timeout=10)
+    ask("server", f"{server}/twirp/livekit.RoomService/ListRooms", {"Authorization": f"Bearer {token}"}, 10)
 except Exception:
     sys.exit("  the call server does not take Viventium AI's own key")
 try:
-    reply = urllib.request.urlopen(urllib.request.Request(f"{page}/api/token", data=b"{}", headers={
-        "Content-Type": "application/json", "Origin": page, "Sec-Fetch-Site": "same-origin"}), timeout=20)
-    jwt.decode(json.load(reply)["participantToken"], secret, algorithms=["HS256"], options={"verify_aud": False})
+    reply = ask("page", f"{page}/api/token", {"Origin": page, "Sec-Fetch-Site": "same-origin"}, 20)
+    jwt.decode(json.loads(reply)["participantToken"], secret, algorithms=["HS256"], options={"verify_aud": False})
 except Exception:
     sys.exit("  the call page does not sign calls with Viventium AI's own key")
 EOF
@@ -1343,6 +1364,55 @@ auxiliary_memory() {  # Only this small Mac's private Deep Memory model. A local
     [[ "${MEMORY_URL:-}" == http://127.0.0.1:11436/* ]]
 }
 
+loads_beside() {  # Her mind and her Workers are online: this Mac's model is her memory's and her backup's, so a start goes on while
+  # it downloads (22 GB, hours on many lines) and loads, the app's first run too.
+  [ "${QUEEN:-}" != ollama ] && [ "${WORKERS:-}" != local ] && [ -z "${WORKERS_LOCAL:-}" ]
+}
+
+parts_first() {  # what goes before that download: a start at work, and the small parts her ears, her voice and her memory's
+  # search are still fetching (hearing-setup and tts go on as the services they start, so their fetching ends sooner)
+  starting || { running hearing-setup && ! running stt; } || running hearing-files ||
+    { running tts && grep -qE 'downloading|preparing' "$(data_path state)/downloads/voice.json" 2>/dev/null; } ||
+    { running setup-memory && ! model_present "${EMBED_MODEL:-qwen3-embedding:0.6b}"; }
+}
+
+model_download() {  # model_download MODEL PORT: until it is here whole. Ollama goes on from what it kept, also after a stop or a
+  # power cut (the next start). A try that fails says why, once, with the kind a start would have stopped on (disk, offline,
+  # download: logs/blocked-deep-memory), and it goes on by itself: nothing of hers stops for it.
+  local waited=0 alone=0 pause=${VX_PULL_PAUSE:-30} why told="" line at
+  echo "After the smaller downloads"
+  while :; do
+    # (an hour at most behind the small parts; at the app's first start her first line too, for three minutes: setup_later)
+    while [ "$waited" -lt 3600 ]; do
+      if parts_first; then alone=0
+      elif [ ! -s "$LOGS/.first-conversation-pending" ] || [ -s "$(data_path state/core/conversation.jsonl)" ] || [ "$alone" -ge 180 ]; then break; fi
+      sleep 2; waited=$((waited + 2)); alone=$((alone + 2))
+    done
+    [ -n "$told" ] || blocked preparing
+    # (what stopped it stays said until a try gets further than where the last one ended, the first number it shows)
+    if pull_retry "$2" "$1" | { at=""
+        while IFS= read -r line; do
+          echo "$line"
+          if [ -z "$at" ]; then at=$line; elif [ "$line" != "$at" ] && [ -n "$told" ]; then told=""; blocked preparing; fi  # (in the pipe: read below)
+        done; } && model_present "$1" verify; then return 0; fi
+    [ "$(cat "$LOGS/blocked-deep-memory" 2>/dev/null)" != preparing ] || told=""  # (it had got further: said again)
+    why=$(VX_FROM_APP=1; download_failed "This Mac's model") || true
+    [ "$why" = "$told" ] || echo "$why"
+    told=$why
+    sleep "$pause"; pause=$(( pause < 150 ? pause * 2 : 300 ))
+  done
+}
+
+model_beside() {  # model_beside MODEL PORT, in setup-deep-memory beside a start (loads_beside): its download when it is not here,
+  # kept in its row in Settings too (settings/install.brought: how far, or why not; a press there starts no second one), then
+  # its first load, asked once. The last line is what it said: mind_answers reads it.
+  local preparing_memory=1 heard
+  model_present "$1" verify || model_download "$1" "$2" |
+    { (cd "$ROOT" && exec "$ROOT/.venv/bin/python" -B -m settings brought "$1" "$$") || cat; }
+  heard=$(answer "http://127.0.0.1:$2/v1" "$1" "${VX_LOAD_WAIT:-180}")
+  rm -f "$LOGS/blocked-deep-memory"; echo "$1 ${heard:-ok}"
+}
+
 prepare_deep_memory() {
   local preparing_memory=1 heard
   if [ "${1:-}" != work ]; then
@@ -1395,6 +1465,13 @@ serve_model() {  # serve_model NAME PORT MODEL [KEEP] [SLOTS]: a private Ollama 
     prepare_deep_memory
     return
   fi
+  if [ "$1" = worker-model ] && loads_beside; then  # (its word: that job's last line, read by mind_answers if her mind fails)
+    running setup-deep-memory || preparing_memory=1 blocked preparing
+    if start setup-deep-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-deep-memory "$PROFILE" "$3" "$2" >/dev/null; then
+      printf -v "WARMED_$2" '%s' "$3 beside"; return 0
+    fi
+    rm -f "$LOGS/blocked-deep-memory"
+  fi
   # An interrupted download can leave its manifest behind without the weights.
   model_present "$3" verify || pull_retry "$2" "$3" || download_failed "Her model ($3)"
   # Its first load, now and never on a first word, given three minutes (VX_LOAD_WAIT; a load that hangs never holds the
@@ -1443,6 +1520,21 @@ verdict() {  # verdict WHAT: this start's verdict on her mind (logs/mind-answer)
   mine "$into"; printf '%s\n%s\n' "$1" "$PROFILE" >"$into"; mv -f "$into" "$LOGS/mind-answer"
 }
 
+greeted() {  # greeted: at the app's first start, whether her chosen online mind has already answered in this start, with her
+  # first line (first-greeting keeps it: brain/greeting.write_first). Kept by an earlier start, or by another mind, model or
+  # address than chosen now, it is no answer. Still being written, it is waited for (VX_MIND_WAIT) and nothing is asked
+  # beside it; past that its writer is stopped, and her mind is asked as at any start.
+  local line now by; line="$(data_path state)/core/first-greeting.json"; now=$SECONDS
+  while [ ! -s "$line" ] || [ "$LOGS/first-greeting.how" -nt "$line" ]; do  # (none from this writer yet)
+    running first-greeting && ! grep -q '^first greeting: live' "$LOGS/first-greeting.log" || return 1
+    if [ $((SECONDS - now)) -ge "${VX_MIND_WAIT:-25}" ]; then stop first-greeting; return 1; fi
+    sleep 0.25
+  done
+  by="\\\"$PROFILE\\\", \\\"$QUEEN\\\", \\\"$QUEEN_MODEL\\\", "  # (as greeting.first_key names them, in the file's own quoting)
+  [ -d "$LOGS/up.lock" ] && [ ! "$LOGS/up.lock" -nt "$line" ] &&
+    grep -qF -e "$by\\\"${QUEEN_URL:-}\\\"" -e "$by${QUEEN_URL:-null}" "$line"
+}
+
 mind_answers() {  # mind_answers [check]: before "Ready", one real answer from the mind she will use, bounded in time (a clean Mac: her
   # model aborted on its graphics while every part was up, and only her page said so, once a word was typed). An answer
   # is a word. Her chosen mind, else its declared backup (QUEEN_FALLBACK=local: this Mac's model at MEMORY_URL, as
@@ -1481,6 +1573,9 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
     fi
     if [ "$QUEEN" != chatgpt_plan ] && [ -n "$backed" ] && key=$(mind_key) && ! have_key "$key"; then
       first=key  # (no key to use: it is not built at all, and its backup answers alone, brain/queen)
+    elif [ -z "$looking" ] && [ "$QUEEN" != chatgpt_plan ] && [ -n "${VX_FROM_APP:-}" ] \
+        && [ -s "$LOGS/.first-conversation-pending" ] && [ ! -e "$LOGS/.first-ready" ] && greeted; then
+      first=""  # (her first line is that answer: no second question while a person waits)
     else  # (its key reaches this one check, in a subshell of its own: no part started after it inherits it)
       local into=/dev/null; [ -n "$looking" ] || { into="$LOGS/mind.log"; mine "$into"; }
       if said=$( (load_keys; cd "$ROOT" && VX_MIND_WAIT="${VX_MIND_WAIT:-25}" "$ROOT/.venv/bin/python" -m settings.probe "$probe") \
@@ -1496,10 +1591,22 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
       if [ -n "$looking" ] && [ "$first" = silent ]; then return 0; fi
     fi
     if [ -n "$looking" ] && [ "$first" = connected ]; then return 0; fi
-    if [ -n "$first" ] && [ "$backed" = local ]; then
+    # (this Mac's model, while its download runs beside this start and it is not here whole, is no backup to wait for: her
+    # window never waits for 22 GB, whatever her mind said. Another plan of theirs is asked at once below, else the reason
+    # is said, and it goes on coming. Her plan connected, its first answer still to come, is no failure either. Where no
+    # download runs beside this start (./vx ready, a backup at an address of its own) her backup is asked as before)
+    local backup_model=${MEMORY_MODEL:-qwen3.6:latest}
+    [[ "${WARMED_11436:-}" != *" beside" ]] || backup_model=${WARMED_11436% *}
+    if [ -n "$first" ] && [ "$backed" = local ] \
+        && { [[ "${WARMED_11436:-}" != *" beside" && "$first" != connected ]] || model_present "$backup_model" verify; }; then
+      if [[ "${WARMED_11436:-}" == *" beside" ]]; then
+        while running setup-deep-memory; do sleep 1; done  # (its one request is waited for, never a second one)
+        WARMED_11436=$(tail -n 1 "$LOGS/setup-deep-memory.log")
+      fi
       second=$(answered "$MEMORY_URL" "${MEMORY_MODEL:-qwen3.6:latest}" "$wait")
       [ -n "$second" ] || first=""  # (its backup answers)
       if [ -n "$looking" ] && { [ "$second" = silent ] || [ "$second" = absent ]; }; then return 0; fi
+      if [ "$second" = load ] && running setup-deep-memory && ! model_present "${MEMORY_MODEL:-qwen3.6:latest}" verify; then second=coming; fi
     elif [ -n "$first" ] && [ "$backed" = openai ]; then
       if said=$( (load_keys; cd "$ROOT" && QUEEN=openai QUEEN_MODEL="$QUEEN_FALLBACK_MODEL" QUEEN_EFFORT=low \
           QUEEN_URL="${QUEEN_FALLBACK_URL:-}" VX_MIND_WAIT="${VX_MIND_WAIT:-25}" "$ROOT/.venv/bin/python" -m settings.probe answer) 2>/dev/null); then
@@ -1525,7 +1632,9 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
         first="" second=""
       elif [ "$(sed -n 1p <<<"$said")" = connected ]; then
         [ -z "$looking" ] || return 0
-        first=connected second=""
+        # (while the app's first setup is open the refusal stands: its window says why, with Try again, and setup takes
+        # that other plan first; afterwards that plan's own first answer is what readiness waits for)
+        if [ -z "${VX_FROM_APP:-}" ] || [ -e "$LOGS/.first-ready" ]; then first=connected second=""; fi
       fi ;; esac
     fi
   fi
@@ -1541,6 +1650,7 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
     case "${second:-$first}" in empty) here="This Mac's model gave no answer" ;; *) here="This Mac could not run its model" ;; esac
     if [ "$QUEEN" = ollama ] || [ "$first" = key ]; then what=$here
     elif [ "$second" = empty ]; then what="$what, and its backup on this Mac gave no answer"
+    elif [ "$second" = coming ]; then what="$what, and its backup is still being downloaded to this Mac"
     elif [ -n "$second" ]; then what="$what, and this Mac could not run its backup"; fi
     echo "Viventium AI's mind did not answer on $PROFILE: $what."; return 1
   fi
@@ -1582,7 +1692,15 @@ xperfect_env() {  # xperfect_env ENV PROJECT [FINAL_ROOT]: xPerfect reads files 
   # prompts, its package record), so it is installed linked to its source in place. An update prepares it beside the
   # install: its link then names the place the source has once the folders are exchanged (a copied
   # install would not find workstation-requirements.lock, so xPerfect's API would not start and first use would fail).
+  # (.part stands until it is whole: one cut short, or still being made by first-load, is asked for again. uv lets one at
+  # a time work in an environment, so that waits for the other and then finds it whole)
+  mkdir -p "${1%/*}"; : >"$1.part"
+  # (cut in its first moment it stands without pyvenv.cfg, the file that makes it one: uv then refuses it each time, or
+  # says it is whole while its packages are out of its reach, or went into this Mac's own Python. So uv first writes what
+  # is missing; it takes nothing away, as first-load may be making it just then)
+  [ ! -d "$1" ] || [ -s "$1/pyvenv.cfg" ] || uv venv --allow-existing --project "$2" --quiet "$1" || true
   UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --compile-bytecode --quiet || return 1
+  rm -f "$1.part"
   [ -n "${3:-}" ] || return 0
   "$1/bin/python" - "$ROOT" "$3" <<'EOF'
 import os, pathlib, sys, sysconfig
@@ -1609,7 +1727,7 @@ coordinator() {  # coordinator [STATE HARNESS local|signed-in]: an xPerfect stat
     mkdir -p "$state/venvs"
     for kind in runtime ui; do
       [ "$kind" = runtime ] && project="$ROOT/brain/xperfect/runtime_phase1" || project="$ROOT/brain/xperfect/frontends/glass-drive-ui"
-      if [ ! -x "$envs/xperfect-$kind/bin/python" ]; then
+      if [ ! -x "$envs/xperfect-$kind/bin/python" ] || [ -e "$envs/xperfect-$kind.part" ]; then
         xperfect_env "$envs/xperfect-$kind" "$project"
       fi
       if [ "$(readlink "$state/venvs/$kind" 2>/dev/null || true)" != "$envs/xperfect-$kind" ]; then
@@ -1685,8 +1803,8 @@ env["WPR_WEBHOOK_ALLOW_LOCAL_HTTP"] = "true"
 env["WPR_WEBHOOK_ALLOWED_PORTS"] = "8869"
 # Several Claude subscriptions (Accounts, the + on the settings page): on this single-user Mac each one signs in in
 # its own home (Claude Code keeps one Keychain login per config folder); xPerfect allows it only when told
-# (brain/patches/xperfect-0006). This switch does not touch this Mac's own Claude log-in. Viventium AI does read that
-# log-in when it starts Claude Code on it.
+# (brain/patches/xperfect-0006). This switch does not touch this Mac's own Claude log-in: a Worker's
+# Claude Code reads and renews it by itself (xperfect-0078).
 env["GLASSHIVE_ENABLE_LOCAL_MACOS_CLAUDE_ACCOUNTS"] = "1"
 # A job in line waits for its place as long as it takes (a week, the longest xPerfect takes): the Workers before it can
 # be long at work, or wait for an answer. It was given up after 30 minutes.
@@ -1729,7 +1847,8 @@ for harness, (name, effort_key) in names.items():
     env[f"WPR_{name}_FAST"] = os.environ.get(f"WORKER_FAST_{name}", "") if workers != "local" else ""
     if workers != "local" and os.environ.get(f"WORKER_MODEL_{name}"):
         models[harness] = os.environ[f"WORKER_MODEL_{name}"]
-# Who manages a job is its own choice (MANAGER_PROFILE, MANAGER_EFFORT); unset, it is the first Worker's harness.
+# Who manages a job is its own choice (MANAGER_PROFILE, MANAGER_EFFORT, and the model you pressed for it on that program,
+# MANAGER_MODEL_<HARNESS>); unset, it is the first Worker's harness, on the model its Workers run.
 manager = profile if workers == "local" else os.environ.get("MANAGER_PROFILE") or profile
 env.pop("WPR_CODEX_EXTERNAL_PLAN_COMMAND", None)
 env.pop("WPR_CODEX_EXTERNAL_PLAN_WORKERS", None)
@@ -1738,16 +1857,28 @@ if workers != "local":
         manager = "claude-code"  # signed out: xPerfect still serves the clock
     # xPerfect makes no conversation on a model its own catalog has no row for, so every hand-off would be refused: a
     # Worker model named by hand (WORKER_MODEL_<HARNESS>) that has none stays the Workers', and the one vx names manages.
-    model = f"{manager}:{models[manager]}"
+    pressed = os.environ.get(f"MANAGER_MODEL_{names[manager][0]}", "") if manager in names else ""
+    runs, levels = pressed or models[manager], ()
+    model = f"{manager}:{runs}"
     known = os.path.join(root, "brain", "xperfect", "runtime_phase1", "src", "workers_projects_runtime", "conversation_provider.py")
+    known = open(known, encoding="utf-8").read() if os.path.exists(known) else None
     try:
-        listed = json.load(open(os.environ["NATIVE_MODELS"], encoding="utf-8"))["programs"][manager]["models"]
-        offered = any(row["id"] == models[manager] for row in listed)
+        kept = json.load(open(os.environ["NATIVE_MODELS"], encoding="utf-8"))["programs"][manager]
+        gone = manager == "codex-cli" and kept.get("gone", {}).get(runs, {}).get("sure")  # (xPerfect asks Codex's own first then)
+        row = next((row for row in kept["models"] if row["id"] == runs), {})
+        offered = bool(gone or row)
+        levels = row.get("efforts") or ()
+        if not levels and row and known is not None and f'"{model}"' not in known:
+            levels = ["default"]  # (listed without levels, and no row of xPerfect's own: it takes no other word there)
+        elif not pressed:
+            levels = ()
     except (OSError, ValueError, KeyError, TypeError):
         offered = False
-    if not offered and os.path.exists(known) and f'"{model}"' not in open(known, encoding="utf-8").read():
-        model = f"{manager}:{online.get(manager, models[manager])}"
+    if not offered and known is not None and f'"{model}"' not in known:
+        model, levels = f"{manager}:{online.get(manager, models[manager])}", ()
 effort = (workers != "local" and os.environ.get("MANAGER_EFFORT")) or (env[names[manager][1]] if manager in names else "high")
+if workers != "local" and levels and effort not in levels:  # (xPerfect refuses every hand-off at a level the model does not have)
+    effort = "high" if "high" in levels else row.get("effort") if row.get("effort") in levels else levels[0]
 # An attended Grok job reports through its own Worker. A second Grok run could ask outside its approval path.
 wake = workers != "local" and os.environ.get("WORKER_PROFILE") != "" and not (
     manager == "grok-build" and "WPR_GROK_AUTH_PROVIDER_COMMAND" in env)
@@ -1849,6 +1980,30 @@ start_agent() {  # start_agent [VAR=value ...]: the voice agent (cloud keys go t
   unload_keys
 }
 
+look_at_signin() {  # the app's first setup: what her own Grok picks up of them begins as soon as the account is on and macOS's folder
+  # questions are answered, beside the rest of setup. It started with her first draft, after every part was there: five
+  # minutes after the sign-in on an 8 GB Mac. One that was ended goes on at the next start.
+  [ -n "${VX_FROM_APP:-}" ] && [ -s "$LOGS/.first-conversation-pending" ] && [ ! -e "$LOGS/.first-ready" ] &&
+    [ -x "$ROOT/.venv/bin/python" ] && ! running first-look || return 0
+  start first-look - "$ROOT/vx" first-look "$PROFILE" || true
+}
+
+first_look() {  # the look itself (brain/first_look): it waits for both, then finds out as a start does who does what here
+  local look=("$ROOT/.venv/bin/python" -m brain.first_look)
+  "${look[@]}" wait || return 0  # (none is to come, or setup is over)
+  if [ -f "$LOGS/.first-run" ]; then  # (no mind is chosen yet: setup takes the plan connected last, settings setup-mind)
+    case "$(head -n 1 "$LOGS/.first-key" 2>/dev/null)" in ""|grok_mind) ;; *) return 0 ;; esac
+    if [ "$PROFILE" = local ]; then load_profile hybrid assess; export QUEEN=xai_plan WORKERS_OPTIONAL=1; fi
+  fi
+  blocked() { :; }  # (what is missing is the start's own to say)
+  sign_in; life_folder
+  local other named="${WORKER_FALLBACK:-}"  # (a plan that is not signed in reads nothing: it keeps no look away)
+  WORKER_FALLBACK=$(for other in ${named//,/ }; do
+    if [ "$other" = grok-build ] || signed_in_now "$other" || [ "$?" = 124 ]; then echo "$other"; fi
+  done | paste -sd , -); export WORKER_FALLBACK
+  exec "${look[@]}"
+}
+
 first_load() {  # what her start loads, loaded once, nothing of hers started: macOS looks at each new library the first time
   # (117 s on a busy 16 GB Mac, then 5 to 15), and her start had 120 s to say she is there. First her part,
   # then what the turn model and a call's own process load after it. One that hangs ends, and the update goes on without.
@@ -1856,6 +2011,8 @@ first_load() {  # what her start loads, loaded once, nothing of hers started: ma
   "${each[@]}" "$ROOT/call/agent.py" --help >/dev/null 2>&1 || true
   "${each[@]}" -c 'import ctypes, pathlib; from transformers import AutoTokenizer; from livekit import rtc
 ctypes.CDLL(str(pathlib.Path(rtc.__file__).with_name("resources") / "liblivekit_ffi.dylib"))' >/dev/null 2>&1 || true
+  # (her call server too, once for its version: macOS's own "Verifying" window for it lay over hers after her sign-in)
+  perl -e 'alarm shift; exec @ARGV' 60 livekit-server --version >/dev/null 2>&1 || true
 }
 
 start_life_core() (
@@ -1878,9 +2035,9 @@ start_chat() {  # Telegram (text, voice notes, the schedules' clock) when a bot 
 }
 
 wait_agent() {  # a call only reaches an agent that registered before the room opened. A busy or small Mac takes its time:
-  # waited for while her part lives, four minutes at most; one that has ended (three looks in a row) is not.
-  local i gone=0 until=$((SECONDS + 240))  # (by the clock: under load the looks take their own time)
-  for i in $(seq 1 480); do grep -q 'registered worker' "$LOGS/agent.log" 2>/dev/null && return 0
+  # waited for while her part lives, six minutes at most; one that has ended (three looks in a row) is not.
+  local i gone=0 until=$((SECONDS + 360))  # (by the clock: under load the looks take their own time)
+  for i in $(seq 1 720); do grep -q 'registered worker' "$LOGS/agent.log" 2>/dev/null && return 0
     [ "$SECONDS" -lt "$until" ] || break
     if [ $((i % 6)) = 0 ]; then if running agent; then gone=0; else gone=$((gone+1)); [ "$gone" -lt 3 ] || break; fi; fi
     sleep 0.5; done
@@ -2125,16 +2282,12 @@ up() {
   # its tools are the first download, so this is the one time the space is asked (before, a small
   # Mac that passed here was asked again after Homebrew had used 3 GB of the same budget, and stopped).
   preflight up
+  if needs_setup; then first_part; fi
   if [ -n "${SMALL_MAC_TIER:-}" ]; then
-    if needs_setup; then
-      brewed
-      if [ ! -x "$ROOT/.venv/bin/python" ]; then
-        progress "Viventium AI's parts"
-        (cd "$ROOT" && fetching "her Python parts" uv sync --locked --group test --compile-bytecode --quiet)
-      fi
-    fi
+    if needs_setup; then brewed; fi
     preflight up
   fi
+  look_at_signin
   shared check || true; shared record
   if needs_setup; then
     brewed; harnesses
@@ -2156,6 +2309,9 @@ up() {
     if [ -z "${VX_FROM_APP:-}" ]; then require_small_mac_sign_in; ask_keys; sign_in; hand_off; fi
     setup background
     shared check || true
+    # Only her very first start needs both, and they stood behind "Opening" for minutes: her libraries, each of which macOS
+    # checks the first time it is loaded, and her Workers' own Python. Made ready from here on, while a person signs in.
+    [ -e "$LOGS/.first-ready" ] || start first-load - "$ROOT/vx" first-load "$PROFILE" || true
   fi
   # No download remains at the account prompt, even after resuming a partial install.
   rm -f "$LOGS/up.progress"
@@ -2182,7 +2338,7 @@ up() {
     if call_on; then blocked held; echo "A call is in progress. Try again when it ends."; return 75; fi
     settle
   fi
-  if [ -e "$LOGS/blocked-deep-memory" ] && ! auxiliary_memory; then
+  if [ -e "$LOGS/blocked-deep-memory" ] && ! auxiliary_memory && ! { loads_beside && running setup-deep-memory; }; then
     stop setup-deep-memory
     rm -f "$LOGS/blocked-deep-memory"
   fi
@@ -2286,10 +2442,13 @@ up() {
       start life-index - "$ROOT/.venv/bin/python" -m core.memory refresh --words
     fi
   fi
-  if codex_later || server_later; then start setup-later - env VX_START_ADMITTED=1 "$ROOT/vx" setup-later "$PROFILE"; fi
+  if codex_later || claude_later || server_later; then start setup-later - env VX_START_ADMITTED=1 "$ROOT/vx" setup-later "$PROFILE"; fi
   # Photo and video models already on this Mac and whole, never proved (weights from before proofs were kept):
   # proved now, in the background, read exactly as Install reads them. Nothing is downloaded, removed or chosen.
   start media-check - "$ROOT/vx" settings recognize
+  # What a failed request left in her old log lines, a key among it, is taken out of them: her parts that write there are
+  # this release's by now, and write none.
+  start old-requests - "$ROOT/.venv/bin/python" -m core.old_requests
   # The call page: a production build served on this computer only. No dev server, so no Next.js
   # version check; no telemetry; rebuilt only when its source changed.
   local ui="$ROOT/call/ui" next="$ROOT/call/ui/node_modules/.bin/next"
@@ -2299,7 +2458,7 @@ up() {
   wait_port ui $UI_PORT 60
   # A call only reaches an agent that registered before the room opened.
   wait_agent || exit 1
-  key_proof || { echo "  Calls are not on Viventium AI's own key yet: ./vx restart"; exit 1; }
+  key_proof || { echo "  Calls are not ready yet: ./vx restart"; exit 1; }
   curl -s -o /dev/null "http://localhost:$UI_PORT" || true  # first request warms the server
   workers_judged "$workers_down_before" || { echo "  This release's Workers do not start; see logs/xperfect.log"; exit 1; }
   # (her mind's own answer, last: a running part that cannot answer is not ready. A start whose mind does not answer leaves
@@ -2314,14 +2473,6 @@ up() {
     exit "$unanswered"
   fi
   rm -f "$LOGS/.first-plan" "$LOGS/.first-key"
-  # (the app's first run: her first line waits while Getting to know you's first pass reads, so it can name what that
-  # pass learned: 20 s, and a note being read then has the rest of its own time: brain/greeting.settle; nothing is said of it)
-  # ChatGPT's attended mind check already waited before its draft. A cached draft can outlive its writer.
-  if [ -n "${VX_FROM_APP:-}" ] && [ -s "$LOGS/.first-conversation-pending" ] &&
-      [ ! -e "$LOGS/.first-ready" ] && [ "$QUEEN" != chatgpt_plan ]; then
-    local writer; writer=$(own_pid first-greeting) || writer=0
-    "$ROOT/.venv/bin/python" -m brain.greeting settle "$writer" >>"$LOGS/first-greeting.log" 2>&1 || true
-  fi
   open_at_login
   echo "Ready: http://localhost:$UI_PORT"  # (her page opens in the conversation: nothing to press first, one path)
   if running chat; then echo "  Telegram: on"; else echo "  Telegram: not connected (./vx telegram)"; fi
@@ -2350,6 +2501,19 @@ page_build_complete() {  # Next can write BUILD_ID before it finishes writing th
   }
 JS
   )
+}
+
+page_parts() {  # page_parts [all]: the libraries her page needs. A page that came built with its release runs on Next, React
+  # and shiki alone (package.json: dependencies); every other library is in the built page already, and Next's compiler
+  # and sharp (pnpm's optional ones) only build a page or resize pictures, which hers does not ask for. 'all' is what a
+  # build needs, and a page that is not the release's own is built.
+  local ui="$ROOT/call/ui" id=""
+  [ "${1:-}" = all ] || id=$(cat "$ui/.next/BUILD_ID" 2>/dev/null || true)
+  if [ -n "$id" ] && [ -n "${RELEASE:-}" ] && [ ! -e "$LOGS/ui-build.pending" ] && [ "$(page_source "$id")" = "$RELEASE" ] &&
+     page_build_complete "$ui"; then
+    set -- --prod --no-optional
+  else set --; fi
+  pnpm --dir "$ui" --package-import-method clone-or-copy install --frozen-lockfile --silent "$@"
 }
 
 build_page() {  # a production build and its source stamp are kept together
@@ -2382,13 +2546,18 @@ build_page() {  # a production build and its source stamp are kept together
     return 0
   fi
   if [ -n "$id" ] && [ -z "${RELEASE:-}" ] && [ ! -e "$pending" ] && [ -z "$(find "$ui/app" "$ui/components" "$ui/hooks" "$ui/lib" "$ui/styles" "$ui/fonts" \
-      "$ui/public" "$ui/next.config.ts" "$ui/package.json" "$ui/pnpm-lock.yaml" "$ui/postcss.config.mjs" \
+      "$ui/public" "$ui/next.config.mjs" "$ui/package.json" "$ui/pnpm-lock.yaml" "$ui/postcss.config.mjs" \
       "$ui/tsconfig.json" -newer "$ui/.next/BUILD_ID" -print -quit 2>/dev/null)" ] && page_build_complete "$ui"; then
     # A build without its stamp tells us when it was built, but cannot prove which checkout built it.
     [ -n "$(page_source "$id")" ] || stamp_page "$ui/.next" "$id" "unknown unknown"
     return 0
   fi
   echo "  ui: building"
+  # (only what a built page runs on is here, by pnpm's own record: the rest first, while her running page still serves)
+  if grep -Eqs '^ *"?devDependencies"?: false,?$' "$ui/node_modules/.modules.yaml"; then
+    if [ "${VX_UPDATE_BUILD:-}" = 1 ]; then page_parts all || return 1
+    else fetching "her page's parts" page_parts all || return 1; fi
+  fi
   # A clean build; a running server must not write into it (her running page serves another folder during an update).
   [ "${VX_UPDATE_BUILD:-}" = 1 ] || stop ui "$UI_PORT" || return 1
   identity=$(source_identity)
@@ -2633,6 +2802,24 @@ workers_judged() {  # workers_judged DOWN_BEFORE: a new release is put back when
 workers_rest() {  # workers_rest GONE, for keep: what is down, without her Workers alone while they were tried in the last ten minutes
   workers_alone "$1" && [ -n "$(find "$LOGS/workers-down" -mmin -10 2>/dev/null)" ] || echo "$1"
 }
+workers_asked() {  # for keep workers: a job was asked for and nothing of her Workers runs to take it. They start now, once, with
+  # the settings of the start they had: nothing else of hers is touched, so the talk that asked goes on. The ten minutes
+  # of workers_rest are for the keeper's own rounds, which nobody asked for; a start that is at work is still never
+  # doubled, since this waited for it (one lock for every start) and looks again here
+  local gone="" held="" down=""
+  load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check
+  running agent || running chat || return 0  # (she is on her way down: her own next start brings them)
+  xp_on_port workers "$XPERFECT_STATE"
+  if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then xp_on_port workers-on-this-mac "$XPERFECT_LOCAL_STATE"; fi
+  [ -n "$gone" ] || return 0
+  echo "$(date '+%F %T') a job waits and these are down:$gone; starting them"
+  preferred_tools || true
+  case "$gone " in *" workers "*) xp_up "$XPERFECT_STATE" "$LOGS/xperfect.log" || down=yes ;; esac
+  case "$gone " in *" workers-on-this-mac "*) xp_up "$XPERFECT_LOCAL_STATE" "$LOGS/xperfect-local.log" || down=yes ;; esac
+  # (still down: a mark counts its ten minutes from here; without one the keeper's next round is a whole start, as before)
+  if [ -z "$down" ]; then rm -f "$LOGS/workers-down"; echo "  workers: ready"
+  else [ ! -e "$LOGS/workers-down" ] || touch "$LOGS/workers-down"; echo "  they did not start; see logs/xperfect.log"; fi
+}
 xp_stop() {  # xp_stop STATE_DIR: stop that xPerfect; then end any of its own services its supervisor left behind
   # (the supervisor was gone, "xPerfect is stopped", yet its API still held 8866 and the next start failed), each
   # proved its own by its record (xp_own), never by its arguments or its start time alone
@@ -2693,9 +2880,9 @@ down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, t
   # Other lifecycle commands cannot overlap: they wait on the same kernel lock.
   rm -rf "$LOGS/up.lock"
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
-  stop hearing-setup; stop setup-later; stop media-check
+  stop hearing-setup; stop setup-later; stop media-check; stop first-load
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
-  stop hearing-files; stop setup-deep-memory
+  stop hearing-files; stop setup-deep-memory; stop first-look
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
   for state in "$(data_path brain)"/state-*; do
     if [ -f "$state/config.json" ]; then xp_stop "$state"; fi
@@ -2703,6 +2890,26 @@ down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, t
   if [ "${VX_KEEP_UI:-}" = 1 ]; then python3 "$ROOT/core/processes.py" stop "$LOGS" menubar ui
   else python3 "$ROOT/core/processes.py" stop "$LOGS" menubar; fi
   echo "Stopped."
+}
+
+runs_here() {  # runs_here PART: whether this setup starts that part on this Mac (its profile loaded). keep and status ask the same.
+  case "$1" in
+    model) [ "$QUEEN" = ollama ] ;;
+    worker-model) [ "${WORKERS:-}" = local ] || [ -n "${WORKERS_LOCAL:-}" ] || [[ "${FEELINGS_URL:-}${MEMORY_URL:-}" == *:11436* ]] ;;
+    embed-model) [ -n "${LIFE:-}" ] && [ "${MEMORY_EMBED:-}" != off ] ;;
+    stt) [ "$STT" = whisper_local ] ;;
+    tts) local_voice ;;
+  esac
+}
+
+not_run_here() {  # what status calls "not used on this Mac", never "down": on 8 GB five parts it never starts read as broken.
+  # A setup that cannot be read names none. Neither is the model named where it may stand in for her mind (stand_in's
+  # own condition; its answer needs the keychain, and the menu bar asks status every 5 s).
+  (load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess running >/dev/null 2>&1
+   for part in model worker-model embed-model stt tts; do
+     if [ "$part" = model ] && [ "${MISSING_KEY:-}" = backup ] && [ "${QUEEN_FALLBACK:-}" = local ]; then continue; fi
+     runs_here "$part" || printf ' %s' "$part"
+   done) 2>/dev/null || true
 }
 
 status() {
@@ -2714,6 +2921,7 @@ status() {
   fi
   echo "profile: $(cat "$LOGS/profile" 2>/dev/null || echo none)"
   local LISTENING; LISTENING=$(own_listening)  # (once, for every port below)
+  local unused; unused=$(not_run_here)
   for pair in model:11435 worker-model:11436 embed-model:11437 stt:8930 tts:8940 livekit:7880 ui:$UI_PORT; do
     name=${pair%%:*}; port=${pair##*:}
     case "$(holder "$port")" in
@@ -2723,7 +2931,7 @@ status() {
           else echo "  $name: Deep Memory pending"; fi
         else echo "  $name: up ($port)"; fi ;;
       other) echo "  $name: not started: port $port is held by another program, not this Viventium AI (quit it, then ./vx up)" ;;
-      *) echo "  $name: down" ;;
+      *) case "$unused " in *" $name "*) echo "  $name: not used on this Mac" ;; *) echo "  $name: down" ;; esac ;;
     esac
   done
   if running agent; then echo "  agent: up"
@@ -2880,8 +3088,10 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
     fi
     recover_restore
     [ ! -f "$ROOT-update.json" ] || return 0
+    if [ "${1:-}" = workers ]; then workers_asked; return 0; fi  # (a job waits for them: brain/xperfect.bring_back)
     if [ -n "$rested" ]; then rm -f "$LOGS/stopped"; echo "$(date '+%F %T') a rest from before this Mac started ends at login"; fi
-    kept || menubar start  # (her mark stays while she rests: it is how you start her again; the keeper app shows its own)
+    # (her mark stays while she rests: it is how you start her again; the app that runs this shows its own)
+    [ -n "${VX_FROM_APP:-}" ] || kept || menubar start
   fi
   local profile gone="" held="" memory="" deep=""; profile="$(cat "$LOGS/profile" 2>/dev/null || echo local)"
   load_profile "$profile"
@@ -2899,7 +3109,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
   on_port ui "$UI_PORT"
   xp_on_port workers "$XPERFECT_STATE"  # (xPerfect starts its own services: proved by its records, xp_own)
   if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then xp_on_port workers-on-this-mac "$XPERFECT_LOCAL_STATE"; fi
-  if [ -n "${LIFE:-}" ] && [ "${MEMORY_EMBED:-}" != off ]; then
+  if runs_here embed-model; then
     if [ "$PROFILE" = local ] && [ "$QUEEN" = ollama ]; then
       # A server can keep listening after a failed pull. Only a completed refresh clears the retry.
       case "$(holder 11437)" in
@@ -2908,21 +3118,26 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
         *) memory=" embed-model" ;;
       esac
     elif server_later; then memory=" embed-model"
-    else on_port embed-model 11437; fi
+    elif [ "${1:-}" = look ] || ! running setup-memory; then on_port embed-model 11437; fi  # (setup-memory starts it)
   fi
-  if [ "$QUEEN" = ollama ]; then on_port model 11435; fi
-  if [ "${WORKERS:-}" = local ] || [ -n "${WORKERS_LOCAL:-}" ] || [[ "${FEELINGS_URL:-}${MEMORY_URL:-}" == *:11436* ]]; then
+  if runs_here model; then on_port model 11435; fi
+  if runs_here worker-model; then
     if [ -n "${SMALL_MAC_TIER:-}" ] && auxiliary_memory; then
       case "$(holder 11436)" in
         other) held="$held worker-model" ;;
         ours) [ ! -e "$LOGS/blocked-deep-memory" ] && model_present "$MEMORY_MODEL" || deep=" worker-model" ;;
         *) deep=" worker-model" ;;
       esac
-    else on_port worker-model 11436; fi
+    else
+      on_port worker-model 11436
+      # (its download or first load, cut off with nothing else gone: taken up again. One at work is no part that is gone)
+      if [ -e "$LOGS/blocked-deep-memory" ] && loads_beside && ! running setup-deep-memory; then deep=" worker-model"; fi
+    fi
   fi
   # Don't restart chat for a background download while its service has asked us to wait.
-  if [ "$STT" = whisper_local ] && { [ "${1:-}" = look ] || download_wait whisper; }; then on_port stt 8930; fi
-  if local_voice && { [ "${1:-}" = look ] || download_wait voice; }; then on_port tts 8940; fi
+  # Nor while its own process still fetches or loads: on a first day that is most of an hour, and a start would leave it as it is.
+  if runs_here stt && { [ "${1:-}" = look ] || { download_wait whisper && ! running hearing-setup && ! running stt; }; }; then on_port stt 8930; fi
+  if runs_here tts && { [ "${1:-}" = look ] || { download_wait voice && ! running tts; }; }; then on_port tts 8940; fi
   if [ -f "$LOGS/blocked-hearing" ] && { [ "$STT" != off ] || [ "${STT_AUTO:-}" = 1 ]; } &&
       download_wait hearing && ! running hearing-files; then gone="$gone hearing-files"; fi
   if [ "${1:-}" = look ]; then echo "$gone$memory$deep${held:+ held:$held}"; return 0; fi
@@ -2933,7 +3148,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
     if [ -n "$deep" ] && ! running setup-deep-memory && download_wait deep-memory; then
       serve_model worker-model 11436 "$MEMORY_MODEL" 10m
     fi
-    if { codex_later || server_later; } && ! running setup-later; then
+    if { codex_later || claude_later || server_later; } && ! running setup-later; then
       start setup-later - env VX_START_ADMITTED=1 "$ROOT/vx" setup-later "$PROFILE"
     fi
     if [ -n "$memory" ] && ! server_later && ! running setup-memory && ! running life-index; then
@@ -3052,6 +3267,7 @@ helper() {  # the app, built once and again only when its source changed (a new 
   iconutil -c icns -o "$APP/Contents/Resources/AppIcon.icns" "$set" >>"$LOGS/menubar-build.log" 2>&1 || true
   rm -rf "$(dirname "$set")"
   local why="Viventium AI lives in this folder. It reads it to start and to stay running."
+  local save="Files you ask for can be saved here. If Viventium AI lives in this folder, it reads it to start and to stay running."
   cat >"$plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -3071,8 +3287,8 @@ helper() {  # the app, built once and again only when its source changed (a new 
   <key>ViventiumSource</key><string>$identity</string>
   <key>LSEnvironment</key><dict><key>PATH</key><string>$(app_path)</string><key>UI_PORT</key><string>$UI_PORT</string></dict>
   <key>NSDocumentsFolderUsageDescription</key><string>$why</string>
-  <key>NSDesktopFolderUsageDescription</key><string>$why</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>$why</string>
+  <key>NSDesktopFolderUsageDescription</key><string>$save</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>$save</string>
   <key>NSLocalNetworkUsageDescription</key><string>Viventium AI connects to your paired iPhone nearby for chat and calls.</string>
   <key>NSBonjourServices</key><array><string>_viventium._tcp</string><string>_viventium._udp</string></array>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
@@ -3173,7 +3389,8 @@ EOF
 
 open_at_login() {  # the app opens at login by itself, set at the end of its first start and of an update, unless you
   # switched that off (logs/autostart.off; or logs/keep.log: launchd ran her here once, and an older release took its file
-  # away). Only the file is written: macOS reads it at the next login, so no second copy of the open app starts now.
+  # away). Only the file is written: macOS reads it at the next login, so no second copy of the open app starts now. Until
+  # then the open app itself runs ./vx keep (tools/menubar/main.swift keepsMeanwhile).
   local plist="$HOME/Library/LaunchAgents/$KEEPER.plist"
   [ -n "${RELEASE:-}" ] && [ -z "${VX_APP:-}" ] && [ -x "$APP/Contents/MacOS/Viventium" ] || return 0
   if kept || [ -e "$LOGS/autostart.off" ] || [ -e "$LOGS/keep.log" ]; then return 0; fi
@@ -3189,9 +3406,27 @@ preferred_tools() {  # Each app action starts a new shell. Reuse only verified r
   export PATH="$dir:$PATH"
 }
 
+nothing_here() {  # certain without her Python: no program of a subscription, no key and no sign-in of hers on this Mac. Then the
+  # accounts are the app's own list, each still to connect. Any other answer of the Keychain than "not found" is not certain.
+  local item code
+  [ -z "$(type -P claude codex)" ] || return 1
+  for item in $KEYS; do [ -z "${!item:-}" ] || return 1; done
+  for item in $(for item in $KEYS; do key_item "$item"; done; sed -n 's|^ITEM.* = "\(viventium-light/[^"]*\)".*|\1|p' "$ROOT"/core/*_sign_in.py); do
+    code=0; security find-generic-password -s "$item" >/dev/null 2>&1 || code=$?
+    [ "$code" = 44 ] || return 1
+  done
+}
+
 subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the subscriptions this Mac's tools can use, one line each ("claude
   # signed-in", "codex signed-out"; one whose tool is not here is not listed), for the app's sign-in logos; with a name,
   # that provider's own sign-in started (its tool opens the browser; nothing is kept here)
+  # claude|codex --get: only its program, for a Connect that waits for it, with or without a start at work. It exits as
+  # core/downloads.py does, in this shell's place (the app's Cancel ends it), and leaves a start's own marks alone.
+  if [ "${2:-}" = --get ]; then
+    # (with her own Python, as preferred_tools: a Connect pressed while the tool set is still coming waits for no python3 of it)
+    { [ "$1" = claude ] || [ "$1" = codex ]; } && [ -x "$ROOT/.venv/bin/python" ] || return 1
+    exec env -u VX_FROM_APP "$ROOT/.venv/bin/python" -IBS "$ROOT/core/downloads.py" "$1" >/dev/null 2>>"$LOGS/setup.log"
+  fi
   # Reject unsupported actions before any sign-in can open.
   if [ "$#" -gt 1 ]; then
     [ "$#" -eq 2 ] && [ "$2" = --cancel ] && [ -x "$ROOT/.venv/bin/python" ] || return 1
@@ -3208,6 +3443,7 @@ subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the su
     [ -x "$ROOT/.venv/bin/python" ] || return 1
     load_profile "${active:-local}" assess
     mine "$LOGS/sign-in.log"
+    if [ "$1" = grok_mind ]; then grok_ahead >/dev/null 2>>"$LOGS/setup.log" & fi
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-connect "$1" 2>>"$LOGS/sign-in.log")
     return
   fi
@@ -3499,15 +3735,37 @@ user_tools() {  # her system tools on an Apple silicon Mac, with no administrato
   hash -r
 }
 
+first_part() {  # the first start of all: what the look for accounts and a sign-in run on (uv, her Python and the few packages of
+  # pyproject.toml's sign-in group) comes before everything else, so that a press on Connect opens its page in seconds.
+  # setup adds the rest to the same environment, behind the accounts window.
+  if [ -e "$LOGS/.first-ready" ] && [ -x "$ROOT/.venv/bin/python" ]; then return 0; fi
+  if ! tool_ready uv && [ ! -e "$TOOLS_HOME/current" ]; then
+    if own_tools_mac; then tools_install uv; tools_first
+    elif command -v brew >/dev/null; then  # (as brewed asks it)
+      progress "the system tools"
+      HOMEBREW_NO_ASK=1 HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_UPGRADE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 \
+        brew install uv </dev/null >/dev/null 2>>"$LOGS/setup.log" || true
+    fi
+    hash -r
+  fi
+  tool_ready uv || brewed
+  progress "Viventium AI's parts"
+  # (--inexact: one that goes on after a stop takes away nothing that is already there. Cut in its first moment it stands
+  # without pyvenv.cfg, and uv would refuse it each time, or fill another Python: that is written first, as xperfect_env does)
+  fetching "her Python parts" sh -c 'cd "$1" && { [ ! -d .venv ] || [ -s .venv/pyvenv.cfg ] || uv venv --allow-existing --quiet .venv; } &&
+    uv sync --locked --inexact --only-group sign-in --compile-bytecode --quiet' sh "$ROOT"
+}
+
 tools_install() {  # this release's set, installed beside the one she uses, which stays as it is. pixi (one pinned program)
   # installs tools/system/pixi.lock, where every conda-forge package is pinned by its sha256, into a set of its own
   # (sets/ID, ID from the lock's sha256). A set is never moved: its programs know their own folder. A set that installed
   # whole is marked so (.whole) and is never installed again; this release's livekit-server waits beside (livekit/PIN).
   # An update installs this before its switch (update-prepare), with no time limit, so the first start after the switch
   # only swaps, well inside the update's 90 s. A try that fails keeps current, the tools she has and pixi's cache.
+  # tools_install uv (first_part): that one program of the same lock, in a small folder of its own until the set is there.
   local lock="$ROOT/tools/system/pixi.lock" pixi_pin=ea7b162dc8be92d8d7aa104cf8e4a8f53864535dc4c06f9c00d8ae302012414f
   local new each file pin action part="$TOOLS_HOME/.part"
-  new=$(tools_set install) || tools_failed
+  if [ -n "${1:-}" ]; then new="$TOOLS_HOME/first"; else new=$(tools_set install) || tools_failed; fi
   mkdir -p -m 700 "$TOOLS_HOME"; mkdir -p "$TOOLS_HOME/bin" "$TOOLS_HOME/pixi"
   if [ ! -f "$new/.whole" ] && [ ! "$new" -ef "$TOOLS_HOME/current" ]; then
     progress "the system tools"
@@ -3525,9 +3783,10 @@ tools_install() {  # this release's set, installed beside the one she uses, whic
     # A successful install can reuse an incomplete environment. Rebuild only this inactive set once.
     for action in install reinstall; do
       PIXI_HOME="$TOOLS_HOME/pixi" PIXI_CACHE_DIR="$TOOLS_HOME/cache" PIXI_NO_UPDATE_CHECK=1 \
-        "$TOOLS_HOME/pixi/pixi" "$action" --frozen --manifest-path "$new/pixi.toml" </dev/null >>"$LOGS/setup.log" 2>&1 || {
+        "$TOOLS_HOME/pixi/pixi" "$action" ${1:+--only "$1"} --frozen --manifest-path "$new/pixi.toml" </dev/null >>"$LOGS/setup.log" 2>&1 || {
           case $? in 2|126|127) download_failed "The system tools" 78 ;; *) tools_failed ;; esac
         }
+      if [ -n "${1:-}" ]; then tools_links "$new" "$TOOLS_HOME/bin" ../first; return 0; fi
       tools_complete "$new" report && break
       [ "$action" = install ] || download_failed "The system tools" 78
     done
@@ -3592,6 +3851,7 @@ tools_swap() {  # this release's set (installed whole by tools_install) made the
   fi
   tools_links "$new" "$TOOLS_HOME/bin" ../current
   ln -sfn "sets/$id" "$TOOLS_HOME/current"
+  rm -rf "$TOOLS_HOME/first"  # (first_part's: the whole set has it)
   if [ "$compared" = 1 ]; then  # A confirmed lock change, never a repair or a comparison error.
     for each in "$TOOLS_HOME"/sets/*; do
       if [ "$each" != "$new" ] && [ "$each" != "$old" ] && tools_owned "$each"; then
@@ -3649,15 +3909,27 @@ codex_later() {  # The second Worker program serves no first reply (ChatGPT's ow
     [ ! -e "$dir/codex" ] && [ ! -L "$dir/bin/codex" ] && ! command -v codex >/dev/null 2>&1
 }
 
+claude_later() {  # Claude's program too, on a small Mac: no start waits for a program nobody asked for. A press on its
+  # Connect gets it at once (subscriptions claude --get); else it comes behind her first line, as Codex's does. It comes
+  # first, as before, where this Mac has it or has used it, where Workers on this Mac run on it, and at Terminal, which
+  # offers only the plans whose programs are here.
+  local dir="$ROOT/tools/harnesses"
+  [ "${WORKERS:-}" = signed-in ] && [ "${WORKERS_OPTIONAL:-}" = 1 ] && [ -z "${WORKERS_LOCAL:-}" ] && [ "${QUEEN:-}" != claude_plan ] &&
+    { [ -n "${VX_FROM_APP:-}" ] || [ ! -t 0 ]; } && [ ! -e "${CLAUDE_CONFIG_DIR:-$HOME/.claude}" ] && [ ! -e "$HOME/.claude.json" ] &&
+    [ ! -e "$dir/claude" ] && [ ! -L "$dir/bin/claude" ] && ! command -v claude >/dev/null 2>&1
+}
+
 server_later() {  # The model server too, where only her memory runs on it (a small Mac with her mind and Workers online).
   [ ! -x "$OLLAMA_BIN" ] && [ -n "${SMALL_MAC_TIER:-}" ] && [ "${QUEEN:-}" != ollama ] && [ "${QUEEN_FALLBACK:-}" != local ] &&
     [ "${WORKERS:-}" != local ] && [ -z "${WORKERS_LOCAL:-}" ] && { [ "${MEMORY_EMBED:-}" != off ] || auxiliary_memory; }
 }
 
 setup_later() {  # What her first reply does not wait for, got in the background once she is up. Each download goes on from
-  # where it stopped; one that fails keeps the other going and is tried again by itself. The program's download is the
+  # where it stopped; one that fails keeps the others going and is tried again by itself. A program's download is the
   # Settings page's own (its account row says how it goes, or why not); the server's reason stands in this job's log.
-  local wait=30 pause codex="" kind seconds left=180 looks=0 notes="" now=""; if codex_later; then codex=yes; fi
+  local wait=30 pause programs="" program missing kind seconds left=180 looks=0 notes="" now=""
+  if claude_later; then programs=claude; fi
+  if codex_later; then programs="$programs codex"; fi
   # At the app's first start her first line comes before both (three minutes at most): neither a download nor a model it
   # starts then runs beside it. While setup waits for a sign-in (await_sign_in) only what reads their notes is got, and
   # tried again: the rest would change that screen's rows and share the line with it.
@@ -3675,10 +3947,14 @@ setup_later() {  # What her first reply does not wait for, got in the background
     sleep 1
   done
   while :; do
-    if [ -n "$codex" ] && (cd "$ROOT" && env -u VX_FROM_APP "$ROOT/.venv/bin/python" -c 'import sys
+    missing=""
+    for program in $programs; do
+      (cd "$ROOT" && env -u VX_FROM_APP "$ROOT/.venv/bin/python" -c 'import sys
 from settings import install
-now = install.status("codex")
-sys.exit(75 if now and now["state"] == "running" else install.run("codex"))'); then codex=""; fi  # (75: asked for on the page just now)
+now = install.status(sys.argv[1])
+sys.exit(75 if now and now["state"] == "running" else install.run(sys.argv[1]))' "$program") || missing="$missing $program"
+    done  # (75: asked for on the page just now)
+    programs=$missing
     rm -f "$LOGS/blocked-later"
     if server_later && preparing_later=1 install_ollama; then now=yes; fi
     if [ -n "$now" ] && [ -x "$OLLAMA_BIN" ]; then
@@ -3686,7 +3962,7 @@ sys.exit(75 if now and now["state"] == "running" else install.run("codex"))'); t
       if auxiliary_memory; then VX_PROCESS_SESSION= serve_model worker-model 11436 "$MEMORY_MODEL" 10m; fi
       now=""
     fi
-    if [ -z "$codex" ] && ! server_later; then return 0; fi
+    if [ -z "$programs" ] && ! server_later; then return 0; fi
     pause=$wait; kind=""; seconds=""
     read -r kind seconds 2>/dev/null <"$LOGS/blocked-later" || :
     if [ "$kind" = download ] && [[ "$seconds" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$seconds" -gt "$pause" ]; then pause=$seconds; fi
@@ -3706,6 +3982,7 @@ harnesses() {  # her Workers' harnesses, when this Mac has none: into Light's ow
       claude-code) part=claude; other=codex ;;
       codex-cli) part=codex; other=claude ;;
     esac
+  elif claude_later; then if codex_later; then return 0; fi; part=codex
   elif codex_later; then part=claude
   fi
   python3 "$ROOT/core/downloads.py" "$part" 2>>"$LOGS/setup.log" || download_failed "The Workers' tools" "$?"
@@ -3838,8 +4115,12 @@ print(pin["version"], pin["sha256"][platform.machine()])' "$ROOT/tools/grok-buil
     actual=$(shasum -a 256 "$into/grok") || return 1
     [ "${actual%% *}" != "$expected" ] || return 0
   fi
-  progress "Grok Build"
   mkdir -p "$into" || return 1
+  if [ -z "${grok_locked:-}" ]; then  # (one at a time: the next one waits, then finds it whole. A lock ends with its process)
+    ( /usr/bin/perl -MFcntl=:flock -e 'open(my $l, ">&=", 9) or die $!; flock($l, LOCK_EX) or die $!' && grok_locked=1 && grok_harness ) 9>>"$into/.lock"
+    return
+  fi
+  progress "Grok Build"
   staged=$(mktemp -d "$into/.install.XXXXXX") || return 1
   # (the package ships its program brotli-packed in its platform part and unpacks it in an install script, which is
   # never run here: it is unpacked here instead, then checked against the pin. On a clean Mac, without this, a new
@@ -3858,6 +4139,17 @@ f.writeFileSync(process.argv[2], z.brotliDecompressSync(f.readFileSync(process.a
   echo "Grok Build could not be verified." >&2
   blocked failed "Grok Build could not be verified. Try again."
   return 1
+}
+
+grok_ahead() {  # a press on Grok's Connect also begins its program, beside the sign-in (in the background, saying nothing): the
+  # start that follows finds it whole or waits for it (grok_harness). It runs once the tools it is got with are here.
+  local preparing_later=1 WORKER_GROK_SIGN_IN=1
+  download_failed() { return 1; }; blocked() { :; }
+  until tool_ready python3 && tool_ready node && tool_ready npm; do
+    starting || return 0
+    sleep 1; tools_first
+  done
+  grok_harness
 }
 
 grok_at_start() {
@@ -3891,7 +4183,10 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   # (compiled at install, --compile-bytecode in every uv sync here: vx runs her with PYTHONDONTWRITEBYTECODE=1, so a
   # part never compiled is compiled again by every process at every start, and her call process can then use much of
   # LiveKit's 10 s to start; compiled once here, it costs some disk space and a few seconds of setup)
-  fetching "her Python parts" sh -c 'cd "$1" && uv sync --locked --group test --compile-bytecode --quiet' sh "$ROOT"
+  # (what tests alone use comes with a checkout, never with a release: as an update has it, update-prepare)
+  fetching "her Python parts" sh -c 'cd "$1" && shift && uv sync --locked "$@" --compile-bytecode --quiet' sh "$ROOT" \
+    $([ -n "${RELEASE:-}" ] || echo "--group test")
+  look_at_signin
   if [ "${1:-}" != background ] && { [ "${STT:-off}" != off ] || [ "${STT_AUTO:-}" = 1 ]; }; then
     python3 "$ROOT/core/downloads.py" hearing || download_failed "Hearing" "$?"
   fi
@@ -3901,7 +4196,7 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
     if [ "${1:-}" != background ]; then voice_files; fi
   fi
   progress "the page"
-  fetching "her page's parts" pnpm --dir "$ROOT/call/ui" --package-import-method clone-or-copy install --frozen-lockfile --silent
+  fetching "her page's parts" page_parts
   # (no LiveKit key here: ./vx gives the page Light's own from the Keychain, in its environment; an older file loses
   # the published sample pair it was made with, and nothing else)
   mkdir -p "$(data_path "call/ui")"
@@ -3982,7 +4277,7 @@ case "${1:-}" in
       uv pip install --python "$VX_UPDATE_ENVS/media/bin/python" -r "$ROOT/tools/media/requirements.txt"
       mkdir -p "$ROOT/tools/media"; rm -rf "$ROOT/tools/media/.venv"; ln -s "$VX_UPDATE_ENVS/media" "$ROOT/tools/media/.venv"
     fi
-    pnpm --dir "$ROOT/call/ui" --package-import-method clone-or-copy install --frozen-lockfile --silent
+    page_parts
     VX_UPDATE_BUILD=1 build_page "$ROOT/call/ui" "$ROOT/call/ui/node_modules/.bin/next"
     for kind in runtime ui; do
       [ "$kind" = runtime ] && project="$ROOT/brain/xperfect/runtime_phase1" || project="$ROOT/brain/xperfect/frontends/glass-drive-ui"
@@ -4020,10 +4315,21 @@ case "${1:-}" in
       2*|3*) echo "Parts and page ready; the person's own step comes next." ;;
       *) echo "Her page did not answer ($code)."; exit 1 ;;
     esac ;;
+  first-look) load_profile "${2:?}" assess; first_look ;;
   setup-catalog) PYTHONDONTWRITEBYTECODE=1 "$ROOT/.venv/bin/python" -c 'import json; from settings import setup_catalog; print(json.dumps(setup_catalog()))' ;;
   setup-hearing) load_profile "${2:?}" check running; prepare_hearing ;;
   setup-later) load_profile "${2:?}" check running; setup_later ;;
-  setup-deep-memory) load_profile "${2:?}" check running
+  first-load) load_profile "${2:?}" assess
+    first_load &
+    for kind in runtime ui; do
+      [ -n "${VX_HOME:-}" ] && [ -n "$RELEASE" ] || break  # (a checkout's Workers make their own at their start)
+      [ "$kind" = runtime ] && project="$ROOT/brain/xperfect/runtime_phase1" || project="$ROOT/brain/xperfect/frontends/glass-drive-ui"
+      xperfect_env "$ROOT-envs/$(awk '{print $1}' "$ROOT/.vx-release")/xperfect-$kind" "$project" || true  # (then the start makes it)
+    done
+    wait ;;
+  setup-deep-memory)
+    if [ -n "${4:-}" ]; then model_beside "$3" "$4"; exit 0; fi  # (beside a start: loads_beside)
+    load_profile "${2:?}" check running
     auxiliary_memory && [ "$PROFILE" = "$2" ] && [ "$MEMORY_MODEL" = "${3:?}" ] || exit 1
     prepare_deep_memory work ;;
   setup-memory) load_profile "${2:?}" check running
@@ -4037,7 +4343,10 @@ case "${1:-}" in
     fi ;;
   tools-ready)
     [ "${2:-}" = tools ] && [ -x /opt/homebrew/bin/brew ] && pkgutil --pkg-info sh.brew.homebrew >/dev/null 2>&1 ;;
+  voice-here) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess; small_voice  # (settings/service.voice_available, before her Python is here)
+    if [ "$STT" != off ]; then echo "voice: yes"; else echo "voice: no"; fi ;;
   setup-accounts) preferred_tools || exit 1; load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess
+    if [ ! -x "$ROOT/.venv/bin/python" ] && nothing_here; then cat "$APP/Contents/Resources/SetupAccounts.json"; exit $?; fi
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-accounts) ;;
   setup) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check
     migrate_setup_marker; shared record; trap 'shared check' EXIT; setup ;;

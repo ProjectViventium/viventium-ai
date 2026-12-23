@@ -5,7 +5,8 @@ import Link from 'next/link';
 import { BrainCircuit, Plus } from 'lucide-react';
 import { CortexCard, ago, runsNow } from '../components/cortex';
 import { Pane, Segmented, Switch } from '../components/glass';
-import { Open, Prompt, Sheet, Thinking, Who, onThisMac } from '../components/mind';
+import { Open, Prompt, Sheet, Thinking, Who, allWorkers, onThisMac } from '../components/mind';
+import { program } from '../lib/api';
 import { type Cortex, type Subconscious, useKept } from '../lib/kept';
 import { useSettings } from '../lib/use-settings';
 
@@ -78,9 +79,12 @@ export default function SubconsciousPage() {
   };
 
   const co = state?.coordinator;
-  const managers = settings?.parts.manager.options.filter((o) => !o.needs) ?? [];
+  // (one line a program, as on the cards: it runs the model that program's Workers run)
+  const managers = settings ? allWorkers(settings).filter((o) => !o.needs) : [];
   const follows = co?.runs_on === 'manager';
-  const runsOn = follows ? (settings?.choices.manager.id ?? '') : (co?.runs_on ?? '');
+  const managing = settings?.choices.manager.id ?? '';
+  const followed = settings?.parts.manager.options.find((o) => o.id === managing);
+  const runsOn = follows && settings ? program(settings, managing) : (co?.runs_on ?? '');
   const manager = managers.find((o) => o.id === runsOn);
   const coordinator = (fields: Partial<Subconscious['coordinator']>) =>
     save({ coordinator: fields }, (s) => ({ ...s, coordinator: { ...s.coordinator, ...fields } }));
@@ -121,7 +125,9 @@ export default function SubconsciousPage() {
                   name="The coordinator"
                   aside={
                     [
-                      follows && 'the same as the Worker manager',
+                      follows &&
+                        followed?.model === manager?.model &&
+                        'the same as the Worker manager',
                       co.place &&
                         `runs now: ${runsNow(co.place, co.effort, settings.effort_names)}`,
                       co.place?.note?.replace(/\.$/, '') ||

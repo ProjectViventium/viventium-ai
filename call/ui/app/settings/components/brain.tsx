@@ -13,8 +13,9 @@ import {
   Star,
 } from 'lucide-react';
 import { type Many, type One, type Option, type Settings, type Where, program } from '../lib/api';
+import { type Role, chosenIds, chosenOptions, needed, ready, refusedKey } from '../lib/needed';
 import './brain.css';
-import { Bench, Missing, type Save, refusedKey } from './choices';
+import { Bench, Missing, type Save } from './choices';
 import {
   Check,
   Disc,
@@ -29,10 +30,9 @@ import {
 
 // Show the current model for Chat, Worker manager and Workers. Each row opens in
 // place, one at a time, to the AIs ready to use, one per model (your plan first, then pay per use, then this Mac), with
-// its thinking under them; everything else (another place for the same model, one that still needs a key, a sign-in or
-// a download) is under More choices. What is saved, and how she routes, are as they were.
+// its thinking under them; everything else (an earlier model, another place for the same model, one that still needs a
+// key, a sign-in or a download) is under More choices. The three offer the same models of each plan (settings/models.py).
 
-type Role = 'mind' | 'manager' | 'hands';
 const ROLES: Role[] = ['mind', 'manager', 'hands'];
 const STEPS: Where[] = ['plan', 'key', 'mac']; // your plan first, then pay per use, then this Mac
 // (the conscious mind is named as Accounts names its use: Chat, components/system.tsx)
@@ -50,8 +50,6 @@ function place(option: Option, settings: Settings) {
   const product = settings.accounts.find((a) => a.id === option.account)?.product;
   return product ? `${product} plan` : settings.where.plan.name;
 }
-const ready = (option: Option, settings: Settings) =>
-  !option.needs && !refusedKey(option, settings);
 // (one per model by its name: GPT-6.1 Sol is the ChatGPT plan's and OpenAI's key's)
 const sameModel = (a: Option, b: Option) => a.model === b.model;
 // (a model your plan has too is never offered first at a price per use, also where the plan's own is under More choices)
@@ -60,8 +58,6 @@ const onPlan = (role: Role, option: Option, settings: Settings) =>
   settings.parts[role].options.some(
     (o) => o.where === 'plan' && !o.unlisted && sameModel(o, option) && ready(o, settings)
   );
-const chosenIds = (role: Role, settings: Settings) =>
-  role === 'hands' ? settings.choices.hands.use : [settings.choices[role].id];
 
 // The AIs a line opens to: one per model, those ready to use, and what is chosen whether ready or not, in its place.
 function readyList(role: Role, settings: Settings): Option[] {
@@ -94,12 +90,7 @@ function together(settings: Settings, next: { manager?: One; hands?: Many }) {
     return { manager, hands };
   return next.manager
     ? { manager, hands: { use: [manager.id], effort: {} } }
-    : {
-        manager: {
-          id: program(settings, hands.use.find((id) => !local('hands', id)) ?? hands.use[0]),
-        },
-        hands,
-      };
+    : { manager: { id: hands.use.find((id) => !local('hands', id)) ?? hands.use[0] }, hands };
 }
 
 // Thinking, under the AI it is for.
@@ -328,14 +319,11 @@ function Line({
   const restKeys = useChoiceKeys<HTMLDivElement>();
   const part = settings.parts[role];
   const name = lineName(role, settings);
-  const ids = chosenIds(role, settings);
-  const chosen = ids
-    .map((i) => part.options.find((o) => o.id === i))
-    .filter((o): o is Option => !!o);
+  const chosen = chosenOptions(role, settings);
   const lead = chosen[0];
   const models = words(chosen.map((o) => o.model));
   const places = [...new Set(chosen.map((o) => place(o, settings)))].join(', ');
-  const needy = chosen.find((o) => !ready(o, settings));
+  const needy = needed(role, settings);
   const list = readyList(role, settings);
   const rest = STEPS.map((where) => ({
     where,

@@ -352,7 +352,7 @@ export function App({
     let needsPairing = false;
     (async () => {
       const said = await ready(true, {
-        microphone: async () => undefined, // (the microphone is asked for only when the user turns it on)
+        microphone: async () => undefined, // (asked for only when the user turns it on, or once after her very first hello: lib/first-hello.ts)
         claim: async () => {
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
           const probe = await fetch('/api/token', {

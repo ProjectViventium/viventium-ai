@@ -400,15 +400,19 @@ def _call_due() -> bool:
         return ready
 
 
-def here(channel: str, *, results_only: bool = False) -> None:
+def here(channel: str, *, results_only: bool = False, page: bool = False) -> None:
     """This process can tell results on `channel` now: a call in Talk with him there, a typed chat around his turns,
     Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his microphone
     muted, Quiet or Listen: the call's mode says how, call/agent.py result_voice); his moments keep to present().
+    page: her page stands open in use here while nobody types (page_open); with no channel ("") that is all it says.
     Said every 20 s; it lapses after FRESH or when this process ends."""
     pid = str(os.getpid())
     with _locked(_here_file()) as seen:
         previous, now = seen.get(pid), time.time()
-        seen[pid] = {"channel": channel, "at": now, **({"results": True} if results_only else {})}
+        seen[pid] = {"channel": channel, "at": now, **({"results": True} if results_only else {}),
+                     **({"page": True} if page else {})}
+    if not channel and previous and previous.get("channel"):  # (it tells no result any more: as gone)
+        ring()
     if channel == "call":
         # Muting can switch the room to typing without changing its last presence. Coalesce any
         # results released meanwhile. The normal claim still checks ownership, destination and retry time.
@@ -422,7 +426,7 @@ def gone() -> None:
     """This process can no longer tell (a hang-up, a page left quiet)."""
     with _locked(_here_file()) as seen:
         left = seen.pop(str(os.getpid()), None)
-    if left:  # Release may have rung while this call still had priority.
+    if left and left.get("channel"):  # Release may have rung while this call still had priority.
         ring()
 
 
@@ -430,6 +434,13 @@ def present() -> str:
     """The channel he is on now ("" when none): a talking call, else a typed chat around his turns, else Telegram with
     its owner (taker). Reminders and beats follow the same rule (core/schedules)."""
     return taker()
+
+
+def page_open() -> bool:
+    """Whether her page stands open in use though nobody types there now. It is no channel of his: his results and
+    Telegram go as present() says. A moment nobody else would tell him is said there (core/schedules.where)."""
+    with _locked(_here_file()) as seen:
+        return any(v.get("page") and _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH for pid, v in seen.items())
 
 
 def taker(results: bool = False, *, others: bool = False) -> str:
@@ -442,8 +453,9 @@ def taker(results: bool = False, *, others: bool = False) -> str:
 
 def _live(results: bool = False, others: bool = False) -> set[str]:
     with _locked(_here_file()) as seen:
-        return {v["channel"] for pid, v in seen.items() if _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH
-                and (results or not v.get("results")) and not (others and pid == str(os.getpid()))}
+        return {v["channel"] for pid, v in seen.items() if v["channel"] and _alive(pid)
+                and time.time() - float(v.get("at", 0)) < FRESH and (results or not v.get("results"))
+                and not (others and pid == str(os.getpid()))}
 
 
 def ahead(channel: str) -> str:

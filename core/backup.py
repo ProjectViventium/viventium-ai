@@ -299,6 +299,9 @@ def retain(protect=()):
             if journal.exists():
                 pending = json.loads(journal.read_text())
                 protected.update(Path(pending[k]).resolve() for k in ('snapshot', 'backup') if pending.get(k))
+    for snapshot in snapshots:
+        if snapshot.resolve() not in protected:
+            _drop_log_ins(snapshot)
     for safety in (False, True):
         pool = sorted([p for p in [*backups(), *snapshots] if _undo(p) == safety], reverse=True)
         eligible = [p for p in reversed(pool) if p.resolve() not in protected]
@@ -307,6 +310,19 @@ def retain(protect=()):
     for left in base.glob('*.partial'):
         if left.resolve() not in protected:
             mutate('remove', left)
+
+
+def _drop_log_ins(snapshot: Path) -> None:
+    """An update's safety copy that an earlier release made loses the log-in files in it: the files first, their names in
+    its list last, so that one cut short is finished the next time (a way back passes over those names)."""
+    from core.updates import atomic
+    record = json.loads((snapshot / 'update-manifest.json').read_text())
+    held = {rel for rel in record['files'] if Path(rel).name in LOG_INS}
+    if held:
+        for rel in held:
+            (snapshot / rel).unlink(missing_ok=True)
+        atomic(snapshot / 'update-manifest.json', {**record, 'files': {
+            rel: value for rel, value in record['files'].items() if rel not in held}})
 
 
 def backups() -> list[Path]:
@@ -482,7 +498,11 @@ def _when(folder: Path) -> str:
 
 # Inside an update's scopes, never kept and never touched by its restore: what is made again, and the credential folder
 # ./vx gives the place of the Workers on this Mac (brain/state-local/claude-store: Claude Code's own, never the user's).
-UPDATE_SKIP = {"downloads", "venvs", "__pycache__", "claude-store", "notes-earlier.noindex"}  # (and brain/earlier.py's)
+# The log-in files of Codex, Grok and Claude Code, as each program names its own, and of her Workers' service, where an earlier
+# release may have left one: never copied, and never put back (the program renews its own, and an earlier one is used up:
+# it would sign the person out).
+LOG_INS = {"auth.json", ".credentials.json", ".codex-auth"}
+UPDATE_SKIP = {"downloads", "venvs", "__pycache__", "claude-store", "notes-earlier.noindex", *LOG_INS}  # (and brain/earlier.py's)
 
 
 def _update_scopes(data_root: Path) -> list[Path]:
@@ -561,7 +581,7 @@ def restore_update(root: Path, folder: Path) -> None:
         parts = Path(rel).parts
         if Path(rel).is_absolute() or '..' in parts or not any(rel == s or rel.startswith(s + '/') for s in scopes):
             raise OSError('Unsafe update backup path')
-        if digest((folder / rel).read_bytes()) != expected:
+        if Path(rel).name not in LOG_INS and digest((folder / rel).read_bytes()) != expected:
             raise OSError(f'Update backup is damaged: {rel}')
     for path in (root / 'profiles').glob('*.local.env'):
         if path.is_file() and not path.is_symlink() and path.relative_to(root).as_posix() not in record['files']:
@@ -577,6 +597,8 @@ def restore_update(root: Path, folder: Path) -> None:
             if path.is_file() and not path.is_symlink() and rel not in record['files']:
                 mutate('unlink', path)
     for rel in record['files']:
+        if Path(rel).name in LOG_INS:
+            continue
         destination = root / rel
         _path(root, rel)
         mutate('mkdir', destination.parent)
