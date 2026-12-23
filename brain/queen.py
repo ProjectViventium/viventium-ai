@@ -1318,6 +1318,18 @@ class _ChatGPTPlan(openai.responses.LLM):
         await self._client.close()
 
 
+async def _answers_behind(provider: str) -> bool:
+    """Whether another mind of theirs could answer in this one's place: a backup declared, or a next subscription that does
+    not rest. Whether their Claude is signed in is asked of it (fastmind.signed_in): a Mac where nobody ever signed in
+    there had it next in line all the same, and an answer still being thought out was ended at QUEEN_BACKUP_WAIT for it."""
+    if _mind_backup_available(provider):
+        return True
+    for name in list(NEXT):
+        if not await asyncio.to_thread(_rests, name) and (name != fastmind.PROVIDER or await fastmind.signed_in()):
+            return True
+    return False
+
+
 class _GrokPlan(_OnlineMind):
     """Her mind on your Grok subscription. As every online mind (with a backup behind it, a server error is asked again
     once: _OnlineMind), and:
@@ -1379,7 +1391,7 @@ class _GrokPlan(_OnlineMind):
             task = asyncio.ensure_future(fresh())
             began = time.monotonic()
             until = began + budget
-            taken = False
+            taken, looks, behind = False, False, None
             try:
                 while not task.done():
                     if stream._event_ch.output_sent:  # (her first word is out: the attempt's deadline is met)
@@ -1394,6 +1406,14 @@ class _GrokPlan(_OnlineMind):
                             until = max(until, began + wait)
                             if self._backed:  # (the step waits for it, then a whole window for the backup after it)
                                 _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
+                        looks = self._backed and not wait
+                    if looks and time.monotonic() - began >= budget / 3:  # (slow: is there anyone to go on with?)
+                        looks, behind = False, asyncio.ensure_future(_answers_behind("xai_plan"))
+                    if behind is not None and behind.done():  # (nobody could answer in its place: waited for as alone)
+                        if not behind.cancelled() and behind.exception() is None and not behind.result():
+                            until = max(until, began + QUEEN_ALONE_WAIT)
+                            _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
+                        behind = None
                     left = until - time.monotonic()
                     if left <= 0:  # (her backup starts now: what it was waiting on is ended behind it, never waited for)
                         task.cancel()
@@ -1411,6 +1431,9 @@ class _GrokPlan(_OnlineMind):
                 if not (background and isinstance(error, APITimeoutError)):
                     found(accounts.failure_of(getattr(error, "status_code", -1), subscription=True), time.time())
                 raise _scrubbed(error, _USED.get()) from None
+            finally:
+                if behind is not None:
+                    behind.cancel()
             found(None, time.time())
 
         def found(failure: str | None, seen: float) -> None:

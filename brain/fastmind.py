@@ -131,6 +131,18 @@ def signed_out() -> bool:
     return bool(seen.get("tool")) and not seen.get("ok") and time.monotonic() - seen.get("at", -1e9) < helpers.SIGNED_OUT_FOR
 
 
+async def signed_in() -> bool:
+    """Whether the sign-in a new process would run on is there, asked of the CLI itself when nothing fresh is known
+    (core/helpers' check and its cache). It counts as there when that cannot be told."""
+    from core import helpers
+    try:
+        which, home = await asyncio.to_thread(account)
+        with tempfile.TemporaryDirectory() as folder:
+            return await asyncio.wait_for(helpers._claude_signed_in(tool(), environment(home), folder, which), 8.0)
+    except Exception:  # noqa: BLE001 (not to be told: asked as before)
+        return True
+
+
 def usable() -> bool:
     """Whether this mind can be asked now: the CLI is here and its sign-in was not just found missing."""
     return bool(tool()) and not signed_out()

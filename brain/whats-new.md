@@ -1,9 +1,6 @@
 # What is new
 
-Still 0.5.3. Your own picture on Soulface, on your Mac and your iPhone.
-Put your own picture on Soulface with Add art, on your Mac or your iPhone. It now shows on both.
-Ask "Who are you, and what can you do?" and Viventium AI answers as itself, in a few sentences.
-When you press "Deny", Viventium AI keeps in mind that it was your decision, also after you allow the next request.
-Closed or reloaded the window just as a job started? Its request for your OK now shows by itself.
+Still 0.5.3. When Grok is your only AI, a slow answer is no longer lost.
+Is Grok your only AI? Viventium AI now waits up to 30 seconds for it to begin. Before, it gave up after 15.
 Everything else is in the changelog.
 Settings, This Mac, shows your version and why an update may be waiting.
