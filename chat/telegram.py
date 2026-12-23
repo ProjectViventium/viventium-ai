@@ -44,6 +44,7 @@ from brain.queen import (Queen, Receipt, Workers, _presented, _spoke, queen_llm,
 from chat.telegram_html import LINK, markdown_to_html, quoted_fences  # noqa: E402
 from livekit.agents import RunContext, function_tool  # noqa: E402
 from livekit.agents.llm import ToolError, ToolResult  # noqa: E402
+from livekit.agents.voice.agent_session import SessionConnectOptions  # noqa: E402
 from livekit.agents.voice.transcription.filters import filter_emoji, filter_markdown  # noqa: E402
 from core import attachments, clock, helpers, jobs, life, relationship, schedules, telegram_approvals, tooltrace  # noqa: E402
 from core.state import STATE_ROOT, call_live, closed_file, log_file, setting  # noqa: E402
@@ -744,7 +745,10 @@ class Telegram:
         self.chat_id = owner.get("chat")
         feelings.init()
         self.workers = Workers(record=note)
-        self.session = AgentSession(llm=queen_llm(record=note), tools=[self.workers], max_tool_steps=bq.TOOL_STEPS)
+        # This conversation has no end: by LiveKit's own limit (3) the fourth failure of her mind in a row, a check-in's
+        # too, closed it for good, and she answered nothing here until a restart, her mind long back (tests/telegram_outage_test.py).
+        self.session = AgentSession(llm=queen_llm(record=note), tools=[self.workers], max_tool_steps=bq.TOOL_STEPS,
+                                    conn_options=SessionConnectOptions(max_unrecoverable_errors=sys.maxsize))
         # Someone to tell is here only once the bot has its owner's chat (with none: she "told" an owed result
         # nine times, each refused). Every reply's receipt is Telegram's own: each of its messages accepted.
         await asyncio.to_thread(live_voice.now)

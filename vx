@@ -2231,26 +2231,8 @@ up() {
   for state in "$(data_path brain)"/state-*; do
     [ "$state" = "$XPERFECT_STATE" ] || [ "$state" = "${XPERFECT_LOCAL_STATE:-}" ] || xp_stop "$state"
   done
-  # Each job's background Queen is xPerfect's native coordinator, on this profile's Worker harness;
-  # a changed WORKER_PROFILE restarts xPerfect so it takes effect.
-  if [ "$(coordinator)" = changed ]; then xp_stop "$XPERFECT_STATE"; fi
-  # First start sets the xPerfect UI unlock password from the private file; later starts ignore it.
-  local xp_before xp_source
-  xp_before=$(xp_supervisor "$XPERFECT_STATE" || true); xp_source=$(source_identity)
-  if "$ROOT/brain/xperfect/xperfect" start --state-dir "$XPERFECT_STATE" --unlock-password-stdin \
-      < "$XPERFECT_STATE/unlock-password" >"$LOGS/xperfect.log" 2>&1; then
-    if [ "${WORKER_GROK_SIGN_IN:-}" != 0 ] || [ -n "$WORKER_PROFILE" ]; then echo "  workers: ready"; fi
-    xp_record "$XPERFECT_STATE" "$xp_before" "$xp_source"
-  else echo "  her Workers did not start; see logs/xperfect.log"; exit 1; fi
-  if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then  # (its own settings: never the online Workers' efforts or manager)
-    if [ "$(WORKER_EFFORT_CLAUDE_CODE= WORKER_EFFORT_CODEX_CLI= WORKER_EFFORT_GROK_BUILD= MANAGER_PROFILE= MANAGER_EFFORT= \
-        coordinator "$XPERFECT_LOCAL_STATE" "${WORKERS_LOCAL_PROFILE:-claude-code}" local)" = changed ]; then xp_stop "$XPERFECT_LOCAL_STATE"; fi
-    xp_before=$(xp_supervisor "$XPERFECT_LOCAL_STATE" || true); xp_source=$(source_identity)
-    if "$ROOT/brain/xperfect/xperfect" start --state-dir "$XPERFECT_LOCAL_STATE" --unlock-password-stdin \
-        < "$XPERFECT_LOCAL_STATE/unlock-password" >"$LOGS/xperfect-local.log" 2>&1; then echo "  workers on this Mac: ready"
-      xp_record "$XPERFECT_LOCAL_STATE" "$xp_before" "$xp_source"
-    else echo "  the Workers on this Mac did not start; see logs/xperfect-local.log"; exit 1; fi
-  fi
+  local workers_down_before=""; [ ! -e "$LOGS/workers-down" ] || workers_down_before=yes
+  workers_up
   # Keys go to the voice agent only; Workers keep their own Codex / Claude Code sign-ins.
   # Local model files only (no Hugging Face update checks).
   start_agent
@@ -2309,6 +2291,7 @@ up() {
   wait_agent || exit 1
   key_proof || { echo "  Calls are not on Viventium AI's own key yet: ./vx restart"; exit 1; }
   curl -s -o /dev/null "http://localhost:$UI_PORT" || true  # first request warms the server
+  workers_judged "$workers_down_before" || { echo "  This release's Workers do not start; see logs/xperfect.log"; exit 1; }
   # (her mind's own answer, last: a running part that cannot answer is not ready. A start whose mind does not answer leaves
   # her parts up, the page among them, where another is chosen, with the reason: never half; it exits 3 or 4, mind_answers)
   local unanswered=0; mind_answers || unanswered=$?
@@ -2585,6 +2568,60 @@ xp_on_port() {  # xp_on_port NAME STATE, for keep: that xPerfect's API is up (it
   done
   if nc -z 127.0.0.1 "$port" 2>/dev/null; then found=held; fi
   if [ "$found" = held ]; then held="$held $1"; else gone="$gone $1"; fi
+}
+xp_up() {  # xp_up STATE LOG: start that xPerfect. One whose database a power cut damaged never starts again: it is set aside, never
+  # deleted, the last sound copy in its place, and the start tried again; once more on a new one if that copy does not
+  # start either (core/worker_store.py). Any other reason to fail is left as it is, and tried once
+  local before source try
+  before=$(xp_supervisor "$1" || true); source=$(source_identity)
+  for try in "" --without-copy last; do
+    if "$ROOT/brain/xperfect/xperfect" start --state-dir "$1" --unlock-password-stdin < "$1/unlock-password" >"$2" 2>&1; then
+      rm -f "${1%/*}/damaged/${1##*/}.from-copy"
+      xp_record "$1" "$before" "$source"; return 0
+    fi
+    [ -z "$before" ] || ! kill -0 "$before" 2>/dev/null || return 0  # (it ran before and still runs, a part of it is only slow: its jobs go on)
+    [ "$try" != last ] || break
+    xp_stop "$1"
+    (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.worker_store "$1" ${try:+"$try"}) || break
+  done
+  return 1
+}
+workers_up() {  # her Workers started: for up, and for keep when they alone are down. One that fails never keeps her from starting:
+  # she talks without it, workers-down marks it, and the keeper tries again (workers_rest); in an update, workers_judged
+  local down=""
+  # Each job's background Queen is xPerfect's native coordinator, on this profile's Worker harness;
+  # a changed WORKER_PROFILE restarts xPerfect so it takes effect.
+  if [ "$(coordinator)" = changed ]; then xp_stop "$XPERFECT_STATE"; fi
+  # First start sets the xPerfect UI unlock password from the private file; later starts ignore it.
+  if xp_up "$XPERFECT_STATE" "$LOGS/xperfect.log"; then
+    if [ "${WORKER_GROK_SIGN_IN:-}" != 0 ] || [ -n "$WORKER_PROFILE" ]; then echo "  workers: ready"; fi
+  else down=yes; echo "  her Workers did not start; see logs/xperfect.log"; fi
+  if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then  # (its own settings: never the online Workers' efforts or manager)
+    if [ "$(WORKER_EFFORT_CLAUDE_CODE= WORKER_EFFORT_CODEX_CLI= WORKER_EFFORT_GROK_BUILD= MANAGER_PROFILE= MANAGER_EFFORT= \
+        coordinator "$XPERFECT_LOCAL_STATE" "${WORKERS_LOCAL_PROFILE:-claude-code}" local)" = changed ]; then xp_stop "$XPERFECT_LOCAL_STATE"; fi
+    if xp_up "$XPERFECT_LOCAL_STATE" "$LOGS/xperfect-local.log"; then echo "  workers on this Mac: ready"
+    else down=yes; echo "  the Workers on this Mac did not start; see logs/xperfect-local.log"; fi
+  fi
+  # (the mark names the sign-ins this start settled on, sign_in's and grok_at_start's own words: workers_as_started)
+  if [ -z "$down" ]; then rm -f "$LOGS/workers-down"
+  else printf '%s\n' "${WORKER_PROFILE:-}" "${WORKER_FALLBACK:-}" "${MANAGER_PROFILE:-}" "${WORKER_GROK_SIGN_IN:-}" >"$LOGS/workers-down" || true; fi
+}
+workers_as_started() {  # for keep, before workers_up: the sign-ins and programs of the start that lost them, never the profile's own order,
+  # which may name an account that is not signed in. No sign-in is asked for or looked at here: a look without an answer
+  # would change the order, stop work that runs, and leave her agent, which keeps that start's, with another one
+  { IFS= read -r WORKER_PROFILE; IFS= read -r WORKER_FALLBACK; IFS= read -r MANAGER_PROFILE; IFS= read -r WORKER_GROK_SIGN_IN; } <"$LOGS/workers-down"
+  export WORKER_PROFILE WORKER_FALLBACK MANAGER_PROFILE WORKER_GROK_SIGN_IN
+  preferred_tools || true
+}
+workers_alone() {  # workers_alone GONE, for keep: nothing is down but her Workers
+  case "$1" in " workers"|" workers-on-this-mac"|" workers workers-on-this-mac") ;; *) return 1 ;; esac
+}
+workers_judged() {  # workers_judged DOWN_BEFORE: a new release is put back when it loses her Workers, as before; an everyday start,
+  # or an update of a Mac where they were down already, is good without them
+  [ ! -e "$LOGS/workers-down" ] || [ -n "$1" ] || [ ! -f "$ROOT-update.json" ]
+}
+workers_rest() {  # workers_rest GONE, for keep: what is down, without her Workers alone while they were tried in the last ten minutes
+  workers_alone "$1" && [ -n "$(find "$LOGS/workers-down" -mmin -10 2>/dev/null)" ] || echo "$1"
 }
 xp_stop() {  # xp_stop STATE_DIR: stop that xPerfect; then end any of its own services its supervisor left behind
   # (the supervisor was gone, "xPerfect is stopped", yet its API still held 8866 and the next start failed), each
@@ -2881,6 +2918,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
   if [ "${1:-}" = look ]; then echo "$gone$memory$deep${held:+ held:$held}"; return 0; fi
   # (a part whose port another program holds cannot start until it is quit: said once a run, never started over it)
   if [ -n "$held" ]; then echo "$(date '+%F %T') held by another program, so not started:$held"; fi
+  gone=$(workers_rest "$gone")
   if [ -z "$gone" ]; then
     if [ -n "$deep" ] && ! running setup-deep-memory && download_wait deep-memory; then
       serve_model worker-model 11436 "$MEMORY_MODEL" 10m
@@ -2892,6 +2930,12 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
       start setup-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-memory "$PROFILE"
     fi
     return 0
+  fi
+  # (her Workers alone, which her last start went on without: only they are tried again, nothing of hers is touched or asked.
+  # Workers that ran and stopped have no mark: a whole start, as before, which also repairs their files; so does a mark
+  # that a full disk or a power cut left without its four lines)
+  if [ "$(cat "$LOGS/workers-down" 2>/dev/null | wc -l)" -eq 4 ] && workers_alone "$gone"; then
+    echo "$(date '+%F %T') still down:$gone; trying them again"; workers_as_started; workers_up; return 0
   fi
   echo "$(date '+%F %T') down:$gone; starting $profile"
   VX_NO_OPEN=1 VX_KEEPING=1 up "$profile"

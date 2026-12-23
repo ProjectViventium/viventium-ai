@@ -2,6 +2,7 @@
 .venv/
 logs/
 brain/state-*/
+brain/damaged/
 brain/codex-home-*/sessions/
 profiles/*.local.env
 speech/tts/.venv/

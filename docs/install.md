@@ -94,14 +94,22 @@ without it, until it has found something once. Up to three short phrases copied 
 date, can reach the AI you connected; from this check, the files and their names do not. On an 8 GB Mac this local
 check is unavailable.
 
-When connected, a Claude Worker handles Claude Code history and a Codex Worker handles Codex history. Each uses its
-own account. On a new Mac, or where Viventium AI has not got to know you yet, the Worker's first look, and only that
-one, also goes through the folders you allowed, what your other apps keep in `~/Library/Application Support`, and
-your messages and mail if macOS lets it. macOS does not ask you about most of what those apps keep. Every later pass
-reads only the stored conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed
-unless you give Viventium AI Full Disk Access yourself in System Settings; it never asks for that. The first look
-needs 30 GB of free space and a connected Claude or ChatGPT plan, or the Local setup, where all of it stays on this
-Mac. Browser history stays on this Mac and is read only when Viventium AI runs fully on this Mac.
+When connected, a Claude Worker handles Claude Code history and a Codex Worker handles Codex history. Each uses its own
+account. On a new Mac, or where Viventium AI has not got to know you yet, the Worker's first look, and only that one,
+also goes through the folders you allowed, what your other apps keep in `~/Library/Application Support`, and your
+messages and mail if macOS lets it. macOS does not ask you about most of what those apps keep. Every later pass reads
+only the stored conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed unless you
+give Viventium AI Full Disk Access yourself in System Settings; it never asks for that. The first look needs 30 GB of
+free space and a connected Claude or ChatGPT plan, or the Local setup, where all of it stays on this Mac. If Viventium
+AI runs on your Grok plan and no Claude or ChatGPT plan is connected, a smaller first look takes its place, only on a
+Mac set up with release 160 or later. It reads each folder you allow once, at setup or when the first notes appear
+there: the beginning of up to 12 recent notes, documents and message exports at a time, up to 8 KB of text from each,
+goes to Grok with the day it was last changed (at most three times if it does not answer), without file names. From
+message exports it sends only what you wrote yourself. If you allow no folder, it reads nothing. A note Grok refuses to
+read is left out; the others go again in smaller parts. A file is skipped where the part it reads seems to hold a
+password, a key or a card number. A Mac that was set up with an earlier release reads and sends nothing here. This look
+leaves messages, mail, other apps and your Claude Code and Codex conversations unread. Browser history stays on this Mac
+and is read only when Viventium AI runs fully on this Mac.
 
 ## Install from source
 

@@ -11,7 +11,8 @@ found (brain/greeting.py writes her line again with it, and the end of setup wai
 Who reads what: each pass is one route, and a route is one provider. Claude's histories go to a Claude
 Worker, Codex's and ChatGPT's to a Codex Worker (each already holds them), Grok's and everything else to the Worker on
 this Mac; on the Local profile, everything runs on this Mac. A source whose Worker is not there is said "unavailable",
-never sent to another provider: no route down, no fallback.
+never sent to another provider: no route down, no fallback. Where Grok is the only AI connected there is no such Worker
+at all: her own Grok then does one small first look, on notes code picked, with no tool (brain/first_look.py).
 
 Its budget: a share of a week's plan per online route (ACQUAINT_WEEK_TOKENS, counted from the usage xPerfect
 reports for each run, a re-read from the cache at a tenth: _used), at most a fifth of it a day; it stops at the first limit (the day's or the week's share, or a
@@ -1128,6 +1129,13 @@ async def _run(think, now) -> str:
     if why := not_now():
         night._status(ID, state="waiting" if on() else "off", why=why)
         return "off" if not on() else "later"
+    from brain import first_look
+    if first_look.due(now):  # (her own Grok, the only AI connected: it copies nothing, so it needs no room)
+        night._status(ID, state="running", route=acquaint.GROK)
+        how = await first_look.start()
+        night._status(ID, state="done" if how == "work" else "waiting", route=acquaint.GROK, why="" if how == "work" else
+                      "the first look by Grok did not end; it comes again" if how == "failed" else "no recent notes yet")
+        return how
     if why := room():
         _say(state="waiting", why=why)
         return "later"
@@ -1378,7 +1386,9 @@ def due(now: float | None = None) -> bool:
     except ValueError:
         since = 0.0
     if status.get("state") in ("waiting", "done", "off") and now - since < LOOK_AGAIN:
-        return False
+        from brain import first_look
+        if not first_look.due(now):  # (that one has its own pace: a folder just allowed is read at once)
+            return False
     return not night._holds(ID) and not not_now()
 
 
@@ -1392,7 +1402,9 @@ def start() -> bool:
         return False
     if not pending() and not_now():
         return False
-    if not pending() and (why := room()):  # (a stat: nothing is started, and nothing written but its status, if it can)
+    from brain import first_look
+    if not pending() and not first_look.due() and (why := room()):  # (a stat: nothing is started, and nothing written
+        # but its status, if it can)
         if night.status(ID).get("why") != why:
             _say(state="waiting", why=why)
         return False

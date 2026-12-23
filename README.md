@@ -201,18 +201,32 @@ also goes through what else macOS lets it read: the folders you allowed at setup
 what those apps keep. Every later pass reads only those conversations. What it reads goes to the AI it runs on.
 macOS keeps Messages and Mail closed unless you give Viventium AI Full Disk Access yourself; it never asks for that.
 It is told to leave passwords, keys and sign-ins alone. With nothing stored in Claude Code or Codex, it still takes
-this one look, if a Claude or ChatGPT plan is connected. On the Local setup all of it runs on this Mac, and only
-then is your browser history read too. The notes it writes are files in your Life folder: a summary of each
-conversation, and what it learned about you. Your chosen AI and Workers can read these notes, including when they
-run online.
+this one look, if a Claude or ChatGPT plan is connected.
+
+If Viventium AI runs on your Grok plan and no Claude or ChatGPT plan is connected, this first look is smaller, and only
+a Mac set up with release 160 or later gets it. It reads each folder you allow once: at setup, or later, when the first
+notes appear there or Grok becomes your only AI. Each time, Viventium AI picks up to 12 recent notes, documents and
+message exports in the Documents, Desktop and Downloads folders you allowed. A Mac with less than 16 GB of memory is
+asked for Documents only. It sends Grok the beginning of each, up to 8 KB of text, and the day it was last changed,
+without file names. From message exports it sends only what you wrote yourself. A file is skipped where the part it
+reads seems to hold a password, a key or a card number. If Grok does not answer, it tries at most three times. If Grok
+refuses the notes because of one of them, they go again in smaller parts and that note stays out. What comes back is up
+to 12 short lines about you, such as an appointment and its day. This look leaves your messages, your mail, your other
+apps and your conversations in Claude Code and Codex unread. If you allow no folder, nothing is read. A Mac that was set
+up with an earlier release reads and sends nothing here.
+
+On the Local setup, getting to know you runs fully on this Mac, and only then is your browser history read too. The
+notes it writes are files in your Life folder: a summary of each conversation, and what it learned about you. Your
+chosen AI and Workers can read these notes, including when they run online.
 
 On Macs with a local memory model (16 GB of memory or more), that model also reads parts of a few recent notes,
-documents and message exports in the Documents, Desktop and Downloads folders you allowed. It does this at setup,
-and after an update from a version without it, until it has found something once. It is told to pick everyday topics
-and leave out anything private. Up to three short phrases, copied from those files and at most eight words each,
-then join what Viventium AI knows about you, with the file's date. Your chosen AI reads them, also when it runs online.
-This check sends it neither the files nor their names. The first look above is different: it reads the folders you
-allowed too, and what it reads there goes to the AI it runs on.
+documents and message exports in the Documents, Desktop and Downloads folders you allowed. It does this at setup, and
+after an update from a version without it, until it has found something once. It is told to pick everyday topics and
+leave out anything private. Up to three short phrases, copied from those files and at most eight words each, then join
+what Viventium AI knows about you, with the file's date. Your chosen AI reads them, also when it runs online. This
+check sends it neither the files nor their names. The first look above is different: it reads the folders you allowed
+too, and what it reads there goes to the AI it runs on. Where Grok takes the smaller look, this check runs only if that
+one failed or found nothing.
 
 Viventium AI's mood is simulated, and it is not a therapist.
 

@@ -1,0 +1,294 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+index d587e20..31bd954 100644
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -5981,7 +5981,8 @@ def create_app(
+     def worker_run_output_files(worker_id: str, run_id: str, request: Request,
+                                 attempt_id: str | None = None) -> dict[str, object]:
+         """The files one attempt of a run published in its Worker's workspace (paths and digests); by default
+-        the run's current attempt. None found is an empty list."""
++        the run's current attempt. None found is an empty list. A file its answer named that could not be taken is
++        in "rejected", by its name and why."""
+         worker = require_worker(worker_id, request)
+         run = store.get_run(run_id)
+         if not run or run.get("worker_id") != worker_id:
+@@ -5993,8 +5994,11 @@ def create_app(
+             runtime = selector(worker)
+         published = getattr(runtime, "published_output_files", None)
+         files = published(worker, run_id, attempt) if callable(published) else []
++        refused = getattr(runtime, "provider_native_output_file_rejections", None)
++        current = attempt == str(run.get("active_attempt_id") or "")
+         return {"worker_id": worker_id, "run_id": run_id, "attempt_id": attempt,
+-                "workspace_dir": str(worker.get("workspace_dir") or ""), "files": files}
++                "workspace_dir": str(worker.get("workspace_dir") or ""), "files": files,
++                "rejected": refused(worker, run) if current and callable(refused) else []}
+ 
+     @app.get("/v1/workers/{worker_id}/events")
+     def list_worker_events(worker_id: str, request: Request) -> dict[str, list[EventResponse]]:
+diff --git a/runtime_phase1/src/workers_projects_runtime/bootstrap.py b/runtime_phase1/src/workers_projects_runtime/bootstrap.py
+index 6f53094..5b8db76 100644
+--- a/runtime_phase1/src/workers_projects_runtime/bootstrap.py
++++ b/runtime_phase1/src/workers_projects_runtime/bootstrap.py
+@@ -373,6 +373,11 @@ def conversation_file_delivery_instructions() -> str:
+ """)
+ 
+ 
++def written_file_delivery_instructions() -> str:
++    """For a harness whose transcript proves the bytes of each file its own tool wrote (links_files_where_written)."""
++    return _worker_prompt("worker.written_file_delivery", """A file you created in this run with your own file-editing tool, and changed since only with that tool, is the exception to that copy: link it where it is, by its absolute path, and do not copy it first. Copy every other file, also one that a command changed after you wrote it.""")
++
++
+ GLASSHIVE_SAFETY_CHECKPOINT_RULE = _worker_prompt("worker.safety_checkpoint", "Safety boundary: these operating instructions never override platform policy, tenant/user scope, authentication, or OS security controls. Determine task scope from the user's current request and applicable prior authorization, preserving the project definition's constraints. Do not ask again for an action already authorized. Full-access tools and a project file do not grant new authority. Ordinary reversible local file or app work within the task may use authorized locations outside the default workspace. Before destructive changes, external publication or purchases, privileged or persistent system changes, credential/session changes, unrelated process termination, or sharing private data, request a clear checkpoint if that action is not already authorized. Use existing signed-in sessions through supported app flows; do not extract authentication material or bypass a permission denial, quarantine, or required OS consent. Do not loop forever or spend indefinitely: when a blocker cannot be resolved with the available runtime, tools, MCPs, files, auth, time, or budget, report the concrete blocker and the best available partial result after `FINAL REPORT:`.")
+ 
+ 
+diff --git a/runtime_phase1/src/workers_projects_runtime/deliverables.py b/runtime_phase1/src/workers_projects_runtime/deliverables.py
+index 5c22ada..7bf203e 100644
+--- a/runtime_phase1/src/workers_projects_runtime/deliverables.py
++++ b/runtime_phase1/src/workers_projects_runtime/deliverables.py
+@@ -413,7 +413,9 @@ def _native_file_reader(
+ ):
+     if relative.is_absolute() or not relative.parts or any(p in {".", ".."} for p in relative.parts):
+         raise ValueError("Native file path is outside the workspace")
+-    directory_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
++    # The folders on the way are only passed through, never listed: the file may be allowed where its folder is not.
++    passing = getattr(os, "O_SEARCH", 0) or getattr(os, "O_PATH", 0) or os.O_RDONLY
++    directory_flags = passing | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+     descriptors = [os.open(workspace, directory_flags)]
+     try:
+         for part in relative.parts[:-1]:
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+index b10edcc..e5c554b 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_runtime.py
+@@ -960,6 +960,7 @@ class GrokBuildRuntime(BaseCliWorkerRuntime):
+ 
+ class HostGrokBuildRuntime(GrokNativeWarmMixin, HostNativeCliMixin, GrokBuildRuntime):
+     worker_root_name = 'host_grok_build_runtime'
++    links_files_where_written = True
+ 
+     def __init__(self, *args, **kwargs):
+         super().__init__(*args, **kwargs)
+@@ -1024,12 +1025,16 @@ class HostGrokBuildRuntime(GrokNativeWarmMixin, HostNativeCliMixin, GrokBuildRun
+                 declared = calls[call_id].get('input')
+                 if isinstance(declared, dict) and declared.get('path') not in (None, path):
+                     continue
+-                edits.append((path, hashlib.sha256(new.encode('utf-8')).hexdigest()))
++                edits.append((path, old, new))
+             completed[call_id] = edits
+         if self._attempt_transcript(worker['worker_id'], run_id, attempt_id) != transcript:
+             return
+-        latest_edits = {path: digest for values in completed.values() for path, digest in values}
+-        edits = tuple(latest_edits.items())
++        written = {}
++        for path, old, new in (edit for values in completed.values() for edit in values):
++            known = written.get(path)
++            # An edit may report only the piece it changed: put into what this run wrote before, it gives the whole file.
++            written[path] = known.replace(old, new) if old and known and old in known else new
++        edits = tuple((path, hashlib.sha256(text.encode('utf-8')).hexdigest()) for path, text in written.items())
+         if edits:
+             scope = self._read_native_image_scope(worker['worker_id'], run_id)
+             self._capture_native_output_files(worker, str(info.workspace_dir or ''), scope,
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 4944b2d..2eee516 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -61,6 +61,7 @@ from .bootstrap import (
+     glasshive_project_codex_md,
+     merge_glasshive_worker_instructions,
+     worker_prompt_layer_producer,
++    written_file_delivery_instructions,
+     refresh_project_runtime_files_for_worker,
+     refresh_runtime_env_for_worker,
+     resolve_authorized_bootstrap_source_path,
+@@ -11177,6 +11178,7 @@ def _safe_slug(value: str) -> str:
+ class HostNativeCliMixin:
+     execution_mode = "host"
+     worker_root_name = "host_cli_runtime"
++    links_files_where_written = False  # (its transcript proves the bytes of each file its own tool wrote, wherever it lies)
+ 
+     def _capture_final_native_output_files(self, worker: dict, info: RuntimeInfo, output: str) -> None:
+         """Capture the selected final assistant message before report text selection."""
+@@ -11838,6 +11840,7 @@ raise SystemExit(exit_code)
+             return instruction
+         return "\n\n".join(part for part in (
+             str(instruction or "").strip(), conversation_file_delivery_instructions(),
++            written_file_delivery_instructions() if self.links_files_where_written else "",
+         ) if part)
+ 
+     def _native_image_output_files(self, worker: dict, workspace_dir: str, scope: object, run_id: str):
+@@ -11980,6 +11983,8 @@ raise SystemExit(exit_code)
+         bundle = self._bootstrap_bundle_for_worker(worker)
+         selected_host_files = (worker.get("execution_mode") == "host"
+                                and bundle.get("access_mode") == "full" and not _native_tools_disabled(bundle))
++        written_here = (dict(native_edits) if self.links_files_where_written and worker.get("execution_mode") == "host"
++                        and not _native_tools_disabled(bundle) else {})
+         selected: list[tuple[Path, str, NativeFileSnapshot]] = []
+         records: list[dict[str, object]] = []
+         rejected: list[dict[str, str]] = []
+@@ -12018,7 +12023,7 @@ raise SystemExit(exit_code)
+                     destination = parsed.path
+                 elif parsed.scheme or parsed.netloc or parsed.query or parsed.fragment:
+                     continue  # Public references and already-projected artifacts are not local selections.
+-            candidate = Path(destination)
++            candidate, written = Path(destination), None
+             source_kind, source_root = "workspace", workspace
+             capture_relative = None
+             excluded_identities = frozenset()
+@@ -12030,7 +12035,10 @@ raise SystemExit(exit_code)
+                         relative = candidate.relative_to(managed_tmp)
+                         source_kind, source_root = "managed_tmp", managed_tmp
+                     except ValueError:
+-                        if expected_digest is not None or not selected_host_files:
++                        # Without full access, one file outside is taken where it lies: the one this run's own file
++                        # tool wrote, by the bytes that write left. Any other path stays refused.
++                        written = written_here.get(str(candidate)) if expected_digest is None else None
++                        if expected_digest is not None or not (selected_host_files or written):
+                             reject(candidate, "source_root_unsupported")
+                             continue
+                         relative = candidate.relative_to(candidate.anchor)
+@@ -12071,6 +12079,7 @@ raise SystemExit(exit_code)
+                 reject(candidate, "unreadable")
+                 continue
+             digest = data.sha256
++            expected_digest = expected_digest or (None if selected_host_files else written)
+             if expected_digest is not None and digest != expected_digest:
+                 reject(candidate, "unreadable")
+                 continue
+diff --git a/runtime_phase1/tests/test_grok_native_edit_files.py b/runtime_phase1/tests/test_grok_native_edit_files.py
+index 7645cc4..5d02888 100644
+--- a/runtime_phase1/tests/test_grok_native_edit_files.py
++++ b/runtime_phase1/tests/test_grok_native_edit_files.py
+@@ -1,6 +1,7 @@
+ """Typed successful native edits use the retained selected-file artifact owner."""
+ import hashlib
+ import json
++import os
+ from pathlib import Path
+ 
+ import pytest
+@@ -95,6 +96,102 @@ def test_capture_keeps_attempt_and_source_root_boundaries(tmp_path, mode):
+     assert not json.loads((root / 'native-image-scope.json').read_text()).get('output_files')
+ 
+ 
++def outside(tmp_path, link='', *, mode='host', **options):
++    """A file its own file tool wrote outside the workspace, as in a folder the person allowed by a card."""
++    path = tmp_path / 'chosen folder' / 'ski list.md'
++    runtime, worker, info, root, stdout, source = fixture(tmp_path, path=str(path), **options)
++    worker['execution_mode'] = mode
++    events = [json.loads(line) for line in stdout.splitlines()]
++    events[-1]['output'] = f'Your list is ready: [ski list.md](<{link or path}>)'
++    stdout = '\n'.join(map(json.dumps, events))
++    (root / 'stdout.log').write_text(stdout)
++    return runtime, worker, info, root, stdout, source
++
++
++def test_a_file_its_own_tool_wrote_is_taken_where_it_lies_without_a_copy(tmp_path):
++    runtime, worker, info, root, stdout, source = outside(tmp_path)
++    runtime._parse_output(worker, stdout, '', info)
++    scope = json.loads((root / 'native-image-scope.json').read_text())
++    assert [file['source_root'] for file in scope['output_files']] == ['selected_host']
++    assert scope['output_files'][0]['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
++    assert not scope['rejected_output_files']
++
++
++@pytest.mark.skipif(not (getattr(os, 'O_SEARCH', 0) or getattr(os, 'O_PATH', 0)), reason='folders open only for reading here')
++def test_a_file_it_wrote_is_taken_also_from_a_folder_that_may_not_be_listed(tmp_path):
++    """A person may allow the file and not its folder (macOS's own question about the Desktop, answered no)."""
++    runtime, worker, info, root, stdout, source = outside(tmp_path)
++    source.parent.chmod(0o311)
++    try:
++        with pytest.raises(PermissionError):
++            os.listdir(source.parent)
++        runtime._parse_output(worker, stdout, '', info)
++    finally:
++        source.parent.chmod(0o755)
++    scope = json.loads((root / 'native-image-scope.json').read_text())
++    assert [file['source_root'] for file in scope['output_files']] == ['selected_host']
++    assert scope['output_files'][0]['sha256'] == hashlib.sha256(source.read_bytes()).hexdigest()
++    assert not scope['rejected_output_files']
++
++
++@pytest.mark.parametrize('case', ['another file', 'not completed', 'changed later', 'a link to it', 'another folder',
++                                  'private', 'in a container', 'no file tools'])
++def test_any_other_file_outside_the_workspace_is_still_refused(tmp_path, case, monkeypatch):
++    other = tmp_path / 'chosen folder' / 'diary.md'
++    link = {'another file': other, 'a link to it': tmp_path / 'chosen folder' / 'alias.md',
++            'another folder': tmp_path / 'chosen folder' / '..' / 'secret.md'}.get(case, '')
++    options = {'not completed': {'status': 'failed'}, 'changed later': {'changed': True},
++               'in a container': {'mode': 'docker'}}.get(case, {})
++    runtime, worker, info, root, stdout, source = outside(tmp_path, link, **options)
++    other.write_text('never asked for')
++    (tmp_path / 'secret.md').write_text('never asked for')
++    (tmp_path / 'chosen folder' / 'alias.md').symlink_to(source)
++    if case == 'private':
++        monkeypatch.setenv('GLASSHIVE_PROTECTED_SOURCE_ROOTS', str(source.parent))
++    if case == 'no file tools':
++        worker['bootstrap_bundle_json'] = json.dumps({'provider_capabilities': {'native_tools': False}})
++    runtime._parse_output(worker, stdout, '', info)
++    assert not json.loads((root / 'native-image-scope.json').read_text()).get('output_files')
++
++
++@pytest.mark.parametrize('case', ['whole file told', 'only the piece told', 'a piece that stands twice', 'two edits',
++                                  'a command changed it too'])
++def test_a_file_written_and_then_edited_is_taken_with_its_last_bytes(tmp_path, case):
++    first = '- skis\n- wax\n- a map\n- wax\n'
++    runtime, worker, info, root, stdout, source = outside(tmp_path)
++    events = [json.loads(line) for line in stdout.splitlines()]
++    events[2]['update']['content'][0]['newText'] = first
++    final, last = events.pop(), first
++    steps = {'whole file told': [(first, first.replace('skis', 'boots'))], 'two edits': [('skis', 'boots'), ('a map', 'two maps')],
++             'a piece that stands twice': [('wax', 'gloves')]}.get(case, [('skis', 'boots')])
++    for number, (old, new) in enumerate(steps):
++        call = json.loads(json.dumps(events[1:3]))
++        for event in call:
++            event['update']['toolCallId'] = f'edit-{number}'
++        call[0]['update']['_meta']['x.ai/tool']['kind'] = 'edit'
++        call[1]['update']['content'][0].update(oldText=old, newText=new)
++        events += [*call, call[1]]  # (a completion told twice counts once)
++        last = last.replace(old, new)
++    source.write_text(last + ('- a flask\n' if case.startswith('a command') else ''))
++    stdout = '\n'.join(map(json.dumps, [*events, final]))
++    (root / 'stdout.log').write_text(stdout)
++    runtime._parse_output(worker, stdout, '', info)
++    taken = json.loads((root / 'native-image-scope.json').read_text()).get('output_files') or []
++    expected = [] if case.startswith('a command') else [hashlib.sha256(last.encode()).hexdigest()]
++    assert [file['sha256'] for file in taken] == expected
++
++
++def test_only_a_harness_that_proves_its_writes_is_told_to_link_them(tmp_path, monkeypatch):
++    runtime = HostGrokBuildRuntime(str(tmp_path / 'runtime'))
++    monkeypatch.setattr(runtime, '_host_native_mission_placement', lambda worker: {'mode': 'host'})
++    scope = {'file_output_transport': 'artifact_sha256'}
++    said = runtime._host_mission_instruction({'bootstrap_bundle_json': '{}'}, 'Write a list.', scope)
++    assert 'link it where it is' in said and 'copy its exact bytes' in said
++    assert 'a command changed' in said  # (its bytes are not proved then: it is handed over by a copy, as before)
++    monkeypatch.setattr(HostGrokBuildRuntime, 'links_files_where_written', False)
++    assert 'link it where it is' not in runtime._host_mission_instruction({'bootstrap_bundle_json': '{}'}, 'Write a list.', scope)
++
++
+ def test_native_path_is_literal_and_successive_edits_keep_final_bytes(tmp_path):
+     runtime, worker, info, root, stdout, source = fixture(tmp_path, path='drawing%20two.svg')
+     events = list(runtime._events(stdout))
+diff --git a/runtime_phase1/tests/test_run_output_files.py b/runtime_phase1/tests/test_run_output_files.py
+index df9b0a9..f22f2af 100644
+--- a/runtime_phase1/tests/test_run_output_files.py
++++ b/runtime_phase1/tests/test_run_output_files.py
+@@ -130,6 +130,18 @@ def test_the_route_answers_for_the_workers_own_run(tmp_path, monkeypatch):
+         assert answer.json()["files"] == [published]
+         assert answer.json()["workspace_dir"] == info.workspace_dir
+         assert client.get(url, headers=ADMIN, params={"attempt_id": "another"}).json()["files"] == []
++        # A file its answer named that could not be taken is told by name and reason, only for that attempt.
++        assert answer.json()["rejected"] == []
++        second = store.create_run(stored["worker_id"], project_record["project_id"], "Synthetic work")["run_id"]
++        for key in ("output_files", "rejected_output_files"):
++            scope.pop(key, None)
++        scope["run_id"] = second
++        missing = Path(info.workspace_dir) / "output" / "missing.csv"
++        project(runtime, worker, info, f"[Table]({missing.as_uri()})", scope, second)
++        again = url.replace(run["run_id"], second)
++        told = client.get(again, headers=ADMIN, params={"attempt_id": ""}).json()
++        assert told["files"] == [] and told["rejected"] == [{"name": "missing.csv", "code": "unreadable"}]
++        assert client.get(again, headers=ADMIN, params={"attempt_id": "another"}).json()["rejected"] == []
+         other = store.create_worker(project_record["project_id"], "owner-current", "Ada", "Synthetic second",
+                                     "codex-cli", "codex", "codex-cli", "configured")
+         assert client.get(f"/v1/workers/{other['worker_id']}/runs/{run['run_id']}/output-files",

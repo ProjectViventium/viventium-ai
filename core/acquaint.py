@@ -3,8 +3,9 @@ their other AI apps, and where their browser history and file names are, as type
 and a kind for each item, never a byte of what it says. Code makes the list; the Worker that a pass is routed to reads
 what is listed, and its model decides what matters (code lists, the model judges: brain/acquaint.py runs the pass).
 
-For a first local look, first_use() separately lists recent documents in granted folders. Only a Mac reader with a
-current first_use_text() ticket can read a bounded excerpt. These documents never enter the regular inventory.
+For a first look, first_use() separately lists recent documents in granted folders. Only the reader on this Mac, or her
+own Grok where no other AI is connected, with a current first_use_text() ticket can read a bounded excerpt. These documents
+never enter the regular inventory.
 
 What may be listed is an allow-list: known places, known kinds (SOURCES). Every candidate then passes the hard deny list
 (DENY): conversation content only, never an auth or credential file, a token, a keychain, a cookie,
@@ -25,6 +26,7 @@ keeps it, and what an earlier build asked). Nothing is asked: installing her is 
 """
 import json
 import os
+import re
 import sys
 import time
 from collections.abc import Iterator
@@ -35,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 from core.state import STATE_ROOT, private_dir, private_file  # noqa: E402
 
 CLAUDE, CODEX, MAC = "claude", "codex", "mac"  # who reads a source's content, as brain/acquaint.py routes them
+GROK = "grok"  # her own Grok where it is the only AI connected (brain/first_look.py): the first look's notes, nothing listed
 
 
 HERE_ONLY = ("browser-history", "safari-history")  # read, and what they teach her shown, only when she runs all here
@@ -339,10 +342,10 @@ def _first_candidates(base, root, until):
 
 def first_use(*, route: str, granted=None, limit: int = 12, seconds: float = .25,
               report: dict | None = None) -> list[dict]:
-    """Only the local first-use reader. List metadata in already granted folders. Never open file contents."""
+    """Only the first-use readers (on this Mac, or GROK). List metadata in already granted folders. Never open file contents."""
     if report is not None:
         report["expired"] = False
-    if (route != MAC or not on() or not isinstance(limit, int) or limit <= 0
+    if (not _first_reader(route) or not on() or not isinstance(limit, int) or limit <= 0
             or not isinstance(seconds, (float, int)) or not seconds > 0):
         return []
     import heapq
@@ -379,7 +382,7 @@ def first_use(*, route: str, granted=None, limit: int = 12, seconds: float = .25
     for _, (stamp, kind, names, chain, identity) in sorted(found, key=lambda x: (x[0], -x[1][0]))[:limit]:
         key = "first-" + secrets.token_hex(10)
         row = dict(id=key, source=names[0].lower(), kind=kind, format=_first_format(kind, names[-1]),
-                   route=MAC, size=identity[2], mtime=stamp)
+                   route=route, size=identity[2], mtime=stamp)
         while len(_FIRST_TICKETS) >= 64:
             _FIRST_TICKETS.pop(next(iter(_FIRST_TICKETS)), None)
         _FIRST_TICKETS[key] = (started + 60, row.copy(), base, names, chain, identity, granted, os.getpid())
@@ -490,9 +493,85 @@ def _first_rtf(text: str) -> str:
     return "" if depth else "".join(out)
 
 
+# What says a secret stands here, in the languages people keep notes in (a note that only speaks of one is skipped too), and
+# keys and numbers known by their own form. Read in a text's plain form (_plain).
+_SECRET = re.compile(r"""(?ix)
+    -----BEGIN\ [^-\n]*PRIVATE\ KEY | ://[^/\s:@]+:[^/\s@]+@ | \bbearer\s+\S+ | webhook | hooks\.slack\.com
+  | pass[\ _-]?(?:word|phrase|code) | passw | passord | kennwort | mots?\ de\ passe | contrase[nñ] | \bsenhas?\b | wachtwoord | lösenord
+  | adgangskode | salasana | hasł[oa] | \bheslo\b | jelszó | [şs]ifre | parol[aă]?\b | парол | κωδικ[οό][ςί]? | סיסמ | كلمة\ (?:ال)?(?:سر|مرور) | الرقم\ السري
+  | رمز\ عبور | पासवर्ड | รหัสผ่าน | mật\ khẩu | kata\ sandi | 密[码碼] | 口令 | 暗証番号 | パスワード | 비밀번호 | \b(?:pwd?|psw|pswd|otp|2fa|ssn)\b
+  | \b(?:pass|clave|login|log-in|user(?:[\ _-]?(?:name|id))?|benutzer(?:name)?|usuario|utilisateur|authorization|secret|geheimnis)["']?\s*[:=]
+  | \blog-?in\b\W{0,3}\S+@\S+ | \bpin(?:[\ -]?codes?)?\b\W{0,3}\d | \bpin[\ -]?codes?\b | \bcodes?\b\W{0,3}\d{3}
+  | (?:api|access|secret|private|recovery|backup|sicherheits)[\ _-]?(?:key|token|code|schlüssel)s?\b | refresh[\ _-]?token | client[\ _-]?secret
+  | (?:seed|recovery|secret|wallet)[\ -]?(?:phrase|word)s? | mnemonic | \bcv[cv]2?\b\W{0,3}\d{3}
+  | \b(?:account|routing|konto|sort)[\ -]?(?:number|nummer|no|nr|code)?\b\W{0,4}\d[\d\ -]{5,}""")
+_KEY_FORM = re.compile(r"\b(?:sk|pk|rk|xai|glpat|gsk|hf|npm|shpat)[-_][A-Za-z0-9_-]{16,}|\bgh[pousr]_[A-Za-z0-9]{16,}|github_pat_\w{16,}"
+                       r"|\bA(?:KIA|SIA)[A-Z0-9]{12,}|\bxox[a-z]-[A-Za-z0-9-]{8,}|\bAIza[\w-]{20,}|\beyJ[\w-]{8,}\.[\w-]{8,}"
+                       r"|(?<![\w-])(?!000|666|9)\d{3}[ -]\d{2}[ -]\d{4}(?![\w-])")  # (the last: a US social security number)
+_DIGITS = re.compile(r"(?<![\w.])\d(?:[ ./-]{0,3}\d){12,30}(?!\w)")
+_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?: ?[A-Z0-9]){11,40}", re.I | re.A)
+
+
+def _plain(text: str) -> str:
+    """A text with one sign for each kind of space and dash and none that cannot be seen: "4111 1111" as a bank's mail or
+    Word writes it, with no-break spaces, is the same number."""
+    import unicodedata
+    text = unicodedata.normalize("NFKC", text)
+    return text.translate({ord(c): " " if kind == "Zs" else "-" if kind == "Pd" or c == "\u2212" else None for c in set(text) - set("\n\r")
+                           if (kind := unicodedata.category(c)) in ("Zs", "Pd", "Cf") or c == "\u2212"} | {9: " "})
+
+
+def _card(run: str) -> bool:
+    """Whether a run of digits holds a card's number, by its makers' first digits, its check digit and how one is written:
+    in one piece, or in groups the first of which has four (an order's or a phone's number has others)."""
+    groups = re.split("[ ./-]+", run)
+    for first in range(len(groups)):
+        for last in range(first, len(groups)):
+            number = "".join(groups[first:last + 1])
+            if (len(number) in range(13, 20) and (last == first or len(groups[first]) == 4)
+                    and (number[0] in "3456" or "2221" <= number[:4] <= "2720") and sum(
+                        sum(divmod(int(d) * (1 + n % 2), 10)) for n, d in enumerate(reversed(number))) % 10 == 0):
+                return True
+    return False
+
+
+def _iban(run: str) -> bool:
+    """Whether an IBAN stands at the start of a run, by its check digits, whatever follows it (a flight or a week with words
+    after it, "LH2043 to Berlin", has too few digits for one)."""
+    whole = run.replace(" ", "").upper()
+    return any(sum(c.isdigit() for c in whole[:end]) >= 10
+               and int("".join(str(int(c, 36)) for c in whole[4:end] + whole[:4])) % 97 == 1
+               for end in range(15, min(34, len(whole)) + 1))
+
+
+def _wallet(text: str) -> bool:
+    """Whether a wallet's words may stand here: a line of nothing but 12, 15, 18, 21 or 24 plain words, or as many lines of
+    one each, numbered or not."""
+    lines = [re.sub(r"\b\d{1,2}[.):]?(?=\s)|,", " ", line).split() for line in text.splitlines()]
+    plain = [len(words) if words and all(re.fullmatch("[a-z]{3,8}", w) for w in words) else 0 for words in lines]
+    alone = "".join("1" if n == 1 else " " for n, words in zip(plain, lines) if words)
+    return any(n in (12, 15, 18, 21, 24) for n in plain) or "1" * 12 in alone
+
+
+def holds_secret(text: str) -> bool:
+    """Whether a password, a key, a code or the number of a card, an account or a person may stand in a text: then none of it is
+    read. By its words, its form or its check digits."""
+    text = _plain(text)
+    return bool(_SECRET.search(text) or _KEY_FORM.search(text) or any(_card(m[0]) for m in _DIGITS.finditer(text))
+                or any(_iban(m[0]) for m in _IBAN.finditer(text)) or _wallet(text))
+
+
+def _first_reader(route: str) -> bool:
+    """Who may be given the first look's notes: the reader on this Mac; or her own Grok, only where it is the only AI connected
+    (brain/first_look.alone, looked at each time: listed, read and sent, and before a line is kept)."""
+    if route != GROK:
+        return route == MAC
+    from brain import first_look
+    return first_look.alone()
+
+
 def _first_decode(raw: bytes, name: str, limit: int) -> str:
     import codecs
-    import re
 
     suffix = Path(name).suffix.casefold()
     if suffix == ".json":
@@ -503,10 +582,7 @@ def _first_decode(raw: bytes, name: str, limit: int) -> str:
         text = codecs.getincrementaldecoder("utf-8-sig")().decode(raw, final=suffix == ".rtf")
         if suffix == ".rtf":
             text = _first_rtf(text)
-    if (any(ord(c) < 32 and c not in "\n\r\t" for c in text)
-            or re.search(r"(?i)-----BEGIN [^-\n]*PRIVATE KEY|(?:password|passphrase|api[_ -]?key|"
-                         r"(?:access|refresh)[_ -]?token|authorization|client[_ -]?secret)[\"']?\s*[:=]|"
-                         r"\bbearer\s+\S+|://[^/\s:@]+:[^/\s@]+@", text)):
+    if any(ord(c) < 32 and c not in "\n\r\t" for c in text) or holds_secret(text):
         return ""
     # A chat saved as text, under any name: a line opens with a date, a time and who wrote it, or holds only a date and
     # a time to the second, with the sender on the next. It holds both sides.
@@ -518,7 +594,7 @@ def _first_decode(raw: bytes, name: str, limit: int) -> str:
 
 def first_use_text(item: dict, *, route: str, max_bytes: int = 8192) -> str:
     """Redeem a local inventory ticket. Recheck the grants, entire parent chain and unchanged regular file."""
-    if (route != MAC or not on() or not isinstance(item, dict) or not isinstance(item.get("id"), str)
+    if (not _first_reader(route) or not on() or not isinstance(item, dict) or not isinstance(item.get("id"), str)
             or not isinstance(max_bytes, int) or max_bytes <= 0):
         return ""
     ref = _FIRST_TICKETS.get(item["id"])
@@ -547,7 +623,8 @@ def first_use_text(item: dict, *, route: str, max_bytes: int = 8192) -> str:
             try:
                 if time.monotonic() >= until or not valid(os.fstat(fd)):
                     return ""
-                raw = os.read(fd, limit if suffix in _FIRST_TEXT else _FIRST_LIMIT)
+                # (512 bytes more than leave here: a card number that stands on the cut is seen whole)
+                raw = os.read(fd, limit + 512 if suffix in _FIRST_TEXT else _FIRST_LIMIT)
                 if not valid(os.fstat(fd)):
                     return ""
             finally:

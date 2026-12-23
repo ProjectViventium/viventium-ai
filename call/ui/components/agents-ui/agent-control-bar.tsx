@@ -35,6 +35,7 @@ import {
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { DeliveryUnconfirmed, chatReceipt } from '@/lib/chat-receipt';
+import { type FirstWords, firstWords } from '@/lib/first-words';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
@@ -547,7 +548,8 @@ export function AgentControlBar({
   }, [inline, startInline]);
   const [dialing, setDialing] = useState(false);
   // A tap while the page still joins, or her ears still load, is kept and starts by itself (lib/native-call.ts whenHere);
-  // until then no microphone is open, and a tap on the lit mode takes it back. Read at that moment, never at the tap.
+  // what they say meanwhile is kept too (words, below), and a tap on the lit mode takes it back. Read at that moment,
+  // never at the tap.
   const now = useRef({ here: false, hearing, mode: callMode });
   useEffect(() => {
     now.current = { here: !waiting && !hearing, hearing: waiting ? '' : hearing, mode: callMode };
@@ -555,6 +557,19 @@ export function AgentControlBar({
   const kept = useRef<AbortController | null>(null);
   const until = useRef(0); // (20 s from the last tap on the bar)
   const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
+  // Their first words in Talk or Listen wait in this page's memory until she is here (lib/first-words.ts); in Quiet, and
+  // once the tap is over, nothing is kept. (In their phone's app the microphone is the app's own.)
+  const words = useRef<FirstWords | null>(null);
+  const keeps = coming && !bridge && callMode !== 'wing';
+  useEffect(() => {
+    if (!keeps || now.current.here || !kept.current) return;
+    const mine = (words.current = firstWords(room.localParticipant));
+    return () => {
+      if (words.current !== mine) return; // (on its way to her)
+      words.current = null;
+      mine.drop();
+    };
+  }, [keeps, room]);
   useEffect(() => {
     const drop = () => {
       kept.current?.abort();
@@ -607,6 +622,10 @@ export function AgentControlBar({
           await room.localParticipant
             .sendText(now.current.mode, { topic: 'viv.mode' })
             .catch(() => undefined);
+        const said = words.current;
+        words.current = null;
+        if (voice) await said?.send(mine.signal);
+        else said?.drop();
         if (kept.current !== mine) return; // (taken back)
         kept.current = null;
         if (!voice) {

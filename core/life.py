@@ -2627,6 +2627,7 @@ def zone_now() -> str:
 
 LEARNED_FROM = "Insights/Learned"
 FIRST_CONTEXT_FILE = "First_context.md"
+FIRST_LOOK_FILE = "First_look.md"  # (her own Grok's, where it is the only AI connected: brain/first_look.py)
 LOCAL_LEARNED = {"local-note": "notes on this Mac", "local-export": "message exports on this Mac",
                  "this-mac": "their apps and files on this Mac"}  # (this-mac: what its Worker found by itself, outside its list)
 LEARNED_WORDS = "prompts/light/learned_view"  # its title, note and held-back line, and My days ahead's calendar sentence
@@ -2672,6 +2673,14 @@ def _learned_summary(rel: str, root: Path) -> bool:
     return str(meta.get("source_ref", "")).startswith(tuple(f"{s['id']}:" for s in acquaint.SOURCES))
 
 
+def _coming(line: str) -> tuple | None:
+    """(0, day) for a learned line that begins with a day, today or later: weekday, day, month, year and a colon."""
+    with contextlib.suppress(ValueError):
+        day = dt.datetime.strptime(line.removeprefix("- ").split(": ")[0], "%A %d %B %Y").date()
+        return (0, day.toordinal()) if day >= dt.date.today() else None
+    return None
+
+
 def learned(changes: list[dict], root: Path | None = None) -> str:
     """Its section as her mind reads it ("" while it is off or there is none). The files as they stand now by the
     change list (a line they corrected or forgot here is as they said). A correction or a forget of theirs in one of
@@ -2686,7 +2695,7 @@ def learned(changes: list[dict], root: Path | None = None) -> str:
         return ""
     gone, said = skipped(changes), learned_words()
     # A new local observation cannot release an older correction to an AI conversation.
-    newest = max((p.lstat().st_mtime for p in files if p.name != FIRST_CONTEXT_FILE), default=0)
+    newest = max((p.lstat().st_mtime for p in files if p.name not in (FIRST_CONTEXT_FILE, FIRST_LOOK_FILE)), default=0)
     for c in changes:
         if c.get("kind") not in ("correct", "forget") or float(c.get("at") or 0) <= newest:
             continue
@@ -2719,7 +2728,8 @@ def learned(changes: list[dict], root: Path | None = None) -> str:
                                    f"{day.day} {day:%b %Y}; learned, not their words)", LINE_ROOM)))
     if not found:
         return ""
-    shown = [line for _, line in sorted(found, key=lambda x: x[0], reverse=True)[:LEARNED_LINES]]
+    # (what is still to come first, the soonest first: a day code wrote before a line, brain/first_look)
+    shown = [line for _, line in sorted(found, key=lambda x: _coming(x[1]) or (1, -x[0].toordinal()))[:LEARNED_LINES]]
     return "\n".join([f"## {said['title']}", said["note"], *shown])
 
 
@@ -3501,7 +3511,7 @@ def _source_now(rel: str, root: Path | None) -> dict:
         return {"kind": kind, "label": "an original record, kept as it was", "date": date}
     from core import acquaint
     if rel.startswith(LEARNED_FROM + "/") and acquaint.on():  # (Getting to know you's: never their words or a dream's)
-        if rel == f"{LEARNED_FROM}/{FIRST_CONTEXT_FILE}":
+        if rel in (f"{LEARNED_FROM}/{FIRST_CONTEXT_FILE}", f"{LEARNED_FROM}/{FIRST_LOOK_FILE}"):
             return {"kind": kind, "label": "learned from notes or message exports on this Mac", "date": ""}
         return {"kind": kind, "label": "learned from their conversations with other AI apps, not their words", "date": ""}
     return {"kind": kind, "label": FOLDERS.get(top, "saved in Life"), "date": ""}

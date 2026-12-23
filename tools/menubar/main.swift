@@ -1217,7 +1217,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "62e9c029cb7158ccc30eb664dfc77e61b868f81760b6fb48572746a2f8471a92 packaged",  // release 155
                                  "a868d7257623a1dbfddba7c16385a08f136fc99781ba0296f1b2dfd882e523ac packaged",  // release 156
                                  "6f259fe57300467916e2b86238b4802445cc228f8f58b7b22787a7608fdc1505 packaged",  // release 157
-                                 "a377c407aa3571314921a9c8b759606ea952085c264820308840a3e25affc0da packaged"  // release 158
+                                 "a377c407aa3571314921a9c8b759606ea952085c264820308840a3e25affc0da packaged",  // release 158
+                                 "012182b0fc0bc2cb0659deb20b2194d9a9583d6db53bafb1c8b319554b8abd31 packaged"  // release 159
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -4711,8 +4712,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         } catch { saveFailed(); return false }
     }
 
+    /// first_look: this app's folder questions say that a few notes go to the AI they connect (tools/package/build.sh).
+    /// Only a setup that began with this mark lets Grok read any (brain/first_look.py).
     var firstContext: [String: Any] {
-        ["first_conversation": true, "mac_name": dry ? "Test" : NSFullUserName(), "locale": Locale.current.identifier]
+        ["first_conversation": true, "first_look": true, "mac_name": dry ? "Test" : NSFullUserName(), "locale": Locale.current.identifier]
     }
 
     func opening(attended: Bool = true) {

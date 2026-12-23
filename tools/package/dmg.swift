@@ -35,9 +35,9 @@ func paint(_ layout: URL, over picture: URL) throws {
         attributes: [.font: face, .kern: -0.6, .foregroundColor: color(0x1d1d1f)])
     instruction.addAttribute(.foregroundColor, value: color(0x7f6c58),
                              range: (instruction.string as NSString).range(of: title))
-    // Until Apple has checked the app, macOS stops its first open. The one step, as Settings shows it, where the
-    // person still looks: under the drag (System Settings, Privacy & Security, its blocked line and Open Anyway).
-    let hint = NSAttributedString(string: "If the first open is stopped: System Settings › Privacy & Security",
+    // Until Apple has checked the app, macOS stops its first open, with Move to Trash in blue. The way on, where the
+    // person still looks: under the drag (Done, then System Settings, Privacy & Security, its blocked line and Open Anyway).
+    let hint = NSAttributedString(string: "If the first open is stopped: Done, then System Settings › Privacy & Security",
         attributes: [.font: inter(12, 520), .foregroundColor: color(0x1d1d1f)])
     let blocked = NSAttributedString(string: "“\(title)” was blocked to protect your Mac.",
         attributes: [.font: inter(12, 480), .foregroundColor: color(0x1d1d1f)])

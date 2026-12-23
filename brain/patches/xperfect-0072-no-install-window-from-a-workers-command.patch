@@ -1,0 +1,98 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+index a904583..2a8266f 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_warm_pool.py
+@@ -68,7 +68,7 @@ _STATIC_ENVIRONMENT_KEYS = frozenset({
+     "GROK_EXTERNAL_OTEL", "GROK_CURSOR_MCPS_ENABLED", "GROK_CLAUDE_MCPS_ENABLED",
+     "GLASSHIVE_WORKER_ID", "GLASSHIVE_WORKER_RUNTIME", "GLASSHIVE_EXECUTION_MODE",
+     "GLASSHIVE_WORKSPACE_DIR", "GLASSHIVE_LOG_DIR", "GLASSHIVE_RUN_MODE", "NODE_PATH", "PYTHONPATH",
+-    "PATH_HELPER_ROOT",
++    "PATH_HELPER_ROOT", "DEVELOPER_DIR",
+ })
+ 
+ 
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index b202a80..4944b2d 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -1413,6 +1413,19 @@ def _login_shell_paths(path: str) -> str:
+     return "\n".join([*_append_unique_paths(path, more).split(os.pathsep), ""])
+ 
+ 
++XCODE_SELECT = Path("/usr/bin/xcode-select")
++DEVELOPER_TOOLS = Path("/Library/Developer/CommandLineTools")  # (where Apple's own installer puts them)
++
++
++def _developer_tools_missing() -> bool:
++    """macOS knows no folder of Apple's developer tools. Asking it so opens nothing."""
++    try:
++        return subprocess.run([str(XCODE_SELECT), "-p"], env={}, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
++                              stderr=subprocess.DEVNULL, timeout=5).returncode != 0
++    except (OSError, subprocess.SubprocessError):
++        return False
++
++
+ def _existing_dirs_from_env(*names: str) -> list[Path]:
+     found: list[Path] = []
+     seen: set[str] = set()
+@@ -13447,6 +13460,12 @@ raise SystemExit(exit_code)
+                 env["PATH_HELPER_ROOT"] = str(home / root)
+             except OSError:
+                 pass  # (a link where the folder should be, a full disk: the worker starts all the same, with macOS's own order)
++            if not DEVELOPER_TOOLS.is_dir() and _developer_tools_missing():
++                # /usr/bin/swift, git, make, clang and the rest are stand-ins there: called by any path, each opens Apple's
++                # install window, which no one at a running job expects. With this they answer that the tools are missing,
++                # and the job takes another way. Installed later, the tools are found here at once, and `xcode-select
++                # --install`, asked for on purpose, opens its window as ever.
++                env["DEVELOPER_DIR"] = str(DEVELOPER_TOOLS)
+         if run_id:
+             env["GLASSHIVE_RUN_ID"] = run_id
+         return env
+diff --git a/runtime_phase1/tests/test_host_login_shell_path.py b/runtime_phase1/tests/test_host_login_shell_path.py
+index 19ae03c..1dba66f 100644
+--- a/runtime_phase1/tests/test_host_login_shell_path.py
++++ b/runtime_phase1/tests/test_host_login_shell_path.py
+@@ -66,3 +66,43 @@ def test_a_worker_whose_folder_became_a_link_still_starts(tmp_path, monkeypatch,
+     env = RUNTIMES[profile](tmp_path / "state")._host_env({"worker_id": "w", "profile": profile, "execution_mode": "host"})
+     assert "PATH_HELPER_ROOT" not in env and not list(elsewhere.rglob("paths"))
+     assert found("zsh", env, "echo started") == ["started"]
++
++
++def without_developer_tools(tmp_path, monkeypatch, missing=True):
++    """A Mac as macOS's own `xcode-select -p` would describe it; the folder Apple's installer would fill is empty here."""
++    monkeypatch.setattr(profile_runtime, "DEVELOPER_TOOLS", tmp_path / "CommandLineTools", raising=False)
++    monkeypatch.setattr(profile_runtime, "_developer_tools_missing", lambda: missing, raising=False)
++
++
++@pytest.mark.parametrize("profile", RUNTIMES)
++def test_without_developer_tools_apples_stand_ins_answer_and_open_no_install_window(tmp_path, monkeypatch, profile):
++    without_developer_tools(tmp_path, monkeypatch)
++    env = environment(tmp_path, monkeypatch, profile)
++    assert env.get("DEVELOPER_DIR") == str(tmp_path / "CommandLineTools"), "a stand-in would open Apple's install window"
++    # (/usr/bin/swift, git, make, clang and the rest are one program, and they and xcrun read this before they ask macOS)
++    for tool in ("swift", "xcrun", "clang", "make"):
++        said = subprocess.run(["/bin/zsh", "-lc", f"/usr/bin/{tool} --version"], env=env, capture_output=True, text=True, timeout=30)
++        assert said.returncode and "missing DEVELOPER_DIR path" in said.stderr and "requesting install" not in said.stderr, said
++
++
++@pytest.mark.parametrize("profile", RUNTIMES)
++def test_with_developer_tools_a_worker_uses_the_ones_this_mac_has_chosen(tmp_path, monkeypatch, profile):
++    without_developer_tools(tmp_path, monkeypatch, missing=False)
++    assert "DEVELOPER_DIR" not in environment(tmp_path, monkeypatch, profile)
++
++
++def test_tools_installed_or_taken_away_later_start_a_fresh_warm_worker():
++    from workers_projects_runtime.native_warm_pool import native_environment_digest
++    assert native_environment_digest({"DEVELOPER_DIR": "/a"}, lane="mission") != native_environment_digest({}, lane="mission")
++
++
++@pytest.mark.parametrize(("code", "missing"), [(0, False), (2, True)])
++def test_macos_itself_is_asked_whether_the_tools_are_there(tmp_path, monkeypatch, code, missing):
++    asked = tmp_path / "xcode-select"
++    asked.write_text(f'#!/bin/sh\n[ "$*" = -p ] && [ -z "$DEVELOPER_DIR" ] || exit 9\nexit {code}\n')
++    asked.chmod(0o755)
++    monkeypatch.setenv("DEVELOPER_DIR", "/one/the/service/has")
++    monkeypatch.setattr(profile_runtime, "XCODE_SELECT", asked)
++    assert profile_runtime._developer_tools_missing() is missing
++    monkeypatch.setattr(profile_runtime, "XCODE_SELECT", tmp_path / "none")
++    assert profile_runtime._developer_tools_missing() is False

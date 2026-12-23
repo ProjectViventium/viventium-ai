@@ -388,6 +388,8 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     if ready.exists() or relationship.LOG.exists() and relationship.LOG.stat().st_size:
         return False
     setup = json.loads(pending.read_text())
+    from brain import first_look
+    first_look.setup_began(setup)
     if not first_name(setup) and os.environ.get("QUEEN") == "xai_plan":
         setup["profile_name"] = await asyncio.to_thread(grok_sign_in.profile_name)
     if not first_name(setup) and os.environ.get("QUEEN") == "chatgpt_plan":
@@ -417,6 +419,8 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     if os.environ.get("QUEEN") == "xai_plan":
         grok_sign_in.checking()
     following = await asyncio.to_thread(_following)  # (Getting to know you's first pass, beside setup)
+    over = asyncio.Event()
+    look = asyncio.create_task(_look_beside(lambda: not over.is_set() and pending.exists() and not ready.exists())) if later else None
     heard = bool(await asyncio.to_thread(first_learned))  # (what her draft below is written with)
     mind = _online_mind()
     segments: tuple[Segment, ...] = ()
@@ -457,8 +461,25 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
                 if again and not ready.exists() and pending.exists():
                     keep({"opening": again[0].words, **kept_lines}, revised, file=FIRST_FILE, learned=True)
     finally:
+        over.set()  # (no further look is started from here; one that reads ends its reading)
         await mind.aclose()
+        if look:
+            await look
     return True
+
+
+async def _look_beside(during) -> None:
+    """Where her own Grok takes the first look (brain/first_look): started here, beside setup, as soon as the folders are
+    answered. The clock comes with her other parts, minutes later: too late for her first line."""
+    from brain import first_look
+
+    while during():
+        with contextlib.suppress(Exception):
+            if await asyncio.to_thread(first_look.due):
+                await first_look.start()
+            elif not await asyncio.to_thread(first_look.ahead):
+                return
+        await asyncio.sleep(1)
 
 
 def _following() -> bool:
@@ -467,7 +488,8 @@ def _following() -> bool:
     from brain import acquaint as routine
 
     with contextlib.suppress(Exception):
-        return routine.on() and (routine.first_pass() or _local_reader() or _local_expected())
+        from brain import first_look
+        return routine.on() and (routine.first_pass() or _local_reader() or _local_expected() or first_look.ahead())
     return False
 
 
@@ -489,17 +511,17 @@ async def _learned_later(ready: Path, pending: Path) -> bool:
 
 
 def _local_reader() -> float:
-    """The seconds this Mac's model has left for the note it reads now, 0 when it reads none."""
-    from brain import first_context
+    """The seconds this Mac's model has left for the note it reads now, or her own Grok for its look: 0 when none reads."""
+    from brain import first_context, first_look
     with contextlib.suppress(OSError, ValueError, TypeError):
-        return first_context.reading()
+        return first_context.reading() or first_look.reading()
     return 0.0
 
 
 def _local_expected() -> bool:
-    from brain import first_context
+    from brain import first_context, first_look
     with contextlib.suppress(OSError, ValueError, TypeError):
-        return first_context.expected()
+        return first_context.expected() or first_look.due()
     return False
 
 

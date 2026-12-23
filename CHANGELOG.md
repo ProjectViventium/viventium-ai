@@ -2,6 +2,54 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 160 · 23 December 2026
+
+Just start talking. Viventium AI hears your first words now, and it comes back by itself when your internet does.
+
+- Press Talk in the window and say what is on your mind. You no longer have to wait until Viventium AI is ready.
+- New here, with Grok as your only AI? Viventium AI now starts getting to know you before your first hello. For that it
+  sends Grok the start of your recent notes from the folders you allow.
+- Internet gone for a while? When it is back, Viventium AI answers again, on Telegram too. You don't restart anything.
+- After a power cut, Viventium AI now starts again, even if its to-do list got damaged.
+- Ask "Who are you, and what can you do?" You get a short, clear answer.
+
+### Also in this release
+
+- A Grok Worker that writes a new file for you no longer needs your OK a second time just to bring it to the chat. If a
+  file cannot come into the chat, Viventium AI can now tell you which one.
+- A power cut could damage the file that keeps the Workers' jobs, and Viventium AI did not start again. Now it puts the
+  damaged file aside and starts.
+- A busy Mac could end all running jobs at once. Now they go on.
+- The install window names the button to press when macOS says "Not Opened": Done, then System Settings.
+- On a Mac without Apple's developer tools, a job no longer opens the window that offers to install them.
+- Getting to know you with Grok is for Macs set up with this release or a later one. It reads each folder you allow
+  once: at setup, or later, when the first notes appear there or Grok becomes your only AI. Grok gets the beginning of
+  each note and the day it was last changed. File names stay on your Mac, and so does a note that seems to hold a
+  password, a key or a card number. Set up earlier? Then you do not get this look.
+- Also new since release 157: put your own picture on Soulface, the face of Viventium AI, on your Mac or your iPhone.
+- When you press "Deny", Viventium AI keeps in mind that it was your decision. And a job's request for your OK shows by
+  itself, also when you closed or reloaded the window just as the job started.
+- New since release 158: Grok as your only AI gets up to 30 seconds to begin its answer.
+- Known limits:
+  - Grok can be slow at busy hours. If it needs more than 30 seconds to begin, Viventium AI tells you. Then ask again.
+  - Has the hello already begun? Let it finish before you speak. On your Mac, what you say during it is not heard yet.
+  - Talk in the menu bar does not keep your first words yet. Wait until it listens.
+  - Does getting ready take more than 20 seconds? Press Talk again and repeat what you said.
+  - On a call with online hearing, a long time offline can still end the call. Close the window and open it again.
+  - Grok as your only account? The deeper feeling usually shows on the face within half a minute. Now and then it takes
+    a minute.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - You may still hear one result twice now and then.
+  - On build 153 and this update has not come? Close the window, then open Viventium AI once more.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - Grok as your only account? The thoughts of the Subconscious still need Claude or ChatGPT.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then twice
+    for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - On a busy Mac, a face you pick can take some seconds to show on the other device. The last one you picked stays.
+
 ## 0.5.3 · release 159 · 23 December 2026
 
 Still 0.5.3. When Grok is your only AI, a slow answer is no longer lost.

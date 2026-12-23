@@ -56,9 +56,10 @@ def _generation():
 
 
 def _eligible():
+    from brain import first_look
     return (acquaint.on() and bool(os.environ.get("MEMORY_MODEL")) and
             os.environ.get("MEMORY_URL", "").rstrip("/") == "http://127.0.0.1:11436/v1" and
-            bool(_grants()) and life.life() is not None)
+            bool(_grants()) and life.life() is not None and not first_look.takes_it())
 
 
 def _attempts(data):
@@ -210,12 +211,13 @@ def _topic(result, text, *, proposed=False):
     return ""
 
 
-def _text(item):
-    return acquaint.first_use_text(item, route=acquaint.MAC, max_bytes=2 * PASS_BYTES)
+def _text(item, route=acquaint.MAC, bytes_=2 * PASS_BYTES):
+    return acquaint.first_use_text(item, route=route, max_bytes=bytes_)
 
 
-def _publish(root, rows, evidence):
-    """Publish once, complete, without following links or replacing anyone's edits."""
+def _publish(root, rows, evidence, *, name=FILE, busy=None, **read):
+    """Publish once, complete, without following links or replacing anyone's edits (also for brain/first_look.py, whose look
+    at a folder allowed later adds its lines at the end of what stands there)."""
     top = root / life.LEARNED_FROM
     for directory in (root, top.parent, top):
         if directory.is_symlink():
@@ -227,10 +229,18 @@ def _publish(root, rows, evidence):
     with state.closed_file(temp, "x") as f:
         f.write("".join(rows))
     try:
-        if (life.in_force() or not acquaint.on() or _busy() or life.life() != root or
-                any(_text(item) != text for item, text in evidence)):
+        if (life.in_force() or not acquaint.on() or (busy or _busy)() or life.life() != root or
+                any(_text(item, **read) != text for item, text in evidence)):
             return False
-        os.link(temp, top / FILE, follow_symlinks=False)
+        if name != FILE and os.path.lexists(top / name):
+            if (top / name).is_symlink():
+                return False
+            with open(os.open(top / name, os.O_RDWR | os.O_APPEND | os.O_NOFOLLOW), "rb+") as f:
+                if f.seek(0, os.SEEK_END) and (f.seek(-1, os.SEEK_END), f.read(1))[1] != b"\n":
+                    rows = ["\n", *rows]
+                f.write("".join(rows).encode())
+            return True
+        os.link(temp, top / name, follow_symlinks=False)
         return True
     finally:
         temp.unlink(missing_ok=True)

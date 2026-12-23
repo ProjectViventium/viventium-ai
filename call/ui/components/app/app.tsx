@@ -25,6 +25,7 @@ import { Toaster } from '@/components/ui/sonner';
 import { useSpeakerOff } from '@/hooks/use-speaker';
 import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
+import { EARLY, ONE_CHANNEL, endsAsSheListens } from '@/lib/first-words';
 import { holdMicrophoneWish } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
@@ -172,9 +173,10 @@ export function App({
           // this as on, its default, and cancels against the Mac's own output.
           // @ts-expect-error The pinned SDK types only describe boolean echo cancellation.
           echoCancellation: { ideal: 'remote-only' },
+          ...ONE_CHANNEL,
           ...(input && input !== 'default' && { deviceId: { exact: input } }),
         },
-        publishDefaults: { stopMicTrackOnMute: true },
+        publishDefaults: { stopMicTrackOnMute: true, ...EARLY },
         ...(nativePair() && {
           reconnectPolicy: new PairedReconnectPolicy(new DefaultReconnectPolicy()),
         }),
@@ -182,6 +184,7 @@ export function App({
     [input] // (read once, when the page opens: a pick made here goes to the room by itself)
   );
   useEffect(() => keepMicrophonePreferences(ownRoom), [ownRoom]);
+  useEffect(() => endsAsSheListens(ownRoom), [ownRoom]);
   useEffect(
     () =>
       holdMicrophoneWish(ownRoom.localParticipant, [

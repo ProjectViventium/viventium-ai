@@ -650,7 +650,8 @@ class Runtime:
         self.root = root
         # Imports used after the exchange must resolve before the stage path moves.
         from core.backup import restore_update
-        self._restore_update = restore_update
+        from core.worker_store import mend
+        self._restore_update, self._mend = restore_update, mend
         from core.paths import home as fixed
         self.home = Path(home) if home is not None else fixed(root)
 
@@ -715,6 +716,17 @@ class Runtime:
         if alive or states:
             raise RuntimeError('Viventium AI did not stop: ' + str(alive + [str(p) for p in states]))
 
+    def up(self):
+        """Her start, once more when a power cut had damaged a database of her Workers: every release up to 0.5.3 (159) ends
+        its start there and cannot mend it, so an update cut short could neither go back nor go on, nor any later one."""
+        try:
+            return self.run(self.root, 'up')
+        except subprocess.CalledProcessError:
+            if self.mark() or not [line for state in sorted((self.home / 'brain').glob('state-*'))
+                                   if not running_instance(state) for line in self._mend(state)]:
+                raise
+        self.run(self.root, 'up')
+
     def start(self, same_as=None, judge=True):
         """Release-owned waits and mind_answers are the health gate. A start that stops at the step the old release
         stood at before the switch (`same_as`), or at the person's own step when the old release stood there or before
@@ -728,7 +740,7 @@ class Runtime:
         # (vx clears the mark only part-way into `up`: a start that fails before that must never read the old one's)
         (self.home / 'logs/blocked').unlink(missing_ok=True)
         try:
-            self.run(self.root, 'up')
+            self.up()
         except subprocess.CalledProcessError as error:
             kind, mark = self.blocked(), (self.mark() or '').split()
             if kind is not None and kind == same_as:

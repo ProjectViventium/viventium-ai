@@ -1,0 +1,95 @@
+diff --git a/scripts/host.py b/scripts/host.py
+index 22e0cbb..063727b 100644
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -439,17 +439,20 @@ def serve(state: Path) -> None:
+                     connection, _ = server.accept()
+                 except socket.timeout:
+                     continue
+-                with connection:
+-                    connection.settimeout(3)
+-                    request = connection.recv(64).decode()
+-                    payload = {"status": "running", "instance": instance, "ports": config["ports"], "checkout": str(ROOT),
+-                               "path": env.get("PATH", "")}
+-                    if request == "stop":
+-                        running = False
+-                        payload["status"] = "stopping"
+-                    elif request == "doctor":
+-                        payload["health"] = probe(config, instance, env)
+-                    connection.sendall(json.dumps(payload).encode())
++                try:  # A caller that hung up or says nothing ends its own question, never the service.
++                    with connection:
++                        connection.settimeout(3)
++                        request = connection.recv(64).decode()
++                        payload = {"status": "running", "instance": instance, "ports": config["ports"], "checkout": str(ROOT),
++                                   "path": env.get("PATH", "")}
++                        if request == "stop":
++                            running = False
++                            payload["status"] = "stopping"
++                        elif request == "doctor":
++                            payload["health"] = probe(config, instance, env)
++                        connection.sendall(json.dumps(payload).encode())
++                except OSError:
++                    continue
+     except Exception as exc:
+         error = str(exc)
+     finally:
+diff --git a/tests/test_host_activation.py b/tests/test_host_activation.py
+index 2628d13..e0a5b5d 100644
+--- a/tests/test_host_activation.py
++++ b/tests/test_host_activation.py
+@@ -358,6 +358,54 @@ class LocalUnlockTests(unittest.TestCase):
+         self.assertEqual(captured["PATH"], service_path)
+         self.assertEqual(captured["GLASSHIVE_DEFAULT_EXECUTION_MODE"], "host")
+ 
++    def test_a_caller_that_hangs_up_or_says_nothing_never_ends_the_service(self):
++        """On a busy machine a health look took longer than its caller waits (3 s): the answer met a closed socket, and that
++        error ended the service and every running job with it."""
++        import threading
++        import time
++        ports = {}
++        for name in host.DEFAULT_PORTS:
++            with socket.socket() as sock:
++                sock.bind(("127.0.0.1", 0))
++                ports[name] = sock.getsockname()[1]
++        state = Path(self.temp.name).resolve() / "service-state"
++        host.configuration(state, ports)
++        host.private_dir(state / "logs")
++        key, jwks = host.assertion_paths(state)
++        host.private_dir(key.parent)
++        key.write_text("synthetic private key")
++        jwks.write_text(json.dumps({"keys": [{"kty": "RSA", "n": "x", "e": "AQAB", "kid": "xperfect-local-test"}]}))
++        sleeper = [sys.executable, "-c", "import time; time.sleep(60)"]
++        looks = []
++
++        def probe(*_):
++            looks.append(1)
++            time.sleep(0.5 if len(looks) > 1 else 0)  # (the first one is the start's own)
++            return {name: True for name in host.DEFAULT_PORTS}
++        with patch.object(host.signal, "signal"), patch.object(host, "probe", side_effect=probe), \
++                patch.object(host, "commands", return_value={name: list(sleeper) for name in host.DEFAULT_PORTS}):
++            umask = os.umask(0o077)
++            os.umask(umask)
++            service = threading.Thread(target=host.serve, args=(state,), daemon=True)
++            service.start()
++            try:
++                deadline = time.monotonic() + 20
++                while not host.control(state, "status") and time.monotonic() < deadline:
++                    time.sleep(0.05)
++                with socket.socket(socket.AF_UNIX) as gone:
++                    gone.connect(host.control_path(state))
++                    gone.sendall(b"doctor")
++                with socket.socket(socket.AF_UNIX) as silent:
++                    silent.connect(host.control_path(state))
++                    time.sleep(3.6)
++                self.assertEqual((host.control(state, "status") or {}).get("status"), "running")
++                self.assertFalse(json.loads((state / "startup.json").read_text()).get("error"))
++            finally:
++                os.umask(umask)
++                host.control(state, "stop")
++                service.join(20)
++        self.assertFalse(service.is_alive())
++
+     def test_private_config_cannot_redirect_signing_or_trust(self):
+         # config.json env reaches environment() unfiltered; the role split must still win.
+         config = {**self.config, "env": {

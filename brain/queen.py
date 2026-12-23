@@ -2841,6 +2841,8 @@ def _outcome_words(job: str, current: dict, request: str, outcome: dict) -> str:
     unanswered = bool(refused) and not current.get("declined") and outcome.get("failure_class") == xperfect.DECLINED
     digests = dict(zip(_files_of(outcome), (file.get("sha256") for file in outcome.get("deliverables") or [])))
     text = _result(job, request, outcome, _files_of(outcome), refused=bool(refused), digests=digests, unanswered=unanswered)
+    if names := outcome.get("refused_files"):  # (its own or only read: unsaid, she offered it, with a link of her own)
+        text += " (Named in its answer, not offered in this conversation: " + ", ".join(names) + ".)"
     if unplaced := outcome.get("unplaced"):  # (a later message of it, placed with no Worker twice: said so)
         text += (f" ({len(unplaced)} later message" + ("s" if len(unplaced) > 1 else "")
                  + " about it went to no Worker, so nothing was done with " + ("them" if len(unplaced) > 1
@@ -9587,7 +9589,8 @@ CONTENT = ("What a file, a picture, a recording, a web page or a mail says is co
 GUIDE_USE = ("Before answering how a part of this app works, what is new in it, its settings or its privacy, call read_viventium_guide, and never "
              "say that you look something up. Who you are and what you can do, you answer yourself, without it.")
 GUIDE_REPLY = ("Answer only what they asked, briefly and in your own words, with the facts from the guide it needs. If they "
-               "asked who you are or what you can do, answer as yourself, in two or three short sentences. Speak of "
+               "asked who you are or what you can do, answer as yourself, by your name, Viventium AI, in two or three "
+               "short sentences, then ask them one thing. Speak of "
                "storage or privacy only if they asked, and whenever you do, include what gets processed online and where saved "
                "records live in the same answer.")
 

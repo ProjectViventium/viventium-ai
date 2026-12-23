@@ -26,6 +26,7 @@ from livekit.agents import NOT_GIVEN, AgentServer, AgentSession, JobContext, Job
 from livekit.agents.llm import ChatMessage, ImageContent, ToolError, ToolResult  # noqa: E402
 from livekit.agents.voice import room_io  # noqa: E402
 from livekit.plugins import silero  # noqa: E402
+from livekit.rtc._proto.track_pb2 import AudioTrackFeature  # noqa: E402  (as livekit-agents' own room input reads it)
 
 # Importing the plugin registers both inference runners, which LiveKit loads before registering the agent.
 # An incomplete private cache must leave these optional runners out of this worker's startup entirely.
@@ -56,7 +57,7 @@ from speech import live as live_voice  # noqa: E402
 from brain import live_mind  # noqa: E402
 from speech import sounds  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
-from call.ears import ears as without_fillers, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
+from call.ears import FirstWords, ears as without_fillers, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
 
 TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
 disk = OrderedIO()
@@ -196,6 +197,8 @@ MOST_CALLS = max(1, int(os.environ.get("VX_MOST_CALLS", "3")))  # (talking at on
 # yet (the page's viv.seen is new), so a hidden page waits the same. Few stretches back it: change it here.
 AWAY_AFTER = 25 * 60
 HEARING_STAYS = 120  # s: how long her hearing, once woken, is left as it is (call/ears.py wake)
+SPEAKS_FIRST = 0.4  # s: how long her greeting waits for somebody who speaks right at their tap (they_speak_first)
+NO_WORDS = 3.0  # s: and, once a sound at the tap is over, for words in it
 GREETING_REST = 600  # s: a greeting written while her page opens that failed is not tried again sooner (a mind at its limit)
 TOLD_LATE = 5  # s: LiveKit tells her of a page that is back, and shows no track, up to 3 s after it is
 COMES_BACK = 8  # (seconds she waits in a room she found empty: LiveKit's own full rejoin takes a page 2 to 4)
@@ -568,6 +571,9 @@ class His:
 
     def microphone(self, muted: bool = False) -> bool:  # (a published microphone track of his, not muted unless muted)
         return any(_microphone(p, muted_too=muted) for p in self.sources())
+
+    def brings_words(self) -> bool:  # (his microphone comes with what was said before it reached her: call/ears.py FirstWords)
+        return any(AudioTrackFeature.TF_PRECONNECT_BUFFER in t.audio_features for p in self.sources() for t in p.track_publications.values())
 
     def ears(self) -> str | None:  # (whom her ears follow: a leg of his page while it publishes a microphone, else the page)
         return next((p.identity for p in self.sources() if self.leg(p) and _microphone(p)), self.page())
@@ -1178,9 +1184,15 @@ async def call(ctx: JobContext) -> None:
     # LiveKit's own states, at its own times (telemetry), only where they tell something: his voice detected while hers
     # plays, and hers stopping (paused or cut) while he speaks: a barge-in (tests/timeline.barge_ins). A pause with no
     # words after it is a false interruption, and she resumes.
+    @session.on("user_input_transcribed")
+    def _on_heard(ev) -> None:
+        if ev.transcript.strip():
+            first_words.heard = True
+
     @session.on("user_state_changed")
     def _on_user_state(ev) -> None:
         if ev.new_state == "speaking" and voice["on"]:
+            spoke.set()
             they_began()
             first = queen.first_speech
             if first is not None and not first.done():
@@ -1256,8 +1268,15 @@ async def call(ctx: JobContext) -> None:
     @session.on("error")
     def _on_error(ev) -> None:
         note("error", source=type(ev.source).__name__, error=str(ev.error))
-        if type(ev.error).__name__ == "LLMError" and getattr(ev.error, "recoverable", True) is False:
+        kind = type(ev.error).__name__
+        if kind == "LLMError" and getattr(ev.error, "recoverable", True) is False:
             failed_mind["at"] = time.time()
+        if kind in ("LLMError", "TTSError"):
+            # Never what ends the conversation: the fourth in a row closed it for good while they typed, and on a call whose
+            # online voice was out of reach with her mind, and the page stayed mute, both long back (tests/page_outage_test.py).
+            # LiveKit's own way (its events page, "Continue after an error"): she asks her mind and her voice anew for each
+            # reply. Her hearing is one stream for the whole call, so it keeps LiveKit's limit, as before.
+            ev.error.recoverable = True
 
     def _track(publication, participant) -> None:  # (telemetry: what a caller publishes; in a typed chat, nothing)
         note("track", track=rtc.TrackKind.Name(publication.kind), who=participant.identity[-8:])
@@ -1541,6 +1560,8 @@ async def call(ctx: JobContext) -> None:
             return
         voice["on"] = on
         if on:
+            spoke.clear()
+            first_words.heard = False
             hearing_ready()
         told_menu(call=on)  # (a call now, or not: its place among the calls at once is kept or freed)
         session.input.set_audio_enabled(on)
@@ -1582,11 +1603,41 @@ async def call(ctx: JobContext) -> None:
             if opening and voice["opened"] and not voice["greeted"] and not said_here["any"] and queen.first_speech is None:
                 voice["greeted"] = True  # nothing said yet: it opens as a call does, once
                 # (beside this lock, as her replies are: a hang-up while she greets is seen at once, and the next call starts)
-                opener = asyncio.create_task(queen.greet([], []))
+                opener = asyncio.create_task(greet([], []))
                 moving.add(opener)
                 opener.add_done_callback(moving.discard)
 
     moving: set[asyncio.Task] = set()
+    spoke, first_words = asyncio.Event(), FirstWords()  # (somebody spoke since her ears opened; and from before)
+
+    async def they_speak_first() -> bool:
+        """As a call opens: do they speak already, right at their tap or before she was there (their microphone then
+        brings those words)? She listens to them, and greets nobody over their words. A sound without words (a cough) is
+        not that: NO_WORDS after it she greets."""
+        wait = SPEAKS_FIRST
+        if his.brings_words():
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(first_words.given.wait(), 4)
+            wait += first_words.seconds / 20  # (her voice detection goes through them many times faster than they were said)
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(spoke.wait(), wait)
+        still = time.monotonic()
+        while spoke.is_set() and not (first_words.heard or said_here["any"]) and session.current_speech is None:
+            if session.user_state == "speaking" or getattr(ears, "asked", 0):  # (her hearing may take seconds to wake)
+                still = time.monotonic()
+            elif time.monotonic() - still > NO_WORDS:
+                if queen.opening is not None and queen.opening.cancelled():
+                    queen.opening = None  # (given up for that sound by they_began: she writes it now)
+                return False
+            await asyncio.sleep(0.05)
+        if spoke.is_set():
+            note("greeting", ahead=False, said=False)
+        return spoke.is_set()
+
+    async def greet(ready: list, running: list, already_opened: bool = False) -> None:
+        if not already_opened and voice["on"] and queen.call_mode == "talk":
+            already_opened = await they_speak_first()
+        await queen.greet(ready, running, already_opened=already_opened)
 
     async def place_to_talk() -> bool:
         """Whether this room may talk now (core/live.take_call: at most MOST_CALLS at once). A place check that fails
@@ -1923,6 +1974,7 @@ async def call(ctx: JobContext) -> None:
         return
     greeting_ready()  # (her page is here: beside her start, never waited for)
     await session.start(room=ctx.room, agent=queen, room_options=options)
+    first_words.keep(session, ctx.room, late=his.microphone())
     hearing_ready()
 
     # A room opened inside the conversation pause (a phone's cold return, the menu bar opened again, a call after
@@ -2111,7 +2163,7 @@ async def call(ctx: JobContext) -> None:
         async def stop_hello() -> None:
             hello.cancel()
         ctx.add_shutdown_callback(stop_hello)
-    await queen.greet(ready, running, already_opened=setup is not None or said_here["any"] or (resuming and voice["on"]))
+    await greet(ready, running, already_opened=setup is not None or said_here["any"] or (resuming and voice["on"]))
 
     async def keep_telling() -> None:
         """Every 20 s while she can tell here, and at once when a job is let go elsewhere (core/jobs.ring: a result

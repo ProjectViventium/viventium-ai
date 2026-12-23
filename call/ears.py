@@ -17,6 +17,7 @@ The plugin's own request, errors and language stay as they are: only the answer 
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import io
 import os
@@ -27,6 +28,7 @@ import wave
 FILLERS = frozenset(("thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching",
                      "thank you for watching", "you", "bye", "bye bye"))
 SURE = -0.25  # (avg_logprob: below it, a lone filler was not speech)
+FIRST_WORDS = 5.0  # (seconds: how long words said before she was there wait for her ears to open)
 SHORT = 2.0  # (seconds of sound: a line this short, or one dropped, is noted)
 
 
@@ -51,7 +53,11 @@ def ears(made, note, where):
     transcriptions = client.audio.transcriptions
 
     async def create(*, file, **asked):
-        answer = await transcriptions.create(file=file, **asked)
+        made.asked = getattr(made, "asked", 0) + 1  # (a sound is out for its words: FirstWords' hold waits for them)
+        try:
+            answer = await transcriptions.create(file=file, **asked)
+        finally:
+            made.asked -= 1
         try:
             return heard(answer, file, note, where)
         except Exception:  # noqa: BLE001 (keep the user's words if this filter fails)
@@ -76,6 +82,41 @@ async def wake(made, note) -> None:
                                                  language=os.environ.get("STT_LANGUAGE", "en"),
                                                  extra_body={"vad": "false"}, timeout=60)
         note("hearing_ready", seconds=round(time.monotonic() - began, 2))
+
+
+class FirstWords:
+    """Their first words, said while she was on her way or their microphone was, come with it (LiveKit's own pre-connect
+    buffer: call/ui/lib/first-words.ts, ios/Light/Sources/Call.swift), some tenths of a second before her ears open: a
+    place to talk is asked for first. LiveKit drops whatever reaches closed ears, so the words wait for hers. Their
+    microphone off again meanwhile, or her ears still closed after FIRST_WORDS (every place taken): the words go."""
+
+    def __init__(self) -> None:
+        self.given, self.seconds = asyncio.Event(), 0.0  # (handed to her ears, and how long they are)
+        self.heard = False  # (words of theirs were heard in this room: the greeting's hold, call/agent.py they_speak_first)
+
+    def keep(self, session, room, late: bool) -> None:  # (late: their microphone was on before this, its buffer is past)
+        early = session.room_io._pre_connect_audio_handler
+        take = early.wait_for_data
+        if late:
+            self.given.set()
+
+        def on(track_id: str) -> bool:
+            return any(t.sid == track_id and not t.muted for p in room.remote_participants.values()
+                       for t in p.track_publications.values())
+
+        async def wait_for_data(track_id: str):
+            try:
+                frames, end = await take(track_id), time.monotonic() + FIRST_WORDS
+                while frames and not session.input.audio_enabled:
+                    if time.monotonic() > end or not on(track_id):
+                        frames = []
+                    await asyncio.sleep(0.02)
+                self.seconds = sum(frame.duration for frame in frames)
+                return frames
+            finally:
+                self.given.set()
+
+        early.wait_for_data = wait_for_data
 
 
 def _silence(seconds: float = 0.5, rate: int = 16000) -> bytes:

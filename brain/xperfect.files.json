@@ -1310,7 +1310,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/api.py": {
       "executable": false,
-      "sha256": "572a523e3b796dc7b0a44a8dc582d314f5870b54ecbc579a5df73918c63a53d8"
+      "sha256": "2d8568228da2bca0dc18e49f906dca2e44b756cbc3d35eabe5887f68568ac08e"
     },
     "runtime_phase1/src/workers_projects_runtime/application_boundary.py": {
       "executable": false,
@@ -1330,7 +1330,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/bootstrap.py": {
       "executable": false,
-      "sha256": "b2ae84aa3200ddff3d9b3d116f718ec242963dcc1e9dd11c26336c482979d948"
+      "sha256": "8c7dbcc6b9e08374ca8dfb3ed067b9c462d013949d188e6f173b61701f1ab7a8"
     },
     "runtime_phase1/src/workers_projects_runtime/bootstrap_contributions.py": {
       "executable": false,
@@ -1366,7 +1366,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/control_plane.py": {
       "executable": false,
-      "sha256": "e6ad4cb456ca8d65322420507ed7637303d12da2a79b38f1d72a8bd3741ab530"
+      "sha256": "d453e2a02a80035642da9061c763f6f7c420066f375ffa52b3374f3b8d59396b"
     },
     "runtime_phase1/src/workers_projects_runtime/control_plane_models.py": {
       "executable": false,
@@ -1410,7 +1410,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/deliverables.py": {
       "executable": false,
-      "sha256": "fff447db8e8c10d388e0c1468036b3645ad390e749f89ebce0cdb31d10bf48e1"
+      "sha256": "817a0d40619d73fc5e5068345b75cb84c074d3f05b975d517cee2790f41b8172"
     },
     "runtime_phase1/src/workers_projects_runtime/desktop_chromium_seccomp.json": {
       "executable": false,
@@ -1482,7 +1482,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/grok_runtime.py": {
       "executable": false,
-      "sha256": "9839e813ee655427294408655278367d50405b2ed549c008a3e2f1fcd38f249b"
+      "sha256": "47882b48a29db0d44553c234b1040fe707464bd67c155dfdccc5aa7b1bb06191"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_websocket.py": {
       "executable": false,
@@ -1594,7 +1594,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/native_warm_pool.py": {
       "executable": false,
-      "sha256": "009e213b56ed8cd551e519170cfb21c78592abb9273c3239f26efc2377aa6c7a"
+      "sha256": "0db9852948d509ccac761ce14bec50092c2af41ebec4d89da24928b3df260327"
     },
     "runtime_phase1/src/workers_projects_runtime/openclaw_release.py": {
       "executable": false,
@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "1520496f9270ecb826057a92d93ccaf93b0be4321d5ca73e1e2d9da08a42e600"
+      "sha256": "8e361a30564073ae5304eba20be0421510be9ffc3e25e8f0aaef6c733c5c7b29"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -2130,7 +2130,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/store.py": {
       "executable": false,
-      "sha256": "db6597399083e87d08ef80b572155d34758fc162625da3d1aba53d0c5cd4569e"
+      "sha256": "d07b86fc410a31f14cc554383bcf07e7032d816a0437abd03a72f4d996aeedef"
     },
     "runtime_phase1/src/workers_projects_runtime/terminal_takeover.py": {
       "executable": false,
@@ -2367,6 +2367,10 @@
     "runtime_phase1/tests/test_catalog_lifecycle.py": {
       "executable": false,
       "sha256": "0844ca7a34a9cb0de1e4b405a6d2d9c92e85808245a950a56c864a56457cd002"
+    },
+    "runtime_phase1/tests/test_checkpoint_reaches_the_disk.py": {
+      "executable": false,
+      "sha256": "bdd353d2215133331aa5bda0faf25a512a18b2bda59a625b7f19e7f37000c30b"
     },
     "runtime_phase1/tests/test_claude_effort_contract.py": {
       "executable": false,
@@ -2698,7 +2702,7 @@
     },
     "runtime_phase1/tests/test_grok_native_edit_files.py": {
       "executable": false,
-      "sha256": "7fe6d4390b0358e4d801f4ed24b4a9446ce14be06784d78e8260c158735e4c8f"
+      "sha256": "d9fef33d2807a914a4f504c0990119a1f3f72e46d55b6213fe9c901bb6d5aa5b"
     },
     "runtime_phase1/tests/test_grok_projection.py": {
       "executable": false,
@@ -2742,7 +2746,7 @@
     },
     "runtime_phase1/tests/test_host_login_shell_path.py": {
       "executable": false,
-      "sha256": "83b14eac68ae4aa7903a0fd289c70e5af4d42d6e78be01b91242d73768a0a20a"
+      "sha256": "027f966c8e246c9d997d0074a8e236fe0e569622c18b6bb935778fe769ee1bd2"
     },
     "runtime_phase1/tests/test_host_run_leases.py": {
       "executable": false,
@@ -3174,7 +3178,7 @@
     },
     "runtime_phase1/tests/test_run_output_files.py": {
       "executable": false,
-      "sha256": "e94db6481ee319ca2d15d35bab0566ae396f078d618adb6acad9fa6f1a4d5ddd"
+      "sha256": "e2803fce2bcaf23399d78e28474600e85e110912ec7301f035eacf8469d87229"
     },
     "runtime_phase1/tests/test_runtime_consumer_reliability.py": {
       "executable": false,
@@ -3394,7 +3398,7 @@
     },
     "scripts/host.py": {
       "executable": false,
-      "sha256": "5fde325998228d6ea707ffb322c0d143731d49b60aa7b2e77fbb51513a12a091"
+      "sha256": "4334f9f05db680caf3e36c45d05f68675bf6b95f00bc1a78cb0efeda21d0b9de"
     },
     "scripts/render-capability-comparison.py": {
       "executable": false,
@@ -3414,7 +3418,7 @@
     },
     "tests/test_host_activation.py": {
       "executable": false,
-      "sha256": "e3f23c9d1fd13cb2ea22df77f393c1f99d4dfb10de152c8d0830d786fb6e956a"
+      "sha256": "cca9cecbe2bf389e522eb362d6a7c9b5d18d25e14b68c9b1daccae8eebb76bfe"
     },
     "tests/test_linux_restore.py": {
       "executable": false,
@@ -3636,6 +3640,18 @@
     },
     "xperfect-0071-a-file-handed-over-by-a-copy-is-listed-too.patch": {
       "sha256": "39d2bb4232a172654904897323e16f7d61af85f859a0d6374953393c3688eff7"
+    },
+    "xperfect-0072-no-install-window-from-a-workers-command.patch": {
+      "sha256": "cb53ae5f8eb755296e37c678336f22eb2e42151ce977601231c774e5fb0b95be"
+    },
+    "xperfect-0073-a-file-a-worker-wrote-is-taken-where-it-lies.patch": {
+      "sha256": "3836c860444e14d3254f58ec1bdbadaef5d14eed36e5db66e17731509a0ae084"
+    },
+    "xperfect-0074-a-power-cut-does-not-break-the-runtime-database.patch": {
+      "sha256": "24f84dbecb7c772fe76fbbb4183f00df3450abbdefaae1da7726998d3d012b38"
+    },
+    "xperfect-0075-a-caller-that-hangs-up-never-ends-the-service.patch": {
+      "sha256": "f525f3b23c8fc03208938b52c6a8247c25d4f1360ee83e4f782d2e24ee1de072"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

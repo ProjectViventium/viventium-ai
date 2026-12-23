@@ -467,13 +467,14 @@ def _grok_sync(model, messages, max_tokens, wait, json_out, think, _fast, effort
     return asyncio.run(_grok(model, messages, max_tokens, wait, json_out, think, effort))
 
 
-async def _grok(model, messages, max_tokens, wait, json_out, think, effort="") -> str:
+async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", tells=True) -> str:
     """Her Grok subscription as a helper: the provider's own SDK, never her whole mind (brain/queen). Her Feelings react in
     a program of their own, a new one for each message, and what is loaded there she waits for: all of her mind took
     seconds, and on a small, busy Mac most of the question's whole wait, so a slow answer was given up and asked again.
     As her mind on it (brain/queen._GrokPlan): the sign-in's current token for each request, never sent on to another
     address; a refused one asked once more with a fresh one; turned off, nothing is sent; how it was found is kept on
-    her account; and nothing said of a failure but its class."""
+    her account; and nothing said of a failure but its class. Its server answers 403 for words it will not read too: with
+    tells False a refusal is not kept on her account here (brain/first_look; her mind's own next request finds it)."""
     import httpx2
     import openai
     from core import grok_sign_in as sign_in
@@ -547,7 +548,8 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="") -
     except (openai.APITimeoutError, TimeoutError) as error:
         raise _unavailable(error) from None
     except openai.APIStatusError as error:
-        _grok_found(error.status_code)
+        if tells or error.status_code != 403:
+            _grok_found(error.status_code)
         raise _unavailable(error) from None
     except Exception:  # noqa: BLE001 (it broke off, could not be read, or this Mac failed: the next helper is asked)
         _grok_found(-1)

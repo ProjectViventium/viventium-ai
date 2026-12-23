@@ -1841,9 +1841,10 @@ class XPerfect:
         except (httpx.HTTPError, RuntimeError):
             return ""
 
-    async def deliverables(self, goal: dict) -> list[dict] | None:
+    async def deliverables(self, goal: dict, refused: list[str] | None = None) -> list[dict] | None:
         """File identities from the run's publication record, as xPerfect lists them for the run's attempt
-        (GET /v1/workers/{worker}/runs/{run}/output-files). None means the lookup failed."""
+        (GET /v1/workers/{worker}/runs/{run}/output-files). None means the lookup failed. The names of files its answer
+        named and xPerfect could not take go into `refused`."""
         worker, run = goal.get("worker_id") or "", goal.get("run_id") or ""
         if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,160}", identifier) for identifier in (worker, run)):
             return []
@@ -1854,7 +1855,12 @@ class XPerfect:
                     return None
                 attempt = quote(goal.get("active_attempt_id") or "", safe="")
                 published = await self._call("GET", f"/v1/workers/{worker}/runs/{run}/output-files?attempt_id={attempt}")
-                return await asyncio.to_thread(self._deliverables, record, published)
+                files = await asyncio.to_thread(self._deliverables, record, published)
+                if refused is not None and isinstance(published, dict):
+                    came = {Path(file["relative"]).name for file in files}
+                    names = [item.get("name") for item in published.get("rejected") or [] if isinstance(item, dict)]
+                    refused.extend(n for n in names if isinstance(n, str) and n.isprintable() and n not in came)
+                return files
         except FileNotFoundError:
             return []
         except (httpx.HTTPError, OSError, ValueError, RuntimeError) as error:
@@ -1864,7 +1870,8 @@ class XPerfect:
     async def publications(self, goals: list[dict], *, recheck: str | None = None, expected: dict | None = None) -> dict:
         deadline = time.monotonic() + PUBLICATION_WAIT
         superseded = False
-        results = await asyncio.gather(*(self.deliverables(goal) for goal in goals))
+        refused = [[] for _ in goals]
+        results = await asyncio.gather(*(self.deliverables(goal, names) for goal, names in zip(goals, refused)))
         # Listings have their full timeout. Even a stalled one still needs a final status read.
         remaining = max(PUBLICATION_WAIT / 3, deadline - time.monotonic())
         if recheck is not None:
@@ -1886,7 +1893,9 @@ class XPerfect:
             else:
                 runs.append(goal["run_id"])
                 files.extend(found)
+        missed = list(dict.fromkeys(n for found, names in zip(results, refused) if found is not None for n in names))
         return {"published_runs": runs, "deliverables": files, "pending_publications": pending,
+                **({"refused_files": missed} if missed else {}),
                 **({"status_wait": remaining} if recheck is None else {}),
                 **({"superseded": True} if superseded else {})}
 

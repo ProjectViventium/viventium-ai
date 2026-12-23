@@ -1,0 +1,61 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/control_plane.py b/runtime_phase1/src/workers_projects_runtime/control_plane.py
+index 27b979b..6e29c53 100644
+--- a/runtime_phase1/src/workers_projects_runtime/control_plane.py
++++ b/runtime_phase1/src/workers_projects_runtime/control_plane.py
+@@ -229,6 +229,7 @@ class ControlPlaneStore:
+         connection = sqlite3.connect(self.db_path, timeout=30)
+         try:
+             connection.row_factory = sqlite3.Row
++            connection.execute("PRAGMA checkpoint_fullfsync = ON")  # The runtime database: see Store.
+             connection.execute("PRAGMA foreign_keys = ON")
+             if os.name != "nt":
+                 for path in (
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+index 4a607ad..e693eed 100644
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -1942,6 +1942,11 @@ class Store:
+         )
+         try:
+             conn.row_factory = sqlite3.Row
++            # On macOS fsync() does not order what reaches the drive: after a power cut the
++            # journal could be in use again while the pages a checkpoint copied from it are
++            # lost, and the database is malformed. Checkpoints use F_FULLFSYNC (as Apple's
++            # own SQLite does); elsewhere this changes nothing.
++            conn.execute("PRAGMA checkpoint_fullfsync = ON")
+             conn.execute("PRAGMA foreign_keys = ON")
+             enabled = conn.execute("PRAGMA foreign_keys").fetchone()
+             if enabled is None or int(enabled[0]) != 1:
+diff --git a/runtime_phase1/tests/test_checkpoint_reaches_the_disk.py b/runtime_phase1/tests/test_checkpoint_reaches_the_disk.py
+new file mode 100644
+index 0000000..77490bf
+--- /dev/null
++++ b/runtime_phase1/tests/test_checkpoint_reaches_the_disk.py
+@@ -0,0 +1,27 @@
++"""A power cut must not break the runtime database.
++
++At a checkpoint SQLite copies the journal's pages into the database, syncs it, and uses the journal again from its start. On
++macOS a plain fsync() leaves the drive free to keep the second and lose the first; F_FULLFSYNC does not.
++"""
++from __future__ import annotations
++
++from contextlib import closing
++from pathlib import Path
++
++from workers_projects_runtime.control_plane import ControlPlaneStore
++from workers_projects_runtime.store import Store
++
++
++def test_every_writer_of_the_runtime_database_syncs_its_checkpoints_to_the_disk(tmp_path: Path) -> None:
++    path = str(tmp_path / "runtime.db")
++    store = Store(path)
++    try:
++        with closing(store._open_connection()) as connection:
++            assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
++            assert connection.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
++            # Each commit keeps its plain sync: only a checkpoint can break the file.
++            assert connection.execute("PRAGMA fullfsync").fetchone()[0] == 0
++        with ControlPlaneStore(path)._connect() as connection:
++            assert connection.execute("PRAGMA checkpoint_fullfsync").fetchone()[0] == 1
++    finally:
++        store.close()
