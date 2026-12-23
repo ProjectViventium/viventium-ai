@@ -5,7 +5,7 @@ export type SoulCue = 'remembering' | 'observing' | 'reflecting' | 'searching';
 
 type Band = { id: string; on?: boolean; now?: number };
 type View = {
-  presence?: { shown?: string; face?: string };
+  presence?: { shown?: string; face?: string; art?: string };
   character?: { on?: boolean; bands?: Band[] };
   recent_pending?: boolean;
 };
@@ -62,6 +62,7 @@ export function soulView(settings: View) {
   return {
     shown: settings.presence?.shown === 'soulface' ? ('soulface' as const) : ('dots' as const),
     ...(settings.presence?.face ? { face: settings.presence.face } : {}),
+    ...(settings.presence?.art !== undefined ? { art: settings.presence.art } : {}),
     bands,
     ...(settings.recent_pending === true ? { recentPending: true } : {}),
   };

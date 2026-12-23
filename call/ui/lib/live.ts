@@ -1,8 +1,8 @@
 // What the menu bar changes on this conversation, live (her ears, eyes, Wing and Listen
 // only). Her agent follows it and tells the page on the room's own text stream (topic "viv.live", call/agent.py
 // menu_asked; core/live.py): the microphone on or off (her agent then follows the microphone, as it always does), the
-// mode to show, or a look again at how she is shown (Soulface or the dots, and which face). Typed state only; no imports, so it runs as
-// it is in Node too (tests/live_ask.mjs).
+// mode to show, or a look again at how she is shown (Soulface or the dots, which face, a picture of the person's own). Typed
+// state only; no imports, so it runs as it is in Node too (tests/live_ask.mjs).
 
 export type Live = {
   ears?: boolean;
@@ -10,6 +10,7 @@ export type Live = {
   mode_at?: number;
   presence?: string;
   face?: string;
+  art?: string;
 };
 
 export const LOOK_AGAIN = 'viv:look'; // (presence.tsx looks again at once)
@@ -26,5 +27,5 @@ export function liveAsk(
 ): void {
   if (typeof said.ears === 'boolean') page.microphone(said.ears);
   if (typeof said.mode === 'string' && said.mode) page.mode(said.mode, said.mode_at); // (when it was chosen: lib/mode-choice.ts)
-  if (typeof said.presence === 'string' || typeof said.face === 'string') page.look();
+  if ([said.presence, said.face, said.art].some((moved) => typeof moved === 'string')) page.look();
 }

@@ -9,8 +9,8 @@ Using Terminal? [Install from source](#install-from-source).
 ## 1. Download and open
 
 Open the downloaded disk image and drag **Viventium AI** into **Applications**. Apple has not notarized the app yet,
-so macOS stops the disk image or, later, the app: go to **System Settings › Privacy & Security**, click **Open
-Anyway**, enter your Mac password if prompted, and open it again. macOS asks this at most once for each.
+so the first time you open it macOS says **Not Opened**. Choose **Done**, not Move to Trash. Then go to
+**System Settings › Privacy & Security**, click **Open Anyway** and enter your Mac password if prompted. macOS asks this once.
 
 <img src="images/install-1-download.png" alt="Drag Viventium AI from the left to Applications on the right, along a ribbon of glass. Under it, the Open Anyway step." width="524">
 

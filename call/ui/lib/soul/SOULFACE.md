@@ -9,16 +9,16 @@
 4. Move the pointer over the preview. Try **Love** or **Laugh**, then press again for another take.
    **Stop** returns to the current state. Go back to Conversation to use the same face.
 
-Use art you have permission to use. The limit is 6 MiB and 4096 pixels per side.
+Use art you have permission to use. The limit is 30 MB and 8192 pixels per side.
 The app fits a single still image inside a 384-pixel square. Light and motion respond to
 attention, voice and feelings. One picture has one expression. The two voice previews work with
 both formats. They do not require extra drawings. For a custom renderer, use `frame.hear` for
 attention to incoming sound and `frame.speak` for the reply. Let the mouth settle between words.
 
-Select **My art** to replace or remove it. There is one art slot per browser profile and app
-address. The app keeps a local PNG copy. It does not send the picture to the model or keep the
-original file, its name or its metadata. Removing the copy selects Field and leaves your original
-alone. Clearing site data also removes the copy.
+Select **My art** to replace or remove it. There is one picture for your Mac and its paired iPhones, and
+you can add, replace or remove it on any of them. Your Mac keeps a small PNG copy of it. The app does not
+send the picture to the model or keep the original file, its name or its metadata. Removing it brings
+back the face you had before and leaves your original alone.
 
 ## Draw your own expressions
 

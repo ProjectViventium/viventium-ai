@@ -4,30 +4,34 @@ import { useSyncExternalStore } from 'react';
 import { savedArt } from './soul/art-format.js';
 import { catalog } from './soul/bodies/catalog.js';
 
-// Whether Soulface is on, and which face it is, is one choice for the Mac and its phones: the Mac keeps it (settings/service.py).
-// Each device holds a copy, so that it draws at once, and follows the Mac's.
+// Whether Soulface is on, which face it is and a picture of the person's own are one choice for the Mac and its phones: the
+// Mac keeps them (settings/service.py). Each device holds a copy, so that it draws at once, and follows the Mac's.
 export type SoulBody = keyof typeof catalog;
-export const SOUL_BODIES = Object.keys(catalog) as SoulBody[];
-// The phone offers every face this Mac has. Art stays on the device it was added on.
-export const PHONE_BODIES = SOUL_BODIES.filter((id) => id !== 'art');
+export const SOUL_BODIES = Object.keys(catalog) as SoulBody[]; // (the list of the Mac's pickers and of the phone's)
 const KEY = 'viventium.soul.body';
 const ART = 'viventium.soul.art';
+const NAME = 'viventium.soul.art.name'; // (the Mac's name for that picture; without one it was added before the Mac kept it)
+const STANDS = 'viventium.soul.art.stands'; // (that picture is the face: the iPhone app writes the last face it knows into KEY)
 const SHOWN = 'viventium.soul.shown';
-const BESIDE = 'viventium.soul.beside'; // (the Mac's choice while this device shows a picture of its own instead)
 const PICKED = 'viventium.soul.picked'; // (when a face was last picked by hand on this device)
 const CHANGED = 'viv:soul-body';
-type Choice = { body: SoulBody; art?: string; dots?: boolean };
+type Choice = { body: SoulBody; art?: string; name?: string; dots?: boolean };
 const initial: Choice = { body: 'field' };
-const known = (name?: string | null) => SOUL_BODIES.find((id) => id === name && id !== 'art');
 let current: Choice | undefined;
 let temporary = false;
+let wanted: string | undefined; // (the Mac's face, as last told or picked)
+let taking = ''; // (the picture on its way here)
+let due: string | undefined; // (the picture the Mac last named)
+let given = -Infinity; // (when the picture from before was last handed over)
+let tries = 0;
 
 function saved(): Choice {
   try {
-    const value = window.localStorage.getItem(KEY);
     const art = savedArt(window.localStorage.getItem(ART));
+    const value = window.localStorage.getItem(STANDS) ? 'art' : window.localStorage.getItem(KEY);
     const body = SOUL_BODIES.find((id) => id === value && (id !== 'art' || art)) ?? 'field';
-    return { body, art, dots: window.localStorage.getItem(SHOWN) === 'dots' };
+    const name = (art && window.localStorage.getItem(NAME)) || undefined;
+    return { body, art, name, dots: window.localStorage.getItem(SHOWN) === 'dots' };
   } catch {
     return initial;
   }
@@ -35,7 +39,12 @@ function saved(): Choice {
 
 function refresh() {
   const next = saved();
-  if (next.body !== current?.body || next.art !== current?.art || next.dots !== current?.dots)
+  if (
+    next.body !== current?.body ||
+    next.art !== current?.art ||
+    next.name !== current?.name ||
+    next.dots !== current?.dots
+  )
     current = next;
 }
 
@@ -44,16 +53,17 @@ function snapshot() {
 }
 
 function choose(body: SoulBody) {
-  const { art, body: before, dots } = snapshot();
-  if (!SOUL_BODIES.includes(body) || (body === 'art' && !art) || body === before) return;
+  const now = snapshot();
+  if (!SOUL_BODIES.includes(body) || (body === 'art' && !now.art) || body === now.body) return;
   try {
     window.localStorage.setItem(KEY, body);
-    if (body === 'art') window.localStorage.setItem(BESIDE, before);
-    temporary = false;
+    if (body === 'art') window.localStorage.setItem(STANDS, 'yes');
+    else window.localStorage.removeItem(STANDS);
+    if (!now.art || window.localStorage.getItem(ART) === now.art) temporary = false;
   } catch {
     temporary = true; // Keep the selection for this session if storage is unavailable.
   }
-  current = { body, art, dots };
+  current = { ...now, body };
   window.dispatchEvent(new Event(CHANGED));
 }
 
@@ -64,6 +74,7 @@ function pick(body: SoulBody) {
   } catch {
     // Without storage no other view of this device follows it either.
   }
+  wanted = body;
   choose(body);
 }
 function picking() {
@@ -74,44 +85,98 @@ function picking() {
   }
 }
 
-// The Mac's choice, as last read. A picture of this device's own stays until another face is chosen, here or anywhere.
-// Answers with the face chosen here when the Mac keeps none yet. Only the Mac's own window hands it over: a phone that asked
-// first would put its face on the Mac.
-export function followSoul({ shown, face }: { shown?: string; face?: string }): string | undefined {
-  const { body, art, dots = false } = snapshot();
-  const next = known(face);
-  let own: string | null = null;
+// The picture the Mac keeps, or none: this device's copy, which goes with its name.
+function hold(art?: string, name?: string) {
+  try {
+    if (art && name) {
+      window.localStorage.setItem(ART, art);
+      window.localStorage.setItem(NAME, name);
+    } else {
+      window.localStorage.removeItem(ART);
+      window.localStorage.removeItem(NAME);
+    }
+    temporary = false;
+  } catch {
+    temporary = true;
+  }
+  current = { ...snapshot(), art, name };
+  window.dispatchEvent(new Event(CHANGED));
+}
+
+// Taken away here: a copy the Mac never kept goes too, or it would be handed over again.
+export function takeAway() {
+  if (snapshot().name) return; // (followSoul lets that one go, with the face from before)
+  if (snapshot().body === 'art')
+    choose(wanted && wanted !== 'art' ? (wanted as SoulBody) : 'field');
+  hold();
+}
+
+async function take(name: string, phone: boolean, again = true) {
+  if (taking === name) return;
+  taking = name;
+  try {
+    const from = phone ? '/api/token/settings' : '/api/settings';
+    const reply = await fetch(from + '?art=' + name, { cache: 'no-store' });
+    if (!reply.ok) return;
+    let text = '';
+    const bytes = new Uint8Array(await reply.arrayBuffer());
+    for (let i = 0; i < bytes.length; i += 8192)
+      text += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    const art = savedArt('data:image/png;base64,' + btoa(text));
+    if (!art || taking !== name) return; // (another one, or none, since)
+    hold(art, name);
+    if (wanted === 'art') choose('art');
+  } catch {
+    // Away from the Mac, what is here stays. It is asked for once more, and again with the next look.
+  } finally {
+    if (taking === name) taking = '';
+    const missing = () => due === name && snapshot().name !== name;
+    if (again && missing()) setTimeout(() => missing() && void take(name, phone, false), 3000);
+  }
+}
+
+// The Mac's choice, as last read. Answers with what was chosen or added here when the Mac keeps none yet. Only the Mac's own
+// window hands that over: a phone that asked first would put its face on the Mac.
+export function followSoul(
+  told: { shown?: string; face?: string; art?: string },
+  phone = false
+): { face?: string; art?: string; older?: true } | undefined {
+  const { shown, face, art: kept } = told;
+  const { body, art, name, dots = false } = snapshot();
+  const older = !phone && kept === '' && !name && art; // (added here before the Mac kept it)
+  wanted = face;
+  if (kept !== undefined) due = kept;
   try {
     if (shown) window.localStorage.setItem(SHOWN, shown);
-    if (body === 'art' && next) {
-      own = window.localStorage.getItem(BESIDE) ?? next;
-      window.localStorage.setItem(BESIDE, own);
-    }
-    if (!face && body !== 'art') own = window.localStorage.getItem(KEY);
   } catch {
     // Without storage the choice is followed for this visit.
   }
   if (shown && dots !== (shown === 'dots')) {
-    current = { body, art, dots: !dots };
+    current = { ...snapshot(), dots: !dots };
     window.dispatchEvent(new Event(CHANGED));
   }
-  if (next && next !== own) choose(next);
-  return face ? undefined : known(own);
-}
-
-// A failed replacement must leave the last good picture and selection intact.
-export function saveArt(art?: string) {
-  let body: SoulBody = art ? 'art' : 'field';
-  try {
-    if (!art) body = known(window.localStorage.getItem(BESIDE)) ?? body;
-    if (art) window.localStorage.setItem(ART, art);
-    else window.localStorage.removeItem(ART);
-  } catch {
-    throw new Error('Cannot save art on this device. Check available storage.');
+  if (kept && kept !== name) void take(kept, phone);
+  else if (kept !== undefined) taking = '';
+  const since = Date.now() - given;
+  const hand = older && tries < 3 && since > 30000; // (one that did not arrive is handed over again)
+  if (face && !(older && body === 'art' && (hand || since < 30000))) choose(face as SoulBody);
+  if (kept === '' && name) {
+    if (snapshot().body === 'art') choose('field');
+    hold();
   }
-  current = { ...snapshot(), art };
-  if (current.body !== body) choose(body);
-  else window.dispatchEvent(new Event(CHANGED));
+  let own: string | null = null;
+  try {
+    own = window.localStorage.getItem(KEY);
+  } catch {
+    // Nothing kept here.
+  }
+  const mine = face ? undefined : SOUL_BODIES.find((id) => id === own && id !== 'art');
+  if (hand) {
+    given = Date.now();
+    tries++;
+    return { art, older: true, ...(body === 'art' ? {} : { face: face || body }) };
+  }
+  return mine && { face: mine };
 }
 
 // Audio levels can cause frequent renders. Consult storage only on first use or a preference change.
@@ -122,7 +187,7 @@ export const soulBodyPreference = {
   subscribe(notify: () => void) {
     if (!temporary) refresh();
     const changed = (event: StorageEvent) => {
-      if (event.key !== null && ![KEY, ART, SHOWN].includes(event.key)) return;
+      if (event.key !== null && ![KEY, ART, NAME, STANDS, SHOWN].includes(event.key)) return;
       refresh();
       temporary = false;
       notify();

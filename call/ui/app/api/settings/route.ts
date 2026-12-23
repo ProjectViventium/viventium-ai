@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { statSync } from 'node:fs';
 import { soulView } from '@/lib/soul-signals';
 import { endPhones } from '../token/pairing';
-import { allowed, headers, settings } from './carry';
+import { allowed, headers, picture, settings } from './carry';
 
 // Her settings: what she runs on now (GET) and saving one change (POST). Both are answered by the
 // settings package (settings/service.py), the one owner of what a choice means; this route only carries JSON.
@@ -63,6 +63,7 @@ export async function GET(req: Request) {
   if (!allowed(req, false)) return new NextResponse('Not from here.', { status: 403 });
   try {
     const asked = new URL(req.url).searchParams;
+    if (asked.has('art')) return picture(asked.get('art'));
     const afresh = asked.has('fresh');
     let now = last;
     const moved = !!now && changed(now);

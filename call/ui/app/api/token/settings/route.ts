@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Saved, Settings } from '../../../settings/lib/api';
-import { allowed, fromPhone, headers, settings } from '../../settings/carry';
+import { allowed, fromPhone, headers, picture, settings } from '../../settings/carry';
 import { paired, phoneTag } from '../pairing';
 import { STATE } from '../private';
 import { access, phones, remove } from './access';
@@ -37,6 +37,7 @@ export async function GET(req: Request) {
     if (status) return reply(access(tag));
     if (!approved(req, tag)) return refuse();
     if (asked.has('presence')) return reply(shown());
+    if (asked.has('art')) return picture(asked.get('art'));
     const out = (await settings(['show'])) as Settings;
     return approved(req, tag) ? reply(companion(out)) : refuse();
   } catch {
@@ -50,9 +51,10 @@ export async function POST(req: Request) {
     const tag = mac ? null : phone(req, true);
     if (!mac && !tag) return refuse();
     const size = Number(req.headers.get('content-length'));
-    if (!Number.isSafeInteger(size) || size < 1 || size > 8192) return refuse(400);
+    if (!Number.isSafeInteger(size) || size < 1 || size > 3_400_000) return refuse(400);
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Object.keys(body).length !== 1) return refuse(400);
+    if (size > 8192 && !body.change?.art) return refuse(400); // (only a picture is longer)
     if (mac) {
       if (typeof body.remove !== 'string' || !body.remove) return refuse(400);
       await remove(body.remove);

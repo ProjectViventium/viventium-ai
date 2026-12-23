@@ -42,8 +42,9 @@
 <table>
   <tr>
     <td width="54%" valign="middle">
-      <b>1. Download it</b> and drag it into Applications. macOS stops the disk image or the app
-      the first time: go to <b>System Settings › Privacy &amp; Security</b> and click <b>Open Anyway</b>.<br><br>
+      <b>1. Download it</b> and drag it into Applications. When macOS says
+      <b>Not Opened</b>, choose <b>Done</b>, not Move to Trash. Then go to
+      <b>System Settings › Privacy &amp; Security</b> and click <b>Open Anyway</b>.<br><br>
       <b>2. Connect one AI account</b> you already have. One is enough.<br><br>
       <b>3. Say hello.</b> The conversation opens by itself.<br><br>
       <a href="docs/install.md">Each step, with a picture</a>
@@ -107,8 +108,8 @@ The talk never waits for the work.
 
 **Download.** [`Viventium-AI.dmg`](https://github.com/ProjectViventium/viventium-ai/releases/latest/download/Viventium-AI.dmg).
 Open the disk image, drag **Viventium AI** into **Applications** and open it from there. Apple has not notarized the app
-yet, so macOS stops the disk image or the app the first time: go to **System Settings › Privacy & Security**, click
-**Open Anyway**, enter your Mac password if prompted, and open it again.
+yet, so the first time macOS says **Not Opened**. Choose **Done**, not Move to Trash. Then go to
+**System Settings › Privacy & Security**, click **Open Anyway** and enter your Mac password if prompted.
 Viventium AI uses the tools already on your Mac and downloads what it needs.
 [Each step, with a picture](docs/install.md).
 
@@ -118,7 +119,8 @@ Viventium AI uses the tools already on your Mac and downloads what it needs.
 brew install --cask projectviventium/tap/viventium-ai
 ```
 
-macOS stops the app the first time here too: go to **System Settings › Privacy & Security** and click **Open Anyway**.
+macOS says **Not Opened** the first time here too: choose **Done**, then go to **System Settings › Privacy & Security** and
+click **Open Anyway**.
 
 ### From the source
 

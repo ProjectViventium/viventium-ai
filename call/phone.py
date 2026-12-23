@@ -101,6 +101,7 @@ HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", 
 UNSAID = HOP | NEARBY_HEADERS | {MARK.lower(), VISIT_MARK.lower(), "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port",
                 "x-real-ip"}
 LONGEST = 1 << 20  # (a phone sends the page a code or a call's settings: never more than this)
+PICTURE = 3_400_000  # (but for a face's own picture, on its way to Settings: app/api/token/settings/route.ts)
 # Never carried through the doors /call opened on another Wi-Fi: pairing (on the home Wi-Fi only), and this Mac's own
 # pages and what the page offers to hear or set up (a call going needs none of them).
 NOT_ON_VISIT = ("/pair", "/api/token/pair", "/api/token/settings",
@@ -398,7 +399,7 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
                 raise ValueError
         except ValueError:
             return self._refuse(400, "Not a request this door carries.")
-        if length > LONGEST:
+        if length > (PICTURE if route == "/api/token/settings" else LONGEST):
             return self._refuse(413, "That is more than the page takes.")
         body = self.rfile.read(length) if length else b""
         if len(body) != length:

@@ -54,7 +54,7 @@ export function usePresence(): Choice {
           const reply = await fetch('/api/token/settings?presence=1', { cache: 'no-store' });
           const told = reply.ok ? await reply.json() : {};
           // (a face just picked in this phone's Settings is still on its way to the Mac: asked again when it is there)
-          if (mine === turn && !soulBodyPreference.picking()) followSoul(told);
+          if (mine === turn && !soulBodyPreference.picking()) followSoul(told, true);
         } catch {
           // Away from the Mac, its last choice stays.
         }
@@ -104,7 +104,7 @@ export function usePresence(): Choice {
         else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
         // (the Mac keeps the face its own window had before it kept one; a phone only follows)
         const own = soulBodyPreference.picking() ? undefined : followSoul(value);
-        if (own) void save({ face: own });
+        if (own) void save(own);
         setChoice(value);
       } catch {
         if (!request.signal.aborted && latest === before)

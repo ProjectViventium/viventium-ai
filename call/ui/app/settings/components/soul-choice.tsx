@@ -19,7 +19,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { prepareArt } from '@/lib/soul-art';
-import { PHONE_BODIES, SOUL_BODIES, type SoulBody, saveArt, useSoulBody } from '@/lib/soul-choice';
+import { SOUL_BODIES, type SoulBody, takeAway, useSoulBody } from '@/lib/soul-choice';
 import { soulView } from '@/lib/soul-signals';
 import { isSheet } from '@/lib/soul/art-format.js';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
@@ -131,9 +131,9 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
     setError('');
     setBusy(true);
     try {
-      const pixels = file ? await prepareArt(file) : undefined;
-      if (request.current !== id) return;
-      saveArt(pixels);
+      const pixels = file ? await prepareArt(file) : '';
+      if (request.current !== id || !(await save({ art: pixels }))) return;
+      if (!pixels) takeAway();
       setGuide(false);
       setFailed(false);
     } catch (e) {
@@ -247,56 +247,53 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
         />
         <div className="vs-soul-forms">
           <div role="radiogroup" aria-label="Soulface">
-            {(settings.companion ? PHONE_BODIES : SOUL_BODIES)
-              .filter((id) => id !== 'art' || art)
-              .map((id) => (
-                <label key={id}>
-                  <input
-                    type="radio"
-                    name={name}
-                    checked={id === body}
-                    onChange={() => {
-                      setError('');
-                      choose(id);
-                      if (id !== 'art')
-                        save({ face: id }, (s) => ({
-                          ...s,
-                          presence: { ...s.presence, face: id },
-                        }));
-                      setFailed(false);
-                    }}
+            {SOUL_BODIES.filter((id) => id !== 'art' || art).map((id) => (
+              <label key={id}>
+                <input
+                  type="radio"
+                  name={name}
+                  checked={id === body}
+                  onChange={() => {
+                    setError('');
+                    choose(id);
+                    save({ face: id }, (s) => ({
+                      ...s,
+                      presence: { ...s.presence, face: id },
+                    }));
+                    setFailed(false);
+                  }}
+                />
+                {id === 'art' ? (
+                  <span
+                    className="vs-soul-art"
+                    data-sheet={art && isSheet(art)}
+                    aria-hidden
+                    style={{ backgroundImage: `url("${art}")` }}
                   />
-                  {id === 'art' ? (
-                    <span
-                      className="vs-soul-art"
-                      data-sheet={art && isSheet(art)}
-                      aria-hidden
-                      style={{ backgroundImage: `url("${art}")` }}
-                    />
-                  ) : (
-                    <Shape body={id} />
-                  )}
-                  {catalog[id].name}
-                  {id === body && <Check aria-hidden size={14} strokeWidth={2.4} />}
-                </label>
-              ))}
+                ) : (
+                  <Shape body={id} />
+                )}
+                {catalog[id].name}
+                {id === body && <Check aria-hidden size={14} strokeWidth={2.4} />}
+              </label>
+            ))}
           </div>
-          {!settings.companion && !art && (
+          {!art && (
             <button
               className="vs-soul-add"
               type="button"
               disabled={busy}
               onClick={() => picker.current?.click()}
-              title="PNG, JPEG, WebP or a nine-pose .soul.png · Saved only on this device"
+              title="PNG, JPEG, WebP or a nine-pose .soul.png · Kept on your Mac"
             >
               <Plus aria-hidden strokeWidth={1.2} />
               {busy ? 'Opening…' : 'Add art'}
             </button>
           )}
         </div>
-        {!settings.companion && body === 'art' && (
+        {body === 'art' && (
           <div className="vs-soul-manage">
-            <span>{art && isSheet(art) ? '9 poses · On this device' : 'On this device'}</span>
+            <span>{art && isSheet(art) ? '9 poses · On your Mac' : 'On your Mac'}</span>
             <button type="button" disabled={busy} onClick={() => picker.current?.click()}>
               Replace art
             </button>
@@ -321,11 +318,9 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
                     : 'Preview animations'}
               </span>
               {!playing ? (
-                settings.companion ? null : (
-                  <button type="button" aria-expanded={guide} onClick={() => setGuide(!guide)}>
-                    Art guide <ChevronDown size={14} aria-hidden />
-                  </button>
-                )
+                <button type="button" aria-expanded={guide} onClick={() => setGuide(!guide)}>
+                  Art guide <ChevronDown size={14} aria-hidden />
+                </button>
               ) : (
                 <button type="button" onClick={() => play(undefined)} aria-label="Stop preview">
                   <Square size={11} fill="currentColor" aria-hidden />
@@ -336,7 +331,8 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
             {guide && !playing && (
               <div className="vs-soul-guide">
                 <div>
-                  Choose a PNG, JPEG or WebP to make it move. Your art stays on this device.
+                  Choose a PNG, JPEG or WebP to make it move. Your art stays on your Mac and its
+                  paired phones.
                 </div>
                 <div>
                   For changing expressions, draw nine poses in a square grid. Save as{' '}
@@ -348,7 +344,7 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
                     <li key={id}>{label}</li>
                   ))}
                 </ol>
-                <span>Up to 6 MB and 4096 pixels per side.</span>
+                <span>Up to 30 MB and 8192 pixels per side.</span>
               </div>
             )}
             {samples.map(([id, label, Icon]) => (

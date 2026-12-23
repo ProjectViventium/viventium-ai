@@ -25,8 +25,9 @@ cask "viventium-ai" do
       ]
 
   caveats <<~EOS
-    Viventium AI is not signed by Apple yet, so macOS stops its first open once.
-    Open System Settings, then Privacy & Security, click Open Anyway and enter your Mac password.
+    Viventium AI is not signed by Apple yet, so the first time macOS says "Not Opened".
+    Choose Done, not Move to Trash. Then open System Settings, Privacy & Security, click Open Anyway
+    and enter your Mac password.
     After that it opens like any other app.
   EOS
 end

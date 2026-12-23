@@ -192,6 +192,7 @@ export type Settings = {
     chosen: 'dots' | 'soulface';
     shown: 'dots' | 'soulface';
     face: string; // one for the Mac and its phones; '': not chosen yet
+    art: string; // the name the Mac keeps your own picture under; '': none
     soulface: { here: boolean; can?: boolean; install?: Install | null; entry?: string | null };
   };
   channels: {
@@ -309,6 +310,8 @@ export type Change = Partial<{
   call_mode: string;
   presence: 'dots' | 'soulface';
   face: string;
+  art: string; // your own picture, as the page drew it (lib/soul-art.ts); '': taken away
+  older: true; // (that picture is from before the Mac kept one: it never replaces one it has)
   workers_note: string;
   login: boolean;
   menubar: boolean;

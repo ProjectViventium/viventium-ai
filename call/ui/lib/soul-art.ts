@@ -1,7 +1,10 @@
 import { savedArt } from './soul/art-format.js';
 
+// A phone's own photos are up to 8064 points wide. Only the small copy made here leaves the page.
+const SIDE = 8192;
+
 export async function prepareArt(file: File) {
-  if (file.size > 6 * 1024 * 1024) throw new Error('Choose an image under 6 MB.');
+  if (file.size > 30 * 1024 * 1024) throw new Error('Choose an image under 30 MB.');
   const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
   const header = String.fromCharCode(...bytes);
   const png = header.startsWith('\x89PNG\r\n\x1a\n');
@@ -20,8 +23,8 @@ export async function prepareArt(file: File) {
       image.src = source;
     });
     const { naturalWidth: w, naturalHeight: h } = image;
-    if (!w || !h || Math.max(w, h) > 4096)
-      throw new Error('Choose a smaller image, up to 4096 × 4096.');
+    if (!w || !h || Math.max(w, h) > SIDE)
+      throw new Error('Choose a smaller image, up to 8192 × 8192.');
     if (sheet && (!png || w !== h || w % 3 !== 0))
       throw new Error('Use a square PNG with three equal rows and columns.');
     const canvas = document.createElement('canvas');

@@ -460,9 +460,12 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
     could take it (he is on a call: Telegram leaves it to the call; ahead). One spoken on a call he may have left (spoken)
     is Telegram's: a call or typed page never takes it while Telegram can tell it. A job owed only a file (told, its
     file not yet shown) goes to a channel that can show it: never one with no screen (`files` False: her voice in the
-    menu bar), and to a typed page even while a call is live (that call may have no screen)."""
+    menu bar), and to a typed page even while a call is live (that call may have no screen). A job still at work that no
+    other channel here would follow goes to an open page though nobody types in it (`approvals_only`): its Worker may be
+    asking, and unheard its request runs out (seen: her window loaded again while the job began; its card never came)."""
     first = ahead(channel) if channel else ""
-    telegram = channel in ("call", "typed") and "telegram" in _live(others=True)
+    others = _live(others=True) if channel in ("call", "typed") else set()
+    telegram = "telegram" in others
     with _locked() as jobs:
         mine = []
         for job in jobs.values():
@@ -487,7 +490,8 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
                          and (job.get("telling") or {}).get("version") == job.get("version"))
             if file_debt and not files:
                 continue
-            if approvals_only and not (page_approval or file_debt):
+            unheard = channel == "typed" and page_approvals and not others and working(job)
+            if approvals_only and not (page_approval or file_debt or unheard):
                 continue
             if page_approval and (not page_approvals or channel not in ("call", "typed")):
                 continue

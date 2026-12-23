@@ -578,11 +578,11 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
   const chipKeys = useChoiceKeys<HTMLDivElement>();
   const colors = c.bands.map((b) => b.color);
   // The switch and the face are one choice for the Mac and its phones: this device's copy follows it.
-  const { chosen, face } = settings.presence;
+  const { chosen, face, art } = settings.presence;
   useEffect(() => {
-    const own = followSoul({ shown: chosen, face });
-    if (own && !settings.companion) save({ face: own });
-  }, [chosen, face, save, settings.companion]);
+    const own = followSoul({ shown: chosen, face, art }, settings.companion);
+    if (own && !settings.companion) save(own);
+  }, [chosen, face, art, save, settings.companion]);
   const one = c.bands.find((b) => b.id === picked) ?? c.bands[0];
   const own: Nature = {
     id: 'custom',

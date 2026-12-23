@@ -18,7 +18,7 @@ import { useSessionContext } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
 import { Filaments } from '@/components/app/filaments';
 import { watchWork } from '@/hooks/use-soul-work';
-import { PHONE_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
+import { SOUL_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
 import { type FaceSize, faceSize } from './conversation-state';
 import './soul.css';
@@ -329,7 +329,7 @@ function Destinations({ report }: { report: Report }) {
 }
 
 function PhoneBody() {
-  const [body, choose] = useSoulBody();
+  const [body, choose, art] = useSoulBody();
   return (
     <label className="vx-thread-size vx-phone-body">
       <Orbit aria-hidden size={16} />
@@ -342,7 +342,7 @@ function PhoneBody() {
           void save({ face }, true);
         }}
       >
-        {PHONE_BODIES.map((id) => (
+        {SOUL_BODIES.filter((id) => id !== 'art' || art).map((id) => (
           <option key={id} value={id}>
             {catalog[id].name}
           </option>

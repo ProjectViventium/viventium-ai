@@ -2,7 +2,7 @@
 
 ## What it does
 
-Viventium AI is a personal AI and second brain on your Mac. The conversation stays in one place when you switch between typing and talking. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while you keep talking.
+Viventium AI is a personal AI that lives on your Mac, an extension of you. The conversation stays in one place when you switch between typing and talking. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while you keep talking.
 
 ## Settings
 

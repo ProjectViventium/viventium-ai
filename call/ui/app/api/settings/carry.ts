@@ -177,3 +177,17 @@ export function settings(args: string[], input = ''): Promise<unknown> {
 }
 
 export const headers = { 'Cache-Control': 'no-store' };
+
+// The person's own picture for her face, under the name the settings say (settings/art.py): the Mac's own page and a paired
+// phone draw it.
+export function picture(name: string | null): Response {
+  try {
+    if (!/^[0-9a-f]{32}$/.test(name ?? '')) throw new Error();
+    const file = path.join(dataPath('state', ROOT), 'soul-art', `${name}.png`);
+    return new Response(new Uint8Array(readFileSync(file)), {
+      headers: { ...headers, 'Content-Type': 'image/png', 'X-Content-Type-Options': 'nosniff' },
+    });
+  } catch {
+    return new Response(null, { status: 404, headers });
+  }
+}

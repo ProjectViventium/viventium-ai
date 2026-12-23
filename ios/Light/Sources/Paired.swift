@@ -122,7 +122,7 @@ final class Paired {
     // Two verified addresses for one Mac have separate WebKit local storage.
     // Carry only the appearance choices between them. A replacement Mac
     // must join successfully before it can replace the previous preference.
-    /// The name of a face her page offers. The page owns the list; a picture of the person's own stays where it was added.
+    /// The name of a face her page offers. The page owns the list, and a picture of the person's own (soul-choice.ts).
     struct Face: RawRepresentable, Equatable {
         let rawValue: String
         init?(rawValue: String) {

@@ -23,7 +23,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 from core import offered, resources, telegram_approvals
-from settings import catalog, files, install, limits, minds, models, probe, runtime, store
+from settings import art, catalog, files, install, limits, minds, models, probe, runtime, store
 from settings.catalog import PARTS
 
 # _TAILNET_HERE: call/tailnet.py is imported inside the three functions that use it (away, phone_off, apply), never at
@@ -1679,11 +1679,39 @@ def set_presence(shown) -> str:
 
 
 def set_face(name) -> str:
-    """Which face she has: one choice for the Mac and its phones. The page owns the list. A picture of the person's own
-    stays on the device it was added on (call/ui/lib/soul-choice.ts), so its name is not kept here."""
-    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) or name == "art":
+    """Which face she has: one choice for the Mac and its phones. The page owns the list; "art" is the person's own picture
+    (set_art) and there only while the Mac keeps one."""
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) or (
+            name == "art" and not store.remembered().get("art")):
         return "That face does not exist."
-    store.remember(lambda s: s.__setitem__("face", name))
+
+    def change(saved: dict) -> None:
+        if name == "art":
+            saved["face_before"] = _beside(saved)
+        saved["face"] = name
+    store.remember(change)
+    return ""
+
+
+def _beside(saved: dict) -> str:
+    """The face the person's own picture stands in for: it comes back when the picture is taken away."""
+    return str(saved.get("face_before" if saved.get("face") == "art" else "face") or "")
+
+
+def set_art(said) -> str:
+    """The person's own picture (settings/art.py), one for the Mac and its phones, and her face from now on. "": taken away."""
+    name = art.keep(said) if said != "" else ""
+    if said != "" and not name:
+        return "That picture could not be used. Try another image."
+
+    def change(saved: dict) -> None:
+        before = _beside(saved)
+        if name:
+            saved.update(art=name, face="art", face_before=before)
+        elif saved.pop("art", "") and saved.get("face") == "art":
+            saved["face"] = before or "field"
+    store.remember(change)
+    art.only(name)
     return ""
 
 
@@ -1706,7 +1734,7 @@ def set_call_mode(mode, at=None) -> str:
 def presence(saved: dict) -> dict:
     """Honour the saved switch, including an explicit choice of dots on an older Mac."""
     chosen = "dots" if saved.get("presence") == "dots" else "soulface"
-    return {"chosen": chosen, "shown": chosen, "face": str(saved.get("face") or ""),
+    return {"chosen": chosen, "shown": chosen, "face": str(saved.get("face") or ""), "art": str(saved.get("art") or ""),
             "soulface": {"here": True, "can": True, "install": None, "entry": "builtin"}}
 
 
@@ -2092,6 +2120,11 @@ def _apply(want: dict) -> dict:
             return no("Log in to its subscription first." if why.startswith("signin") else f"Install {option['provider']} {option['model']} first.")
         keep_media(kind, option)
     if "presence" in want and (why := set_presence(want["presence"])):
+        return no(why)
+    if want.pop("older", False) and store.remembered().get("art"):
+        want.pop("art", None)  # (a page hands over the picture it had from before: never in place of the one kept here)
+        want.pop("face", None)
+    if "art" in want and (why := set_art(want["art"])):  # (before the face: one said with it stands)
         return no(why)
     if "face" in want and (why := set_face(want["face"])):
         return no(why)

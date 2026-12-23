@@ -2,6 +2,36 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 158 · 23 December 2026
+
+Still 0.5.3. Your own picture on Soulface, on your Mac and your iPhone.
+
+- Put your own picture on Soulface with Add art, on your Mac or your iPhone. It now shows on both.
+- Ask "Who are you, and what can you do?" and Viventium AI answers as itself, in a few sentences.
+- When you press "Deny", Viventium AI keeps in mind that it was your decision, also after you allow the next request.
+- Closed or reloaded the window just as a job started? Its request for your OK now shows by itself.
+
+### Also in this release
+
+- Setting up for the first time? After you sign in to your AI in the browser, the Viventium AI window comes back to the
+  front by itself.
+- The install steps tell you what to press when macOS says "Not Opened": choose Done, not Move to Trash.
+- Known limits:
+  - On your Mac, wait for the end of the hello before you speak. What you say before or during it is not heard yet.
+  - Grok as your only account? The deeper feeling usually shows on the face within half a minute. Now and then it takes
+    a minute.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - You may still hear one result twice now and then.
+  - On build 153 and this update has not come? Close the window, then open Viventium AI once more.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - Grok as your only account? Most thoughts of the Subconscious still need Claude or ChatGPT.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then twice
+    for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - On a busy Mac, a face you pick can take some seconds to show on the other device. The last one you picked stays.
+
 ## 0.5.3 · release 157 · 23 December 2026
 
 Still 0.5.3. Change your mind in the middle of a job, and the Worker hears it.

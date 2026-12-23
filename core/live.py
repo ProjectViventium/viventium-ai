@@ -385,21 +385,18 @@ def claim(room: str, opened: float) -> dict | None:
 def asks(saved: dict) -> dict:
     """What every open room follows of her settings: the call mode, and how she is shown."""
     return {"call_mode": saved.get("call_mode", "talk"), "mode_at": saved.get("call_mode_at", 0),
-            "presence": "dots" if saved.get("presence") == "dots" else "soulface", "face": str(saved.get("face") or "")}
+            "presence": "dots" if saved.get("presence") == "dots" else "soulface", "face": str(saved.get("face") or ""),
+            "art": str(saved.get("art") or "")}
 
 
 def changes(before: dict, now: dict) -> dict:
-    """What to tell the page when her settings move ({"mode", "presence", "face"}, only what changed): a room opens the way the
+    """What to tell the page when her settings move ({"mode", "presence", "face", "art"}, only what changed): a room opens the way the
     page and Settings already say, so nothing is told at its first look."""
     told: dict = {}
     if now["call_mode"] != before["call_mode"] or now["mode_at"] != before["mode_at"]:  # (chosen again counts: a call
         told["mode"] = now["call_mode"]                                                 # may have switched on its page)
         told["mode_at"] = now["mode_at"]  # (when it was chosen: a page never shows one older than its own last choice)
-    if now["presence"] != before["presence"]:
-        told["presence"] = now["presence"]
-    if now["face"] != before["face"]:
-        told["face"] = now["face"]
-    return told
+    return told | {name: now[name] for name in ("presence", "face", "art") if now[name] != before[name]}
 
 
 def _stamp(name: str):

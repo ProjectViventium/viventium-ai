@@ -121,6 +121,11 @@ func comeForward() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { NSApp.activate(ignoringOtherApps: true) }
     }
 }
+/// The app in front is the one web pages open in: a person who has gone on to other work is not called back.
+func browserInFront() -> Bool {
+    guard let page = URL(string: "https://example.com"), let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return false }
+    return NSWorkspace.shared.urlForApplication(toOpen: page).flatMap { Bundle(url: $0)?.bundleIdentifier } == front  // (Safari has two paths)
+}
 /// What this app shows a person right now, for an update relaunch to bring back (set by the menu bar).
 var windowShown: () -> Bool = { false }
 /// Her window closed (set by the menu bar: a copy started only to show it, with no mark, goes then).
@@ -1210,7 +1215,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "45cf0055dabb0b33d1209e845386c39cfa77b5ee38e5eae25c98a5542a02ffee packaged",  // release 153
                                  "8efd2f2009b843de18b1965c8cbec64a14656cef3f63cd3950afb87983d26966 packaged",  // release 154
                                  "62e9c029cb7158ccc30eb664dfc77e61b868f81760b6fb48572746a2f8471a92 packaged",  // release 155
-                                 "a868d7257623a1dbfddba7c16385a08f136fc99781ba0296f1b2dfd882e523ac packaged"  // release 156
+                                 "a868d7257623a1dbfddba7c16385a08f136fc99781ba0296f1b2dfd882e523ac packaged",  // release 156
+                                 "6f259fe57300467916e2b86238b4802445cc228f8f58b7b22787a7608fdc1505 packaged"  // release 157
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -4513,6 +4519,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     || chatgptState == "connected" || chatgptState == "limited") {
                     // A rejected registration has to be checked again. Only the new usable row starts setup.
                     self.connectedHere = true
+                    self.backFromBrowser(account.id)
                     self.chose(account)
                     if account.needsLogin == true { return self.readAccounts() }
                     if let index = self.accounts.firstIndex(where: { $0.id == account.id }) {
@@ -4535,6 +4542,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 if self.firstWindow && self.moment == .accounts { self.say(.accounts) }
             }
         }
+    }
+
+    /// The yes was given in the browser: her window is in front again by itself. Not over other work the person has gone
+    /// on to, nor while another sign-in is still open there.
+    func backFromBrowser(_ done: String) {
+        guard !turningOff, openApprovals.subtracting([done]).isEmpty, let window, window.isVisible, browserInFront() else { return }
+        window.orderFrontRegardless()  // (macOS may keep the browser the active app: her window is seen all the same)
+        window.makeKeyAndOrderFront(nil)
+        comeForward()
     }
 
     /// A sign-in completed here, or a plan switched on again, is the last choice until her first answer, as a key typed
