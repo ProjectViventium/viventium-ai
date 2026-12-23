@@ -8,6 +8,8 @@ import './mind-line.css';
 // when the page is back in view: her mind answering, or a later start that hears her, takes the line away by itself.
 const LOOK_AGAIN_MS = 30_000;
 
+/** Her ears cannot start here: only then is there nothing to wait for. Anything else said about them passes by itself. */
+export const NO_HEARING = 'Local speech could not start. You can still type.';
 export const Hearing = createContext('');
 export function useHearing() {
   return useContext(Hearing);
@@ -48,7 +50,7 @@ export function useCallStatus(connection: string) {
         if (stopped || current !== request || typeof said?.ready !== 'boolean') return;
         const hearing =
           said.hearing === 'failed'
-            ? 'Local speech could not start. You can still type.'
+            ? NO_HEARING
             : said.hearing === 'preparing'
               ? 'Getting local speech ready. You can type now.'
               : '';
@@ -101,7 +103,7 @@ export function MindLine({ down, phone, backup }: CallStatus) {
           // (fallbacks are named when they take over: this phone came by the home Wi-Fi's address, not Tailscale)
           'Using your home Wi-Fi address, not Tailscale.'
         ) : (
-          <>Viventium&apos;s mind is not answering. </>
+          <>Viventium AI&apos;s mind is not answering. </>
         )}
         {!down ? null : phone ? (
           'On your Mac, choose another Conscious mind in Settings, Brain.'

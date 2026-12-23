@@ -21,6 +21,7 @@ import logging
 import asyncio
 import contextlib
 import hashlib
+import ipaddress
 import hmac
 import json
 import os
@@ -96,7 +97,7 @@ GROK_APPROVAL_EXPIRED = "The Grok Worker stopped because its approval request ex
 APPROVAL_PREVIEW_VERSION = 4
 GROK_START_STOPS = {
     "provider_auth_timeout": "Grok authentication did not answer in time. Try the job again.",
-    "provider_auth_refreshing": "The Grok Worker is waiting for Viventium to refresh its sign-in. Try again shortly.",
+    "provider_auth_refreshing": "The Grok Worker is waiting for Viventium AI to refresh its sign-in. Try again shortly.",
     "provider_auth_disabled": "Grok is off in Viventium AI.",
 }
 GROK_STOPS = {"native_input_expired": GROK_APPROVAL_EXPIRED, **GROK_START_STOPS}
@@ -299,6 +300,52 @@ def _approval_edits(operation: str, targets: list[str], diffs: dict, args: dict)
     return changes
 
 
+def _web_site(address: object) -> str:
+    """The site a web address opens, with its port, when every program reads the same one from it; else ""."""
+    if not isinstance(address, str) or not address.isprintable() or re.search(r"[\s\\]", address):
+        return ""
+    try:
+        parts = urlsplit(address)
+        port = parts.port
+    except ValueError:
+        return ""
+    # A sign-in in front of the site (one site's name, an at sign, another site) and look-alike letters are never shown as a site.
+    host = parts.hostname or ""
+    if (parts.scheme not in ("http", "https") or "@" in parts.netloc or len(host) > 253
+            or not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)*", host)):
+        return ""
+    if re.fullmatch(r"[0-9]+|0x[0-9a-f]*", host.rsplit(".", 1)[-1]):  # (a number: "2130706433" opens 127.0.0.1)
+        try:
+            ipaddress.IPv4Address(host)
+        except ValueError:
+            return ""
+    return host + (f":{port}" if port else "")
+
+
+# Names no public site has: this Mac's own, and those a home or an office gives its own machines.
+_HERE = frozenset(("local", "localhost", "lan", "home", "internal", "intranet", "corp", "private", "arpa", "test", "invalid"))
+
+
+def _public_site(address: object) -> bool:
+    """Whether an address names a site on the public web: what "web requests for this job" covers. A bare number, this
+    Mac and the machines around it are asked about each time."""
+    host = _web_site(address).split(":")[0]
+    last = host.rpartition(".")[2]
+    return "." in host and not last.isdigit() and last not in _HERE
+
+
+async def reaches_public(address: object) -> bool:
+    """Whether the site of an address is on the public web as this Mac finds it now ("fritz.box" is the box at home).
+    Asked only once web requests are allowed for the job: looking a name up already tells it to others."""
+    host = _web_site(address).split(":")[0]
+    try:
+        found = await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(host, None), 5)
+        places = [ipaddress.ip_address(place[4][0].partition("%")[0]) for place in found] if host else []
+    except (OSError, ValueError, TimeoutError):  # (not found is not known to be public)
+        return False
+    return bool(places) and all((getattr(place, "ipv4_mapped", None) or place).is_global for place in places)
+
+
 def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
     """Only offer what a known request schema can express and the Mac text can reproduce."""
     call = call if isinstance(call, dict) else {}
@@ -314,7 +361,7 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
         kind = "execute"
     if kind == "write":
         kind = "edit"
-    read_only = kind == "read"
+    read_only = kind in ("read", "fetch")
     namespace = meta.get("namespace")
     consistent = (
         known_name and call.keys() <= {"toolCallId", "kind", "name", "title", "status",
@@ -324,7 +371,7 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
         and meta.keys() <= {"version", "name", "kind", "namespace", "label", "read_only", "input"}
         and ("version" not in meta or type(meta["version"]) is int and meta["version"] == 1)
         and (namespace in (None, "grok_build") or (namespace == "opencode" and operation == "write"))
-        and (meta.get("kind") in (None, kind) or (meta.get("kind") == "write" and kind == "edit"))
+        and (meta.get("kind") in (None, kind) or (meta.get("kind"), kind) in (("write", "edit"), ("web_fetch", "fetch")))
         and all(value is None or value == operation for value in (call.get("name"), meta.get("name")))
         and call.get("status") in (None, "pending") and call.get("rawOutput") is None
         and meta.get("read_only", False) is read_only
@@ -412,6 +459,10 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
           and targets == [args.get("path")] and args.keys() <= {"path", "variant"}
           and args.get("variant", "Read") == "Read"):
         changes = [{"Target": targets[0]}]
+    elif (kind == "fetch" and operation == "web_fetch" and not diffs and not targets
+          and args.keys() <= {"url", "variant"} and args.get("variant", "WebFetch") == "WebFetch"
+          and _web_site(args.get("url"))):
+        changes = [{"Address": args["url"]}]
     else:
         # Locations and tool categories are presentation metadata. Unknown input schemas cannot be approved.
         return summary, "The effect can't be shown.", False
@@ -436,6 +487,14 @@ def _approval_preview(call: dict, workspace: str) -> tuple[str, str, bool]:
     return summary, "The effect can't be shown exactly.", False
 
 
+def _asked_address(call: dict) -> str:
+    """The web address a request that can be allowed opens, wherever the request carries it; "" for any other."""
+    meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
+    if (meta.get("name") or call.get("name") or call.get("kind")) != "web_fetch":
+        return ""
+    return str({**(call.get("rawInput") or {}), **(meta.get("input") or {})}.get("url") or "")
+
+
 def approval_sentence(call: dict, complete: bool) -> str:
     """A short question's action, from typed fields only; private contents stay in Details."""
     if not complete:
@@ -445,6 +504,8 @@ def approval_sentence(call: dict, complete: bool) -> str:
     args = {**(call.get("rawInput") or {}), **(meta.get("input") or {})}
     if operation in ("execute", "run_terminal_command"):
         return "The Worker wants to run a command on this Mac."
+    if operation == "web_fetch":
+        return f"The Worker wants to open a web page on {_web_site(_asked_address(call))}."
     paths = [args.get("path") or args.get("file_path")]
     paths += [block.get("path") for block in call.get("content") or [] if block.get("type") == "diff"]
     names = list(dict.fromkeys(Path(path).name for path in paths if isinstance(path, str)))
@@ -986,6 +1047,8 @@ def slots(local: bool = False) -> int:
 def _pending(turn: dict) -> bool:  # not answered yet: queued, running, blocked for a retry, or held for room
     if turn.get("blocker") in ROUTE_DOWN:  # its route is down: its Workers' own results stand, no waiting on it
         return False
+    if turn.get("blocker") == "cancelled":  # stopped: over, even with the retry time xPerfect leaves on a turn it had
+        return False  # put back for room (it never starts one again; its Worker's finished answer was never told)
     return not turn.get("response_json") and (not turn.get("blocker") or bool(turn.get("retry_after_at"))
                                               or (turn.get("blocker") in ROOM and not turn.get("request_id")))
 
@@ -1850,8 +1913,9 @@ class XPerfect:
                 return info
         return None
 
-    async def _grok_approval(self, conversation: str, goal: dict, seen: tuple[str, ...]) -> dict | None:
-        """Read the exact native permission request for this goal's current run."""
+    async def _grok_approval(self, conversation: str, goal: dict, seen: tuple[str, ...], held=None) -> dict | None:
+        """Read the exact native permission request for this goal's current run. held(ids): every request xPerfect
+        holds open for it now."""
         worker, run = goal["worker_id"], goal.get("control_run_id") or goal.get("run_id")
         if not run:
             return None
@@ -1864,6 +1928,8 @@ class XPerfect:
         if state.get("run_id") != run or not attempt or goal.get("active_attempt_id") not in (None, "", attempt):
             return None
         pending = state.get("pending_requests") or []
+        if held is not None:
+            held({item.get("request_id") for item in pending})
         for item in pending:
             request_id, expires = item.get("request_id"), item.get("expires_at")
             if (request_id in seen or item.get("method") != "session/request_permission" or not isinstance(request_id, str)
@@ -1887,19 +1953,23 @@ class XPerfect:
             if not can_allow:
                 choices.pop("allow_once", None)
             digest = hashlib.sha256(full_request.encode("ascii")).hexdigest() if full_request else None
+            address = _asked_address(native["toolCall"]) if can_allow else ""
             return {"state": "needs_input", "output_text": summary, "approval_details": details,
                     "approval_request": full_request,
                     "approval_sentence": approval_sentence(native.get("toolCall") or {}, can_allow),
+                    "approval_address": address,
                     "approval": {"conversation": conversation, "worker_id": worker, "run_id": run,
                                  "attempt_id": attempt, "request_id": request_id, "goal_id": goal["goal_id"],
                                  "expires_at": expires, "choices": choices, "request_hash": digest,
                                  "preview_complete": can_allow, "preview_version": APPROVAL_PREVIEW_VERSION,
+                                 **({"each_time": True} if address and not _public_site(address) else {}),
                                  "kind": kind if isinstance(kind := (native.get("toolCall") or {}).get("kind"), str)
                                  else ""}}
         return None
 
     async def settle(self, conversation: str, own_words: bool = False, goal_id: str = "", waiting=None,
-                     prior_runs: list[str] = (), grok_worker: str = "", seen_approval: tuple[str, ...] = (), activity=None) -> dict:
+                     prior_runs: list[str] = (), grok_worker: str = "", seen_approval: tuple[str, ...] = (), activity=None,
+                     held_open=None) -> dict:
         """Wait for a job's outcome (see settled): {"state", "output_text" or "error_text"}. A job whose work
         failed because its route is down ends at once with its failure class and run id, so it can
         run on the declared fallback instead of waiting on a provider. own_words: its coordinator sits out.
@@ -1908,7 +1978,8 @@ class XPerfect:
         its model's own markup in it is kept, with one plain line that says so ("unframed": the marks).
         waiting(info): told once each time its work starts waiting for room, with the reason (wait_reason), so the job
         is said to be waiting, never "underway"; the wait is logged once, never per poll. An `approval` outcome carries
-        a live native request. The caller shows it and resumes settlement with its request id."""
+        a live native request. The caller shows it and resumes settlement with its request id. held_open(ids): at each
+        look, every request xPerfect holds open for its Worker (one it no longer has is not theirs to answer)."""
         def observed(snapshot: dict) -> None:
             # An observer must never change the outcome. Report only Worker identities from this observation.
             if activity is not None:
@@ -1991,7 +2062,7 @@ class XPerfect:
                     if failure == "native_input_expired":
                         return {"state": "failed", "failure_class": failure, "error_text": GROK_APPROVAL_EXPIRED}
                 if grok_worker and goal.get("worker_id") == grok_worker and goal.get("state") == "running":
-                    if offer := await self._grok_approval(conversation, goal, seen_approval):
+                    if offer := await self._grok_approval(conversation, goal, seen_approval, held_open):
                         return offer
             ended = {(g.get("goal_id"), g.get("run_id"), g.get("active_attempt_id")) for g in goals} if all(
                 g.get("state") in DONE for g in goals) else set()

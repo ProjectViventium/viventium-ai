@@ -101,7 +101,7 @@ export function chatStatus(s: Settings): { label: string; detail: string; warn?:
   const warn = s.paused
     ? 'Replies paused'
     : s.backup_now && s.backup_of === mind.id && s.backup
-      ? 'Backup selected: ' + s.backup
+      ? 'Backup selected: ' + (s.backup_answers ?? s.backup)
       : mind.where === 'key' && connection?.state === 'refused'
         ? 'Last key refused'
         : mind.needs ||

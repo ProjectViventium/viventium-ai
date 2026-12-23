@@ -312,7 +312,7 @@ export function AgentTrackControl({
       </AgentTrackToggle>
       {kind && (
         <TrackDeviceSelect
-          key={pressed ? 'active' : 'idle'}
+          key={pressed && !pending ? 'active' : 'idle'} // (the devices have their names once one is open)
           size="sm"
           kind={kind}
           variant={variant}

@@ -59,9 +59,15 @@ def session():
                                  trace_configs=[trace])
 
 
-async def duplex(ws, reader, writer, lease, service):
-    async def upload():
+async def duplex(ws, reader, writer, lease, service, first=None):
+    async def packets():
+        if first is not None:
+            yield first
         async for packet in ws:
+            yield packet
+
+    async def upload():
+        async for packet in packets():
             if (packet.type != WSMsgType.BINARY or not 0 < len(packet.data) <= RECEIVE
                     or not lease.account(service, "up", len(packet.data))):
                 return
@@ -121,10 +127,15 @@ class Connector:
     async def _accept(self, client, service, slot):
         writer = None
         try:
-            async with asyncio.timeout(3):
-                reader, writer = await asyncio.open_connection(HOST, self.ports[service])
             async with self._connect(client, f"join {service} {slot}") as ws:
-                await duplex(ws, reader, writer, self.lease, service)
+                # The phone opens streams before anything asks for them. The door, which lets go of a caller that says
+                # nothing, is called with the first words.
+                first = await ws.receive()
+                if first.type != WSMsgType.BINARY:
+                    return
+                async with asyncio.timeout(3):
+                    reader, writer = await asyncio.open_connection(HOST, self.ports[service])
+                await duplex(ws, reader, writer, self.lease, service, first)
         except (aiohttp.ClientError, OSError, TimeoutError):
             self.lease.report("stream_unavailable")
         finally:

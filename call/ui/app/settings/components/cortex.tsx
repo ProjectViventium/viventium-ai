@@ -202,9 +202,9 @@ export function CortexCard({
                   Holds now
                   <em>
                     {cortex.written
-                      ? `written ${ago(cortex.written)}; Viventium reads this in every conversation`
+                      ? `written ${ago(cortex.written)}; Viventium AI reads this in every conversation`
                       : cortex.holds
-                        ? 'Viventium reads this in every conversation'
+                        ? 'Viventium AI reads this in every conversation'
                         : 'not written yet'}
                   </em>
                 </span>

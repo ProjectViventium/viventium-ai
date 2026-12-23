@@ -287,7 +287,8 @@ def _busy(local: bool, harness: str) -> str:
     if call_active():
         return "a call is on"
     first = os.environ.get("WORKER_PROFILE", "")
-    if any(_working(j) and (xperfect.on_this_mac(j) if local else (j.get("harness") or first) == harness or not xperfect.mixed())
+    if any(_working(j) and not jobs.waits_for_them(j) and (
+            xperfect.on_this_mac(j) if local else (j.get("harness") or first) == harness or not xperfect.mixed())
            for j in jobs.open_jobs()):
         return "your work is running"
     return ""
@@ -1402,7 +1403,7 @@ def catch_up(now: dt.datetime | None = None) -> list[str]:
         if time.time() - float(kept.get("t") or 0) < CATCH_AGAIN:
             continue
         why = _busy(*place(next(r for r in routines.read() if r["id"] == routine))[:2]) or (
-            "" if routines._quiet_moment() else "you are talking with Viventium")
+            "" if routines._quiet_moment() else "you are talking with Viventium AI")
         if why:
             # Several rooms can wake on the same transition. Publish the wait once, before any new claim.
             with schedules.exclusive():
@@ -1468,7 +1469,7 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
         return _failed_before(routine_id, item, occurrence, night,
                               f"the copy of your Life folder before the night could not be made whole ({kept['failed']}); nothing was run")
     if _catching(routine_id, occurrence) and not routines._quiet_moment():  # (a catch-up's last look before its Worker:
-        why = "you are talking with Viventium"  # the same quiet moment catch_up chose it in; it gives way, comes again)
+        why = "you are talking with Viventium AI"  # the same quiet moment catch_up chose it in; it gives way, comes again)
         _status(routine_id, state="waiting", why=why, occurrence=occurrence, catch_up=True)
         day_file(routine_id).unlink(missing_ok=True)
         return "later"
@@ -1681,7 +1682,7 @@ async def clearing(routine: str) -> dict:
     if followable:
         resume()
         return {"ok": False, "why": f"{name}'s run can still be followed on the xPerfect it ran on: the night follows it to "
-                                    "its end (Clear is only for a run Viventium cannot confirm)"}
+                                    "its end (Clear is only for a run Viventium AI cannot confirm)"}
     going, unknown = await _still_running(held)
     if going:
         return {"ok": False, "why": f"a run of its Worker is still going on {going[0]}: stop it there first ({_workers_page(held)})"}
@@ -1988,7 +1989,7 @@ async def _watch(routine_id: str, occurrence: str, local: bool, attempt: dict, a
         if call_live():
             why = "a call began"
         elif caught:
-            why = "" if routines._quiet_moment() else "they spoke to Viventium"
+            why = "" if routines._quiet_moment() else "they spoke to Viventium AI"
         elif schedules.instant(dt.datetime.now()) >= end:
             why, day_began = "your day began: it gave this Mac back", True
         if why and attempt.get("worker"):

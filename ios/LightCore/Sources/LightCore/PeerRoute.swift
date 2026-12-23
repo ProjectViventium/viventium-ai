@@ -120,6 +120,12 @@ public final class PeerRoute: @unchecked Sendable {
         }
     }
 
+    /// A file of the page, or an old stream of a room that already runs another way, takes nothing from it. No word would come
+    /// that the page is back.
+    static func cutsPage(_ gone: Set<ObjectIdentifier>, room: Set<ObjectIdentifier>) -> Bool {
+        !room.isEmpty && room.isSubset(of: gone)
+    }
+
     static func replacingLocalCall(_ established: [Service], enrolled: Bool) -> Bool {
         enrolled && established.contains(.call) && (established.contains(.media) || established.contains(.datagram))
     }
@@ -135,6 +141,10 @@ public final class PeerRoute: @unchecked Sendable {
     private let account: String?
     private let localOnly = OSAllocatedUnfairLock(initialState: false)
     private var directPage = false
+    private var pageRoom = Set<ObjectIdentifier>()  // (the streams that carry the page's own room, by either way)
+    private let onPageCut = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
+    /// The page's room went with the Wi-Fi: it is out of it until it says it is back.
+    public func pageCut(_ told: @escaping @Sendable () -> Void) { onPageCut.withLock { $0 = told } }
     let enabled = OSAllocatedUnfairLock(initialState: false)
     private var startMonitoring: (() -> Void)?
     public var usesCompanion: Bool { account != nil && !localOnly.withLock { $0 } }
@@ -157,6 +167,8 @@ public final class PeerRoute: @unchecked Sendable {
     private var retryAt = DispatchTime.distantFuture
     private var opening = [ObjectIdentifier: (service: Service, proxy: Bool)]()
     private var pipes = [ObjectIdentifier: WirePipe]()
+    private var spares = [(service: Service, pipe: WirePipe)]()
+    private var shown = true  // (the app is in front)
     private var handoffs = [ObjectIdentifier: HandoffFlow]()
     private var privateMedia: UInt16?
     private var handsOff = false  // (the Mac says so only on a page loaded at home, never through the relay)
@@ -176,6 +188,7 @@ public final class PeerRoute: @unchecked Sendable {
             guard !stopped, canRelay, handsOff || localChoice == nil,
                   let port = privateMedia, let media = ports.withLock({ $0?.media }) else { return nil }
             verifyHandoff = trusts
+            warm(.media, 1)  // (on its way while the call's room opens)
             return (media, port)
         }
     }
@@ -184,6 +197,54 @@ public final class PeerRoute: @unchecked Sendable {
         queue.sync {
             verifyHandoff = nil
             Array(handoffs.keys).forEach(close)
+            dropSpares(shown ? .media : nil)  // (away from the app iOS stops it, and a stream kept until then is dead)
+            warm(.call, 1)
+        }
+    }
+
+    /// Away from the Mac each stream takes half a second or more to open, and one asked for after the other held the page
+    /// for seconds. The first ones open together with the app, and one for a call stands ready while the page is in front.
+    private func warm(_ service: Service, _ count: Int) {
+        guard !stopped, shown, canRelay, !checkingLocal, localChoice == nil, let account,
+              let config = CompanionRelay.credential(account) else { return }
+        for _ in 0 ..< max(0, count - spares.count { $0.service == service }) {
+            let pipe = WirePipe(service, local: nil, proxy: false, config: config, queue: queue) {}
+            pipe.finishes { [weak self, weak pipe] in
+                guard let self, let pipe else { return }
+                spares.removeAll { $0.pipe === pipe }
+                pipe.stop()
+                // One the Mac let stand is opened again. A Mac that hangs up on a silent stream is not called all the time.
+                if service == .call, pipe.age > 60 { warm(.call, 1) }
+            }
+            spares.append((service, pipe))
+            pipe.start()
+            queue.asyncAfter(deadline: .now() + 12) { [weak self, weak pipe] in
+                guard let self, let pipe, service != .call || !pipe.opened,
+                      spares.contains(where: { $0.pipe === pipe }) else { return }
+                spares.removeAll { $0.pipe === pipe }
+                pipe.stop()
+            }
+        }
+    }
+
+    private func warm() {
+        guard ports.withLock({ $0 == nil }) else { return warm(.call, 1) }
+        warm(.page, 6)  // (the page is still to come: what it opens until it is in its room)
+        warm(.call, 3)
+    }
+
+    private func dropSpares(_ service: Service? = nil) {
+        let gone = spares.filter { service == nil || $0.service == service }
+        spares.removeAll { service == nil || $0.service == service }
+        gone.forEach { $0.pipe.stop() }
+    }
+
+    /// iOS ends the streams of an app it stops. Back in front they are opened anew, before the page asks.
+    public func inFront(_ now: Bool) {
+        queue.async { [weak self] in
+            guard let self, shown != now else { return }
+            shown = now
+            if now { warm(.call, 2) } else if verifyHandoff == nil { dropSpares() }
         }
     }
 
@@ -383,6 +444,7 @@ public final class PeerRoute: @unchecked Sendable {
             self?.queue.async { [weak self] in
                 guard let self else { return }
                 enabled.withLock { $0 = false }
+                dropSpares()
                 Array(pipes.keys).forEach(close)
                 verifyHandoff = nil
                 Array(handoffs.keys).forEach(close)
@@ -408,6 +470,7 @@ public final class PeerRoute: @unchecked Sendable {
             localChoice?.stop()
             localChoice = nil
             retryProbe = nil
+            dropSpares()
             if cellular {
                 // If both the native signal socket and the old media path
                 // are being retired, start the SDK's replacement immediately.
@@ -423,9 +486,12 @@ public final class PeerRoute: @unchecked Sendable {
                 } else if Self.replacingLocalCall(paths, enrolled: canRelay) {
                     localCallLost?()
                 }
+                let gone = Set(streams.filter { $0.value.peer != nil && self.opening[$0.key] == nil }.keys)
+                let cut = Self.cutsPage(gone, room: pageRoom)
                 for key in Array(streams.keys) where streams[key]?.peer != nil {
-                    if opening[key] != nil { openWire(key) } else { close(key) }
+                    if gone.contains(key) { close(key) } else { openWire(key) }
                 }
+                if cut { onPageCut.withLock { $0 }?() }
                 finishCheck()
                 return
             }
@@ -465,6 +531,16 @@ public final class PeerRoute: @unchecked Sendable {
 
     private func finishCheck() {
         checkingLocal = false
+        if localChoice != nil {
+            dropSpares()  // (found at home after all)
+        } else if generation < 3 {
+            warm()
+        } else {
+            // (a network that comes and goes: the relay takes only so many new streams from one iPhone)
+            queue.asyncAfter(deadline: .now() + .milliseconds(500)) { [weak self, generation] in
+                if let self, self.generation == generation { warm(.call, 1) }
+            }
+        }
         for key in Array(opening.keys) where streams[key]?.peer == nil { routeStream(key) }
     }
 
@@ -500,11 +576,20 @@ public final class PeerRoute: @unchecked Sendable {
         if request.service == .page { directPage = false }
         guard canRelay, request.service != .datagram, let account, let credential = CompanionRelay.credential(account)
         else { return close(key) }
-        let pipe = WirePipe(request.service, local: local, proxy: request.proxy, config: credential, queue: queue) {
-            [weak self, weak local] in
+        if request.proxy, request.service == .call { pageRoom.insert(key) }
+        let finished: @Sendable () -> Void = { [weak self, weak local] in
             guard let self, let local, streams[key]?.local === local else { return }
             close(key)
         }
+        if let at = spares.firstIndex(where: { $0.service == request.service }) {
+            let pipe = spares.remove(at: at).pipe
+            pipes[key] = pipe
+            pipe.carry(local, proxy: request.proxy, finished: finished)
+            if request.service == .call { warm(.call, 1) }
+            return
+        }
+        let pipe = WirePipe(request.service, local: local, proxy: request.proxy, config: credential, queue: queue,
+                            finished: finished)
         pipes[key] = pipe
         pipe.start()
     }
@@ -683,7 +768,7 @@ public final class PeerRoute: @unchecked Sendable {
             switch state {
             case .ready:
                 opening.removeValue(forKey: key)
-                if !proxy { streams[key]?.established = service }
+                if !proxy { streams[key]?.established = service } else if service == .call { pageRoom.insert(key) }
                 if service == .page, case .hostPort = endpoint { directPage = true }
                 if proxy {
                     local.send(content: Data("HTTP/1.1 200 Connection Established\r\n\r\n".utf8), completion: .idempotent)
@@ -741,6 +826,7 @@ public final class PeerRoute: @unchecked Sendable {
     private func close(_ key: ObjectIdentifier) {
         datagrams.removeValue(forKey: key)
         guard let stream = streams.removeValue(forKey: key) else { return }
+        pageRoom.remove(key)
         opening.removeValue(forKey: key)
         pipes.removeValue(forKey: key)?.stop()
         handoffs.removeValue(forKey: key)?.stop()
@@ -755,6 +841,7 @@ public final class PeerRoute: @unchecked Sendable {
             checkHandoff = nil
             verifyHandoff = nil
             startMonitoring = nil
+            dropSpares()
             finishProbes()
             finishDiscovery()
             listeners.forEach { $0.cancel() }

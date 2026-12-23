@@ -15,6 +15,9 @@ How a warm process holds her conversation without doubling it:
 - What it saw and has since changed or gone (a forget, a correction, a message of the record shown anew) starts a new
   process, seeded as it stands now: nothing forgotten stays in a process. So do new instructions (a call after typing,
   her voice changed): the Queen warms the new one at once (Queen.update_instructions), before their next words.
+- A draft of a call that was thrown away (they went on speaking: LiveKit's preemptive generation, never scheduled) is no
+  change of the conversation: the process stays, is told that nobody heard that answer, and gets all of their words. (A
+  call of an hour began 479 drafts and kept 129: each thrown away started a new process, the whole conversation unread.)
 - A turn's notes are new each turn (prepare's, never in her lasting context): they stay in the process's history as
   they were said then, in order, never sent twice.
 - A request that is not her conversation's next step (a side question with its own system prompt, the setup check, a
@@ -53,6 +56,8 @@ from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError
 from livekit.agents import llm as lk_llm
 from livekit.agents.llm import ChatChunk, ChoiceDelta, CompletionUsage
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN
+
+from core import offered
 
 log = logging.getLogger("fastmind")
 
@@ -93,16 +98,16 @@ def environment(home: str = "") -> dict:
     return env
 
 
-def command(path: str, model: str, effort: str, system: Path) -> list[str]:
+def command(path: str, model: str, effort: str, system: Path, fast: bool = False) -> list[str]:
     """Headless, streaming in and out, none of its own tools, no MCP server but hers (strict), no settings, no slash
     commands, no session saved, and never a permission bypass (dontAsk: anything not allowed is refused; her tools only
-    are allowed)."""
+    are allowed). fast: its own fast mode, as you chose it (it goes on at normal speed where it cannot)."""
     return [path, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
             "--include-partial-messages", "--model", model, "--effort", effort, "--system-prompt-file", str(system),
             "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
             "--no-session-persistence", "--safe-mode", "--no-chrome", "--permission-mode", "dontAsk",
             "--mcp-config", json.dumps({"mcpServers": {SERVER: {"type": "sdk", "name": SERVER}}}),
-            "--allowedTools", f"mcp__{SERVER}__*"]
+            "--allowedTools", f"mcp__{SERVER}__*", *(["--settings", json.dumps({"fastMode": True})] if fast else [])]
 
 
 def schemas(tools) -> dict[str, dict]:
@@ -159,6 +164,25 @@ def next_route() -> str:
     return f"{NEEDS}@{which}" if which else NEEDS
 
 
+LIMIT_ASKED = 120.0  # s between two asks of a sign-in at its limit, while another mind stands behind this one
+_limit_asked: dict[str, float] = {}  # by its route: when this process last asked it, its limit known
+
+
+def _all_at_limit() -> bool:
+    """Whether every Claude sign-in of theirs rests at its limit (next_route gives one that is not, while there is one) and
+    was asked not long ago: starting a process only to be refused again held each reply about two seconds. Asked again
+    every LIMIT_ASKED, since a limit may lift, or its sign-in change, before the time its provider gave."""
+    from core import accounts
+    which = next_route()
+    if not accounts.at_limit(which):
+        return False
+    now = time.monotonic()
+    if now - _limit_asked.get(which, -1e9) < LIMIT_ASKED:
+        return True
+    _limit_asked[which] = now
+    return False
+
+
 # -- Her context, as a process is told it ------------------------------------------------------------------------
 
 def _message_text(item) -> str:
@@ -167,7 +191,9 @@ def _message_text(item) -> str:
 
 def _text(item) -> str:
     if item.type == "message":
-        return _message_text(item)
+        # (a request made for a mind that sees, answered by this one: it is told of no picture as if it had it)
+        unseen = "" if all(isinstance(part, str) for part in item.content) else "\n(Your model cannot see pictures; a Worker can look at it.)"
+        return _message_text(item) + unseen
     if item.type == "function_call":
         return item.arguments
     if item.type == "function_call_output":
@@ -212,6 +238,10 @@ def _said(items) -> list:
             or (i.type == "message" and _message_text(i).strip())]
 
 
+def _note(item) -> bool:
+    return item.type == "message" and item.role in ("system", "developer")
+
+
 def _turn(items) -> str:
     """Which of their turns a request is a step of: their last words' id (a hand-off's step after it keeps them)."""
     return next((i.id for i in reversed(items) if i.type == "message" and i.role == "user"), "")
@@ -220,6 +250,11 @@ def _turn(items) -> str:
 def _frame(text: str) -> dict:
     return {"type": "user", "session_id": "", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()),
             "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+
+# What a process is told before their whole words, when what it began to answer was a draft (they were still speaking).
+UNHEARD = ("<system>\nThey were still speaking when you began that answer: nobody heard it, and nothing in it was done. The "
+           "notes you had for it still hold, but for what is new here. All they said follows; answer that.\n</system>")
 
 
 # -- One Claude Code process ---------------------------------------------------------------------------------------
@@ -235,10 +270,12 @@ class _Claude:
         self.tools = dict(tools or {})  # (what its server lists: by name, as schemas() makes them)
         self.open: dict | None = None  # (a call it asked for, its request still open: call_id, request_id, rpc id)
         self.seed = _said(seed)
+        self.fast, self.noted = bool(offered.fast_tier(PROVIDER, model)), ""  # (its last notice, while a fast reply is asked)
         self.known = {item.id: _digest(item) for item in self.seed}
         self.lasting = set(self.known)
         self.when: dict[str, str] = {}  # each item id it was sent: the turn (their words' id) it was first sent in
         self.said = ""  # its last reply's words, as they streamed
+        self.asked: tuple = (None, "", frozenset())  # (its last request: its reply's speech, their words' id, its notes)
         self.turn = asyncio.Lock()
         self.events: asyncio.Queue = asyncio.Queue()
         self.loop = asyncio.get_running_loop()
@@ -284,13 +321,14 @@ class _Claude:
         await asyncio.to_thread(_private_write, system, text)
         # (started in a thread: asyncio's own subprocess start holds a call's loop, core/helpers._claude_process)
         self.proc = await asyncio.to_thread(
-            subprocess.Popen, command(path, self.model, self.effort, system), cwd=self.folder, env=env,
+            subprocess.Popen, command(path, self.model, self.effort, system, self.fast), cwd=self.folder, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         if self.retired:  # (replaced while it started)
             self.stop()
             return
         threading.Thread(target=self._read, name="claude-mind", daemon=True).start()
-        await self.control({"subtype": "initialize", "hooks": {}, "sdkMcpServers": [SERVER]}, START_WAIT)
+        told = await self.control({"subtype": "initialize", "hooks": {}, "sdkMcpServers": [SERVER]}, START_WAIT)
+        offered.keep(NEEDS, told.get("response"))  # (its models, as it names them: the list Settings offers)
         self._rest()
 
     def _read(self) -> None:
@@ -321,7 +359,18 @@ class _Claude:
         if event.get("type") == "control_request":
             self._asked(event)
             return
+        if self.fast:
+            self._speed(event)
         self.events.put_nowait(event)
+
+    def _speed(self, event: dict) -> None:
+        """Fast replies asked for: whether this one came fast, by the program's own count, and what it said when not."""
+        if event.get("type") == "system" and event.get("subtype") == "notification" and "fast" in str(event.get("key") or ""):
+            # (a notice of its fast replies, by the program's own key for it: it says other things the same way)
+            self.noted = str(event.get("text") or "").rpartition(" · ")[2].strip()
+        elif event.get("type") == "result" and (speed := (event.get("usage") or {}).get("speed")):
+            if speed == "fast" or self.noted:
+                threading.Thread(target=offered.fast_said, args=(NEEDS, "" if speed == "fast" else self.noted), daemon=True).start()
 
     def _asked(self, event: dict) -> None:
         """A request of the process: her server's own answers at once (its start and its list of her tools); a call of
@@ -425,8 +474,22 @@ class _Claude:
         """Whether everything it saw that must last is still there, as it was: else it would answer from what is no longer
         so (a message forgotten or corrected), and a new process starts."""
         now = {item.id: _digest(item) for item in items}
-        return all(now.get(ident) == self.known[ident] for ident in self.lasting) and \
+        draft = self.asked[1] if self.unheard(now) else ""
+        return all(now.get(ident) == self.known[ident] for ident in self.lasting if ident != draft) and \
             all(now[ident] == digest for ident, digest in self.known.items() if ident in now)
+
+    def unheard(self, now) -> bool:
+        """Whether its last answer was a draft thrown away: cut off before it was ever put in line to be spoken, its words
+        and theirs then never part of the conversation (`now`: the ids there)."""
+        speech, words, _ = self.asked
+        return speech is not None and not speech.scheduled and (speech.interrupted or speech.done()) and words not in now
+
+    def drop_draft(self, items) -> tuple[list, frozenset]:
+        """That draft is no part of what must last; its notes, still in front of it (the second), are not sent again."""
+        _, words, notes = self.asked
+        self.lasting.discard(words)
+        self.asked, self.said = (None, "", frozenset()), ""
+        return [i for i in items if not (_note(i) and _message_text(i) in notes)], notes
 
     def new(self, items) -> list:
         """What it has not seen yet, in order; her own last reply, as it said it, is already its own."""
@@ -449,7 +512,7 @@ class _Claude:
             if item.id not in self.known:
                 self.known[item.id] = _digest(item)
                 self.when[item.id] = turn
-                if not (item.type == "message" and item.role in ("system", "developer")):
+                if not _note(item):
                     self.lasting.add(item.id)
 
     # (its turns)
@@ -548,6 +611,7 @@ class ClaudePlan(lk_llm.LLM):
         if self._effort not in EFFORTS:
             self._effort = "low"
         self._claude: _Claude | None = None
+        self.whole = list  # (her conversation's own list of tools, named by warm(); none until then)
 
     @property
     def model(self) -> str:
@@ -589,7 +653,8 @@ class ClaudePlan(lk_llm.LLM):
                 or not held.fits(tools):
             if held is not None:
                 held.retire()
-            held = self._claude = _Claude(instructions, self._model, self._effort, tools=tools)
+            # (a reply leaves out tools that are not for it: started with those alone, it was started anew for the next one)
+            held = self._claude = _Claude(instructions, self._model, self._effort, tools={**schemas(self.whole()), **tools})
         return held, rest, False
 
     def _alone(self, system: str, tools: dict | None = None) -> _Claude:
@@ -617,6 +682,8 @@ class _Turn(lk_llm.LLMStream):
         own = self._conn_options.timeout
         until = time.monotonic() + (own if mind._backed else max(own, queen.QUEEN_ALONE_WAIT))
         tried: set[str] = set()
+        if mind._backed and await asyncio.to_thread(_all_at_limit):
+            raise APIStatusError("her Claude mind is at its limit", status_code=429, retryable=False)
         while True:
             try:
                 await self._once(until)
@@ -624,6 +691,8 @@ class _Turn(lk_llm.LLMStream):
             except _Refused as refused:
                 tried.add(refused.route)
                 nxt = await asyncio.to_thread(next_route)
+                if refused.status == 429:  # (asked just now: not again before LIMIT_ASKED, _all_at_limit)
+                    _limit_asked[refused.route] = time.monotonic()
                 if refused.worded or nxt in tried or await asyncio.to_thread(accounts.resting, nxt):
                     raise APIStatusError("her Claude mind was refused", status_code=refused.status,
                                          retryable=False) from None
@@ -631,15 +700,20 @@ class _Turn(lk_llm.LLMStream):
                             refused.status)
 
     async def _once(self, until: float) -> None:
+        from brain import queen
         mind: ClaudePlan = self._llm
         self._offered = schemas(self._tools)
         claude, items, alone = mind._for(self._chat_ctx, self._offered)
         request = "claude_" + uuid.uuid4().hex[:16]
         await self._take(claude, until, alone)
         turn = _turn(items)
-        output = None
+        output = told = None
+        noted: frozenset = frozenset()
         if not alone:
+            draft = claude.unheard({i.id for i in items})
             rest, items = items, claude.new(items)
+            if draft:
+                (items, noted), told = claude.drop_draft(items), UNHEARD
             if claude.open is not None:  # (the call it asked for: its output, if this request brings it, answers it)
                 call_id = claude.open["call_id"]
                 mine = [i for i in items if i.type in ("function_call", "function_call_output")
@@ -676,8 +750,9 @@ class _Turn(lk_llm.LLMStream):
                 if event.get("type") == "tool_call":
                     await claude.answer(event, "Not run.", failed=True)
             claude.said = ""
-            await claude.send(_frame(_render(items, last_plain=True)))
+            await claude.send(_frame("\n\n".join(filter(None, (told, _render(items, last_plain=True))))))
             if not alone:
+                claude.asked = queen._speech_now(), turn, noted | {_message_text(i) for i in items if _note(i)}
                 claude.saw(items, turn)
             finished = await self._stream(claude, request, until)
         finally:
@@ -877,22 +952,41 @@ def own_recovery(chain, attended=lambda: True) -> None:
     chain.chat = asked
 
 
+def _answers_first(minds: list):
+    """The mind of her chain that will answer: her chosen one, or, while its subscription is known to be at its limit or
+    refused, the next of theirs (brain/queen._next_subscriptions)."""
+    from brain import queen
+    from core import accounts
+    if len(minds) > 1 and isinstance(minds[1], ClaudePlan) and isinstance(minds[0], queen._ChatGPTPlan) \
+            and accounts.states().get(accounts.route(queen.KEY_OF["chatgpt_plan"]), {}).get("state"):
+        return minds[1]
+    return minds[0]
+
+
 def warm(queen) -> None:
     """Her fast mind's process for this conversation, warmed with her instructions as they stand (ClaudePlan.warm), when
     the mind answering her words here is this one: a call's own mind on a call (brain/queen.queen_llm), else her chosen
-    mind. Nothing for any other mind; never in her way."""
+    mind, or the next one while that is out (_answers_first). Nothing for any other mind; never in her way."""
     try:
         mind = queen.session.llm
         call = getattr(mind, "_call_mind", None)
         if call is not None and getattr(queen, "channel", "") == "call":
             mind = call
-        first = (getattr(mind, "_llm_instances", None) or [mind])[0]
+        minds = getattr(mind, "_llm_instances", None) or [mind]
+        first = _answers_first(minds)
+
+        def whole() -> list:
+            """The session's tools, as it hands them to each request (LiveKit's own list)."""
+            try:
+                return lk_llm.ToolContext(queen._get_activity_or_raise().tools).flatten()
+            except Exception:  # noqa: BLE001 (not running yet: its first request starts it with its own)
+                return []
+        for each in minds:
+            if isinstance(each, ClaudePlan):
+                each.whole = whole
         if isinstance(first, ClaudePlan):
             from brain.queen import for_model
-            try:  # (the session's tools, as it hands them to each request: LiveKit's own list)
-                tools = lk_llm.ToolContext(queen._get_activity_or_raise().tools).flatten()
-            except Exception:  # noqa: BLE001 (not running yet: its first request starts it with them)
-                tools = None
-            first.warm(queen.instructions, for_model(queen.chat_ctx, call=getattr(queen, "channel", "") == "call"), tools)
+            first.warm(queen.instructions, for_model(queen.chat_ctx, call=getattr(queen, "channel", "") == "call"),
+                       whole() or None)
     except Exception:  # noqa: BLE001 (no session yet, or another LiveKit: her next turn starts it)
         log.debug("her fast mind was not warmed", exc_info=True)

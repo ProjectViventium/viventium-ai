@@ -7,15 +7,8 @@ import { catalog } from './soul/bodies/catalog.js';
 // A local appearance preference. The existing presence setting alone decides whether Soulface is on.
 export type SoulBody = keyof typeof catalog;
 export const SOUL_BODIES = Object.keys(catalog) as SoulBody[];
-export const PHONE_BODIES: SoulBody[] = [
-  'field',
-  'filament',
-  'dot',
-  'face',
-  'tree',
-  'brain',
-  'brie',
-];
+// The phone offers every face this Mac has. Art stays on the device it was added on.
+export const PHONE_BODIES = SOUL_BODIES.filter((id) => id !== 'art');
 const KEY = 'viventium.soul.body';
 const ART = 'viventium.soul.art';
 const CHANGED = 'viv:soul-body';

@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { nativePair } from '@/lib/native-call';
+import { putAway } from '@/lib/put-away';
 import { ConversationToolbar } from './conversation-toolbar';
 
 // A visit that starts in Settings never allocates a room or requests a token. After the first
@@ -70,7 +71,7 @@ const index: Result[] = [
   [
     'Voice',
     '/settings#voice',
-    'talk listening whisper eve wing speaker assemblyai listen only call',
+    'talk quiet listening whisper eve wing speaker assemblyai listen only call',
   ],
   ['Photos and videos', '/settings#media', 'images movie'],
   [
@@ -323,7 +324,8 @@ export function CallChrome({
   useEffect(() => {
     if (nativePair()) return;
     const handle = (name: string) => {
-      if (name === 'find') setFind((v) => !v);
+      if (name === 'away' || name === 'here') putAway(name === 'away');
+      else if (name === 'find') setFind((v) => !v);
       else if (locations[name]) go(locations[name]);
     };
     const key = (e: KeyboardEvent) => {

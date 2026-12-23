@@ -619,7 +619,7 @@ def _after_crash(item: dict, entry: dict) -> tuple[str, str]:
     if any(j.get("schedule") == item["id"] and same(str(j.get("occurrence", "")), entry["occurrence"], item.get("zone", ""))
            for j in jobs.open_jobs()):
         return "work", ""
-    return "unknown", "its telling was under way when Viventium stopped: whether it reached you is not known"
+    return "unknown", "its telling was under way when Viventium AI stopped: whether it reached you is not known"
 
 
 def presenting(schedule_id: str, occurrence: str, on: bool = True) -> bool:

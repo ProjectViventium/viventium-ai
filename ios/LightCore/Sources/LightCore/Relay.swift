@@ -71,6 +71,9 @@ public final class Relay: @unchecked Sendable {
             }
             if let endpoint = nearby?.signaling(for: door) {
                 targets.insert(Self.outbound(to: endpoint, name: host, queue: relay.queue, trusts: trusts), at: 0)
+                // A stream that stood ready can have died without a word: after a second the same way is dialled once more,
+                // and whichever the Mac answers carries the call.
+                if managed { targets.append(Self.outbound(to: endpoint, name: host, queue: relay.queue, trusts: trusts)) }
             }
             guard !targets.isEmpty else { return inbound.cancel() }
             let dial = Dial(relay: relay, inbound: inbound, targets: targets)

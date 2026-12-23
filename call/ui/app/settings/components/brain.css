@@ -136,7 +136,17 @@
   align-self: center;
 }
 .vs-pick-thinking {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 22px;
   padding: 0 0 10px 58px;
+}
+.vs-ai-said {
+  flex-basis: 100%;
+}
+.vs-ai-more > .vs-ai-said {
+  padding: 0 4px 12px;
 }
 .vs-thinking {
   display: inline-flex;

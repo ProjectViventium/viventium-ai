@@ -151,7 +151,7 @@ type Props = {
   mode: string;
   bands: Choice['bands'];
   themeMode?: 'dark' | 'light';
-  onFailed: () => void;
+  onFailed: (stood: number) => void;
   className?: string;
 };
 
@@ -267,9 +267,11 @@ export function Soulface({
   useEffect(() => () => report(null), [report]);
   useEffect(() => {
     let gone = false;
+    let since = 0;
     const lifetime = new AbortController();
+    // How long it stood, in ms; 0: it was never drawn here.
     const failed = () => {
-      if (!gone) latest.current.onFailed();
+      if (!gone) latest.current.onFailed(since && Date.now() - since);
     };
     import('@/lib/soul/presence')
       .then(async ({ mount }) => {
@@ -291,6 +293,7 @@ export function Soulface({
           return;
         }
         handle.current = made;
+        since = Date.now();
         made.setTheme(latest.current.themeMode);
         void made.setBody(latest.current.body, latest.current.art);
         made.update({ bands: latest.current.bands });

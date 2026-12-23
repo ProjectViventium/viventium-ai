@@ -6,17 +6,17 @@
 // the order is tested on its own (tests/call_page_test.py).
 
 export const SAY = {
-  noBrowser: 'This browser cannot use a microphone. Open Viventium in Chrome or Safari.',
+  noBrowser: 'This browser cannot use a microphone. Open Viventium AI in Chrome or Safari.',
   blocked:
-    'Viventium cannot hear you: the microphone is blocked for this page. Allow it (the icon at the left of the address bar), then try again.',
+    'Viventium AI cannot hear you: the microphone is blocked for this page. Allow it (the icon at the left of the address bar), then try again.',
   missing: 'No microphone was found. Connect one, then try again.',
   busy: 'Another app is using the microphone. Close it, then try again.',
-  waiting: 'Viventium is joining. You can type while you wait.',
+  waiting: 'Viventium AI is joining. You can type while you wait.',
   starting: 'Chat is still unavailable. Retrying automatically.',
   unpaired: 'Pair again. Copy your draft and remove attachments before clearing it to continue.',
   refused: 'This device could not join. Retrying automatically.',
-  full: 'Viventium has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
-  failed: 'Viventium could not be reached yet. Trying again.',
+  full: 'Viventium AI has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
+  failed: 'Viventium AI could not be reached yet. Trying again.',
 };
 
 // WebKit exposes the same appearance bridge in both Mac windows. They have no browser toolbar.

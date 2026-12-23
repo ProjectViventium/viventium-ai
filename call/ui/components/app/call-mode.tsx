@@ -7,8 +7,10 @@ import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
 import type { Settings } from '@/app/settings/lib/api';
 import { LOOK_AGAIN } from '@/lib/live';
+import { wishMicrophone } from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
+import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
 import {
   type ConversationMind,
@@ -16,18 +18,18 @@ import {
   conversationSettings,
 } from './conversation-state';
 
-// How she is with you on this call: Talk, Wing (quiet beside you, speaks when spoken to) or Listen only
+// How she is with you on this call: Talk, Quiet (beside you, speaks when spoken to) or Listen
 // (hears and remembers, never speaks). A call starts the way the settings page says; this switches it live by
 // telling her agent on the call's own data channel (topic "viv.mode"), and saves it for the next call (saveMode).
 // Every choice made here is told
 // (a choice remembered as told was not sent again after the menu bar had changed her mode meanwhile, so
-// the page showed Wing while she stayed in Listen only); her agent ignores one that changes nothing.
+// the page showed Quiet while she stayed in Listen); her agent ignores one that changes nothing.
 
 type Mode = { id: string; name: string; hint: string };
 const MODES: Mode[] = [
   { id: 'talk', name: 'Talk', hint: 'A normal conversation.' },
-  { id: 'wing', name: 'Wing', hint: 'Quiet beside you. Speaks when spoken to.' },
-  { id: 'listen', name: 'Listen only', hint: 'Hears and remembers. Never speaks.' },
+  { id: 'wing', name: 'Quiet', hint: 'Beside you. Speaks when spoken to.' },
+  { id: 'listen', name: 'Listen', hint: 'Hears and remembers. Never speaks.' },
 ];
 
 export function useCallMode() {
@@ -111,7 +113,7 @@ export function useCallMode() {
   return { mode, setMode, modes, mind, hasSettings };
 }
 
-// While Wing or Listen only is on, each new utterance (a new piece of speech-to-text, or a turn her agent heard
+// While Quiet or Listen is on, each new utterance (a new piece of speech-to-text, or a turn her agent heard
 // and kept quiet: "viv.quiet", the mode and the turn, never the words) brings one short toast at the bottom left, so
 // someone waiting for an answer knows why none comes, shown only when new speech-to-text arrives. The switch follows
 // the mode told; the toast goes by itself, when she speaks, the mode changes to Talk
@@ -119,8 +121,8 @@ export function useCallMode() {
 // in view: with nobody looking there is nothing to show (and her agent sends none: call/agent.py quiet_heard).
 const SHOWN_MS = 4500;
 export const MODE_TOAST: Record<string, string> = {
-  listen: "Listen only: I'm listening, not talking.",
-  wing: "Wing mode: I'll answer when you talk to me.",
+  listen: "Listen: I'm listening, not talking.",
+  wing: "Quiet: I'll answer when you talk to me.",
 };
 
 export function useModeToast(
@@ -210,13 +212,19 @@ export function ModeToast({ mode }: { mode: string }) {
 
 // Whether this page is in view, told to her agent on the call's data channel (topic "viv.seen": "visible" or "hidden")
 // when it joins, when her agent joins, and at each change: a result told while it is out of view also goes to Telegram,
-// and is marked told only from there (call/agent.py away).
+// and is marked told only from there (call/agent.py away). "away": the Mac app's window was closed and this page stays behind it,
+// silent, its microphone off (lib/put-away.ts).
 export function useSeen() {
   const { room, isConnected } = useSessionContext();
+  const away = useAway();
   useEffect(() => {
     if (!isConnected || !room) return;
+    if (away) {
+      wishMicrophone(room.localParticipant, false);
+      room.localParticipant.setMicrophoneEnabled(false).catch(() => undefined);
+    }
     const tell = () => {
-      const now = document.visibilityState === 'hidden' ? 'hidden' : 'visible';
+      const now = away ? 'away' : document.visibilityState === 'hidden' ? 'hidden' : 'visible';
       room.localParticipant.sendText(now, { topic: 'viv.seen' }).catch(() => undefined);
     };
     tell();
@@ -226,7 +234,7 @@ export function useSeen() {
       document.removeEventListener('visibilitychange', tell);
       room.off(RoomEvent.ParticipantConnected, tell);
     };
-  }, [room, isConnected]);
+  }, [room, isConnected, away]);
 }
 
 // A choice made on the top bar's Mode is saved as how the next call starts too, the way the menu bar's and the settings page's

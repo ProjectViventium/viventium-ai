@@ -155,15 +155,15 @@
   },
   "harnesses": {
     "claude": {
-      "version": "2.1.331",
+      "version": "2.1.356",
       "platforms": {
         "arm64": {
-          "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.331.tgz",
-          "sha512": "4954261b4e4cec6fcbadbaf7a945c3417695ebe8c41ee751f6b49db068ccd3fcc18db64987f982f35d83c13deb1c203cac694f0be1cb7d3c1bbea98d41634967"
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-arm64/-/claude-code-darwin-arm64-2.1.356.tgz",
+          "sha512": "912df8682089161da1f414b7f1647b891ef222d8e34814629c5c7ecae938905f66457ecb36b18b16fb650b25917f0b840cecacd1531d4200744cb4117eb0face"
         },
         "x86_64": {
-          "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-x64/-/claude-code-darwin-x64-2.1.331.tgz",
-          "sha512": "f5451ba5db6b1577d0597002c1b96abcf7cacf965db4eb5b8a2c1b458de1d69ceba8672298b6d425466dcbf4ac1ce5da4ea489433153b8eea24aa6484f214a5d"
+          "url": "https://registry.npmjs.org/@anthropic-ai/claude-code-darwin-x64/-/claude-code-darwin-x64-2.1.356.tgz",
+          "sha512": "92b5b3bfa24650d28b12d9802080867605beb39bac63ef08f2e327beb255bb4dcfbab07ba0b02f301e6d55e5e7d547e9f0600d1979f24559a6472fba5fea2555"
         }
       }
     },

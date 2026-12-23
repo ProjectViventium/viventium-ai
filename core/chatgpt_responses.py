@@ -9,7 +9,7 @@ import httpx2 as httpx
 import openai
 from livekit.agents import APIConnectionError, APIStatusError
 
-from core import accounts, chatgpt_authorization as auth, chatgpt_sign_in as sign_in
+from core import accounts, chatgpt_authorization as auth, chatgpt_sign_in as sign_in, offered
 
 _catalogs: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 NAMESPACE = "viventium"
@@ -221,7 +221,7 @@ class _Stream:
             if event.type == "response.output_item.done" and event.item.type == "function_call":
                 item = event.item
                 if item.name not in self.names or getattr(item, "namespace", NAMESPACE) not in (None, NAMESPACE):
-                    raise APIConnectionError("ChatGPT returned a function that Viventium did not offer", retryable=False)
+                    raise APIConnectionError("ChatGPT returned a function that Viventium AI did not offer", retryable=False)
                 calls.append(event)
                 continue
             if event.type == "response.completed":
@@ -283,6 +283,7 @@ class _CodexEvents:
                                     identity=self.approval.account, instructions=values.get("instructions") or "",
                                     messages=values["input"], tools=tools, draft=draft,
                                     before_send=lambda: _still(None, self.approval), plan=self.approval.plan,
+                                    tier=offered.fast_tier("chatgpt_plan", model),
                                     timeout=wait if isinstance(wait, (int, float)) and wait > 0 else 60)
         identifier = uuid.uuid4().hex
         response = responses.Response.model_construct(id=identifier, model=model, output=[], usage=None)

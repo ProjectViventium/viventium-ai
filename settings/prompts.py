@@ -7,7 +7,7 @@ page says why (brain/prompts entries(): set_aside) and that the shipped text is 
 here."""
 from brain import prompts as ledger
 
-INSTEAD = "Viventium uses the shipped text instead."
+INSTEAD = "Viventium AI uses the shipped text instead."
 
 
 def _why(set_aside: str) -> str:

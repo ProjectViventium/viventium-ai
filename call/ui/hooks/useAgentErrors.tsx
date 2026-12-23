@@ -9,11 +9,19 @@ import { nativePair } from '@/lib/native-call';
 // is no failure of a start (onLeft), so the page rejoins without counting it. Before, one restart counted as two
 // failures (the library says it twice), and with the first room after it missing her (LiveKit still offering it to the
 // agent that had just stopped), the page gave up for good after a single settings change.
+export const HER_START_MS = 120_000;
+
 export function useAgentErrors({
   onFailed,
   onHere,
   onLeft,
-}: { onFailed?: () => void; onHere?: () => void; onLeft?: () => void } = {}) {
+  coming,
+}: {
+  onFailed?: () => void;
+  onHere?: () => void;
+  onLeft?: () => void;
+  coming?: () => Promise<boolean | undefined>; // (whether she is on her way to this room, or in it; undefined: not known)
+} = {}) {
   const agent = useAgent();
   const { isConnected, connectionState, end } = useSessionContext();
   const said = useRef(false); // (this room's end already reported)
@@ -37,6 +45,32 @@ export function useAgentErrors({
       end();
     }
   }, [agent, isConnected, connectionState, end, onFailed, onLeft]);
+  // Her start has taken half a minute on a busy Mac. The page stays for as long as she is on her way (LiveKit's own limit
+  // is HER_START_MS), so it is still there when she comes; with nobody on the way, said twice, it is a failed start, as
+  // before. An answer that did not come is no answer: a busy Mac, or a phone just awake.
+  const { isConnected: here } = agent;
+  useEffect(() => {
+    if (!isConnected || here || !coming) return;
+    let timer = 0;
+    let nobody = 0;
+    const look = async () => {
+      const her = await coming();
+      if (timer < 0) return;
+      nobody = her === false ? nobody + 1 : 0;
+      if (nobody < 2 || said.current) {
+        timer = window.setTimeout(look, 5_000);
+        return;
+      }
+      said.current = true;
+      onFailed?.();
+      end();
+    };
+    timer = window.setTimeout(look, 15_000);
+    return () => {
+      window.clearTimeout(timer);
+      timer = -1;
+    };
+  }, [isConnected, here, coming, onFailed, end]);
   useEffect(() => {
     if (isConnected && agent.isConnected) {
       joined.current = true;

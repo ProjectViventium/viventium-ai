@@ -59,7 +59,7 @@ export function useSettings(phone = false) {
         if (pending.current || mine <= painted.current) return;
         painted.current = mine;
         if (phone) setSettings(null);
-        if (phone || !read.current) say('The settings could not be read. Is Viventium running?');
+        if (phone || !read.current) say('The settings could not be read. Is Viventium AI running?');
       }
     },
     [phone, say]

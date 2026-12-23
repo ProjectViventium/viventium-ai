@@ -43,10 +43,10 @@ RECENT = 48 * 3600  # seconds: the copies of any night finished this recently ar
 SF_DATALESS = 0x40000000  # (st_flags of a file whose bytes are only in the cloud: sys/stat.h)
 CLONE_NOFOLLOW = 0x0001
 REASONS = {errno.EXDEV: "other_disk", errno.ENOTSUP: "no_clone", errno.ENOSPC: "no_room"}
-SAID = {"other_disk": "the Life folder is on another disk than Viventium's own state",
+SAID = {"other_disk": "the Life folder is on another disk than Viventium AI's own state",
         "no_clone": "this disk cannot clone files", "no_room": "this Mac has no room left",
         "not_cloned": "a file of it could not be cloned", "not_listed": "a folder of it could not be listed",
-        "not_written": "Viventium's own state could not be written",
+        "not_written": "Viventium AI's own state could not be written",
         "not_finished": "its earlier copies could not be sorted yet; the next start does it"}
 _LIBC = None
 

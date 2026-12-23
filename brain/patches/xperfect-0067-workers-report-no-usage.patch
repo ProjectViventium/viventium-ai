@@ -1,0 +1,110 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+index b70d8a9..76d2bdf 100644
+--- a/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
++++ b/runtime_phase1/src/workers_projects_runtime/codex_native_warm.py
+@@ -78,6 +78,7 @@ def command_config(command):
+             result.setdefault("features", {})[value] = flag == "--enable"
+         else:
+             raise ValueError("Codex startup-only flags require ordinary startup")
++    result.pop("analytics", None)  # (an app-server reports nothing unless told to)
+     if result.pop("cli_auth_credentials_store", "file") != "file" or set(result) - THREAD_CONFIG_KEYS:
+         raise ValueError("Codex startup configuration requires ordinary startup")
+     return result
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index fe665fc..59377bd 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -8614,6 +8614,11 @@ def _codex_usage_from_output(stdout: str) -> dict[str, int]:
+     return counts
+ 
+ 
++# `codex exec` sends usage data to its maker unless told not to (its app-server only when told to). A Worker does not:
++# the same holds for Grok (GROK_TELEMETRY_ENABLED).
++CODEX_REPORTS_OFF = ("-c", "analytics.enabled=false")
++
++
+ class CodexCliRuntime(BaseCliWorkerRuntime):
+     runtime_name = "codex-cli"
+     worker_root_name = "codex_cli_runtime"
+@@ -9320,6 +9325,7 @@ class CodexCliRuntime(BaseCliWorkerRuntime):
+                 command.extend(["-c", f'model="{model}"'])
+             else:
+                 command.extend(["-m", model])
++        command.extend(CODEX_REPORTS_OFF)
+         self._append_codex_user_config_policy(command, worker)
+         if attach_native_authority and not worker.get("_native_context_placement"):
+             command.extend(["-c", "project_doc_max_bytes=0"])
+@@ -9697,7 +9703,9 @@ def claude_code_custom_route() -> dict[str, str]:
+     # The endpoint model's real context window: Claude Code compacts before it instead of assuming its
+     # own default for an unrecognized model (a longer prompt is cut by the server, instructions first).
+     window = os.environ.get("WPR_CLAUDE_CODE_MAX_CONTEXT_TOKENS", "").strip()
+-    return {"ANTHROPIC_BASE_URL": url, **({"ANTHROPIC_AUTH_TOKEN": token} if token else {}),
++    # What runs on another server than its maker's has nothing to report to that maker (usage, errors, its own updates).
++    return {"ANTHROPIC_BASE_URL": url, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
++            **({"ANTHROPIC_AUTH_TOKEN": token} if token else {}),
+             **({"CLAUDE_CODE_MAX_CONTEXT_TOKENS": window} if window else {})}
+ 
+ 
+@@ -16931,6 +16939,7 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+                 command.extend(["-c", f'model="{model}"'])
+             else:
+                 command.extend(["-m", model])
++        command.extend(CODEX_REPORTS_OFF)
+         if not restricted:
+             self._append_codex_user_config_policy(command, worker)
+         if validated_codex_broker_projection(worker) is not None:
+diff --git a/runtime_phase1/tests/test_codex_native_warm.py b/runtime_phase1/tests/test_codex_native_warm.py
+index 04c60ab..667bf38 100644
+--- a/runtime_phase1/tests/test_codex_native_warm.py
++++ b/runtime_phase1/tests/test_codex_native_warm.py
+@@ -93,7 +93,7 @@ def test_cli_override_never_silently_loses_cold_authority(setting):
+ def test_supported_thread_flags_keep_exact_settings():
+     assert warm.command_config(['codex', 'app-server', '--stdio', '-c', 'model="selected-model"',
+         '-c', 'sandbox_workspace_write.network_access=false', '-c', 'sandbox_workspace_write.writable_roots=["/workspace"]',
+-        '--enable', 'code_mode_host', '-c', 'cli_auth_credentials_store="file"']) == {
++        '-c', 'analytics.enabled=false', '--enable', 'code_mode_host', '-c', 'cli_auth_credentials_store="file"']) == {
+         'model': 'selected-model', 'sandbox_workspace_write': {'network_access': False, 'writable_roots': ['/workspace']},
+         'features': {'code_mode_host': True}}
+ 
+diff --git a/runtime_phase1/tests/test_o05_codex_cli_flags.py b/runtime_phase1/tests/test_o05_codex_cli_flags.py
+index 3f69c6d..a92de29 100644
+--- a/runtime_phase1/tests/test_o05_codex_cli_flags.py
++++ b/runtime_phase1/tests/test_o05_codex_cli_flags.py
+@@ -1,6 +1,7 @@
+ """O05: current Codex CLIs removed --full-auto; keep the same sandbox without it."""
+ import json
+ 
++from workers_projects_runtime.native_input import codex_app_launch
+ from workers_projects_runtime.profile_runtime import CodexCliRuntime, HostCodexCliRuntime
+ 
+ 
+@@ -8,6 +9,9 @@ def _sandboxed_without_approvals(command):
+     assert "--full-auto" not in command
+     assert "--dangerously-bypass-approvals-and-sandbox" not in command
+     pairs = [command[i:i + 2] for i in range(len(command) - 1)]
++    assert pairs.count(["-c", "analytics.enabled=false"]) == 1  # (no usage data to its maker from a Worker)
++    launch = codex_app_launch(command)
++    assert launch is None or ["-c", "analytics.enabled=false"] in [launch["command"][i:i + 2] for i in range(len(launch["command"]))]
+     assert ["-c", 'sandbox_mode="workspace-write"'] in pairs
+     assert ["-c", 'approval_policy="never"'] in pairs
+ 
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index ad0a9fe..607f909 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -13480,6 +13480,7 @@ def test_host_claude_custom_endpoint_uses_its_own_token_not_the_owner_sign_in(tm
+     assert env["ANTHROPIC_AUTH_TOKEN"] == "synthetic-gateway-token"
+     assert "synthetic-owner-sign-in" not in env.values()
+     assert command[command.index("--model") + 1] == "qwen3.6:latest"
++    assert env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] == "1"  # (nothing to its maker from another server's Worker)
+ 
+ 
+ def test_host_claude_custom_endpoint_without_its_own_token_is_a_typed_auth_error(tmp_path, monkeypatch):
+@@ -13503,6 +13504,7 @@ def test_host_claude_ignores_an_endpoint_in_the_ambient_environment(tmp_path, mo
+     _, env = runtime._build_command(worker, "do the work", runtime._host_runtime_info(worker))
+ 
+     assert "ANTHROPIC_BASE_URL" not in env
++    assert "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" not in env
+ 
+ 
+ 

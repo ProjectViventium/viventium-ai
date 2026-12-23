@@ -835,7 +835,7 @@ def _receipt(root: Path, attempt: dict, line: dict) -> str:
     meanwhile = (f"Changed while its Worker ran, which {ended} (left as it is; the next pass is told)"
                  if line.get("unhanded") else "Changed meanwhile, not by this pass as far as known (left as it is)")
     for title, paths in (("Put back in Self/ as it was", guard.get("put_back")),
-                         ("Set aside from Self/ (kept in Viventium's state)", guard.get("set_aside")),
+                         ("Set aside from Self/ (kept in Viventium AI's state)", guard.get("set_aside")),
                          (meanwhile, line.get("unnamed"))):
         if paths:
             body += ["", f"## {title}", ""] + [f"- {p}" for p in paths[:40]]
@@ -843,7 +843,7 @@ def _receipt(root: Path, attempt: dict, line: dict) -> str:
     if copies.get("kept") or copies.get("not_copied"):
         body += ["", "## Earlier copies of what this pass changed in your Life folder", ""]
         if copies.get("kept"):
-            body += [f"Kept in Viventium's own state on this Mac for {earlier.DAYS} days, as each was before this pass:",
+            body += [f"Kept in Viventium AI's own state on this Mac for {earlier.DAYS} days, as each was before this pass:",
                      ""] + [f"- {p}" for p in copies["kept"][:40]]
         if copies.get("not_copied"):
             body += ["", "Only in the cloud, so not copied: " + ", ".join(copies["not_copied"][:10])]

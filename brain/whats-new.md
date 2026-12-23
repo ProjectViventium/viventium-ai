@@ -1,9 +1,10 @@
 # What is new
 
-The same 0.5.3, with the problems of its first day fixed.
-Claude Opus 5.6 can be chosen in Settings, for chat and for the Workers.
-From now on the window comes back by itself after an update; one you left open shows the new version once it is idle.
-If you come from 0.5.1: Mode, at the top, turns voice on and off, and Viventium opens when you log in unless you had
-switched that off; macOS asks once more about microphone, calendar and folders, then keeps your answers.
+The same 0.5.3, quicker to talk to, and at a plan's limit your next plan answers.
+Talk works as soon as the page shows. On your Mac, a window opened again within half an hour is there at once.
+When the plan you chat on reaches its limit, your next signed-in plan answers, before the model on this Mac.
+The three modes are now called Talk, Quiet and Listen. Quiet is the one that was called Wing.
+New models from Claude Code, Codex, Grok and this Mac appear in Settings by themselves, most under More choices.
+Fast can be switched on in Settings for some models on a plan. Claude charges extra for it.
 The whole list is in the changelog.
 Settings → System shows the installed version and any reason an update is waiting.

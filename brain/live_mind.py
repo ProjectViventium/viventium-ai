@@ -1,0 +1,146 @@
+"""Her mind as the settings page last set it, also in the middle of a conversation. Before, a mind chosen during a call
+was used only after the call had ended and all of her had restarted: he chose another one because each reply took 17 to 24 s,
+and went on waiting as long for nine minutes. Now a call and Telegram read her mind from the profile files themselves, as they
+read her voice (speech/live.py), and LiveKit swaps it in the running conversation: the next reply is the new mind's.
+
+Only onto a subscription: its sign-in is read by each process at each request, so nothing has to be started or loaded.
+A mind on a key (its key is loaded at a start) or on this Mac (its model's server is started then) waits for the
+restart as before, and the settings page says so. The restart that follows the call is the same as before too: her other
+processes take the choice there.
+"""
+import asyncio
+import json
+import logging
+import os
+import subprocess
+
+from core.paths import data
+from settings import models
+from speech import live
+
+log = logging.getLogger("queen")
+LAST = tuple(line for provider in models.MINDS for line in (models.mind_line(provider), f"QUEEN_FAST_{provider.upper()}"))
+# (which of its models a subscription was left on, and whether you chose its fast replies)
+KEYS = ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT", "QUEEN_URL", "QUEEN_FALLBACK", "CALL_QUEEN", "SMALL_MAC_TIER", *LAST)
+PLANS = ("claude_plan", "chatgpt_plan", "xai_plan")
+RETIRED = 60.0  # s an old mind is kept for what it is still answering (a thought, a hand-off's own check), then closed
+
+
+def followed(values: dict) -> bool:
+    """Whether a conversation that is already running can go on with this mind. Not where a call has a mind of its own
+    (CALL_QUEEN: what is chosen here is then not what answers there), and not on a small Mac, whose mind its size decides."""
+    return values.get("QUEEN") in PLANS and bool(values.get("QUEEN_MODEL")) \
+        and not values.get("CALL_QUEEN") and not values.get("SMALL_MAC_TIER")
+
+
+def waiting() -> bool:
+    """Whether a saved choice still waits for its restart (settings/runtime.apply_when_idle)."""
+    return data("logs/settings-pending.json", live.home()).exists()
+
+
+def read() -> dict | None:
+    """Her mind as the profile gives it now, when this conversation can go on with it and it is another than the one it
+    runs on; None else, and for files that could not be read whole."""
+    try:
+        values = live.read(KEYS, whole=True)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if not values or not followed(values):
+        return None
+    chosen = {key: values[key] for key in ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT", "QUEEN_URL", *LAST)}
+    if values["QUEEN_FALLBACK"] in ("", "local"):  # (a paid backup needs its key: left as this process has it)
+        chosen["QUEEN_FALLBACK"] = values["QUEEN_FALLBACK"]
+    return chosen if any(os.environ.get(key, "") != value for key, value in chosen.items()) else None
+
+
+def apply(chosen: dict) -> None:
+    """This process's mind is this one from now on (what it asks is read from here at each request)."""
+    for key, value in chosen.items():
+        if value:
+            os.environ[key] = value
+        else:
+            os.environ.pop(key, None)
+
+
+def now() -> bool:
+    """A conversation that opens while a choice still waits for its restart (another call was on, her Workers were
+    busy) starts with that choice. Whether it changed anything."""
+    if not waiting() or not (chosen := read()):
+        return False
+    apply(chosen)
+    return True
+
+
+async def swap(queen, session, chosen: dict, record) -> None:
+    """The conversation goes on with this mind: its next request is asked of it. What the old one is still answering
+    ends on the old one."""
+    from brain import queen as bq
+    before = {key: os.environ.get(key, "") for key in chosen}
+    old = session.llm
+    nexts = await asyncio.to_thread(bq._next_subscriptions, chosen["QUEEN"])  # (who is signed in: not on her voice's loop)
+    ready = bq._READY.set((chosen["QUEEN"], nexts))
+    try:
+        apply(chosen)
+        mind = bq.queen_llm(record=record)
+    except BaseException:
+        apply(before)
+        raise
+    finally:
+        bq._READY.reset(ready)
+    queen.update_options(llm=mind)  # (LiveKit's own swap in the running conversation: the next generation reads it)
+    session._llm = mind  # (and what of hers asks the session's mind directly: a hand-off's check, a thought)
+    bq.RETIRED.add(old)  # (what still ends on the old one no longer says which mind answers now)
+    bq._aside(False)
+    bq._HUNG.pop(chosen["QUEEN"], None)  # (the one picked was never asked: what hung was the one before it)
+    task = asyncio.ensure_future(_retire(old))
+    _RETIRING.add(task)
+    task.add_done_callback(_RETIRING.discard)
+    await queen.mind_changed()
+    await queen.update_instructions(await asyncio.to_thread(queen._compose_instructions))  # (her new mind's own lines; it
+    # is made ready with them at once, before the next words: Queen.update_instructions)
+    record("mind_changed", provider=chosen["QUEEN"], model=chosen["QUEEN_MODEL"], effort=chosen["QUEEN_EFFORT"])
+
+
+_RETIRING: set[asyncio.Task] = set()
+
+
+async def _retire(mind) -> None:
+    await asyncio.sleep(RETIRED)
+    for each in (mind, *(getattr(mind, "_llm_instances", None) or [])):
+        try:
+            await each.aclose()
+        except Exception as error:  # noqa: BLE001 (closed already, or by its own end: nothing of hers waits on it)
+            log.debug("an old mind's close: %s", type(error).__name__)
+
+
+async def follow(queen, session, record, every: float = 1.0) -> None:
+    """Until cancelled: whenever her mind in the profile's files is another one, this conversation goes on with it. Read
+    once at its start too: a choice is written a while before it is marked as waiting (now), while its mind is being
+    checked, and a conversation that opened in between kept the old mind to its end."""
+    last = None
+    while True:
+        if last is not None:
+            await asyncio.sleep(every)
+        stamp = await asyncio.to_thread(live.stamp)
+        if stamp == last:
+            continue
+        last = stamp
+        try:
+            if chosen := await asyncio.to_thread(read):
+                await swap(queen, session, chosen, record)
+        except Exception as error:  # noqa: BLE001 (it waits for the restart then, as every choice did before)
+            log.warning("the chosen mind could not be used in this conversation: %s", type(error).__name__)
+            record("error", source="mind change", error=f"{type(error).__name__}: {str(error)[:160]}")
+
+
+def answers_next(pending: dict) -> bool:
+    """For the settings page, of a saved change that waits for its restart: whether her conversations already use it
+    (only her mind was chosen, and it is one they can follow)."""
+    if set(pending.get("asked") or []) != {"mind"}:
+        return False
+    try:
+        values = live.read(KEYS, whole=True)
+        profile = data("logs/profile", live.home()).read_text().strip()
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(values) and profile == pending.get("profile") and followed(values)

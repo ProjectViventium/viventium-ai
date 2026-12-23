@@ -52,7 +52,7 @@ export default function PromptsPage() {
           setNotice('');
         }
       } catch {
-        if (here) setNotice('It could not be read. Is Viventium running?');
+        if (here) setNotice('It could not be read. Is Viventium AI running?');
       }
     };
     look();
@@ -66,7 +66,7 @@ export default function PromptsPage() {
   return (
     <Sheet
       title="Prompts"
-      lede="Every text Viventium is given, and the one in force for each: as shipped, or your own."
+      lede="Every text Viventium AI is given, and the one in force for each: as shipped, or your own."
       note={state?.status}
       notice={notice}
       saved={0}

@@ -95,14 +95,14 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>15.0</string>
   <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
   <key>LSUIElement</key><true/>
-  <key>NSLocalNetworkUsageDescription</key><string>Viventium connects to your paired iPhone nearby for chat and calls.</string>
+  <key>NSLocalNetworkUsageDescription</key><string>Viventium AI connects to your paired iPhone nearby for chat and calls.</string>
   <key>NSBonjourServices</key><array><string>_viventium._tcp</string><string>_viventium._udp</string></array>
-  <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
-  <key>NSCalendarsUsageDescription</key><string>Viventium reads your coming events so it knows your days ahead.</string>
-  <key>NSDocumentsFolderUsageDescription</key><string>Viventium keeps your Life folder here and uses your notes to get to know you.</string>
-  <key>NSDesktopFolderUsageDescription</key><string>Viventium looks for recent work on your Desktop to help you pick up where you left off.</string>
-  <key>NSDownloadsFolderUsageDescription</key><string>Viventium looks for recent notes and exports here to understand what you are working on.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Viventium uses your microphone when you turn on voice in a conversation or the menu bar.</string>
+  <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
+  <key>NSCalendarsUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
+  <key>NSDocumentsFolderUsageDescription</key><string>Viventium AI keeps what it learns about you here, in a folder called Life. Your notes help it get to know you.</string>
+  <key>NSDesktopFolderUsageDescription</key><string>Viventium AI looks for recent work on your Desktop to help you pick up where you left off.</string>
+  <key>NSDownloadsFolderUsageDescription</key><string>Viventium AI looks here for recent notes and files, to know what you are working on.</string>
+  <key>NSMicrophoneUsageDescription</key><string>Viventium AI uses your microphone when you turn on voice in a conversation or the menu bar.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>

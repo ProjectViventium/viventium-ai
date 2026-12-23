@@ -189,7 +189,7 @@ export function useKept<T>(
       } catch {
         if (read <= accepted.current) return;
         // (what it last showed stays, but never as if current: nothing read since this page opened says so)
-        if (!accepted.current) say('It could not be read. Is Viventium running?');
+        if (!accepted.current) say('It could not be read. Is Viventium AI running?');
       } finally {
         reading.current = false;
         if (retry.current) {

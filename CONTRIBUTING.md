@@ -20,7 +20,7 @@ makes it better for everyone who uses it. You do not need to know the whole proj
 
 ## Run it from source
 
-Follow [Install from source](README.md#install). `./vx up` gets the Mac ready and starts Viventium;
+Follow [Install from source](README.md#install). `./vx up` gets the Mac ready and starts Viventium AI;
 `./vx status` shows what runs and from which revision.
 
 ## Check your change

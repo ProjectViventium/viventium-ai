@@ -5,7 +5,7 @@ Typed state only, never words of his:
   microphone on), whether that microphone is on this Mac (here: his page on this Mac, or her voice in the menu bar,
   call/mac_voice.py; not his phone) and whose it is (whose: "page", "voice" or "phone", typed by the token route; none
   while nobody is followed yet), whether she is talking in it (call: her hearing and voice on; at most a few rooms
-  at once, take_call) and how she is on it (Talk, Wing, Listen only), refreshed every 20 s while the room is open and
+  at once, take_call) and how she is on it (Talk, Quiet, Listen), refreshed every 20 s while the room is open and
   removed when that room ends. A page closed removes only its own; a stale one (an agent gone without a word) reads as
   no conversation. A status without `here` (written before it existed) reads as here: a dot when unsure.
 - the call mode and how she is shown are her settings (state/settings.json): every open room follows them, and a call
@@ -63,6 +63,14 @@ def _kept(room: str) -> dict:  # (under _locked: this room's own status as writt
     return said if isinstance(said, dict) and said.get("room") == room else {}
 
 
+def _apart_file(room: str):  # (never *.json: no reader takes it for an open conversation)
+    return _room_file(room).with_suffix(".apart")
+
+
+def _coming_file(room: str):
+    return _room_file(room).with_suffix(".coming")
+
+
 def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
            whose: str | None = None) -> None:  # (under _locked, by write and take_call)
     """Its own room's status, whole or not at all: a reader never sees it half written (written beside it, then put in
@@ -81,6 +89,8 @@ def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
                             "mode": mode,
                             "pid": os.getpid(), "t": now, "acted": acted}))
     os.replace(fresh, file)
+    _apart_file(room).unlink(missing_ok=True)
+    _coming_file(room).unlink(missing_ok=True)
 
 
 def write(room: str, ears: bool, mode: str, call: bool | None = None, here: bool | None = None,
@@ -180,7 +190,62 @@ def gone(room: str) -> None:
     its way then would make it again, holding a call's place)."""
     with _locked():
         _ENDED.add(room)
-        _room_file(room).unlink(missing_ok=True)
+        _set_apart(room)
+
+
+def coming(room: str | None) -> None:
+    """Her worker: she said yes to that room and is on her way there, which on a busy Mac has taken half a minute. Its page
+    then waits for her instead of asking for another room (call/ui/app/api/token/ready.ts hers). None: her worker has just
+    started, and nobody is on the way."""
+    with contextlib.suppress(OSError):
+        if room is not None:
+            _apart_file(room).unlink(missing_ok=True)  # (that room, made again by its page's own line: she starts anew)
+            return state.closed_file(_coming_file(room)).close()
+        for old in ROOMS.glob("*.coming"):
+            old.unlink(missing_ok=True)
+
+
+def not_coming(room: str) -> None:
+    """Her worker: her start in that room has failed. Its page need not wait for it."""
+    with contextlib.suppress(OSError):
+        _coming_file(room).unlink(missing_ok=True)
+
+
+def apart(room: str) -> None:
+    """Her agent, when his page dropped off and she waits in the room for a return: no conversation is open meanwhile
+    (the menu bar, a call's place, her load: left_alone). Written again when he is back (write)."""
+    with contextlib.suppress(OSError), _locked():
+        if room not in _ENDED:
+            _set_apart(room)
+
+
+def _set_apart(room: str) -> None:  # (under _locked, by apart and gone)
+    _room_file(room).unlink(missing_ok=True)
+    _coming_file(room).unlink(missing_ok=True)
+    with contextlib.suppress(OSError):  # (only her count: the place is hers again once her process there has ended)
+        for old in ROOMS.glob("*.apart"):
+            if time.time() - old.stat().st_mtime > 3600:
+                old.unlink(missing_ok=True)
+        if not _apart_file(room).exists():  # (its time is since when)
+            with state.closed_file(_apart_file(room)) as f:
+                f.write("{}")  # (never empty: never_opened)
+
+
+def left_alone(room: str) -> float | None:
+    """Since when nobody of his is in that room (she waits there for a return, or is closing it), or None."""
+    try:
+        return _apart_file(room).stat().st_mtime
+    except OSError:
+        return None
+
+
+def never_opened(room: str) -> bool:
+    """Whether his page left that room while she was still on her way to it: the page route gave its place back, by renaming
+    her empty mark (coming; call/ui/app/api/token/ready.ts free)."""
+    try:
+        return _apart_file(room).stat().st_size == 0
+    except OSError:
+        return False
 
 
 def conversations() -> list[dict]:

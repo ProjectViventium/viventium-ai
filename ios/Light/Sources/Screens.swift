@@ -98,13 +98,11 @@ struct PhoneSettings: View {
     @State private var microphone = access(.audio)
     @State private var camera = access(.video)
 
-    private static func access(_ media: AVMediaType) -> String {
+    private static func access(_ media: AVMediaType) -> String? {  // (said only when it is off)
         switch AVCaptureDevice.authorizationStatus(for: media) {
-        case .authorized: "Allowed"
         case .denied: "Off"
         case .restricted: "Restricted"
-        case .notDetermined: "Not requested"
-        @unknown default: "Unknown"
+        default: nil
         }
     }
 
@@ -142,27 +140,29 @@ struct PhoneSettings: View {
                 }
             }
 
-            Divider()
-            VStack(alignment: .leading, spacing: 9) {
-                LabeledContent("Microphone", value: microphone)
-                LabeledContent("Camera", value: camera)
-                Button {
-                    if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
-                } label: {
-                    Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
-                        .font(Look.type(16, 560))
-                        .frame(maxWidth: .infinity, minHeight: 44)
-                        .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15))
+            if [microphone, camera].contains(where: { $0 != nil }) {
+                Divider()
+                VStack(alignment: .leading, spacing: 9) {
+                    if let microphone { LabeledContent("Microphone", value: microphone) }
+                    if let camera { LabeledContent("Camera", value: camera) }
+                    Button {
+                        if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
+                    } label: {
+                        Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
+                            .font(Look.type(16, 560))
+                            .frame(maxWidth: .infinity, minHeight: 44)
+                            .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
             }
         }
         .foregroundStyle(ink)
         .font(Look.type(16, 500))
-        .padding(18)
+        .padding(16)
         .background(Color.white.opacity(dark ? 0.055 : 0.68), in: RoundedRectangle(cornerRadius: 24))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 16)
+        .padding(.horizontal, 10)  // (as wide as the Mac's cards above it)
+        .padding(.bottom, 16)
     }
 
     private func choices<Choice: RawRepresentable & Hashable>(
@@ -259,26 +259,22 @@ private struct SoundPlace: View {
 // and type (conversation.css .vx-phone-tools). Nothing moves: the capsule leaves the microphone's place free on both bars, and
 // one more on its left, where this bar shows where her voice plays. Her words stand once, in the conversation under it. Only
 // words the page missed while it was cut off stand here (LightCore/WordsOnce).
-struct CallBar: View {
-    let call: CallSession
-    @Binding var settings: Bool
+/// Talk, Wing and Listen, as the page's bar shows them, in the page's own place: on the opening screen, while the page is
+/// still on its way, and during a call. The chosen one is lit at the tap, with the small turning mark until it is on.
+struct ModeCapsule: View {
+    let selection: String?
+    let ready: Bool
+    let settled: Bool
+    let tap: (String) -> Void
+    let resting: (Bool) -> Bool  // (whether a mode cannot be pressed now, given whether it is the chosen one)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.scenePhase) private var scene
     @Namespace private var highlight
 
-    private var status: String {
-        if let issue = call.modeIssue { return issue }
-        if case .failed(let why) = call.phase { return why }
-        if call.phase == .on && !call.mediaReady { return call.line }
-        return ""
-    }
-
-    private var modes: some View {
+    var body: some View {
         HStack(spacing: 0) {
             ForEach(Array(CallSession.modes.enumerated()), id: \.element.id) { place, item in
-                let current = item.id == call.selection
-                let ready = call.mediaReady && !call.mode.isEmpty && !call.changingMode
-                Button { call.tap(item.id) } label: {
+                let current = item.id == selection
+                Button { tap(item.id) } label: {
                     HStack(spacing: 4) {
                         if current && !ready { Waiting() }
                         Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.75)
@@ -289,26 +285,46 @@ struct CallBar: View {
                         if current { Capsule(style: .circular).fill(Look.chatInk).matchedGeometryEffect(id: "mode", in: highlight) }
                     }
                     .overlay(alignment: .leading) {
-                        if place > 0 && !current && CallSession.modes[place - 1].id != call.selection {
+                        if place > 0 && !current && CallSession.modes[place - 1].id != selection {
                             Look.chatLine.frame(width: 1, height: 16)
                         }
                     }
                     .contentShape(Rectangle())
                 }
                 .accessibilityIdentifier("voice-" + item.id)
-                .accessibilityLabel(item.spoken)
+                .accessibilityLabel(item.name)
                 .accessibilityValue(current ? (ready ? "On" : "Connecting") : "Off")
-                .accessibilityHint(current ? "Tap again to turn off voice" : "Change voice mode")
+                .accessibilityHint(current ? "Tap again to turn off voice" : selection == nil ? "Start a voice call" : "Change voice mode")
                 .accessibilityAddTraits(current && ready ? [.isSelected] : [])
-                .disabled(call.phase == .ending || (!current && (call.phase != .on || call.changingMode)))
+                .disabled(resting(current))
             }
         }
         .padding(2)
         .background { PageGlass() }
         .frame(maxWidth: 252)
         .frame(maxWidth: .infinity)
-        .animation(reduceMotion ? nil : Look.spring, value: call.selection)
-        .animation(reduceMotion ? nil : Look.spring, value: call.mediaReady)
+        .animation(reduceMotion ? nil : Look.spring, value: selection)
+        .animation(reduceMotion ? nil : Look.spring, value: settled)
+    }
+}
+
+struct CallBar: View {
+    let call: CallSession
+    @Binding var settings: Bool
+    @Environment(\.scenePhase) private var scene
+
+    private var status: String {
+        if let issue = call.modeIssue { return issue }
+        if case .failed(let why) = call.phase { return why }
+        if call.phase == .on && !call.mediaReady { return call.line }
+        return ""
+    }
+
+    private var modes: some View {
+        ModeCapsule(selection: call.selection, ready: call.mediaReady && !call.mode.isEmpty && !call.changingMode,
+                    settled: call.mediaReady, tap: call.tap) { current in
+            call.phase == .ending || (!current && (call.phase != .on || call.changingMode))
+        }
     }
 
     var body: some View {

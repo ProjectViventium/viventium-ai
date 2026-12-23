@@ -5,8 +5,8 @@
 
 export const MODES = [
   ['talk', 'Talk'],
-  ['wing', 'Wing'],
-  ['listen', 'Listen only'],
+  ['wing', 'Quiet'],
+  ['listen', 'Listen'],
 ] as const;
 
 export function tapMode(

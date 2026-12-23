@@ -1,7 +1,7 @@
 // The page's own last Mode choice, so a mode her agent tells it late never undoes a later one. Her agent tells the page
 // every change of the saved mode, with when it was chosen (core/live.py changes, "mode_at"), the page's own choices
-// too: a tap on Wing then at once on Listen only could see Wing told back after Listen only was shown, and the next
-// tap on the lit Listen only then chose it again instead of turning her voice off. Typed state only; no imports, so
+// too: a tap on Quiet then at once on Listen could see Quiet told back after Listen was shown, and the next
+// tap on the lit Listen then chose it again instead of turning her voice off. Typed state only; no imports, so
 // it runs as it is in Node too (tests/mode_told.mjs).
 
 const CROSSED_MS = 2_000;

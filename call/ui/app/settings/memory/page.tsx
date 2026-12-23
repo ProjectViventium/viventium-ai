@@ -125,9 +125,9 @@ const day = (iso: string) =>
 const when = (at: number) =>
   new Date(at * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' });
 // What a change does, said plainly: Viventium's own list changes, your notes do not.
-const KEPT = 'Viventium goes by this from now on. Your own notes are not changed.';
+const KEPT = 'Viventium AI goes by this from now on. Your own notes are not changed.';
 const GONE =
-  "Forgotten here: Viventium won't bring it up again. Your notes and backups stay as they are, and a Worker you send can still read your notes.";
+  "Forgotten here: Viventium AI won't bring it up again. Your notes and backups stay as they are, and a Worker you send can still read your notes.";
 
 // One line of memory. Click its words to put them right. Forget applies to this line.
 function Line({
@@ -482,7 +482,7 @@ function Talk({
             <div className="vsm-look-of" aria-live="polite">
               <span className="vs-hint">
                 Its summary does not say which messages it was written from. These are that
-                conversation’s messages, as Viventium has them:
+                conversation’s messages, as Viventium AI has them:
               </span>
               <ul className="vsm-said">
                 {look.items.map((item) => (
@@ -603,7 +603,7 @@ function StillCorrection({ item, undo }: { item: Item; undo: (id: string) => Pro
           {item.text}
         </span>
         <span className="vsm-from">
-          {undone ? 'Undone: Viventium no longer goes by it.' : item.source}
+          {undone ? 'Undone: Viventium AI no longer goes by it.' : item.source}
         </span>
       </div>
       {!undone && (
@@ -697,11 +697,11 @@ const recentStatus: Record<string, string> = {
   no_model: 'This setup has no on-device memory model. No chats are being read.',
   changed: 'No notes from after your last memory change yet.',
   busy: 'This Mac is busy. Preparation will resume automatically.',
-  invalid: 'This Mac couldn’t verify the notes. Viventium will try again automatically.',
-  cut: 'The local model stopped early. Viventium will try again automatically.',
-  cancelled: 'Preparation was cancelled. Viventium will try again automatically.',
-  timeout: 'Preparing notes took too long. Viventium will try again automatically.',
-  unavailable: 'This Mac couldn’t prepare notes. Viventium will try again automatically.',
+  invalid: 'This Mac couldn’t verify the notes. Viventium AI will try again automatically.',
+  cut: 'The local model stopped early. Viventium AI will try again automatically.',
+  cancelled: 'Preparation was cancelled. Viventium AI will try again automatically.',
+  timeout: 'Preparing notes took too long. Viventium AI will try again automatically.',
+  unavailable: 'This Mac couldn’t prepare notes. Viventium AI will try again automatically.',
   stale: 'The last check is out of date. Those notes are on hold.',
   partial: 'No usable notes yet. Some messages were outside the reading limit or unavailable.',
   empty: 'No new notes to use from the last 30 days.',
@@ -842,7 +842,7 @@ export default function MemoryPage() {
   return (
     <Sheet
       title="Memory"
-      lede="What Viventium remembers about you, where it comes from, and how to put it right. Or just say it: “that’s wrong, my friend Sam lives in Elmsworth now”."
+      lede="What Viventium AI remembers about you, where it comes from, and how to put it right. Or just say it: “that’s wrong, my friend Sam lives in Elmsworth now”."
       notice={notice}
       saved={saved}
     >
@@ -910,7 +910,7 @@ export default function MemoryPage() {
               title="Look for anything"
               aside={
                 <span className="vs-hint">
-                  Search your Life folder and Viventium conversations.
+                  Search your Life folder and Viventium AI conversations.
                 </span>
               }
             >

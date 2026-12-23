@@ -20,7 +20,6 @@ import json
 import os
 import re
 import shutil
-import socket
 import stat
 import subprocess
 import sys
@@ -405,7 +404,7 @@ def add_key(name: str, value: str, env: dict) -> str:
     """Keep a key in this Mac's Keychain. It is never written to a file, a log or a process list, and never
     comes back out through the page. Returns "" or why not, in plain words."""
     if name not in catalog.KEY_NAMES:
-        return "That key is not one Viventium uses."
+        return "That key is not one Viventium AI uses."
     if not re.fullmatch(r"[A-Za-z0-9._\-]{16,300}", value or ""):
         return "That does not look like a key."
     if OFFLINE:
@@ -434,7 +433,7 @@ def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY") -> str:
         own_off(name, False)
         store.write(LOGS / ".first-key", name)  # (its name: setup takes no other saved key in its place, setup_mind)
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return "The key was saved. Viventium could not turn it on. Try again."
+        return "The key was saved. Viventium AI could not turn it on. Try again."
     return ""
 
 
@@ -907,7 +906,7 @@ def _chatgpt_status() -> dict:
     return {**status, "on": health in ("connected", "limited", "refresh_unavailable", "unauthorized")
             or health == "unavailable" and bool(status.get("account")),
             "reconnect": "" if ended else status.get("account") or "",
-            "privacy": sign_in.CODEX_PRIVACY if status.get("transport") == "codex" else catalog.CHATGPT_PRIVACY,
+            "privacy": "" if status.get("transport") == "codex" else catalog.CHATGPT_PRIVACY,
             "registrations": registrations}
 
 
@@ -1137,10 +1136,10 @@ def show_privacy() -> None:
     subprocess.run(["open", "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"], check=False)
 
 
-SYSTEM_FAILED = {("menubar", True): "Viventium could not put its mark in the menu bar",
-                 ("menubar", False): "Viventium could not take its mark out of the menu bar",
-                 ("login", True): "Viventium could not set itself to start with this Mac",
-                 ("login", False): "Viventium could not stop itself starting with this Mac"}
+SYSTEM_FAILED = {("menubar", True): "Viventium AI could not put its mark in the menu bar",
+                 ("menubar", False): "Viventium AI could not take its mark out of the menu bar",
+                 ("login", True): "Viventium AI could not set itself to start with this Mac",
+                 ("login", False): "Viventium AI could not stop itself starting with this Mac"}
 
 
 def set_system(name: str, on: bool) -> str:
@@ -1313,53 +1312,6 @@ def phone_fingerprint() -> str:
     return phone.fingerprint(phone_state())
 
 
-def door_ports() -> list[int]:
-    """The ports the phone's doors open on: the usual two and the ones vx last opened them on (logs/doors.ports); a test
-    names its own (VX_SETTINGS_DOOR_PORTS), and a test that names none looks at none."""
-    if OFFLINE:
-        return [int(p) for p in os.environ.get("VX_SETTINGS_DOOR_PORTS", "").split() if p.isdigit()]
-    kept = read(LOGS / "doors.ports").split()
-    return sorted({3443, 7443, *(int(p) for p in kept if p.isdigit())})
-
-
-def doors_answer() -> bool:
-    """Whether anything answers on a door port at one of this Mac's own addresses (the doors open on its address on the
-    Wi-Fi and on its tailnet address): all asked at once, for half a second at most. Each is a connection to this Mac
-    itself, which asks no other process and reads no disk: lsof, which looks at every mounted disk first, waits as long
-    as one of them hangs."""
-    ports = door_ports()
-    if not ports:
-        return False
-    import psutil
-    import selectors
-    places = {"127.0.0.1", "::1"} | {address.address for addresses in psutil.net_if_addrs().values()
-                                     for address in addresses if address.family in (socket.AF_INET, socket.AF_INET6)}
-    with selectors.DefaultSelector() as waiting:
-        try:
-            for place in sorted(places):
-                for port in ports:
-                    try:
-                        family, kind, proto, _, to = socket.getaddrinfo(place, port, type=socket.SOCK_STREAM,
-                                                                        flags=socket.AI_NUMERICHOST)[0]
-                        one = socket.socket(family, kind, proto)
-                    except (OSError, UnicodeError):
-                        continue
-                    one.setblocking(False)
-                    one.connect_ex(to)
-                    waiting.register(one, selectors.EVENT_WRITE)
-            deadline = time.monotonic() + 0.5
-            while waiting.get_map() and (left := deadline - time.monotonic()) > 0:
-                for key, _ in waiting.select(left):
-                    if key.fileobj.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
-                        return True
-                    waiting.unregister(key.fileobj)
-                    key.fileobj.close()
-            return False
-        finally:
-            for key in list(waiting.get_map().values()):
-                key.fileobj.close()
-
-
 def doors_off() -> None:
     """Calling from the phone turned off: its doors close now, whatever else waits for a restart. Their pass goes first
     (the page then takes nothing as the phone's), then ./vx stops the doors by their recorded process and ports."""
@@ -1408,7 +1360,7 @@ def forget_phones() -> str:
         (phone_state().parent / "phone-pairing.json").unlink(missing_ok=True)
         (phone_state() / "trusted.json").unlink(missing_ok=True)  # (no phone paired: none to tell of a new root)
     except OSError:
-        return "Viventium could not keep that on this Mac."
+        return "Viventium AI could not keep that on this Mac."
     return ""
 
 
@@ -1423,24 +1375,25 @@ def busy() -> str:
     bench's on the bench, so a bench call is never cut either); a test may say it in a file instead."""
     if OFFLINE and (LOGS / "busy").exists():  # (so it can change while the helper waits)
         return read(LOGS / "busy").strip()
-    env = {**clean_env(), **({"VX_STATE": os.environ["VX_STATE"]} if os.environ.get("VX_STATE") else {})}
+    env = {**clean_env(), **{name: os.environ[name] for name in ("VX_STATE", "VX_LOGS", "XPERFECT_STATE", "XPERFECT_LOCAL_STATE")
+                            if os.environ.get(name)}}  # (its Workers' places too: jobs.at_work asks when each last began)
     code = ("from core import state, jobs\n"
-            "print('call' if state.call_live() else 'work' if any('result' not in j for j in jobs.open_jobs()) else '')")
+            "print('call' if state.call_live() else 'work' if jobs.at_work() else '')")
     try:
         return subprocess.run([sys.executable, "-c", code], cwd=CODE, env=env, capture_output=True, text=True, timeout=15).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
 
 
-RESTART_FAILED = "Your change is saved, but Viventium could not switch over to it."
-RESTART_AGAIN = " Turn Viventium off and open it again to start with it."  # (the app starts her on what is saved: ./vx up)
+RESTART_FAILED = "Your change is saved, but Viventium AI could not switch over to it."
+RESTART_AGAIN = " Turn Viventium AI off and open it again to start with it."  # (the app starts her on what is saved: ./vx up)
 # She did switch over, and her mind then gave no word (vx mind_answers: exit 3 or 4). What is said is always the latest
 # result's: her verdict (logs/mind-answer, which only a start's own check writes) says which, and a start after this
 # switch-over (its verdict newer than this record) decides it alone: heard, and nothing is said; not heard, said as it is
 # now (no answer in time may pass by asking again; anything else needs another mind, chosen right here under Brain).
-RESTART_MIND = "Your change is saved, but Viventium's mind did not answer. Choose another one under Brain."
-RESTART_OFFLINE = "Your change is saved. This Mac is not online, and Viventium's mind needs a connection. It answers again once this Mac is back online."
-RESTART_SILENT = "Your change is saved, but Viventium's mind did not answer in time. Turn Viventium off and open it again to ask it again."
+RESTART_MIND = "Your change is saved, but Viventium AI's mind did not answer. Choose another one under Brain."
+RESTART_OFFLINE = "Your change is saved. This Mac is not online, and Viventium AI's mind needs a connection. It answers again once this Mac is back online."
+RESTART_SILENT = "Your change is saved, but Viventium AI's mind did not answer in time. Turn Viventium AI off and open it again to ask it again."
 
 
 def applying() -> dict:
@@ -1451,7 +1404,10 @@ def applying() -> dict:
     except (OSError, ValueError):
         pending = None
     if pending and alive(LOGS / "settings-apply.pid"):
-        return {"state": pending.get("state", "waiting"), "for": pending.get("for", ""), "profile": pending.get("profile", "")}
+        said = {"state": pending.get("state", "waiting"), "for": pending.get("for", ""), "profile": pending.get("profile", "")}
+        # (her mind alone, on a subscription: the call that holds the restart goes on with it from her next reply)
+        from brain import live_mind
+        return {**said, "now": True} if said["state"] == "waiting" and live_mind.answers_next(pending) else said
     record, verdict = LOGS / "settings-restart.code", LOGS / "mind-answer"
     code = read(record).split()[:1]  # (written last, so it settles the question; an older record has words after its number)
     heard = read(verdict).split()[:1]
@@ -1480,7 +1436,8 @@ def apply_when_idle(profile: str, why: str = "") -> None:
     if alive(LOGS / "settings-apply.pid"):
         return
     env = {**clean_env(), **{k: os.environ[k] for k in ("VX_SETTINGS_ROOT", "VX_SETTINGS_OFFLINE", "VX_SETTINGS_SETTLE",
-                                                         "VX_STATE") if k in os.environ}}
+                                                         "VX_STATE", "XPERFECT_STATE", "XPERFECT_LOCAL_STATE")  # (busy asks with them)
+                                    if k in os.environ}}
     child = subprocess.Popen([sys.executable, "-m", "settings", "applier"], cwd=Path(__file__).resolve().parents[1], env=env,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     store.write(LOGS / "settings-apply.pid", str(child.pid))
@@ -1516,7 +1473,7 @@ def applier() -> None:
             time.sleep(0.5 if wait == "settling" else 3)
             continue
         from core.update_gate import closed, descriptor
-        from core.updates import GUARDIAN
+        from core.updates import GUARDIAN, SWITCH_SECONDS  # (a slow start has the same time here as in an update)
         with closed(ROOT):
             # The final quiet check and restart share one kernel boundary with call claims.
             if busy():
@@ -1528,7 +1485,7 @@ def applier() -> None:
                     continue
                 store.write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
             with private_open(LOGS / "settings-restart.log") as log:
-                command = [sys.executable, '-c', GUARDIAN, str(os.getpid()), '180', '1',
+                command = [sys.executable, '-c', GUARDIAN, str(os.getpid()), str(SWITCH_SECONDS), '1',
                            '/bin/bash', str(ROOT / 'vx'), 'restart', pending['profile']]
                 asked = "settings: " + (", ".join(pending.get("asked") or []) or "a saved change")
                 code = subprocess.run(command, cwd=ROOT, pass_fds=(descriptor(ROOT),),

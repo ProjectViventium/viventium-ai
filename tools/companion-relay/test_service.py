@@ -87,7 +87,8 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
                 self.writers.add(writer)
                 self.hits.append(service)
                 try:
-                    writer.write(service.encode())
+                    if await reader.read(1):  # (as the Mac's own doors: nothing is said before the caller speaks)
+                        writer.write(service.encode()[1:])
                     while data := await reader.read(FRAME):
                         if data == b"close-test":
                             return
@@ -203,7 +204,8 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
         ws, nonce = await self.challenge()
         await ws.send_str(phone_command(self.phone, nonce, service))
         self.assertEqual(await ws.receive_str(timeout=5), "ok")
-        self.assertEqual(await ws.receive_bytes(timeout=3), service.encode())
+        await ws.send_bytes(service.encode()[:1])
+        self.assertEqual(await ws.receive_bytes(timeout=3), service.encode()[1:])
         return ws
 
     async def exchange(self, ws, size):
@@ -327,7 +329,8 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
         accepted = phone_command(self.phone, nonce, "call")
         await ws.send_str(accepted)
         self.assertEqual(await ws.receive_str(timeout=3), "ok")
-        self.assertEqual(await ws.receive_bytes(timeout=3), b"call")
+        await ws.send_bytes(b"c")
+        self.assertEqual(await ws.receive_bytes(timeout=3), b"all")
         control, slot = self.relay.control, secrets.token_hex(16)
 
         def offer(key, nonce):
@@ -411,7 +414,7 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
             else:
                 await ws.send_bytes(invalid)
             await self.closed(ws)
-        self.assertFalse(self.lease.counts["call_up"])
+        self.assertEqual(self.lease.counts["call_up"], 3)  # (the letter that asked, each time)
         self.relay.phone_rate.tokens = 0
         self.relay.phone_rate.when = time.monotonic()
         await self.denied()
@@ -706,7 +709,8 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
             extra, nonce = await self.challenge("/" + other + "/phone")
             await extra.send_str(phone_command(extra_phone, nonce, "page"))
             self.assertEqual(await extra.receive_str(timeout=3), "ok")
-            self.assertEqual(await extra.receive_bytes(timeout=3), b"call")
+            await extra.send_bytes(b"c")
+            self.assertEqual(await extra.receive_bytes(timeout=3), b"all")
             await asyncio.gather(self.exchange(initial, 1000), self.exchange(extra, 2000))
             self.assertEqual(self.lease.bytes, 6008)
             self.assertEqual(self.quota.reserved - self.quota.credit, 6008)
@@ -861,6 +865,7 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
             ws, nonce = await self.challenge()
             await ws.send_str(phone_command(self.phone, nonce, "page"))
             self.assertEqual(await ws.receive_str(timeout=2), "ok")
+            await ws.send_bytes(b"p")
             await self.closed(ws)
         self.assertTrue(self.quota.failed)
         self.assertEqual(self.lease.reason, "storage")
@@ -984,7 +989,7 @@ class LocalTest(unittest.IsolatedAsyncioTestCase):
         media = await self.connected("media")
         await self.exchange(media, RECEIVE)
         self.assertGreater(self.lease.counts["page_up"], len(request))
-        self.assertEqual(self.lease.counts["media_up"], RECEIVE)
+        self.assertEqual(self.lease.counts["media_up"], 1 + RECEIVE)
 
     async def test_failed_auth_replenishes_without_restart(self):
         await self.start()

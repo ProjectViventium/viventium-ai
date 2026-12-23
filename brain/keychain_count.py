@@ -56,11 +56,11 @@ AFTER = 1.5  # s: how long it still listens after that call
 # Its typed reasons: the program asked for none at all (the guard cannot see it), for one of the user's items, or in a way
 # not measured (a form, a command or an item that is not the measured pattern)
 UNSEEN, HIS, UNMATCHED = "claude_keychain_unseen", "claude_keychain_his", "claude_keychain_unmatched"
-WORDS = {UNSEEN: "Claude Code {} on this Mac no longer lets Viventium check that it leaves your own Claude sign-in "
+WORDS = {UNSEEN: "Claude Code {} on this Mac no longer lets Viventium AI check that it leaves your own Claude sign-in "
                  "alone, so Workers on this Mac stay off",
          HIS: "Claude Code {} on this Mac asked for your own Claude sign-in in its check, so Workers on this Mac stay "
               "off",
-         UNMATCHED: "Claude Code {} on this Mac asked the keychain in a way Viventium has not checked, so Workers on "
+         UNMATCHED: "Claude Code {} on this Mac asked the keychain in a way Viventium AI has not checked, so Workers on "
                     "this Mac stay off"}
 _SUFFIX = re.compile(r"-[0-9a-f]{8}$")
 _OWN = re.compile(r"Claude Code(?:-credentials)?-([0-9a-f]{8})")  # (a folder's own item, as measured)

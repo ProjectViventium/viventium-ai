@@ -1,0 +1,403 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+index 386beee..8115c2b 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_acp_runner.py
+@@ -31,12 +31,12 @@ from threading import Lock, Thread
+ 
+ try:
+     from .grok_acp import AcpClient, AcpError, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
+-    from .grok_control import ControlMailbox
++    from .grok_control import QUESTION_WAIT_SECONDS, ControlMailbox
+     from .owner_worker_access import native_deny_rules
+     from .agent_builder_control import conversation_interjection_supported, conversation_controls_from_schema, conversation_output_contract_instructions, minimal_conversation_output_schema
+ except ImportError:  # Private, materialized standalone runtime copy.
+     from grok_acp import AcpClient, AcpError, EXTERNAL_AUTH_MEMORY_PATH, ExternalAuthError, GrokSession
+-    from grok_control import ControlMailbox
++    from grok_control import QUESTION_WAIT_SECONDS, ControlMailbox
+     from owner_worker_access import native_deny_rules
+     from agent_builder_control import conversation_interjection_supported, conversation_controls_from_schema, conversation_output_contract_instructions, minimal_conversation_output_schema
+ 
+@@ -447,6 +447,7 @@ def run(args):
+                                          session=session, event=emit, managed_acl=args.managed_home,
+                                          auto_allow_tools=frozenset(allowed_tools),
+                                          permission_deadline_at=getattr(args, 'permission_deadline_at', None),
++                                         approval_timeout=QUESTION_WAIT_SECONDS if attended else None,
+                                          input_window=getattr(args, 'input_window_seconds', None),
+                                          refuse_permissions=getattr(args, 'refuse_permission_requests', False),
+                                          on_permission_expired=approval_expired if external_auth and not owner_grant
+@@ -455,7 +456,7 @@ def run(args):
+                     client.permission = mailbox.permission
+                     client.interaction = mailbox.interaction
+                 # The mailbox deadline decides; the client timeout is only a backstop.
+-                client.permission_timeout = mailbox.permission_timeout + 5
++                client.permission_timeout = max(mailbox.permission_timeout, mailbox.approval_timeout or 0) + 5
+                 mailbox.start()
+             emit({'type':'grok.session.started','session_id':session.session_id,
+                   'model':session.configured_model, 'requested_model':args.model, 'protocol_version':1,
+diff --git a/runtime_phase1/src/workers_projects_runtime/grok_control.py b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+index a75696a..5858b7c 100644
+--- a/runtime_phase1/src/workers_projects_runtime/grok_control.py
++++ b/runtime_phase1/src/workers_projects_runtime/grok_control.py
+@@ -91,8 +91,15 @@ def _answered_outcome(method, params, selected):
+     return 'selected'
+ 
+ 
++# An approval its owner can see stays open until they answer it or stop the run: silence is not a refusal. While it is
++# open the run's liveness and duration clocks stand still (service._run_waits_for_native_input), and the wait still
++# ends, so a run nobody comes back to never holds its place for good. Only for an attended run's approvals: what no
++# owner is shown (a question of another kind, a turn nobody attends) keeps the short wait.
++QUESTION_WAIT_SECONDS = 7 * 24 * 60 * 60
++
++
+ class ControlMailbox:
+-    def __init__(self, root, *, run_id, attempt_id, session, event, permission_timeout=60,
++    def __init__(self, root, *, run_id, attempt_id, session, event, permission_timeout=60, approval_timeout=None,
+                  managed_acl=False, auto_allow_tools=frozenset(), permission_deadline_at=None,
+                  input_window=None, refuse_permissions=False, on_permission_expired=None):
+         # An owner grant's run: Grok's own always-approve with the owner's deny rules decides every command,
+@@ -127,6 +134,7 @@ class ControlMailbox:
+         self.run_id, self.attempt_id = run_id, attempt_id
+         self.session, self.event = session, event
+         self.permission_timeout = permission_timeout
++        self.approval_timeout = approval_timeout
+         self.stopped = Event()
+         self._lock = Lock()
+         self._permissions = {}
+@@ -187,8 +195,10 @@ class ControlMailbox:
+             fenced = self._turn_cancelled
+             stopped = self.stopped.is_set()
+             wall_now, mono_now = time.time(), time.monotonic()
+-            expires_at = self.permission_deadline_at if self.permission_deadline_at is not None else wall_now + self.permission_timeout
+-            deadline = self._permission_deadline if self._permission_deadline is not None else mono_now + self.permission_timeout
++            wait = (self.approval_timeout if self.approval_timeout is not None and method == 'session/request_permission'
++                    else self.permission_timeout)
++            expires_at = self.permission_deadline_at if self.permission_deadline_at is not None else wall_now + wait
++            deadline = self._permission_deadline if self._permission_deadline is not None else mono_now + wait
+             if self.input_window is not None:
+                 expires_at = min(expires_at, wall_now + self.input_window)
+                 deadline = min(deadline, mono_now + self.input_window)
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index 4dc97c6..c6232b1 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -2125,11 +2125,15 @@ class WorkersProjectsService:
+         """
+ 
+         released = 0
++        owned = []
+         try:
+             leases = self.store.list_active_host_run_leases()
+         except Exception:
+             logger.exception("Managed shutdown could not list host run leases")
+             return released
++        # Claim every dispatch generation this executor runs before the first one is stopped: ending one
++        # takes seconds, and the launcher may end the last ones itself meanwhile. A processor that unwinds
++        # must not terminalize its run or release an unproved stop, whoever stopped it.
+         for lease in leases:
+             if str(lease.get("executor_id") or "") != self._executor_id:
+                 continue
+@@ -2145,10 +2149,15 @@ class WorkersProjectsService:
+                     continue
+                 if self._retain_live_generation_for_restart(worker, run, lease):
+                     continue
+-                # Claim only this dispatch generation before stopping it. Its processor may
+-                # unwind during cleanup; it must not terminalize or release an unproved stop.
+                 with self._processors_lock:
+                     self._managed_shutdown_lease_ids.add(lease_id)
++                owned.append((lease_id, worker, run, lease))
++            except Exception:
++                logger.exception(
++                    "Managed shutdown could not claim host run lease %s", lease_id
++                )
++        for lease_id, worker, run, lease in owned:
++            try:
+                 if not self._stop_managed_shutdown_generation(worker, run, lease):
+                     logger.warning(
+                         "Managed shutdown retained lease %s: generation absence is unproved",
+diff --git a/runtime_phase1/src/workers_projects_runtime/store.py b/runtime_phase1/src/workers_projects_runtime/store.py
+index 1521ced..4a607ad 100644
+--- a/runtime_phase1/src/workers_projects_runtime/store.py
++++ b/runtime_phase1/src/workers_projects_runtime/store.py
+@@ -29551,9 +29551,8 @@ class Store:
+                         or run["runtime_invoked_at"]
+                         or ""
+                     )
+-                    if not anchor or (
+-                        observed_time - _parse_utc(anchor)
+-                    ).total_seconds() < inactivity_seconds:
++                    silent = (observed_time - _parse_utc(anchor)).total_seconds() if anchor else 0.0
++                    if silent < min(60.0, inactivity_seconds / 10):
+                         remaining -= 1
+                         continue
+                     attempt_id = str(run["active_attempt_id"] or "")
+@@ -29568,7 +29567,14 @@ class Store:
+                         continue
+                     # A current native request is waiting for its owner, not a silent
+                     # provider. All transition/lease fences below still use these rows.
++                    # Its clock stands still while they have not answered: counted on, a request open
++                    # for longer than the limit was a stalled provider the moment it was answered.
+                     if native_input_waiting and native_input_waiting(self._row(run), self._row(worker)):
++                        conn.execute("UPDATE runs SET meaningful_progress_at = ? WHERE run_id = ?",
++                                     (observed, run["run_id"]))
++                        continue
++                    if silent < inactivity_seconds:
++                        remaining -= 1
+                         continue
+                     remaining -= 1
+                     runtime = str(
+diff --git a/runtime_phase1/tests/test_grok_control.py b/runtime_phase1/tests/test_grok_control.py
+index 85398b7..fb91eaf 100644
+--- a/runtime_phase1/tests/test_grok_control.py
++++ b/runtime_phase1/tests/test_grok_control.py
+@@ -1,6 +1,7 @@
+ from __future__ import annotations
+ 
+ import json
++import time
+ from threading import Event, Lock, Semaphore, Thread
+ 
+ import pytest
+@@ -104,6 +105,57 @@ def test_run_bound_coordinator_tool_uses_one_turn_permission_only(tmp_path):
+     assert mailbox.permission(params) is None
+ 
+ 
++def test_a_question_waits_for_its_answer_and_not_for_a_minute(tmp_path, monkeypatch):
++    from workers_projects_runtime import grok_control
++    events, seen, result = [], Event(), {}
++    def emit(event):
++        events.append(event)
++        if event['type'] == 'grok.permission.requested':
++            seen.set()
++    clock = {'ahead': 0.0}
++    real_time, real_mono = time.time, time.monotonic
++    monkeypatch.setattr(grok_control.time, 'time', lambda: real_time() + clock['ahead'])
++    monkeypatch.setattr(grok_control.time, 'monotonic', lambda: real_mono() + clock['ahead'])
++    mailbox = ControlMailbox(tmp_path, run_id='run-1', attempt_id='attempt-1', session=Session(), event=emit,
++                             approval_timeout=grok_control.QUESTION_WAIT_SECONDS)
++    mailbox.start()
++    thread = Thread(target=lambda: result.update(option=mailbox.permission({
++        'sessionId': 'native-exact', 'options': [{'optionId': 'allow', 'kind': 'allow_once'}]})))
++    thread.start()
++    try:
++        assert seen.wait(1)
++        clock['ahead'] = 6 * 24 * 3600  # days later, as someone who comes back to it
++        thread.join(.5)
++        assert thread.is_alive() and mailbox.unanswered == []
++        reply = submit_control(tmp_path, control('permission', request_id=events[0]['request_id'], option_id='allow'))
++        assert reply['status'] == 'permission_submitted'
++        thread.join(1)
++        assert result['option'] == 'allow'
++    finally:
++        mailbox.close()
++        thread.join(2)
++
++
++@pytest.mark.parametrize('method,approval_timeout,days', [
++    ('session/request_permission', 7 * 24 * 3600, True), ('session/request_permission', None, False),
++    ('x.ai/ask_user_question', 7 * 24 * 3600, False), ('x.ai/exit_plan_mode', 7 * 24 * 3600, False),
++    ('x.ai/mcp/elicit', 7 * 24 * 3600, False)])
++def test_only_an_approval_its_owner_is_shown_waits_for_days(tmp_path, method, approval_timeout, days):
++    asked = Event()
++    mailbox = ControlMailbox(tmp_path, run_id='run-1', attempt_id='attempt-1', session=Session(),
++                             event=lambda event: asked.set(), approval_timeout=approval_timeout)
++    mailbox.start()
++    thread = Thread(target=lambda: mailbox.interaction(method, {'sessionId': 'native-exact', 'options': []}))
++    thread.start()
++    try:
++        assert asked.wait(1)
++        packet = json.loads(next(tmp_path.glob('*.pending')).read_text())
++        assert packet['expires_at'] - time.time() == pytest.approx(7 * 24 * 3600 if days else 60, abs=5)
++    finally:
++        mailbox.close()
++        thread.join(2)
++
++
+ def test_oversized_control_is_rejected_before_persistence(tmp_path):
+     with pytest.raises(ValueError,match='exceeds'):
+         submit_control(tmp_path,control('interject',text='x'*(256*1024)))
+diff --git a/runtime_phase1/tests/test_grok_runtime.py b/runtime_phase1/tests/test_grok_runtime.py
+index b761a82..62e076f 100644
+--- a/runtime_phase1/tests/test_grok_runtime.py
++++ b/runtime_phase1/tests/test_grok_runtime.py
+@@ -725,9 +725,9 @@ def test_attended_permission_deadline_stops_an_unresponsive_native_peer(tmp_path
+                     .replace("while reply.get('id')!='perm-1': reply=json.loads(sys.stdin.readline())",
+                              "import time; time.sleep(30)"))
+     peer.chmod(0o700)
+-    run = ("import functools, sys\n"
++    run = ("import sys\n"
+            "from workers_projects_runtime import grok_acp_runner as r\n"
+-           "r.ControlMailbox = functools.partial(r.ControlMailbox, permission_timeout=.2)\n"
++           "r.QUESTION_WAIT_SECONDS = .2\n"  # An attended run's approval waits this long, seven days otherwise.
+            "sys.exit(r.main(sys.argv[1:]))\n")
+     import hashlib
+     issuer = tmp_path / 'issuer.py'
+@@ -743,7 +743,7 @@ def test_attended_permission_deadline_stops_an_unresponsive_native_peer(tmp_path
+         try:
+             output, error = runner.communicate('Synthetic instruction', timeout=5)
+         finally:
+-            with contextlib.suppress(ProcessLookupError):
++            with contextlib.suppress(ProcessLookupError, PermissionError):  # (gone, or its last member not reaped yet)
+                 os.killpg(runner.pid, signal.SIGKILL)
+     assert runner.returncode == -signal.SIGKILL, error
+     events = [json.loads(line) for line in output.splitlines()]
+@@ -751,6 +751,54 @@ def test_attended_permission_deadline_stops_an_unresponsive_native_peer(tmp_path
+     assert events[-1]['failure_class'] == 'native_input_expired'
+ 
+ 
++def test_an_attended_approval_is_answered_long_after_the_short_wait_of_everything_else(tmp_path):
++    """The client's own backstop too: at 65 s it took a question away that its owner still had on the card."""
++    import hashlib
++    import signal
++    import time
++    from workers_projects_runtime import grok_acp_runner
++    from workers_projects_runtime.grok_control import control_digest, submit_control
++    from workers_projects_runtime.models import NativeControlRequest
++
++    peer, issuer, root = tmp_path / 'grok', tmp_path / 'issuer.py', tmp_path / 'control'
++    peer.write_text(PERMISSION_FIXTURE.replace('PYTHON', sys.executable)
++                    .replace("{'id':'cached_token'}", "{'id':'grok.com','_meta':{'external_provider':True}}"))
++    peer.chmod(0o700)
++    issuer.write_text("def credential(off, *, cached_for): return b'K', b'synthetic-access'\n")
++    run = ("import functools, sys\n"
++           "from workers_projects_runtime import grok_acp_runner as r\n"
++           # With the client's five seconds on top: a short wait of 0.2 s, where it is 65 s otherwise.
++           "r.ControlMailbox = functools.partial(r.ControlMailbox, permission_timeout=-4.8)\n"
++           "sys.exit(r.main(sys.argv[1:]))\n")
++    command = [sys.executable, '-c', run, '--binary', str(peer), '--model', 'grok-selected',
++               '--managed-binary-sha256', hashlib.sha256(peer.read_bytes()).hexdigest(), '--yolo-mode', 'false',
++               '--control-dir', str(root), '--run-id', 'run', '--attempt-id', 'attempt']
++    env = {**os.environ, 'GROK_HOME': str(tmp_path / 'home'), 'GROK_AUTH_PATH': '/dev/null/auth.json',
++           'WPR_GROK_ATTENDED': '1', 'PYTHONPATH': str(Path(grok_acp_runner.__file__).parents[1]),
++           'WPR_GROK_AUTH_ISSUER_FILE': str(issuer), 'WPR_GROK_AUTH_OFF_PATH': str(tmp_path / 'grok.off')}
++    with subprocess.Popen(command, env=env, cwd=tmp_path, text=True, stdin=subprocess.PIPE,
++                          stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True) as runner:
++        try:
++            runner.stdin.write('Synthetic instruction')
++            runner.stdin.close()
++            stop_at = time.monotonic() + 10
++            while not (asked := list(root.glob('*.pending'))) and time.monotonic() < stop_at:
++                time.sleep(.02)
++            question = json.loads(asked[0].read_text())
++            time.sleep(1)
++            body = NativeControlRequest(run_id='run', attempt_id='attempt', action='permission',
++                                        request_id=question['request_id'], option_id='allow',
++                                        request_fingerprint=control_digest(question)).model_dump(exclude_none=True)
++            reply = submit_control(root, {**body, 'session_id': 'native-id'})
++            assert reply['status'] == 'permission_submitted'
++            output, error = runner.stdout.read(), runner.stderr.read()
++            assert runner.wait(timeout=5) == 0, error
++        finally:
++            with contextlib.suppress(ProcessLookupError, PermissionError):
++                os.killpg(runner.pid, signal.SIGKILL)
++    assert 'done' in output
++
++
+ @pytest.mark.parametrize('expired', [False, True])
+ def test_runner_mission_deadline_covers_native_permission_and_acp_backstop(tmp_path, monkeypatch, capfd, expired):
+     import io, threading, time
+diff --git a/runtime_phase1/tests/test_host_run_leases.py b/runtime_phase1/tests/test_host_run_leases.py
+index 04df6ed..2c77e57 100644
+--- a/runtime_phase1/tests/test_host_run_leases.py
++++ b/runtime_phase1/tests/test_host_run_leases.py
+@@ -2146,6 +2146,35 @@ def test_service_shutdown_releases_owned_host_run_leases_as_managed_shutdown(tmp
+     assert service.release_owned_host_run_leases() == 0
+ 
+ 
++def test_every_owned_run_is_claimed_before_the_first_one_is_stopped(tmp_path):
++    """Ending one takes seconds, and the launcher ends the last ones itself meanwhile: each must be known as stopped."""
++    store = Store(str(tmp_path / "claimed-first.sqlite3"))
++    runs = [_active_worker_and_run(store, f"claimed-{n}", execution_mode="host", run_state="running")[2] for n in range(3)]
++    leases = [store.get_active_host_run_lease_for_run(str(run["run_id"])) for run in runs]
++    mine = str(leases[0]["executor_id"])
++    with store._connect() as conn:
++        conn.execute("UPDATE host_run_leases SET executor_id = ?", (mine,))
++    runtime = StubRuntime()
++    runtime.host_process_absence = lambda worker, run_id: True
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False, start_background_consumers=False)
++    service._executor_id = mine
++    seen = []
++
++    def stopped(worker, run, lease):
++        seen.append(set(service._managed_shutdown_lease_ids))
++        # The launcher ends the others meanwhile: their processors unwind and may not settle their runs.
++        assert all(service._run_retained_for_restart(str(other["run_id"])) or
++                   str(own["lease_id"]) in service._managed_shutdown_lease_ids for other, own in zip(runs, leases))
++        return False  # (this one takes longer than the launcher waits)
++
++    service._stop_managed_shutdown_generation = stopped
++    try:
++        assert service.release_owned_host_run_leases() == 0
++        assert len(seen) == 3 and seen[0] == {str(lease["lease_id"]) for lease in leases}
++    finally:
++        service.shutdown()
++
++
+ def test_lifespan_shutdown_releases_owned_leases_before_service_shutdown(
+     tmp_path, monkeypatch
+ ):
+@@ -10045,8 +10074,10 @@ def test_legitimate_native_input_wait_preserves_liveness_and_max_duration(tmp_pa
+         assert releases == []
+         assert store.get_run(run_id)['state'] == 'running'
+         assert store.list_provider_liveness_events(run_id) == []
+-        # A resolved/ACKed native request no longer holds either watchdog.
++        # A resolved/ACKed native request no longer holds either watchdog: its clock starts again from the answer.
+         pending = None
++        assert service.process_provider_liveness_once() == []
++        due += timedelta(seconds=1801)
+         transitioned = service.process_provider_liveness_once()
+         assert [item['run_id'] for item in transitioned] == [run_id]
+         assert releases == ['liveness']
+@@ -10054,6 +10085,38 @@ def test_legitimate_native_input_wait_preserves_liveness_and_max_duration(tmp_pa
+         service.shutdown()
+ 
+ 
++@pytest.mark.parametrize('waited', [840, 1000, 3600])
++def test_an_answer_after_a_long_wait_finds_its_run_alive(tmp_path, monkeypatch, waited):
++    """The clock stands still while a request is open: an answer after an hour is followed by a whole limit to work in."""
++    store = Store(str(tmp_path / 'late-answer.sqlite3'))
++    _, worker, run = _active_worker_and_run(store, 'late-answer', execution_mode='host', run_state='running')
++    run_id, attempt_id = run['run_id'], run['active_attempt_id']
++    store.update_run(run_id, native_session_id='native-exact')
++    began = datetime.now(timezone.utc)
++    pending = {'kind': 'permission', 'runId': run_id, 'attemptId': attempt_id, 'sessionId': 'native-exact',
++               'requestId': 'request-exact', 'requestFingerprint': 'a' * 64,
++               'expiresAt': (began + timedelta(days=7)).isoformat()}
++    runtime = StubRuntime()
++    runtime.pending_native_input = lambda current_worker, *, run_id: pending
++    service = WorkersProjectsService(store, runtime, reconcile_on_startup=False, start_background_consumers=False)
++    monkeypatch.setattr(service, '_release_needs_input_compute', lambda *args: None)
++    now = began
++    monkeypatch.setattr(service, '_now_datetime', lambda: now)
++    try:
++        for passed in range(0, waited, 5):
++            now = began + timedelta(seconds=passed)
++            assert service.process_provider_liveness_once() == []
++        pending = None
++        for after in (5, 60, 800):
++            now = began + timedelta(seconds=waited + after)
++            assert service.process_provider_liveness_once() == []
++        assert store.get_run(run_id)['state'] == 'running'
++        now = began + timedelta(seconds=waited + 905)  # silent for the whole limit once answered: noticed as ever
++        assert [item['run_id'] for item in service.process_provider_liveness_once()] == [run_id]
++    finally:
++        service.shutdown()
++
++
+ @pytest.mark.parametrize('mismatch', ['runId', 'attemptId', 'sessionId', 'expiresAt', 'requestId', 'requestFingerprint', 'kind'])
+ def test_invalid_or_expired_native_input_does_not_hide_stalled_provider(tmp_path, monkeypatch, mismatch):
+     store = Store(str(tmp_path / 'invalid-native-input-wait.sqlite3'))
+diff --git a/scripts/host.py b/scripts/host.py
+index 84eecaf..22e0cbb 100644
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -342,7 +342,9 @@ def commands(state: Path, config: dict) -> dict[str, list[str]]:
+     ui = str(state / "venvs/ui/bin/python")
+     ports = config["ports"]
+     return {
+-        "api": [runtime, "-m", "uvicorn", "workers_projects_runtime.api:create_app", "--factory", "--host", "127.0.0.1", "--port", str(ports["api"]), "--no-access-log"],
++        "api": [runtime, "-m", "uvicorn", "workers_projects_runtime.api:create_app", "--factory", "--host", "127.0.0.1", "--port", str(ports["api"]), "--no-access-log",
++                # (a request or stream still open never keeps the service from ending its Workers itself)
++                "--timeout-graceful-shutdown", "2"],
+         "ui": [ui, "-m", "uvicorn", "glass_drive_ui.server:create_app", "--factory", "--host", "127.0.0.1", "--port", str(ports["ui"]), "--no-access-log"],
+         "mcp": [runtime, "-m", "workers_projects_runtime.mcp_server", "--transport", "streamable-http", "--base-url", f"http://127.0.0.1:{ports['api']}", "--host", "127.0.0.1", "--port", str(ports["mcp"])],
+     }

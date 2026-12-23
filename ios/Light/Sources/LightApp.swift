@@ -155,7 +155,10 @@ struct Root: View {
         .preferredColorScheme(appearance.scheme)
         .overlay { PrivacyCover() }
         .animation(still ? nil : .easeOut(duration: 0.20), value: paired.reaching)
-        .onChange(of: phase) { _, now in if now == .active { paired.wake() } }  // (back in front: reached at once)
+        .onChange(of: phase) { _, now in
+            if now == .active { paired.wake() }  // (back in front: reached at once)
+            if now == .background { paired.dropTap() }  // (put away: a call never starts by itself later)
+        }
     }
 }
 

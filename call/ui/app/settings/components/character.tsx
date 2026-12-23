@@ -605,10 +605,10 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
           {c.inner ? (
             <>
               <q>{c.inner.text}</q>
-              <span className="vs-hint">In Viventium’s own words · {ago(c.inner.at)}</span>
+              <span className="vs-hint">In Viventium AI’s own words · {ago(c.inner.at)}</span>
             </>
           ) : (
-            <span className="vs-hint">Send a message to see Viventium’s own words.</span>
+            <span className="vs-hint">Send a message to see Viventium AI’s own words.</span>
           )}
         </p>
       )}
@@ -658,9 +658,7 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
               <BandTube key={band.id} band={band} save={save} alive={c.on} />
             ))}
           </div>
-          {settings.companion ? (
-            <p className="vs-hint">Fine-tune the words and timing for each feeling on your Mac.</p>
-          ) : (
+          {!settings.companion && (
             <>
               <button
                 type="button"

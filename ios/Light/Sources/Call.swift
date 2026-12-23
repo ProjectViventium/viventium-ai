@@ -37,11 +37,9 @@ final class CallSession: NSObject {
     struct Mode: Identifiable {
         let id: String
         let name: String
-        /// The full name VoiceOver says, where the bar is too narrow to show it (the page's words: call-mode.tsx).
-        var spoken: String { id == "listen" ? "Listen only" : name }
     }
 
-    static let modes = [Mode(id: "talk", name: "Talk"), Mode(id: "wing", name: "Wing"), Mode(id: "listen", name: "Listen")]
+    static let modes = [Mode(id: "talk", name: "Talk"), Mode(id: "wing", name: "Quiet"), Mode(id: "listen", name: "Listen")]
     static let waiting: [String: String] = [  // (the page's own lines: view-controller.tsx)
         "talk": "Viventium AI is listening. Say hello.",
         "wing": "I’ll answer when you talk to me.",
@@ -140,13 +138,18 @@ final class CallSession: NSObject {
     var mediaReady: Bool {
         phase == .on && audioActive && !playout.waitingForMedia && (micMuted || playout.listening == true)
     }
-    @ObservationIgnored private let room = Room()
+    /// One connection for both directions. With two, each call through this app's one local way stood still for a second
+    /// before the second one was taken, and the offer needed a trip of its own.
+    @ObservationIgnored private let room = Room(roomOptions: RoomOptions(singlePeerConnection: true))
     @ObservationIgnored let ears = HerEars(keep: TestVoice.heard)
     @ObservationIgnored private let provider: CXProvider
     @ObservationIgnored private let controller = CXCallController()
     @ObservationIgnored private var events: RoomEvents?
     @ObservationIgnored private var handOff: CallHandOff?
     @ObservationIgnored private var openRelay: (() async throws -> Relay)?
+    @ObservationIgnored private var firstWords: PreConnectAudioBuffer?
+    @ObservationIgnored private var recording: Task<Void, Never>?
+    @ObservationIgnored private var hushed: UUID?  // (the call he pressed Mute on before it was open: nothing from before is kept)
     @ObservationIgnored private var finished: (() -> Void)?
     @ObservationIgnored private var relay: Relay?  // (open only while this call starts or runs)
     private var readiness: CallReadiness?
@@ -190,13 +193,14 @@ final class CallSession: NSObject {
         case .carAudio: .car
         default: .other
         }
-        // (while a call joins, iOS and the call's own setup move it)
-        let chosen = phase == .on && reason != nil && (reason == .override || listOpen)
+        let headset = AVAudioSession.sharedInstance().availableInputs?.contains { $0.portType != .builtInMic } ?? false
+        // (while a call joins, iOS and the call's own setup move it; and headphones taken away are no choice, list or not)
+        let gone = reason == .oldDeviceUnavailable && !headset
+        let chosen = phase == .on && reason != nil && (reason == .override || listOpen && !gone)
         let aloud = output.moved(to: place, name: port.portName, chosen: chosen)
         mark("sound \(place.rawValue) \(reason.map { String($0.rawValue) } ?? "start")")
         kept.set(output.atEar, forKey: "callAtTheEar")
         // (a headset that is there gets its moment while the call joins: asking for the speaker would take the call from it)
-        let headset = AVAudioSession.sharedInstance().availableInputs?.contains { $0.portType != .builtInMic } ?? false
         if aloud, phase == .on || !headset { try? AVAudioSession.sharedInstance().overrideOutputAudioPort(.speaker) }
     }
 
@@ -320,10 +324,11 @@ final class CallSession: NSObject {
             Self.simulator ? AudioEngineAvailability(isInputAvailable: false, isOutputAvailable: true) : .default)
     }
 
+
     // Drain only the SDK operation at End. The caller can itself be waiting for leave().
     private func connectRoom(_ relay: Relay, token: String) async throws {
         let address = relay.url.absoluteString
-        let attempt = Task { [room] in
+        let attempt = Task { [self, room] in
             try Task.checkCancellation()
             try await room.connect(url: address, token: token)
         }
@@ -356,12 +361,9 @@ final class CallSession: NSObject {
                 // Select the requested mode on this same conversation before
                 // sharing the microphone. Never silently fall back to Talk.
                 mark("confirming mode")
-                // The SDK's RPC timer starts after the data channel opens.
-                modeDeadline.arm(after: .seconds(5)) { [weak self] in
-                    guard let self, self.joining(id) else { return }
-                    self.mark("timeout mode")
-                    await self.failed(id, "Couldn’t confirm the voice mode on your Mac.")
-                }
+                // She may still be on her way into the room (a tap while the page joined): her answer's own time counts
+                // from the moment she is there.
+                modeWithin(.seconds(12), id)
                 let confirmed = await confirm(initial, for: id)
                 guard joining(id) else { return }
                 modeDeadline.cancel()
@@ -397,12 +399,26 @@ final class CallSession: NSObject {
         return route != .refuse && (!signedStart || route == .signed)
     }
 
+    // The SDK's RPC timer starts after the data channel opens.
+    private func modeWithin(_ time: Duration, _ id: UUID) {
+        modeDeadline.arm(after: time) { [weak self] in
+            guard let self, self.joining(id) else { return }
+            self.mark("timeout mode")
+            await self.failed(id, "Couldn’t confirm the voice mode on your Mac.")
+        }
+    }
+
     private func confirm(_ initial: String, for id: UUID) async -> Bool {
-        let limit = ContinuousClock.now.advanced(by: .seconds(5))
+        var limit = ContinuousClock.now.advanced(by: .seconds(12)), here = false
         while joining(id), !Task.isCancelled, ContinuousClock.now < limit {
             let people = room.remoteParticipants.values.filter { $0.kind == .agent }
             guard people.count <= 1 else { return false }
             if let agent = people.first, let identity = agent.identity, let sid = agent.sid?.stringValue {
+                if !here {
+                    here = true
+                    limit = ContinuousClock.now.advanced(by: .seconds(5))
+                    modeWithin(.seconds(5), id)
+                }
                 // Subscriber updates can be batched until a track is published.
                 // On matching versions the immutable leg already carries the choice.
                 switch confirmation(initial, from: agent) {
@@ -426,9 +442,12 @@ final class CallSession: NSObject {
                     confirmedAgent = agent
                     confirmedSID = sid
                     return true
-                } catch let e as RpcError where e.code == RpcError.BuiltInError.unsupportedMethod.code || e.code == 2001 {
+                } catch let e as RpcError where [2001, RpcError.BuiltInError.unsupportedMethod.code,
+                                                 RpcError.BuiltInError.connectionTimeout.code,
+                                                 RpcError.BuiltInError.responseTimeout.code].contains(e.code) {
                     // The data channel can win the race with the Mac’s participant
-                    // roster or registration. A permission refusal is never retried.
+                    // roster or registration, or with an agent still starting. Asking the same
+                    // again is safe there. A permission refusal is never retried.
                     mark("mode awaiting room")
                 } catch let error as RpcError {
                     mark("mode RPC " + String(error.code))
@@ -449,10 +468,15 @@ final class CallSession: NSObject {
         guard joining(id), readiness?.beginPublishing(id) == true else { return }
         do {
             mark("publishing microphone")
-            let publish = Task { [self, micMuted] in
+            let publish = Task { [self, micMuted] () -> LocalTrackPublication? in
                 try Task.checkCancellation()
                 guard joining(id), modeStillApproved else { throw CancellationError() }
                 if TestVoice.quiet && !AudioManager.shared.isManualRenderingMode { throw CancellationError() }
+                if !micMuted, let track = await firstTrack() {
+                    guard joining(id) else { throw CancellationError() }
+                    return try await room.localParticipant.publish(audioTrack: track, options: AudioPublishOptions(preConnect: true))
+                }
+                guard joining(id) else { throw CancellationError() }
                 return try await room.localParticipant.setMicrophone(enabled: !micMuted)
             }
             publication = publish
@@ -491,6 +515,27 @@ final class CallSession: NSObject {
             if withCallKit { provider.reportOutgoingCall(with: id, connectedAt: nil) }
             if TestVoice.on { Task { await sayOnceGreeted(id) } }
         } catch { await failed(id) }
+    }
+
+    /// What he says from the tap on, before the way to his Mac is open: LiveKit keeps it on this iPhone and sends it to her
+    /// once, with the microphone's first publishing. A call that ends before that throws it away.
+    private func keepFirstWords(_ id: UUID) {
+        guard firstWords == nil, hushed != id, !micMuted, joining(id), publication == nil else { return }
+        let kept = PreConnectAudioBuffer(room: room)
+        firstWords = kept
+        recording = Task { [weak self] in
+            try? await kept.startRecording(timeout: 20)
+            guard let self, firstWords === kept, callID == id, phase == .joining || phase == .on else {
+                return kept.stopRecording(flush: true)
+            }
+            mark("hearing from the tap")
+        }
+    }
+
+    private func firstTrack() async -> LocalAudioTrack? {
+        await recording?.value
+        guard let recorder = firstWords?.recorder else { return nil }
+        return recorder.track
     }
 
 
@@ -870,6 +915,7 @@ final class CallSession: NSObject {
         let muted = muted || (Self.simulator && !TestVoice.on)  // (the Simulator's microphone is the Mac's: never on)
         guard (try? await room.localParticipant.setMicrophone(enabled: !muted)) != nil else { return false }
         guard id == callID, phase == .on else { return false }
+        if muted { firstWords?.stopRecording() }  // (what came before stays said; nothing after)
         micMuted = muted
         playout.invalidateInput()
         if !muted { offerPlayout() }
@@ -920,6 +966,7 @@ final class CallSession: NSObject {
     private func stopAudio() {
         deadline.cancel()
         guard phase != .ending else { return }
+        let starting = phase == .joining
         phase = .ending
         modeChange?.cancel()
         modeChange = nil
@@ -953,6 +1000,10 @@ final class CallSession: NSObject {
         signedStart = false
         connection?.cancel()
         publication?.cancel()
+        firstWords?.stopRecording(flush: true)
+        if starting, recording != nil { try? AudioManager.shared.stopLocalRecording() }  // (kept, and never sent)
+        firstWords = nil
+        recording = nil
         try? AudioManager.shared.setEngineAvailability(.none)
     }
 
@@ -1030,7 +1081,7 @@ final class CallSession: NSObject {
                 guard let self, self.callID == id, self.phase == .on else { return }
             } while sender.connectionState != .connected
             guard !sender.remoteParticipants.values.contains(where: { $0.kind == .agent }) else { return }
-            await self?.failed(id, "Viventium stopped, so the call ended. You can call again.")
+            await self?.failed(id, "Viventium AI stopped, so the call ended. You can call again.")
         }
     }
 
@@ -1086,7 +1137,15 @@ extension CallSession: CXProviderDelegate {
     nonisolated func provider(_: CXProvider, perform action: CXSetMutedCallAction) {
         MainActor.assumeIsolated {
             let id = action.callUUID, muted = action.isMuted
-            guard id == callID, phase == .on else { return action.fail() }
+            guard id == callID, phase == .on else {
+                // Too early to mute the microphone itself. What he said until now is not sent.
+                if muted, joining(id) {
+                    hushed = id
+                    firstWords?.stopRecording(flush: true)
+                    firstWords = nil
+                }
+                return action.fail()
+            }
             Task {
                 let applied = await self.setMic(muted: muted, id: id)
                 guard !action.isComplete, action.timeoutDate > Date() else { return }
@@ -1120,6 +1179,7 @@ extension CallSession: CXProviderDelegate {
                     // Keep its route and mute state, refresh only the listening receipt.
                     offerPlayout()
                 } else {
+                    keepFirstWords(id)
                     Task { await self.publishWhenReady(id) }
                 }
             } catch {

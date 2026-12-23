@@ -40,6 +40,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from core import offered
+
 log = logging.getLogger("helpers")
 
 SLOW, DOWN = 60.0, 600.0  # seconds a helper is passed over: after a timeout or outage; after a missing key or model
@@ -70,7 +72,6 @@ _said_fast = False  # (HELPERS_FAST set somewhere: said once in the log that it 
 # A helper is passed over only for a real failure: unreachable, a 5xx, a limit, a sign-in or deployment missing, or a
 # timeout at its own full time (FULL). A timeout inside any shorter time a caller gave is that caller's, never the helper's.
 FULL = 20.0
-CLAUDE_REASONS = ("claude-opus-5-5", "claude-opus-5-6")  # (always: thinking cannot be off, only its effort is ours)
 OPENAI_SOL = "gpt-6.1-sol"
 # Thinking effort, low to high, and the levels each helper takes (a card may ask for one its model has not: it gets the
 # nearest, as a Worker does, brain/rounds._effort_on)
@@ -514,13 +515,13 @@ def claude_effort(think: bool, effort: str) -> str:
 
 
 def _claude_budget(model, max_tokens, think) -> int:
-    return max(8, max_tokens) + (16000 if think else 400 if model in CLAUDE_REASONS else 0)
+    return max(8, max_tokens) + (16000 if think else 400 if offered.always_thinks(model) else 0)
 
 
 def _claude_request(model, messages, max_tokens, json_out, think, effort) -> dict:
     system, rest = _split(messages, json_out)
     request = {"model": model, "max_tokens": _claude_budget(model, max_tokens, think), "system": system, "messages": rest}
-    if model in CLAUDE_REASONS:  # Use low effort and leave room for its reply.
+    if offered.always_thinks(model):  # Use low effort and leave room for its reply.
         request["output_config"] = {"effort": claude_effort(think, effort)}
     elif not think:
         request["thinking"] = {"type": "disabled"}
@@ -634,7 +635,7 @@ async def _claude_signed(model, messages, max_tokens, wait, json_out, think, eff
         env = clean_env()
     env.update(DISABLE_NONESSENTIAL_MODEL_CALLS="1", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
                CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(_claude_budget(model, max_tokens, think)))
-    if not think and model not in CLAUDE_REASONS:
+    if not think and not offered.always_thinks(model):
         env["MAX_THINKING_TOKENS"] = "0"
     system, rest = _split(messages, json_out)
     prompt = rest[0]["content"] if len(rest) == 1 else json.dumps(rest, ensure_ascii=False)

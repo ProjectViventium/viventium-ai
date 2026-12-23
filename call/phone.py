@@ -191,7 +191,7 @@ def root_settings(name: str, host: str, also: str = "") -> str:
     allowed = ("".join(f"permitted;DNS:{h}," for h in hosts) + "".join(f"excluded;DNS:.{h}," for h in hosts)
                + "excluded;IP:0.0.0.0/0.0.0.0,excluded;IP:0:0:0:0:0:0:0:0/0:0:0:0:0:0:0:0")
     return ("[req]\ndistinguished_name = dn\nprompt = no\nx509_extensions = ext\n"
-            f"[dn]\nCN = Viventium on {name}\nO = Viventium AI\n"
+            f"[dn]\nCN = {f'Viventium AI on {name}'[:64]}\nO = Viventium AI\n"  # (a common name holds 64 characters)
             "[ext]\nbasicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign,cRLSign\n"
             f"subjectKeyIdentifier = hash\nnameConstraints = critical,{allowed}\n")
 
@@ -430,7 +430,7 @@ class _PageDoor(http.server.BaseHTTPRequestHandler):
             answer = page.getresponse()
         except (OSError, ValueError, http.client.HTTPException):
             page.close()
-            return self._refuse(502, "Viventium's page did not answer.")
+            return self._refuse(502, "Viventium AI's page did not answer.")
         try:
             if enroll is not None and answer.status == 204 and answer.getheader("Set-Cookie"):
                 payload = access.answer(door.relay_folder, enroll)
@@ -1023,7 +1023,7 @@ class Doors:
             tailnet.keep_name(me.name)
             self.folder = await asyncio.to_thread(lambda: certificate(address(self.ask)))
             self._reopen_all()  # (every door takes the new certificate)
-            log.info("Viventium's root made again for this Mac's tailnet name")
+            log.info("Viventium AI's root made again for this Mac's tailnet name")
             return await self.look()
         servers = []
         page_host = _page_port_host(me.name, self.doors["page"][0])

@@ -50,7 +50,7 @@ public enum Address {
 
 /// The page hands off a call through `vivCall`. It supplies the LiveKit address, the token
 /// issued by the Mac for a call leg in the same room (call/ui/app/api/token), and the
-/// current mode (Talk, Wing or Listen only).
+/// current mode (Talk, Quiet or Listen).
 public struct CallHandOff: Equatable {
     public let serverURL: URL
     public let token: String

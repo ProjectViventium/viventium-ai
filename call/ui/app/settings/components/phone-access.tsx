@@ -4,16 +4,11 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { Mark } from '@/components/app/mark';
 import type { Settings } from '../lib/api';
 import { healthy } from '../lib/connection';
-import { Pane } from './glass';
+import { Pane, Row } from './glass';
 import './phone-access.css';
 
-type Grant = { code: string; approved: boolean };
-type Approval = {
-  status: 'new' | 'pending' | 'approved' | 'pair';
-  code?: string;
-  requests?: Grant[];
-};
-type Action = { request: true } | { approve: string } | { revoke: string };
+type Approval = { status?: 'approved' | 'pair'; phones?: { code: string }[] };
+type Action = { remove: string };
 
 // Access checks are small and do not read the settings. No background polling,
 // overlapping checks, or old poll winning over an explicit decision.
@@ -84,7 +79,7 @@ function useAccess(mac: boolean) {
 }
 
 export function PhoneAccess({ children }: { children: ReactNode }) {
-  const { result, saving, offline, refresh } = useAccess(false);
+  const { result, offline, refresh } = useAccess(false);
   if (result?.status === 'approved') return children;
   return (
     <main className="vs-col vs-access" aria-live="polite">
@@ -97,89 +92,52 @@ export function PhoneAccess({ children }: { children: ReactNode }) {
             Try again
           </button>
         </>
-      ) : result?.status === 'pair' ? (
-        <>
-          <h2>Pair with your Mac again</h2>
-          <p>Open Phone in Viventium Settings on your Mac and scan the new code.</p>
-        </>
-      ) : !result ? (
-        <p>Checking access…</p>
-      ) : result.status === 'pending' ? (
-        <>
-          <h2>Allow on your Mac</h2>
-          <p>
-            Open Viventium Settings on your Mac. Under iPhone access, match this code and select
-            Allow settings.
-          </p>
-          <strong>{result.code}</strong>
-          <p className="vs-hint">
-            This page opens automatically after approval. The request lasts five minutes.
-          </p>
-        </>
       ) : (
-        <>
-          <h2>Paired Mac</h2>
-          <p>Choose how Viventium thinks, sounds and responds across your devices.</p>
-          <button type="button" disabled={saving} onClick={() => refresh({ request: true })}>
-            Request access
-          </button>
-          <p className="vs-hint">
-            Approve once on your Mac. You can remove access there at any time.
-          </p>
-        </>
+        result && (
+          <>
+            <h2>Pair with your Mac again</h2>
+            <p>In Viventium AI on your Mac, open Settings, then Phone, and scan the code.</p>
+          </>
+        )
       )}
     </main>
   );
 }
 
-export function PhoneAccessManager() {
+// Inside the Phone tile, once a person has opened it: each phone that also opens these settings, and its Remove.
+export function PhoneRows() {
   const { result, offline, saving, refresh } = useAccess(true);
-  const list = result?.requests;
-  if (!list?.length) return null;
+  const list = result?.phones ?? [];
   return (
-    <Pane id="iphone-access" title="iPhone access">
-      <p className="vs-hint">
-        {list.every((entry) => entry.approved)
-          ? 'A phone that scanned this Mac’s code can change'
-          : 'Only allow a request if its code matches your iPhone. This lets the phone change'}{' '}
-        voice, models, providers, media and personality. Provider charges may apply.
-      </p>
-      {list.map(({ code, approved }) => (
-        <div className="vs-grant" key={code}>
-          <strong>{code}</strong>
-          {approved ? (
-            <span>Allowed</span>
-          ) : (
-            <button disabled={saving} type="button" onClick={() => refresh({ approve: code })}>
-              Allow settings
-            </button>
-          )}
-          <button disabled={saving} type="button" onClick={() => refresh({ revoke: code })}>
-            {approved ? 'Remove access' : 'Dismiss'}
+    <>
+      {list.map(({ code }, i) => (
+        <Row
+          key={code}
+          name={list.length > 1 ? `Settings from phone ${i + 1}` : 'Settings from your phone'}
+        >
+          <button
+            type="button"
+            className="vs-act"
+            data-quiet="true"
+            disabled={saving}
+            onClick={() => refresh({ remove: code })}
+          >
+            Remove
           </button>
-        </div>
+        </Row>
       ))}
-      {offline && <p role="alert">Couldn’t confirm access. Checking again…</p>}
-    </Pane>
-  );
-}
-
-export function PhoneChannels({ settings: s }: { settings: Settings }) {
-  return (
-    <Pane title="Channels">
-      <p className="vs-hint">
-        iPhone connected · Web {s.channels.web.on ? 'on' : 'off'} · Telegram{' '}
-        {s.channels.telegram.connected ? 'connected' : s.channels.telegram.on ? 'on' : 'off'}
-      </p>
-      <p className="vs-hint">Manage connections and paired devices on your Mac.</p>
-    </Pane>
+      {offline && (
+        <p className="vs-warn" role="alert">
+          Viventium AI could not be reached.
+        </p>
+      )}
+    </>
   );
 }
 
 export function PhoneSystem({ settings: s }: { settings: Settings }) {
   return (
-    <Pane title="System" id="accounts">
-      <p className="vs-h3">Accounts</p>
+    <Pane title="Accounts" id="accounts">
       <div className="vs-account-status">
         {s.accounts.map((a) => (
           <div key={a.id}>
@@ -196,14 +154,6 @@ export function PhoneSystem({ settings: s }: { settings: Settings }) {
           </div>
         ))}
       </div>
-      <p className="vs-hint">
-        Opens at login · {s.system.login ? 'On' : 'Off'}
-        <br />
-        Menu bar · {s.system.menubar ? 'On' : 'Off'}
-      </p>
-      <p className="vs-hint">
-        Manage sign-ins, keys, files, installs and system preferences on your Mac.
-      </p>
     </Pane>
   );
 }

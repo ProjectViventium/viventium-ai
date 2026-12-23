@@ -1,5 +1,5 @@
 ---
-purpose: Wing mode's one question, asked of her own model before each reply (brain/queen.py). Her main reply could not
+purpose: Quiet mode's one question, asked of her own model before each reply (brain/queen.py). Her main reply could not
   be trusted with it: told the same thing as a turn note, qwen3.6 often answered lines meant for other people. So it
   is its own one-word question.
 ---

@@ -339,7 +339,7 @@ def private(folder: Path, whole: bool = True) -> bool:
     directly in it, each open folder there closed without going in (closed, it shuts in what it holds).
     Refused, and said once: an unsafe folder (_unsafe), a link, a disk that cannot keep it."""
     if why := _unsafe(str(folder)):
-        log.warning("Viventium left %s as it is: %s.", folder, why)
+        log.warning("Viventium AI left %s as it is: %s.", folder, why)
         return False
     try:
         top = os.lstat(folder)
@@ -347,7 +347,7 @@ def private(folder: Path, whole: bool = True) -> bool:
         Path(folder).mkdir(mode=0o700, parents=True, exist_ok=True)
         top = os.lstat(folder)  # (what was made, or made meanwhile: checked like any folder, never taken on trust)
     if not stat.S_ISDIR(top.st_mode):
-        log.warning("Viventium left %s as it is: it is a link or not a folder, so it cannot be made private.", folder)
+        log.warning("Viventium AI left %s as it is: it is a link or not a folder, so it cannot be made private.", folder)
         return False
     failed = 0
     for path, st in _inside(folder, deep=whole or bool(stat.S_IMODE(top.st_mode) & 0o077)):
@@ -363,9 +363,9 @@ def private(folder: Path, whole: bool = True) -> bool:
         except OSError:
             pass
     if failed:
-        log.warning("Viventium could not close %d of the files in %s to others (the folder still shuts them in).", failed, folder)
+        log.warning("Viventium AI could not close %d of the files in %s to others (the folder still shuts them in).", failed, folder)
     if stat.S_IMODE(os.lstat(folder).st_mode) & 0o077:
-        log.warning("Viventium could not make %s private on this disk: other accounts on this Mac may read it.", folder)
+        log.warning("Viventium AI could not make %s private on this disk: other accounts on this Mac may read it.", folder)
         return False
     return True
 
@@ -503,9 +503,9 @@ def private_dir(path) -> Path:
     path = Path(os.path.abspath(path))
     root = max((r for r in _roots() if path == r or r in path.parents), key=lambda r: len(r.parts), default=None)
     if root is None:
-        raise PermissionError(f"{path} is not one of Viventium's own folders")
+        raise PermissionError(f"{path} is not one of Viventium AI's own folders")
     if why := _unsafe(str(root)):
-        raise PermissionError(f"Viventium will not keep its state in {root}: {why}")
+        raise PermissionError(f"Viventium AI will not keep its state in {root}: {why}")
     at = root
     for part in (None, *path.relative_to(root).parts):
         at = at / part if part else at
@@ -518,11 +518,11 @@ def private_dir(path) -> Path:
                 pass  # (made by another process meanwhile: looked at below)
         st = os.lstat(at)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-            raise PermissionError(f"{at} is a link or not a folder: Viventium will not write through it")
+            raise PermissionError(f"{at} is a link or not a folder: Viventium AI will not write through it")
         if stat.S_IMODE(st.st_mode) & 0o077:
             os.chmod(at, stat.S_IMODE(st.st_mode) & 0o700, **_NOFOLLOW)
             if stat.S_IMODE(os.lstat(at).st_mode) & 0o077:
-                raise PermissionError(f"{at} cannot be kept private on this disk: Viventium will not write there")
+                raise PermissionError(f"{at} cannot be kept private on this disk: Viventium AI will not write there")
     return path
 
 
@@ -541,11 +541,11 @@ def private_file(path, mode: str = "w", **kwargs):
         st = os.fstat(fd)
         if kind != "r":
             if st.st_nlink > 1:
-                raise PermissionError(f"{path} also has another name: Viventium will not write through it")
+                raise PermissionError(f"{path} also has another name: Viventium AI will not write through it")
             if stat.S_IMODE(st.st_mode) & 0o077:
                 os.fchmod(fd, stat.S_IMODE(st.st_mode) & 0o700)
                 if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
-                    raise PermissionError(f"{path} cannot be kept private on this disk: Viventium will not write it")
+                    raise PermissionError(f"{path} cannot be kept private on this disk: Viventium AI will not write it")
             if kind == "w":
                 os.ftruncate(fd, 0)
         return os.fdopen(fd, mode, **kwargs)
@@ -560,6 +560,6 @@ if __name__ == "__main__":  # ./vx up and restart, before anything of hers start
     try:
         ok = make_private()
     except Exception as error:  # noqa: BLE001
-        log.warning("Viventium could not make its folders private (%s).", type(error).__name__)
+        log.warning("Viventium AI could not make its folders private (%s).", type(error).__name__)
         ok = False
     raise SystemExit(0 if ok else 1)

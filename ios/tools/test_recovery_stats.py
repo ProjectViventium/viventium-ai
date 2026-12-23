@@ -151,6 +151,33 @@ precondition(rtc.peerConnectionFactory.changes == 4)
     def test_unknown_sdk_is_rejected(self):
         with self.assertRaises(SystemExit):
             adapter.route_signal("actor SignalClient: Loggable {}")
+        with self.assertRaises(SystemExit):
+            adapter.republish("func republishAllTracks() {}")
+
+    def test_a_track_published_again_no_longer_says_words_come_first(self):
+        # Run the adapter's own lines on small types: only a microphone's options change.
+        swift = """
+protocol TrackPublishOptions {}
+final class AudioPublishOptions: TrackPublishOptions {
+    let dtx: Bool, preConnect: Bool
+    init(dtx: Bool, preConnect: Bool) { self.dtx = dtx; self.preConnect = preConnect }
+    func withPreconnect(_ on: Bool) -> AudioPublishOptions { .init(dtx: dtx, preConnect: on) }
+}
+struct VideoPublishOptions: TrackPublishOptions { let name = "screen" }
+struct Track { let publishOptions: TrackPublishOptions? }
+var sent = [TrackPublishOptions?]()
+@MainActor func _publish(track: Track, options: TrackPublishOptions?) async throws { sent.append(options) }
+for mediaTrack in [Track(publishOptions: AudioPublishOptions(dtx: false, preConnect: true)),
+                   Track(publishOptions: VideoPublishOptions()), Track(publishOptions: nil)] {
+    """ + adapter.REPUBLISH_PLAIN + """
+}
+let voice = sent[0] as? AudioPublishOptions
+precondition(sent.count == 3 && voice?.preConnect == false && voice?.dtx == false)
+precondition(sent[1] is VideoPublishOptions && sent[2] == nil)
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run(["xcrun", "swift", "-swift-version", "6", "-module-cache-path", tmp, "-"],
+                           input=swift, text=True, check=True, cwd=tmp)
 
 
 def check_copy(resolved, adapted):
@@ -168,6 +195,9 @@ def check_copy(resolved, adapted):
     assert source.count("companionSDP(") == 7  # JOIN, two inbound, two outbound, two sync
     assert "companionCandidate(rtcCandidate.toLKType())" in source
     assert "guard companionMedia.read({ $0 == nil }) else { return }" in source
+    speaker = Path("Participant/LocalParticipant.swift")
+    assert not (new / speaker).samefile(old / speaker)
+    assert (new / speaker).read_text() == adapter.republish((old / speaker).read_text())
     assert (new / "Core/CompanionMedia.swift").read_text() == adapter.COMPANION
     assert (new / "Track/ReceiverSnapshot.swift").read_text() == adapter.EXTRA
 

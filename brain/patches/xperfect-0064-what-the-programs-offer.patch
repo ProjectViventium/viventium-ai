@@ -1,0 +1,1306 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+index de061e5..d587e20 100644
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -121,6 +121,7 @@ from .models import (
+     UserPreferencesResponse,
+     WorkerResponse,
+ )
++from . import native_models
+ from .native_model_selection import ModelConfigurationRequired, native_grok_models, selected_grok_model, valid_model_id, native_timing_event
+ from .openclaw_runtime import RuntimeConfigurationError, RuntimeControlNotReadyError, RuntimeGenerationChangedError, RuntimeDependencyMissingError, RuntimeErrorBase, StubRuntime, WorkerRuntime
+ from .profile_runtime import ProfiledWorkerRuntime, _redact_text
+@@ -420,6 +421,7 @@ def create_app(
+         app.state.capability_broker = capability_broker
+         await asyncio.to_thread(service.worker_configuration.restore_native_preparation)
+         service.start_background_consumers()
++        native_models.refresh_soon()
+         acknowledge_local_qa_service("glasshive-runtime")
+         from . import native_transport
+         native_sockets = False
+@@ -4395,6 +4397,7 @@ def create_app(
+         allowed = allowed_worker_profiles()
+         items = []
+         from .conversation_provider import GLASSHIVE_MODELS
++        native_models.refresh_soon()
+         _, catalog_tenant, catalog_owner = _current_principal(request)
+         bedrock_accounts = [account for account in control_plane.list_provider_accounts(tenant_id=catalog_tenant, owner_id=catalog_owner)
+                             if account.get("auth_method") == "bedrock"]
+@@ -4471,6 +4474,13 @@ def create_app(
+         prefs = store.get_user_preferences(tenant_id, owner_id) or _blank_preferences(tenant_id, owner_id)
+         return UserPreferencesResponse(**prefs)
+ 
++    @app.get("/v1/native-models")
++    def native_model_lists(request: Request) -> dict[str, Any]:
++        """What each installed program offers by its own answer: the kept list at once, a fresh one behind it."""
++        _current_principal(request)
++        native_models.refresh_soon()
++        return {"programs": native_models.offered()}
++
+     @app.get("/v1/native-models/grok-build")
+     def grok_native_models(request: Request) -> dict[str, Any]:
+         _, tenant_id, owner_id = _current_principal(request)
+diff --git a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+index e3af74f..6956290 100644
+--- a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
++++ b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+@@ -31,7 +31,8 @@ from fastapi.exceptions import RequestValidationError
+ from fastapi.responses import JSONResponse, StreamingResponse
+ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+ 
+-from .runtime_requirements import CLAUDE_CODE_EFFORT_LEVELS
++from . import native_models
++from .runtime_requirements import CLAUDE_CODE_EFFORT_LEVELS, WORKER_EFFORT_ENV_VALUES
+ 
+ from .provider_native_input import NativeInputResponse, native_input_state, submit_native_input
+ 
+@@ -511,7 +512,68 @@ def _native_event_profile(profile: str) -> str:
+     return "grok-build" if profile in DIRECT_PROFILES else profile
+ 
+ 
+-GLASSHIVE_MODELS: dict[str, HarnessModel] = {
++class _ModelCatalog(dict):
++    """The reviewed models below, and beside them those the installed programs offer by their own answer
++    (native_models), so a new model needs no new row here. A reviewed row always stands as it is written."""
++
++    def _all(self) -> dict[str, HarnessModel]:
++        reviewed = dict(dict.items(self))
++        added = {}
++        for profile, kept in native_models.offered().items():
++            peers = [row for row in reviewed.values() if row.harness_profile == profile and row.native_model]
++            if peers:
++                for offered in kept["models"]:
++                    row = _offered_model(profile, offered, peers)
++                    added.setdefault(row.id, row)
++        return {**added, **reviewed} if added else reviewed
++
++    def get(self, key, default=None):
++        return dict.get(self, key) or (self._all().get(key, default) if key else default)
++
++    def __getitem__(self, key):
++        return self._all()[key]
++
++    def __contains__(self, key):
++        return key in self._all()
++
++    def __iter__(self):
++        return iter(self._all())
++
++    def __len__(self):
++        return len(self._all())
++
++    def keys(self):
++        return self._all().keys()
++
++    def values(self):
++        return self._all().values()
++
++    def items(self):
++        return self._all().items()
++
++
++def _offered_model(profile: str, offered: dict[str, Any], peers: list[HarnessModel]) -> HarnessModel:
++    """A program's own word on one of its models as a catalog row. What it does not say is taken carefully: the smallest
++    context window of its reviewed models, and its own default level when it names no levels."""
++    known = WORKER_EFFORT_ENV_VALUES[_EFFORT_VARIABLES[profile]]
++    levels = tuple(level for level in offered.get("efforts") or () if level in known)
++    if "default" in known:
++        levels = ("default", *levels)
++    start = offered.get("effort") or ("high" if "high" in levels else "")
++    native = str(offered["id"])
++    return HarnessModel(
++        id=f"{profile}:{native}", display_name=f"{peers[0].display_name.split(' / ')[0]} / {offered.get('name') or native}",
++        harness_profile=profile, native_model=native, effort_choices=levels or ("default",),
++        recommended_effort=start if start in levels else (levels or ("default",))[0],
++        context_window=min(row.context_window for row in peers),
++    )
++
++
++_EFFORT_VARIABLES = {"codex-cli": "WPR_CODEX_CLI_REASONING_EFFORT", "claude-code": "WPR_CLAUDE_CODE_EFFORT",
++                     "grok-build": "WPR_GROK_REASONING_EFFORT"}
++
++
++GLASSHIVE_MODELS: dict[str, HarnessModel] = _ModelCatalog({
+     "codex-cli:gpt-6.1-sol": HarnessModel(
+         id="codex-cli:gpt-6.1-sol", display_name="OpenAI / GPT-6.1 Sol", harness_profile="codex-cli",
+         native_model="gpt-6.1-sol", effort_choices=("low", "medium", "high", "xhigh", "max"),
+@@ -662,7 +724,7 @@ GLASSHIVE_MODELS: dict[str, HarnessModel] = {
+         harness_profile="direct-xai", native_model="grok-4.7",
+         effort_choices=("default", "low", "medium", "high", "xhigh"), recommended_effort="high", context_window=500_000),
+ 
+-}
++})
+ 
+ 
+ def _configured_grok_conversation_model(native_model: str | None = None) -> HarnessModel | None:
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_model_selection.py b/runtime_phase1/src/workers_projects_runtime/native_model_selection.py
+index 052a149..2c7cafb 100644
+--- a/runtime_phase1/src/workers_projects_runtime/native_model_selection.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_model_selection.py
+@@ -3,7 +3,6 @@ from __future__ import annotations
+ 
+ import os
+ import shutil
+-import subprocess
+ import hashlib
+ import json
+ import time
+@@ -14,6 +13,7 @@ from concurrent.futures import Future
+ from pathlib import Path
+ from threading import RLock
+ 
++from . import native_models
+ from .failure_classification import FailureClassification
+ from .openclaw_runtime import RuntimeConfigurationError
+ 
+@@ -166,43 +166,16 @@ def _native_grok_catalog(binary: str, scope: tuple) -> tuple[float, tuple[str, .
+     if observation is not None:
+         observation["misses"] += 1
+     try:
+-        result = subprocess.run(
+-            [binary, "models"], capture_output=True, text=True, timeout=12, check=False,
+-            env={**os.environ, "GROK_DISABLE_AUTOUPDATER": "1"},
+-        )
+-    except (OSError, subprocess.TimeoutExpired):
+-        if observation is not None:
+-            native_timing_event("catalog_subprocess", status="unavailable",
+-                                durationMs=(time.monotonic_ns() - started) / 1_000_000,
+-                                scopeHash=native_timing_hash("catalog_scope", scope))
+-        raise _NativeCatalogUnavailable from None
++        models = tuple(m["id"] for m in native_models.ask_grok(binary, 12)["models"] if valid_model_id(m["id"]))
++        status = "completed" if models else "unavailable"
++    except native_models.NoAnswer:
++        models, status = (), "unavailable"
+     if observation is not None:
+-        native_timing_event("catalog_subprocess", status="completed" if result.returncode == 0 else "unavailable",
+-                            durationMs=(time.monotonic_ns() - started) / 1_000_000,
++        native_timing_event("catalog_subprocess", status=status, durationMs=(time.monotonic_ns() - started) / 1_000_000,
+                             scopeHash=native_timing_hash("catalog_scope", scope))
+-    if result.returncode != 0:
+-        raise _NativeCatalogUnavailable
+-    listed = False
+-    models: list[str] = []
+-    for line in result.stdout.splitlines():
+-        stripped = line.strip()
+-        if stripped == "Available models:":
+-            listed = True
+-            continue
+-        if not listed:
+-            continue
+-        if not stripped:
+-            if models:
+-                break
+-            continue
+-        if not stripped.startswith(("* ", "- ")):
+-            break
+-        model = stripped[2:].split(" (", 1)[0]
+-        if valid_model_id(model) and model not in models:
+-            models.append(model)
+     if not models:
+         raise _NativeCatalogUnavailable
+-    return time.monotonic(), tuple(models)
++    return time.monotonic(), models
+ 
+ 
+ def selected_grok_model(store, tenant_id: str = "local", owner_id: str = "") -> tuple[str, str]:
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_models.py b/runtime_phase1/src/workers_projects_runtime/native_models.py
+new file mode 100644
+index 0000000..f9979a5
+--- /dev/null
++++ b/runtime_phase1/src/workers_projects_runtime/native_models.py
+@@ -0,0 +1,514 @@
++"""Which models the installed agent programs offer, by their own answer.
++
++Each program is asked the way its own clients ask it: Claude Code by its "initialize" request, Codex by "model/list" of
++its app-server, Grok by its "models" command, a local Ollama server by its tags. No turn runs, no plan is used, and no
++credential is read here. A list written by hand is old the day a new model comes; this one is as new as the program.
++
++The last answers are kept in one file, so every reader has a list at once and a program that does not answer (offline,
++no answer in time) never empties it. A model leaves the list only when a program at least as new as the one that gave the
++list answers without it, with someone signed in if someone was: what a program offers can depend on the account. That its
++maker took it away is certain ("sure") only where the very same sign-in was offered it before. Claude Code
++names what its aliases stand for now and still runs earlier models by their full ids, so nothing leaves its list.
++Standard library only: another product can run this file by its path.
++
++    python native_models.py --file FILE [--older-than SECONDS] [--program claude-code=/path/to/claude] [--local URL]
++"""
++from __future__ import annotations
++
++import argparse
++import fcntl
++import hashlib
++import json
++import os
++import queue
++import shutil
++import signal
++import subprocess
++import tempfile
++import threading
++import time
++import urllib.request
++from pathlib import Path
++
++PROGRAMS = {
++    "claude-code": ("WPR_CLAUDE_CODE_BIN", "claude"),
++    "codex-cli": ("WPR_CODEX_BIN", "codex"),
++    "grok-build": ("WPR_GROK_BIN", "grok"),
++}
++LOCAL = "local"
++WAIT = 20.0  # seconds one program has for everything it is asked, its version among it
++FRESH = 600.0  # seconds a kept answer is new enough for a reader that asks behind its own answer
++MOST = 200  # models of one program that are kept
++QUIET = {"DISABLE_AUTOUPDATER": "1", "GROK_DISABLE_AUTOUPDATER": "1"}  # asking for a list never updates a program
++
++
++class NoAnswer(Exception):
++    """The program gave no list. What is kept stays."""
++
++
++# -- Asking a program --
++
++def usable(value: object) -> bool:
++    """An id that can be one argument of a command: one word of the letters model ids are made of, and no option."""
++    return (isinstance(value, str) and 0 < len(value) <= 180 and value.isascii() and value[0].isalnum()
++            and all(c.isalnum() or c in "._:/@+[]-" for c in value))
++
++
++def words(value: object) -> str:
++    text = " ".join(value.split()) if isinstance(value, str) else ""
++    return text if len(text) <= 120 and text.isprintable() else ""
++
++
++def model(model_id: object, name: object = "", *, efforts=(), effort: object = "", tiers=(), **facts) -> dict | None:
++    """One model as its program tells it: id, name, thinking levels and the one it starts at, the faster tiers it can run
++    in, and what is true of it (default, hidden, always_thinks, the alias that stands for its line, the model its maker has
++    replaced it by). What a program does not say is left empty."""
++    if not usable(model_id):
++        return None
++    levels = list(dict.fromkeys(e for e in efforts if usable(e)))
++    faster = [{"id": t["id"], "name": words(t.get("name")) or t["id"]} for t in tiers if isinstance(t, dict) and usable(t.get("id"))]
++    return {"id": model_id, "name": words(name) or model_id, "efforts": levels, "effort": effort if effort in levels else "",
++            "tiers": faster, **{k: v for k, v in facts.items() if v is True or (v and isinstance(v, str))}}
++
++
++class _Talk:
++    """One program started for one question in an empty folder, its lines read against a deadline, and ended with every
++    process it started, also those that outlive it."""
++
++    def __init__(self, command: list[str], wait: float) -> None:
++        self.until = time.monotonic() + wait
++        self.folder = tempfile.TemporaryDirectory(prefix="native-models-", ignore_cleanup_errors=True)
++        try:
++            self.process = subprocess.Popen(
++                command, cwd=self.folder.name, env={**os.environ, **QUIET}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++                stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", start_new_session=True)
++        except OSError as error:
++            self.folder.cleanup()
++            raise NoAnswer("it did not start") from error
++        self.lines: queue.Queue = queue.Queue()
++        threading.Thread(target=self._read, daemon=True).start()
++
++    def _read(self) -> None:
++        try:
++            for line in self.process.stdout:
++                self.lines.put(line)
++        except (OSError, ValueError):
++            pass
++        self.lines.put(None)
++
++    def __enter__(self):
++        return self
++
++    def __exit__(self, *_) -> None:
++        try:
++            os.killpg(self.process.pid, signal.SIGKILL)  # (its own group's number: it began a session of its own)
++        except OSError:
++            pass  # (nothing of it is left)
++        self.process.wait()
++        for pipe in (self.process.stdin, self.process.stdout):
++            try:
++                pipe.close()
++            except (OSError, ValueError):
++                pass
++        self.folder.cleanup()
++
++    def say(self, message: dict) -> None:
++        try:
++            self.process.stdin.write(json.dumps(message) + "\n")
++            self.process.stdin.flush()
++        except (OSError, ValueError) as error:
++            raise NoAnswer("it ended without an answer") from error
++
++    def hear(self, wanted) -> dict:
++        """The next message `wanted` takes; other lines are passed over."""
++        while True:
++            try:
++                line = self.lines.get(timeout=max(0.01, self.until - time.monotonic()))
++            except queue.Empty:
++                raise NoAnswer("no answer in time") from None
++            if line is None:
++                raise NoAnswer("it ended without an answer")
++            try:
++                message = json.loads(line)
++            except ValueError:
++                continue
++            if isinstance(message, dict) and wanted(message):
++                return message
++
++
++def _output(command: list[str], wait: float) -> str:
++    with _Talk(command, wait) as talk:
++        out, ended = [], False
++        while True:
++            try:
++                line = talk.lines.get(timeout=max(0.01, min(0.2, talk.until - time.monotonic())))
++            except queue.Empty:
++                if ended:
++                    break  # (it has said all it had to say: only something it started still holds the line)
++                ended = talk.process.poll() is not None
++                if not ended and time.monotonic() >= talk.until:
++                    raise NoAnswer("no answer in time") from None
++                continue
++            if line is None:
++                break
++            out.append(line)
++        try:
++            code = talk.process.wait(timeout=max(0.01, talk.until - time.monotonic()))
++        except subprocess.TimeoutExpired:
++            raise NoAnswer("no answer in time") from None
++    if code:
++        raise NoAnswer(f"it ended with {code}")
++    return "".join(out)
++
++
++def version(binary: str, wait: float = WAIT) -> str:
++    """The dotted number in a program's own --version line, "" when it says none."""
++    try:
++        said = _output([binary, "--version"], wait)
++    except NoAnswer:
++        return ""
++    return next((w.lstrip("v") for w in said.split() if numbers(w.lstrip("v"))), "")
++
++
++def numbers(value: str) -> tuple[int, ...]:
++    parts = str(value).split("-")[0].split(".")
++    return tuple(int(p) for p in parts) if len(parts) > 1 and all(p.isascii() and p.isdigit() for p in parts) else ()
++
++
++def ask_claude(binary: str, wait: float = WAIT) -> dict:
++    with _Talk([binary, "--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
++                "--safe-mode", "--strict-mcp-config", "--no-session-persistence"], wait) as talk:
++        talk.say({"type": "control_request", "request_id": "models", "request": {"subtype": "initialize"}})
++        reply = talk.hear(lambda m: m.get("type") == "control_response"
++                          and (m.get("response") or {}).get("request_id") == "models")["response"]
++    if reply.get("subtype") != "success":
++        raise NoAnswer("it gave no list")
++    return claude_answer(reply.get("response"))
++
++
++def claude_answer(initialized: object) -> dict:
++    """What Claude Code says of its models in the answer to "initialize", whoever asked."""
++    listed = initialized.get("models") if isinstance(initialized, dict) else None
++    if not isinstance(listed, list):
++        raise NoAnswer("it gave no list")
++    found: dict[str, dict] = {}
++    for item in listed:
++        if not isinstance(item, dict):
++            continue
++        # The alias moves with the program ("opus"); the model it stands for now is the choice, the alias its line's name.
++        # (the entry "default" only marks which one the program puts first: its text is a sentence, not a name)
++        name, _, told = words(item.get("description")).partition(" · ")
++        name = "" if item.get("value") == "default" else name if told else item.get("displayName")
++        row = model(item.get("resolvedModel") or item.get("value"), name,
++                    efforts=item.get("supportedEffortLevels") or (), default=item.get("value") == "default",
++                    tiers=[{"id": "fast", "name": "Fast"}] if item.get("supportsFastMode") is True else (),
++                    always_thinks=item.get("supportsThinkingOff") is False,
++                    alias=item["value"] if usable(item.get("value")) and item["value"] not in ("default", item.get("resolvedModel")) else "")
++        if row:
++            found[row["id"]] = {**row, **{k: v for k, v in found.get(row["id"], {}).items() if v is True or k == "alias"}}
++    said_by, account = str(initialized.get("claude_code_version") or ""), initialized.get("account")
++    # (its list is what its aliases stand for now, not all it runs: an earlier model still runs by its full id)
++    return {"models": list(found.values()), "version": said_by if numbers(said_by) else "", "whole": False,
++            "signed_in": isinstance(account, dict) and bool(account.get("subscriptionType") or account.get("organization"))}
++
++
++def ask_codex(binary: str, wait: float = WAIT) -> dict:
++    listed: list = []
++    with _Talk([binary, "app-server"], wait) as talk:
++        def call(number: int, method: str, params: dict) -> dict:
++            talk.say({"id": number, "method": method, "params": params})
++            result = talk.hear(lambda m: m.get("id") == number and "method" not in m).get("result")
++            if not isinstance(result, dict):
++                raise NoAnswer(f"it refused {method}")
++            return result
++
++        call(1, "initialize", {"clientInfo": {"name": "native-models", "title": None, "version": "1"}, "capabilities": None})
++        talk.say({"method": "initialized"})
++        account = call(2, "account/read", {"refreshToken": False}).get("account")
++        cursor, turned = None, set()
++        for page_number in range(20):
++            page = call(3 + page_number, "model/list", {"includeHidden": True, **({"cursor": cursor} if cursor else {})})
++            if not isinstance(page.get("data"), list):
++                raise NoAnswer("it gave no list")
++            listed += page["data"]
++            cursor = page.get("nextCursor")
++            if not cursor:
++                break
++            if cursor in turned:
++                raise NoAnswer("it gave the same page again")
++            turned.add(cursor)
++    return codex_answer(listed, bool(account), _whose(account))
++
++
++def _whose(account: object) -> str:
++    """What tells one sign-in from another, never who it is: "" where the program does not name it."""
++    if not isinstance(account, dict) or not account.get("email"):
++        return ""
++    return hashlib.sha256(json.dumps(account, sort_keys=True).encode()).hexdigest()[:16]
++
++
++def codex_answer(listed: list, signed_in: bool = True, whose: str = "") -> dict:
++    """What Codex says of its models in every page of "model/list" (includeHidden), whoever asked."""
++    found: dict[str, dict] = {}
++    for item in listed:
++        if not isinstance(item, dict):
++            continue
++        levels = [e.get("reasoningEffort") for e in item.get("supportedReasoningEfforts") or () if isinstance(e, dict)]
++        row = model(item.get("model"), item.get("displayName"), efforts=levels, effort=item.get("defaultReasoningEffort"),
++                    tiers=item.get("serviceTiers") or (), default=item.get("isDefault"), hidden=item.get("hidden"),
++                    replaced_by=item.get("upgrade"))
++        if row:
++            found.setdefault(row["id"], row)
++    return {"models": list(found.values()), "signed_in": signed_in, "whose": whose}
++
++
++def ask_grok(binary: str, wait: float = WAIT) -> dict:
++    """Grok's own list, read here for every one who needs it (native_model_selection too)."""
++    found: dict[str, dict] = {}
++    listed, signed_in = False, True
++    for line in _output([binary, "models"], wait).splitlines():
++        line = line.strip()
++        signed_in = signed_in and line != "You are not authenticated."
++        if line == "Available models:":
++            listed = True
++        elif listed and line.startswith(("* ", "- ")):
++            model_id, _, note = line[2:].partition(" (")
++            if row := model(model_id, default=note.startswith("default")):
++                found.setdefault(row["id"], row)
++        elif listed and (line or found):
++            break
++    if not found:
++        raise NoAnswer("it gave no list")
++    return {"models": list(found.values()), "signed_in": signed_in}
++
++
++def ask_local(url: str, wait: float = WAIT) -> dict:
++    """The models a local Ollama server has that can hold a conversation and use tools, by its own word."""
++    base, until = url.rstrip("/"), time.monotonic() + wait
++
++    def get(path: str, body: dict | None = None) -> dict:
++        request = urllib.request.Request(base + path, data=json.dumps(body).encode() if body else None,
++                                         headers={"Content-Type": "application/json"})
++        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
++                request, timeout=min(5.0, max(0.01, until - time.monotonic()))) as answer:
++            return json.loads(answer.read(4 << 20))
++
++    try:
++        found = []
++        for item in get("/api/tags")["models"][:MOST]:
++            can = get("/api/show", {"model": item["name"]}).get("capabilities") or []
++            if "completion" in can and "tools" in can:
++                found.append(model(item["name"], item["name"].removesuffix(":latest")))
++    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
++        raise NoAnswer("the local server did not answer") from error
++    return {"models": [row for row in found if row]}
++
++
++ASK = {"claude-code": ask_claude, "codex-cli": ask_codex, "grok-build": ask_grok}
++
++
++# -- What is kept --
++
++def kept_file() -> Path | None:
++    named = os.environ.get("WPR_NATIVE_MODELS_FILE")
++    if named:
++        return Path(named)
++    database = os.environ.get("WPR_DB_PATH")
++    return Path(database).with_name("native-models.json") if database else None
++
++
++def read(file: Path | None) -> dict:
++    """The last answers, by program; {} when there are none that can be read. One of another shape is as none."""
++    try:
++        programs = json.loads(Path(file).read_text(encoding="utf-8"))["programs"]
++        return {name: kept for name, kept in programs.items() if _sound(kept)}
++    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
++        return {}
++
++
++def _sound(kept: object) -> bool:
++    def named(m: object) -> bool:
++        return (isinstance(m, dict) and usable(m.get("id")) and isinstance(m.get("name", ""), str) and isinstance(m.get("efforts", []), list)
++                and all(isinstance(e, str) for e in m.get("efforts", [])) and isinstance(m.get("effort", ""), str)
++                and isinstance(m.get("alias", ""), str) and isinstance(m.get("tiers", []), list)
++                and all(isinstance(t, dict) and isinstance(t.get("id"), str) and isinstance(t.get("name"), str) for t in m.get("tiers", [])))
++
++    return (isinstance(kept, dict) and isinstance(kept.get("models"), list) and all(named(m) for m in kept["models"])
++            and isinstance(kept.get("version", ""), str) and isinstance(kept.get("gone", {}), dict)
++            and all(usable(i) and isinstance(was, dict) and isinstance(was.get("name", ""), str) for i, was in kept.get("gone", {}).items()))
++
++
++def joined(before: dict, answer: dict, said_by: str, now: float) -> dict:
++    """What is kept of a program after this answer. A program older than the one that gave the kept list, one no one is
++    signed in to where someone was, or an answer that does not say whose it is where that was known, knows less: what it
++    names is added ("aside"), and nothing is taken away for it. A program whose list is not all it runs ("whole": False)
++    never takes a model away: one it stopped naming is kept as an earlier one. A model that is gone is "sure" to be no
++    longer offered only where the same sign-in had it in its own list."""
++    named, signed_in, whole = answer["models"], bool(answer.get("signed_in", True)), answer.get("whole", True)
++    models, whose = named[:MOST], answer.get("whose") or ""
++    same = bool(whose) and whose == before.get("whose")
++    had, gone = before.get("models") or [], before.get("gone") or {}
++    lines, current = {m["id"]: m["alias"] for m in had if m.get("alias")}, {m.get("alias") for m in models}
++    models = [m if m.get("alias") or m["id"] not in lines else  # (a model keeps its line's name; the name moved on: an earlier one)
++              {**m, "alias": lines[m["id"]], **({"earlier": True} if lines[m["id"]] in current else {})} for m in models]
++    listed = {m["id"] for m in named}  # (all of them: one past the most that are kept is not gone)
++    past = [{k: v for k, v in m.items() if k not in ("default", "tiers")} | {"earlier": True} for m in had if m["id"] not in listed]
++    if had and (numbers(said_by) < numbers(before.get("version") or "") or signed_in < bool(before.get("signed_in"))
++                or whole and bool(before.get("whose")) and not whose):
++        known = {m["id"] for m in had} | set(gone)
++        more = [m for m in models if m["id"] not in known]
++        more = [{k: v for k, v in m.items() if k not in (("default",) if whole else ("default", "tiers"))}
++                | ({"aside": True} if whole else {"earlier": True}) for m in more]
++        return {**before, "models": [*had, *more]}
++    if whole:
++        gone = {i: {k: v for k, v in was.items() if same or k != "sure"} for i, was in gone.items()}
++        gone |= {m["id"]: {"name": m.get("name") or m["id"], "version": said_by, "at": int(now),
++                           **({"sure": True} if same and not m.get("aside") else {})} for m in past}
++        past = []
++    return {"version": said_by, "signed_in": signed_in, "models": [*models, *past][:MOST], **({"whose": whose} if whose else {}),
++            "gone": {k: v for k, v in gone.items() if k not in listed}}
++
++
++def installed(named: dict | None = None) -> dict[str, str]:
++    out = {}
++    for program, (variable, command) in PROGRAMS.items():
++        path = (named or {}).get(program) or os.environ.get(variable) or command
++        found = shutil.which(os.path.expanduser(path))
++        if found and os.path.realpath(found) != os.devnull:
++            out[program] = found
++    return out
++
++
++def asked_at(file: Path) -> float:
++    """When the programs were last asked, 0.0 for never. (An answer that joined by itself makes the file, empty: that
++    was no asking, and the programs of a new computer are asked at once.)"""
++    try:
++        kept = os.stat(f"{file}.asked")
++        return kept.st_mtime if kept.st_size else 0.0
++    except OSError:
++        return 0.0
++
++
++def refresh(file: Path, *, programs: dict | None = None, local: str = "", older_than: float = 0.0) -> dict:
++    """Ask every program that is here, side by side, and keep what they said: {program: "" or why it gave no list}. One
++    asker at a time; a second one leaves. The file is written only when an answer changes it."""
++    file = Path(file)
++    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    with open(f"{file}.asked", "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except OSError:
++            return {}
++        if older_than and 0 <= time.time() - asked_at(file) < older_than and file.exists():
++            return {}
++        answers, reasons = {}, {}
++
++        def ask(program: str, question, target: str) -> None:
++            until = time.monotonic() + WAIT  # (one deadline for all of it: when it is over, what was started is ended)
++            try:
++                said_by = version(target, WAIT / 2) if program != LOCAL else ""
++                answer = question(target, max(0.01, until - time.monotonic()))
++                if not answer["models"]:
++                    raise NoAnswer("its list is empty")
++                answers[program], reasons[program] = (answer, said_by), ""
++            except NoAnswer as error:
++                reasons[program] = str(error)
++            except Exception as error:  # noqa: BLE001 (an answer of another shape: no list, and what is kept stays)
++                reasons[program] = type(error).__name__
++
++        asking = [threading.Thread(target=ask, args=(p, ASK[p], path), daemon=True) for p, path in installed(programs).items()]
++        if local:
++            asking.append(threading.Thread(target=ask, args=(LOCAL, ask_local, local), daemon=True))
++        for thread in asking:
++            thread.start()
++        for thread in asking:
++            thread.join(WAIT + 10)  # (each ends by its own deadline before this, and ends its program with it)
++        _write(file, dict(answers))
++        if not os.fstat(lock.fileno()).st_size:
++            lock.write("asked\n")
++            lock.flush()
++        os.utime(f"{file}.asked")
++        return reasons
++
++
++def _write(file: Path, answers: dict) -> bool:
++    """These answers ({program: (answer, version)}) join what is kept, whole or not at all; the same again writes nothing."""
++    before, now = read(file), time.time()
++    after = {**before, **{p: joined(before.get(p) or {}, answer, said_by, now) for p, (answer, said_by) in answers.items()}}
++    if after == before:
++        return False
++    handle, temporary = tempfile.mkstemp(prefix=".native-models-", dir=file.parent)
++    with os.fdopen(handle, "w", encoding="utf-8") as out:
++        json.dump({"programs": after}, out, indent=1, sort_keys=True)
++        out.write("\n")
++    os.replace(temporary, file)
++    return True
++
++
++def keep(file: Path, program: str, answer: dict, said_by: str = "") -> bool:
++    """An answer someone else already has (a conversation that started the program itself) joins the kept list, so it is
++    never asked for twice. Whether it changed anything; left out while a refresh is writing."""
++    file, said_by = Path(file), said_by or answer.get("version") or ""
++    if not answer.get("models") or not numbers(said_by):
++        return False
++    file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
++    with open(f"{file}.asked", "a", opener=lambda p, f: os.open(p, f | os.O_NOFOLLOW, 0o600)) as lock:
++        try:
++            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
++        except OSError:
++            return False
++        return _write(file, {program: (answer, said_by)})
++
++
++# -- For a process that stays: the list as it is now, and a fresh one behind it --
++
++_seen: dict = {"key": None, "programs": {}}
++
++
++def offered() -> dict:
++    """The kept list, read again when its file changed."""
++    file = kept_file()
++    try:
++        key = (str(file), os.stat(file).st_mtime_ns) if file else None
++    except OSError:
++        key = None
++    if key != _seen["key"]:
++        _seen.update(programs=read(file) if key else {}, key=key)
++    return _seen["programs"]
++
++
++def fast_tier(program: str, native_model: str) -> str:
++    """The faster tier this program itself says this model has, when the owner chose fast replies for this model
++    (WPR_<PROGRAM>_FAST: the ids of such models, with commas between them), else "". It can use more of a plan or cost
++    money: off until it is chosen, and never carried over to another model."""
++    if native_model not in os.environ.get(f"WPR_{program.replace('-', '_').upper()}_FAST", "").split(","):
++        return ""
++    models = (offered().get(program) or {}).get("models") or ()
++    return next((m["tiers"][0]["id"] for m in models if m["id"] == native_model and m.get("tiers")), "")
++
++
++def refresh_soon() -> bool:
++    """A fresh list behind the answer being given now, when the kept one is old. WPR_NATIVE_MODELS_ASK=0: this process
++    only reads the list (another one asks, or none does)."""
++    file = kept_file()
++    if file is None or os.environ.get("WPR_NATIVE_MODELS_ASK") == "0" or 0 <= time.time() - asked_at(file) < FRESH:
++        return False
++    threading.Thread(target=refresh, args=(file,), kwargs={"older_than": FRESH}, name="native-models", daemon=True).start()
++    return True
++
++
++def main() -> int:
++    parser = argparse.ArgumentParser(description="Ask the installed agent programs which models they offer.")
++    parser.add_argument("--file", required=True)
++    parser.add_argument("--older-than", type=float, default=0.0)
++    parser.add_argument("--program", action="append", default=[], metavar="NAME=PATH")
++    parser.add_argument("--local", default="", metavar="URL")
++    asked = parser.parse_args()
++    reasons = refresh(Path(asked.file), programs=dict(p.split("=", 1) for p in asked.program), local=asked.local,
++                      older_than=asked.older_than)
++    print(json.dumps({"reasons": reasons, "programs": read(Path(asked.file))}))
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index fe665fc..8ee873a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -114,6 +114,7 @@ from .openclaw_runtime import (
+     runtime_start_boundary,
+ )
+ from .openclaw_release import reviewed_openclaw_env
++from . import native_models
+ from .native_model_selection import gateway_codex_model_required
+ from .provider_accounts import ProviderAccountHomeManager, _local_macos_claude_accounts
+ from .runtime_requirements import (
+@@ -9211,13 +9212,15 @@ class CodexCliRuntime(BaseCliWorkerRuntime):
+         if self._worker_env_flag(worker, "WPR_CODEX_CLI_IGNORE_USER_CONFIG", False):
+             command.append("--ignore-user-config")
+ 
+-    def _append_codex_service_tier_config(self, command: list[str], worker: dict) -> None:
++    def _append_codex_service_tier_config(self, command: list[str], worker: dict, model: str = "") -> None:
+         raw = worker.get("bootstrap_bundle_json")
+         try:
+             bundle = json.loads(raw) if isinstance(raw, str) and raw.strip() else worker.get("bootstrap_bundle", {})
+         except (ValueError, TypeError):
+             return
+         tier = bundle.get("service_tier") if isinstance(bundle, dict) else None
++        if tier is None:  # (the owner's own choice, where a request names no tier of its own)
++            tier = native_models.fast_tier("codex-cli", model) or None
+         if tier is None:
+             return
+         if not isinstance(tier, str) or not tier or not tier.isascii() or not tier.replace("_", "").isalnum():
+@@ -9332,7 +9335,7 @@ class CodexCliRuntime(BaseCliWorkerRuntime):
+                 include_reasoning_effort=False,
+             )
+         self._append_codex_reasoning_effort_config(command, worker)
+-        self._append_codex_service_tier_config(command, worker)
++        self._append_codex_service_tier_config(command, worker, model)
+         if dangerous_mode:
+             if is_resume:
+                 command.append("--dangerously-bypass-approvals-and-sandbox")
+@@ -9900,6 +9903,8 @@ class ClaudeCodeRuntime(BaseCliWorkerRuntime):
+             if effort not in CLAUDE_CODE_EFFORT_LEVELS:
+                 raise RuntimeErrorBase("The configured Claude effort is unsupported")
+             command.extend(["--effort", effort])
++        if native_models.fast_tier("claude-code", model):
++            command.extend(["--settings", json.dumps({"fastMode": True})])
+         if selectors is not None:
+             command = apply_claude_context(command, selectors)
+             if native_authority is not None:
+@@ -16941,7 +16946,7 @@ class HostCodexCliRuntime(CodexNativeWarmMixin, HostNativeCliMixin, CodexCliRunt
+             )
+         self._append_codex_reasoning_effort_config(command, worker)
+         native_web_locked = _host_native_web_access() == "disabled"
+-        self._append_codex_service_tier_config(command, worker)
++        self._append_codex_service_tier_config(command, worker, model)
+         if restricted:
+             has_broker = "glasshive_capability_broker" in self._bootstrap_bundle_for_worker(worker)
+             command.extend(["--strict-config", "--ignore-rules",
+@@ -17665,6 +17670,8 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+             if isinstance(permissions, dict) and rules:
+                 existing = permissions.get("deny") if isinstance(permissions.get("deny"), list) else []
+                 permissions["deny"] = [*existing, *rules]
++        if native_models.fast_tier("claude-code", model):
++            settings["fastMode"] = True
+         if settings:
+             command.extend(
+                 ["--settings", json.dumps(settings, separators=(",", ":"))]
+diff --git a/runtime_phase1/tests/conftest.py b/runtime_phase1/tests/conftest.py
+index 597cb12..2234d93 100644
+--- a/runtime_phase1/tests/conftest.py
++++ b/runtime_phase1/tests/conftest.py
+@@ -89,6 +89,9 @@ RUNTIME_ENV_KEYS = (
+     "WPR_API_TOKEN",
+     "VIVENTIUM_GLASSHIVE_SERVICE_ASSERTION_SECRET",
+     "WPR_DB_PATH",
++    "WPR_NATIVE_MODELS_FILE",
++    "WPR_CODEX_CLI_FAST",
++    "WPR_CLAUDE_CODE_FAST",
+     "WPR_LINK_REF_TTL_SECONDS",
+     "WPR_DEFAULT_EXECUTION_MODE",
+     "WPR_HOST_CONVERSATION_SLOTS_PER_CLI",
+@@ -139,6 +142,7 @@ for key in RUNTIME_ENV_KEYS:
+ def isolate_runtime_env(monkeypatch: pytest.MonkeyPatch, tmp_path):
+     for key in RUNTIME_ENV_KEYS:
+         monkeypatch.delenv(key, raising=False)
++    monkeypatch.setenv("WPR_NATIVE_MODELS_ASK", "0")  # (no test starts the programs installed on this computer)
+     monkeypatch.setenv("GLASSHIVE_LINK_REF_STATE_PATH", str(tmp_path / "link_refs.sqlite3"))
+     monkeypatch.setenv(
+         "GLASSHIVE_BOOTSTRAP_SOURCE_SECRET",
+diff --git a/runtime_phase1/tests/fixtures/native_models/claude-2.1.332.json b/runtime_phase1/tests/fixtures/native_models/claude-2.1.332.json
+new file mode 100644
+index 0000000..8d3d36d
+--- /dev/null
++++ b/runtime_phase1/tests/fixtures/native_models/claude-2.1.332.json
+@@ -0,0 +1 @@
++{"type": "control_response", "response": {"subtype": "success", "request_id": "models", "response": {"commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default", "Proactive", "Concise", "Explanatory", "Learning"], "user_output_styles_dir": "/Users/someone/.claude/output-styles", "models": [{"value": "default", "resolvedModel": "claude-opus-5-5", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.5) · $4/$20 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsFastMode": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "opus", "resolvedModel": "claude-opus-5-5", "displayName": "Opus", "description": "Opus 5.5 · Best for everyday, complex tasks · $4/$20 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsFastMode": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · Most capable for your hardest and longest-running tasks · $8/$40 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsFastMode": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "sonnet", "resolvedModel": "claude-sonnet-5-5", "displayName": "Sonnet", "description": "Sonnet 5.5 · Efficient for routine tasks · $2/$10 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}], "account": {"tokenSource": "none", "apiProvider": "firstParty"}, "pid": 1, "claude_code_version": "2.1.332", "current_permission_mode": "default", "hook_on_failure_supported": true, "hooks_when_unanswered_kept": 0, "other_hook_ask_outranks_host": true, "feedback_mode": {"kind": "bundle"}, "analytics_disabled": false, "sandbox_enabled": false, "remote_control_auto_enable": false, "remote_control_auto_connect_default": false, "remote_control_available": true, "remote_control_auto_on_by_default": false, "ide_rc_auto_enable_gate": false, "fast_mode_state": "off", "fast_mode_disabled_reason": "sdk_opt_in_required", "session_state": "idle", "capabilities": ["ui_surface_v1", "mcp_call_result_not_for_model_v1", "mcp_call_soft_error_result_v1", "mcp_call_check_permissions_v1", "voice_call_talk_line_v1", "ui_pane_widget_v1", "reload_plugins_refuse_if_busy_v1", "get_usage_detached_v1"]}, "pending_permission_requests": [], "pending_user_dialog_requests": []}}
+diff --git a/runtime_phase1/tests/fixtures/native_models/claude-2.1.356.json b/runtime_phase1/tests/fixtures/native_models/claude-2.1.356.json
+new file mode 100644
+index 0000000..3d8ad10
+--- /dev/null
++++ b/runtime_phase1/tests/fixtures/native_models/claude-2.1.356.json
+@@ -0,0 +1 @@
++{"type": "control_response", "response": {"subtype": "success", "request_id": "models", "response": {"commands": [], "agents": [], "output_style": "default", "available_output_styles": ["default", "Proactive", "Concise", "Explanatory", "Learning"], "user_output_styles_dir": "/Users/someone/.claude/output-styles", "models": [{"value": "default", "resolvedModel": "claude-opus-5-6", "displayName": "Default (recommended)", "description": "Use the default model (currently Opus 5.6) · $4/$20 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "opus", "resolvedModel": "claude-opus-5-6", "displayName": "Opus", "description": "Opus 5.6 · For complex work and everyday tasks · $4/$20 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "fable", "resolvedModel": "claude-fable-5-2", "displayName": "Fable", "description": "Fable 5.2 · For your toughest challenges · $8/$40 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsFastMode": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "sonnet", "resolvedModel": "claude-sonnet-5-6", "displayName": "Sonnet", "description": "Sonnet 5.6 · Most efficient for simpler tasks · $2/$10 per Mtok", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}, {"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku", "description": "Haiku 5.5 · Fastest for quick answers · $0.10/$0.50 per Mtok ($0.50/$2.50 for prompts over 100k)", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"], "supportsAdaptiveThinking": true, "supportsAutoMode": true, "supportsThinkingOff": false}], "account": {"tokenSource": "none", "apiProvider": "firstParty"}, "pid": 1, "claude_code_version": "2.1.356", "current_permission_mode": "default", "hook_on_failure_supported": true, "hooks_when_unanswered_kept": 0, "other_hook_ask_outranks_host": true, "feedback_mode": {"kind": "bundle"}, "analytics_disabled": false, "sandbox_enabled": false, "remote_control_auto_enable": false, "remote_control_auto_connect_default": false, "remote_control_available": true, "remote_control_auto_on_by_default": false, "ide_rc_auto_enable_gate": false, "fast_mode_state": "off", "fast_mode_disabled_reason": "sdk_opt_in_required", "session_state": "idle", "capabilities": ["ui_surface_v1", "mcp_call_result_not_for_model_v1", "mcp_call_soft_error_result_v1", "mcp_call_check_permissions_v1", "voice_call_talk_line_v1", "voice_call_talk_line_v1:next", "ui_pane_widget_v1", "reload_plugins_refuse_if_busy_v1", "get_usage_detached_v1", "ask_remote_control_permission_v1", "mcp_set_servers_starts_in_v1", "side_question_message_v1", "side_question_hooks_v1", "quick_reply_v1", "quick_reply_held_v1", "rewind_replaces_restart_v1", "rewind_replaces_restart_v2", "rewind_refuse_if_open_elsewhere_v1", "rewind_if_unanswered_v1", "draft_activity_no_model_request_v1"], "work_in_flight": {"background_tasks": 0, "session_crons": 0, "session_cron_list": [], "busy": false}}, "pending_permission_requests": [], "pending_user_dialog_requests": []}}
+diff --git a/runtime_phase1/tests/fixtures/native_models/codex-0.179.0.json b/runtime_phase1/tests/fixtures/native_models/codex-0.179.0.json
+new file mode 100644
+index 0000000..305b659
+--- /dev/null
++++ b/runtime_phase1/tests/fixtures/native_models/codex-0.179.0.json
+@@ -0,0 +1,4 @@
++{"id": 1, "result": {"userAgent": "native-models/0.179.0 (Mac OS 26.6.0; arm64) unknown (native-models; 1)", "codexHome": "/Users/someone/.codex", "platformFamily": "unix", "platformOs": "macos"}}
++{"method": "remoteControl/status/changed", "params": {"status": "disabled", "serverName": "mac.local", "installationId": "00000000-0000-0000-0000-000000000000", "environmentId": null}, "emittedAtMs": 1797966747662}
++{"id": 2, "result": {"account": null, "userId": null, "requiresOpenaiAuth": true, "workspaceRouting": null}}
++{"id": 3, "result": {"data": [{"id": "gpt-6.3-astra", "model": "gpt-6.3-astra", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6.3-Astra", "description": "Our most capable and intuitive model.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}, {"reasoningEffort": "persistent", "description": "Keep working on long-running tasks"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image", "audio"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": true}, {"id": "gpt-6.2-sol", "model": "gpt-6.2-sol", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6.2-Sol", "description": "Fast, go-to model for coding and everyday work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6.2-astra", "model": "gpt-6.2-astra", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6.2-Astra", "description": "Previous generation model for complex coding and professional work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6.1-terra", "model": "gpt-6.1-terra", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6.1 Terra", "description": "Efficient model that excels at visual understanding and computer use.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6.1-sol", "model": "gpt-6.1-sol", "upgrade": null, "upgradeInfo": null, "availabilityNux": {"message": "Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra performance at a lower cost."}, "displayName": "GPT-6.1-Sol", "description": "Previous generation model for coding and everyday work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6-astra", "model": "gpt-6-astra", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6-Astra", "description": "Previous generation model for complex coding and professional work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "2x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6-sol", "model": "gpt-6-sol", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6-Sol", "description": "Legacy model for coding and everyday work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}], "defaultServiceTier": "priority", "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-6-luna", "model": "gpt-6-luna", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "GPT-6-Luna", "description": "Fast and affordable model for easier tasks.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed"}], "defaultServiceTier": "priority", "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-5.6-sol", "model": "gpt-5.6-sol", "upgrade": "gpt-6-sol", "upgradeInfo": {"model": "gpt-6-sol", "upgradeCopy": null, "modelLink": null, "migrationMarkdown": "Meet GPT-6 Sol\n\nOur latest Sol is more intelligent and more efficient so your usage limits go further. This model is a great daily driver for complex tasks, especially coding.\n", "retirementAt": null}, "availabilityNux": null, "displayName": "GPT-5.6-Sol", "description": "Legacy model for coding and everyday work.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "low", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-5.6-terra", "model": "gpt-5.6-terra", "upgrade": "gpt-6-sol", "upgradeInfo": {"model": "gpt-6-sol", "upgradeCopy": null, "modelLink": null, "migrationMarkdown": "Meet GPT-6 Sol\n\nOur latest Sol is more intelligent and more efficient so your usage limits go further. This model is a great daily driver for complex tasks, especially coding.\n", "retirementAt": null}, "availabilityNux": null, "displayName": "GPT-5.6-Terra", "description": "Legacy balanced model for agentic coding.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}, {"reasoningEffort": "ultra", "description": "Maximum reasoning with automatic task delegation"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v2", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-5.6-luna", "model": "gpt-5.6-luna", "upgrade": "gpt-6-luna", "upgradeInfo": {"model": "gpt-6-luna", "upgradeCopy": null, "modelLink": null, "migrationMarkdown": "Meet GPT-6 Luna\n\nOur latest Luna is significantly more efficient, so your usage limits go even further. Reach for it for any job that doesn't require frontier intelligence.\n", "retirementAt": null}, "availabilityNux": null, "displayName": "GPT-5.6-Luna", "description": "Legacy fast model for simpler tasks.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v1", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "gpt-5.5", "model": "gpt-5.5", "upgrade": "gpt-6-sol", "upgradeInfo": {"model": "gpt-6-sol", "upgradeCopy": null, "modelLink": null, "migrationMarkdown": "Meet GPT-6 Sol\n\nOur latest Sol is more intelligent and more efficient so your usage limits go further. This model is a great daily driver for complex tasks, especially coding.\n", "retirementAt": null}, "availabilityNux": null, "displayName": "GPT-5.5", "description": "Legacy coding model.", "modelSpecialty": null, "hidden": false, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": null, "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}, {"id": "codex-auto-review", "model": "codex-auto-review", "upgrade": null, "upgradeInfo": null, "availabilityNux": null, "displayName": "Codex Auto Review", "description": "Automatic approval review model for Codex.", "modelSpecialty": null, "hidden": true, "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Fast responses with lighter reasoning"}, {"reasoningEffort": "medium", "description": "Balances speed and reasoning depth for everyday tasks"}, {"reasoningEffort": "high", "description": "Greater reasoning depth for complex problems"}, {"reasoningEffort": "xhigh", "description": "Extra high reasoning depth for complex problems"}, {"reasoningEffort": "max", "description": "Maximum reasoning depth for the hardest problems"}], "defaultReasoningEffort": "medium", "inputModalities": ["text", "image"], "supportsPersonality": false, "multiAgentVersion": "v1", "additionalSpeedTiers": ["fast"], "serviceTiers": [{"id": "priority", "name": "Fast", "description": "1.5x speed, increased usage"}], "defaultServiceTier": null, "availableAccessPrograms": null, "isDefault": false}], "nextCursor": null}}
+diff --git a/runtime_phase1/tests/fixtures/native_models/grok-1.0.50.txt b/runtime_phase1/tests/fixtures/native_models/grok-1.0.50.txt
+new file mode 100644
+index 0000000..97b9806
+--- /dev/null
++++ b/runtime_phase1/tests/fixtures/native_models/grok-1.0.50.txt
+@@ -0,0 +1,7 @@
++You are not authenticated.
++
++Default model: grok-4.6
++
++Available models:
++  * grok-4.6 (default)
++  - grok-4.5
+diff --git a/runtime_phase1/tests/test_native_model_selection.py b/runtime_phase1/tests/test_native_model_selection.py
+index 1f3d9ea..cbfd71d 100644
+--- a/runtime_phase1/tests/test_native_model_selection.py
++++ b/runtime_phase1/tests/test_native_model_selection.py
+@@ -14,6 +14,19 @@ from workers_projects_runtime.openclaw_runtime import StubRuntime
+ from workers_projects_runtime.store import Store
+ 
+ 
++def _stand_in(monkeypatch, sample):
++    """The program as native_models reads it: what it printed, or no answer when it ended badly or not in time."""
++    def read(*args, **kwargs):
++        try:
++            said = sample(*args, **kwargs)
++        except model_selection.native_models.subprocess.TimeoutExpired as error:
++            raise model_selection.native_models.NoAnswer('no answer in time') from error
++        if said.returncode:
++            raise model_selection.native_models.NoAnswer(f'it ended with {said.returncode}')
++        return said.stdout
++    monkeypatch.setattr(model_selection.native_models, '_output', read)
++
++
+ @pytest.fixture
+ def scoped_catalog(tmp_path, monkeypatch):
+     binary = _native_cli(tmp_path)
+@@ -30,7 +43,7 @@ def scoped_catalog(tmp_path, monkeypatch):
+         calls.append(1)
+         return SimpleNamespace(returncode=0, stdout='Available models:\n  - grok-4.7\n  - grok-4.7-build-fast\n')
+ 
+-    monkeypatch.setattr(model_selection.subprocess, 'run', sample)
++    _stand_in(monkeypatch, sample)
+     yield binary, home, calls
+     cached = getattr(model_selection, '_native_grok_catalog', None)
+     if cached:
+@@ -132,7 +145,7 @@ def test_catalog_observation_identifies_join_without_a_second_subprocess(scoped_
+         calls.append(1); started.set()
+         assert release.wait(timeout=2)
+         return SimpleNamespace(returncode=0,stdout='Available models:\n  - grok-4.7\n')
+-    monkeypatch.setattr(model_selection.subprocess,'run',sample)
++    _stand_in(monkeypatch, sample)
+     with ThreadPoolExecutor(max_workers=2) as pool:
+         leader=pool.submit(model_selection.native_grok_models)
+         assert started.wait(timeout=2)
+@@ -157,7 +170,7 @@ def test_native_catalog_does_not_cache_unavailable_results(scoped_catalog, monke
+             return SimpleNamespace(returncode=1 if failed == 'error' else 0, stdout='')
+         return SimpleNamespace(returncode=0, stdout='Available models:\n  - grok-4.7\n')
+ 
+-    monkeypatch.setattr(model_selection.subprocess, 'run', sample)
++    _stand_in(monkeypatch, sample)
+     assert model_selection.native_grok_models() == []
+     assert model_selection.native_grok_models() == ['grok-4.7']
+     assert model_selection.native_grok_models() == ['grok-4.7']
+@@ -194,10 +207,10 @@ def test_native_catalog_concurrent_failed_lookup_shares_one_probe_then_recovers(
+         if not release_probe.is_set():
+             assert release_probe.wait(timeout=2)
+         if failed == 'timeout':
+-            raise model_selection.subprocess.TimeoutExpired('synthetic', 12)
++            raise model_selection.native_models.subprocess.TimeoutExpired('synthetic', 12)
+         return SimpleNamespace(returncode=1 if failed == 'error' else 0, stdout='')
+ 
+-    monkeypatch.setattr(model_selection.subprocess, 'run', sample)
++    _stand_in(monkeypatch, sample)
+ 
+     def lookup():
+         ready.wait(timeout=2)
+@@ -210,7 +223,7 @@ def test_native_catalog_concurrent_failed_lookup_shares_one_probe_then_recovers(
+         release_probe.set()
+         assert [future.result(timeout=3) for future in futures] == [[], [], [], []]
+     assert len(calls) == 1
+-    monkeypatch.setattr(model_selection.subprocess, 'run', lambda *a, **k: (
++    _stand_in(monkeypatch, lambda *a, **k: (
+         calls.append(1) or SimpleNamespace(returncode=0, stdout='Available models:\n  - grok-4.7\n')))
+     assert model_selection.native_grok_models() == ['grok-4.7']
+     assert model_selection.native_grok_models() == ['grok-4.7']
+diff --git a/runtime_phase1/tests/test_native_models.py b/runtime_phase1/tests/test_native_models.py
+new file mode 100644
+index 0000000..1dc6f5c
+--- /dev/null
++++ b/runtime_phase1/tests/test_native_models.py
+@@ -0,0 +1,378 @@
++"""The models the installed programs offer, by their own answer: stand-ins print what the real programs printed
++(fixtures/native_models: Claude Code 2.1.332 and 2.1.356, Codex 0.179.0, Grok Build 1.0.50), with one made-up model each."""
++from __future__ import annotations
++
++import json
++import os
++import signal
++import stat
++import subprocess
++import time
++from pathlib import Path
++
++import pytest
++
++from workers_projects_runtime import native_models
++from workers_projects_runtime.conversation_provider import GLASSHIVE_MODELS
++
++FIXTURES = Path(__file__).parent / "fixtures" / "native_models"
++CLAUDE = '''#!/usr/bin/env python3
++import json, os, sys
++here = os.path.dirname(os.path.abspath(__file__))
++said = json.load(open(here + "/claude.json"))
++if "--version" in sys.argv:
++    print(said["version"] + " (Claude Code)"); raise SystemExit
++print('{"type": "system", "subtype": "ui_invalidate", "event": "ui.render"}', flush=True)
++asked = json.loads(sys.stdin.readline())
++assert asked["request"] == {"subtype": "initialize"} and "--safe-mode" in sys.argv
++if said.get("silent"):
++    import time; time.sleep(60)
++said["answer"]["response"]["request_id"] = asked["request_id"]
++print(json.dumps(said["answer"]), flush=True)
++'''
++CODEX = '''#!/usr/bin/env python3
++import json, os, sys
++here = os.path.dirname(os.path.abspath(__file__))
++said = json.load(open(here + "/codex.json"))
++if "--version" in sys.argv:
++    print("codex-cli " + said["version"]); raise SystemExit
++assert sys.argv[1:] == ["app-server"]
++for line in sys.stdin:
++    asked = json.loads(line)
++    if asked["method"] == "initialize":
++        print(json.dumps({**said["started"], "id": asked["id"]}), flush=True)
++        print(json.dumps(said["notice"]), flush=True)
++    elif asked["method"] == "account/read":
++        print(json.dumps({"id": asked["id"], "result": {"account": said["account"], "requiresOpenaiAuth": True}}), flush=True)
++    elif asked["method"] == "model/list":
++        at = int(asked["params"].get("cursor") or 0)
++        assert asked["params"]["includeHidden"] is True
++        more = at + 2 < len(said["models"])
++        page = said["models"][at:at + 2]
++        turn = str(0 if said.get("turns") else at + 2) if more else None
++        print(json.dumps({"id": asked["id"], "result": {"data": page, "nextCursor": turn}}), flush=True)
++'''
++GROK = "#!/bin/sh\nif [ \"$1\" = --version ]; then echo 'grok 1.0.50 (3a1b2c)'; else cat \"$(dirname \"$0\")/grok.txt\"; fi\n"
++
++
++def raw(name):
++    """What the real program printed, line for line (signed out, in an empty home; its lists of commands left out)."""
++    return [json.loads(line) for line in (FIXTURES / name).read_text().splitlines()]
++
++
++CLAUDE_SAID = raw("claude-2.1.356.json")[0]
++CLAUDE_ROWS = {row["value"]: row for row in CLAUDE_SAID["response"]["response"]["models"]}
++CODEX_SAID = raw("codex-0.179.0.json")
++CODEX_ROWS = {row["model"]: row for row in CODEX_SAID[-1]["result"]["data"]}
++DEFAULT, OPUS, FABLE, HAIKU = (CLAUDE_ROWS[value] for value in ("default", "opus", "fable", "haiku"))
++NEW = {**OPUS, "value": "nova", "resolvedModel": "claude-nova-9", "displayName": "Nova", "description": "Nova 9 · Made up · $4/$20 per Mtok"}
++NEW_CODEX = {**CODEX_ROWS["gpt-6.2-sol"], "id": "gpt-9-nova", "model": "gpt-9-nova", "displayName": "GPT-9-Nova"}
++NO_TIER = {**NEW_CODEX, "id": "gpt-no-tier", "model": "gpt-no-tier", "serviceTiers": [], "additionalSpeedTiers": []}
++
++
++@pytest.fixture(autouse=True)
++def no_keychain(monkeypatch):
++    """Nothing here may reach this computer's own sign-ins: a call of the keychain's program fails the test, whatever
++    catches the error."""
++    asked, start = [], subprocess.Popen.__init__
++
++    def guarded(self, args, *rest, **named):
++        words = [args] if isinstance(args, (str, bytes, os.PathLike)) else list(args)
++        if os.path.basename(os.fsdecode(words[0]).split()[0]) == "security":
++            asked.append("security")
++            raise PermissionError("a test reached for the keychain")
++        start(self, args, *rest, **named)
++    monkeypatch.setattr(subprocess.Popen, "__init__", guarded)
++    yield
++    assert not asked, "a test reached for the keychain"
++
++
++@pytest.fixture
++def programs(tmp_path, monkeypatch):
++    tools = tmp_path / "tools"
++    tools.mkdir()
++    for name, text in (("claude", CLAUDE), ("codex", CODEX), ("grok", GROK)):
++        (tools / name).write_text(text)
++        (tools / name).chmod(0o755)
++    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
++    for variable in ("WPR_CLAUDE_CODE_BIN", "WPR_CODEX_BIN", "WPR_GROK_BIN"):
++        monkeypatch.delenv(variable, raising=False)
++    monkeypatch.setenv("WPR_NATIVE_MODELS_FILE", str(tmp_path / "kept" / "native-models.json"))
++
++    def say(claude=(DEFAULT, OPUS, FABLE), version="2.1.356", account=None, codex=None, codex_version="0.179.0", turns=False,
++            silent=False, grok="  * grok-4.7 (default)\n  - grok-5-made-up\n", signed_in=True, email="one@example.test"):
++        answer = json.loads(json.dumps(CLAUDE_SAID))
++        account = {"subscriptionType": "max"} if account is None else account
++        answer["response"]["response"].update(models=list(claude), claude_code_version=version, account=account)
++        (tools / "claude.json").write_text(json.dumps({"version": version, "answer": answer, "silent": silent}))
++        rows = codex or [CODEX_ROWS["gpt-6.3-astra"], NEW_CODEX, CODEX_ROWS["codex-auto-review"]]
++        (tools / "codex.json").write_text(json.dumps({"version": codex_version, "started": CODEX_SAID[0], "notice": CODEX_SAID[1],
++                                                      "account": {"type": "chatgpt", "email": email} if signed_in else None, "models": rows, "turns": turns}))
++        whole = (FIXTURES / "grok-1.0.50.txt").read_text()
++        (tools / "grok.txt").write_text(whole[whole.index("\n") + 1:whole.index("  * ")] + grok)
++        return native_models.refresh(native_models.kept_file())
++    say.tools = tools
++    return say
++
++
++def ids(program):
++    return [m["id"] for m in native_models.offered()[program]["models"]]
++
++
++def test_each_program_names_its_models_and_the_file_is_the_owners_alone(programs):
++    assert programs(claude=(DEFAULT, OPUS, FABLE, HAIKU, NEW)) == {"claude-code": "", "codex-cli": "", "grok-build": ""}
++    assert ids("claude-code") == ["claude-opus-5-6", "claude-fable-5-2", "claude-haiku-5-5", "claude-nova-9"]  # (never an alias, never twice)
++    opus, fable, haiku, nova = native_models.offered()["claude-code"]["models"]
++    assert (opus["name"], opus["default"], opus["alias"], opus["tiers"], opus["always_thinks"]) == ("Opus 5.6", True, "opus", [], True)
++    assert fable["tiers"] == [{"id": "fast", "name": "Fast"}] and haiku["alias"] == "haiku"
++    assert (nova["name"], nova["alias"]) == ("Nova 9", "nova") and "default" not in nova
++    assert ids("codex-cli") == ["gpt-6.3-astra", "gpt-9-nova", "codex-auto-review"]  # (every page)
++    codex = {m["id"]: m for m in native_models.offered()["codex-cli"]["models"]}
++    assert codex["gpt-6.3-astra"]["default"] is True and codex["codex-auto-review"]["hidden"] is True
++    assert codex["gpt-9-nova"]["efforts"] == ["low", "medium", "high", "xhigh", "max", "ultra"] and codex["gpt-9-nova"]["effort"] == "low"
++    assert codex["gpt-9-nova"]["tiers"] == [{"id": "priority", "name": "Fast"}]
++    assert ids("grok-build") == ["grok-4.7", "grok-5-made-up"]
++    assert stat.S_IMODE(os.stat(native_models.kept_file()).st_mode) == 0o600
++
++
++def test_a_program_that_does_not_answer_keeps_its_last_list(programs, monkeypatch):
++    programs(claude=(OPUS, NEW))
++    monkeypatch.setattr(native_models, "ASK", {**native_models.ASK, "claude-code": lambda path, wait: native_models.ask_claude(path, 0.6)})
++    assert programs(claude=(OPUS,), silent=True)["claude-code"] == "no answer in time"
++    assert programs(claude=())["claude-code"] == "its list is empty"
++    assert programs(claude=("not a model",))["claude-code"] == "its list is empty"
++    assert programs(turns=True)["codex-cli"] == "it gave the same page again"
++    (programs.tools / "claude").write_text("#!/bin/sh\nexit 3\n")
++    assert native_models.refresh(native_models.kept_file())["claude-code"] == "it ended without an answer"
++    (programs.tools / "claude").unlink()
++    monkeypatch.setenv("PATH", f"{programs.tools}:/usr/bin:/bin")
++    assert "claude-code" not in native_models.refresh(native_models.kept_file())
++    assert "claude-nova-9" in ids("claude-code") and "gpt-9-nova" in ids("codex-cli")
++
++
++def test_claude_never_takes_a_model_away(programs):
++    """Its list is what its aliases stand for now: an earlier model still runs by its full id, so it is no less a choice."""
++    programs(claude=(DEFAULT, OPUS, FABLE, NEW))
++    programs(claude=(DEFAULT, OPUS), version="2.1.399")
++    kept = native_models.offered()["claude-code"]
++    nova = next(m for m in kept["models"] if m["id"] == "claude-nova-9")
++    assert nova["earlier"] is True and nova["name"] == "Nova 9" and nova["always_thinks"] is True and not kept["gone"]
++    fable = next(m for m in kept["models"] if m["id"] == "claude-fable-5-2")
++    assert "tiers" not in fable  # (the program no longer says it can run fast)
++    programs(claude=(DEFAULT, OPUS, NEW), version="2.1.400")
++    assert "earlier" not in next(m for m in native_models.offered()["claude-code"]["models"] if m["id"] == "claude-nova-9")
++
++
++def test_a_model_its_short_name_moved_on_from_is_an_earlier_one(programs):
++    """The program's own short name says which model of a line is the newest; one it still lists by its full id is not it."""
++    programs(claude=raw("claude-2.1.332.json")[0]["response"]["response"]["models"], version="2.1.332")
++    full = {**OPUS, "value": "claude-opus-5-5", "resolvedModel": "claude-opus-5-5", "description": "Opus 5.5 \u00b7 An earlier model"}
++    programs(claude=(DEFAULT, OPUS, full, {**HAIKU, "value": HAIKU["resolvedModel"]}))
++    now = {m["id"]: m for m in native_models.offered()["claude-code"]["models"]}
++    assert (now["claude-opus-5-5"]["alias"], now["claude-opus-5-5"]["earlier"]) == ("opus", True)
++    assert now["claude-opus-5-6"]["alias"] == "opus" and "earlier" not in now["claude-opus-5-6"]
++    assert now[HAIKU["resolvedModel"]]["alias"] == "haiku" and "earlier" not in now[HAIKU["resolvedModel"]]  # (its line has no newer one)
++
++
++def test_a_model_its_maker_has_replaced_names_the_one_in_its_place(programs):
++    programs(codex=[CODEX_ROWS[i] for i in ("gpt-6.3-astra", "gpt-6-sol", "gpt-5.5")])
++    codex = {m["id"]: m for m in native_models.offered()["codex-cli"]["models"]}
++    assert codex["gpt-5.5"]["replaced_by"] == "gpt-6-sol" and not any("replaced_by" in codex[i] for i in ("gpt-6.3-astra", "gpt-6-sol"))
++
++
++def test_a_whole_list_takes_away_what_it_no_longer_has_when_the_program_is_as_new(programs):
++    astra = CODEX_ROWS["gpt-6.3-astra"]
++    programs(codex=[astra, NEW_CODEX])
++    programs(codex=[astra], codex_version="0.170.0")
++    assert "gpt-9-nova" in ids("codex-cli") and not native_models.offered()["codex-cli"]["gone"]
++    programs(codex=[astra], signed_in=False)  # (what it offers can depend on the account)
++    assert "gpt-9-nova" in ids("codex-cli") and not native_models.offered()["codex-cli"]["gone"]
++    programs(codex=[astra])
++    assert ids("codex-cli") == ["gpt-6.3-astra"] and native_models.offered()["codex-cli"]["gone"]["gpt-9-nova"]["name"] == "GPT-9-Nova"
++    programs(codex=[astra, NEW_CODEX], codex_version="0.180.0")
++    assert "gpt-9-nova" in ids("codex-cli") and not native_models.offered()["codex-cli"]["gone"]
++
++
++def sure():
++    return {i: was.get("sure", False) for i, was in native_models.offered()["codex-cli"]["gone"].items()}
++
++
++def test_no_longer_offered_is_certain_only_for_the_same_sign_in_and_a_program_as_new(programs, monkeypatch):
++    astra = CODEX_ROWS["gpt-6.3-astra"]
++    programs(codex=[astra, NEW_CODEX])
++    assert "one@example.test" not in native_models.kept_file().read_text()  # (whose it is, never who)
++    programs(codex=[astra], email="two@example.test")
++    assert ids("codex-cli") == ["gpt-6.3-astra"] and sure() == {"gpt-9-nova": False}  # (another sign-in has another list)
++    programs(codex=[astra, NEW_CODEX], email="two@example.test")
++    programs(codex=[astra], email="two@example.test", codex_version="0.180.0")
++    assert sure() == {"gpt-9-nova": True}
++    programs(codex=[astra], codex_version="0.180.0")
++    assert sure() == {"gpt-9-nova": False}  # (certain for that one, never for this one)
++    said = native_models.codex_answer([astra, NO_TIER])  # (a conversation's own answer: it does not say whose)
++    native_models.keep(native_models.kept_file(), "codex-cli", said, "0.180.0")
++    assert "gpt-no-tier" in ids("codex-cli") and native_models.offered()["codex-cli"]["whose"]
++    programs(codex=[astra], codex_version="0.180.0")
++    assert sure() == {"gpt-9-nova": False, "gpt-no-tier": False}  # (this sign-in never had it in its own list)
++
++
++def test_a_list_longer_than_what_is_kept_takes_nothing_away(programs, monkeypatch):
++    astra = CODEX_ROWS["gpt-6.3-astra"]
++    programs(codex=[astra, NEW_CODEX, NO_TIER])
++    monkeypatch.setattr(native_models, "MOST", 2)
++    programs(codex=[astra, NO_TIER, NEW_CODEX])
++    assert ids("codex-cli") == ["gpt-6.3-astra", "gpt-no-tier"] and not native_models.offered()["codex-cli"]["gone"]
++
++
++def ended(pid_files, wait=5.0):
++    pids, until = [int(f.read_text()) for f in pid_files], time.monotonic() + wait
++    left = pids
++    while left and time.monotonic() < until:
++        left = [p for p in left if subprocess.run(["ps", "-o", "stat=", "-p", str(p)], capture_output=True, text=True).stdout.strip()[:1] not in ("", "Z")]
++        time.sleep(0.05)
++    for pid in left:
++        os.kill(pid, signal.SIGKILL)
++    return not left
++
++
++@pytest.mark.parametrize("hangs", ["version", "answer", "never: a child outlives it"])
++def test_nothing_a_program_started_stays_behind(programs, tmp_path, monkeypatch, hangs):
++    monkeypatch.setattr(native_models, "WAIT", 3.0)
++    programs()
++    body = 'here="$(dirname "$0")"; sleep 120 & echo $! > "$here/$name.child"; echo $$ > "$here/$name.self"\n'
++    for name in ("claude", "codex", "grok"):
++        said = {"claude": "2.1.356 (Claude Code)", "codex": "codex-cli 0.179.0", "grok": "grok 1.0.50 (3a1b2c)"}[name]
++        script = f"#!/bin/sh\nname={name}\n"
++        if hangs == "version":
++            script += body + "exec sleep 120\n"
++        else:
++            script += f'if [ "$1" = --version ]; then echo "{said}"; exit; fi\n' + body
++            script += "exec sleep 120\n" if hangs == "answer" else 'cat "$here/$name.txt" 2>/dev/null; exec >&- 2>&-; exit 0\n'
++        (programs.tools / name).write_text(script)
++    began = time.monotonic()
++    reasons = native_models.refresh(native_models.kept_file())
++    assert time.monotonic() - began < 8, "one deadline for all a program is asked"
++    assert (reasons["claude-code"], reasons["codex-cli"]) != ("", "")
++    assert reasons["grok-build"] == ("" if hangs.startswith("never") else reasons["codex-cli"])  # (its whole answer counts)
++    assert ended([programs.tools / f"{name}.{who}" for name in ("claude", "codex", "grok") for who in ("child", "self")])
++    assert "gpt-9-nova" in ids("codex-cli")  # (what is kept stays)
++
++
++def test_the_programs_are_asked_at_once_where_only_an_answer_joined(programs):
++    file = native_models.kept_file()
++    said = native_models.codex_answer([CODEX_ROWS["gpt-6.3-astra"]], False)
++    programs()
++    file.unlink()
++    Path(f"{file}.asked").unlink()
++    assert native_models.keep(file, "codex-cli", said, "0.179.0") is True and native_models.asked_at(file) == 0.0
++    assert native_models.refresh(file, older_than=600)["codex-cli"] == "" and time.time() - native_models.asked_at(file) < 60
++    assert native_models.refresh(file, older_than=600) == {}
++
++
++def test_an_older_program_adds_what_it_knows_and_does_not_move_the_first_choice(programs):
++    programs(claude=(DEFAULT, OPUS, NEW))
++    older = raw("claude-2.1.332.json")[0]["response"]["response"]["models"]
++    programs(claude=older, version="2.1.332")
++    kept = native_models.offered()["claude-code"]
++    assert kept["version"] == "2.1.356" and [m["id"] for m in kept["models"] if m.get("default")] == ["claude-opus-5-6"]
++    before = next(m for m in kept["models"] if m["id"] == "claude-opus-5-5")
++    assert before["earlier"] is True and before["name"] == "Opus 5.5" and before["always_thinks"] is True
++
++
++def test_the_same_answer_writes_nothing_and_one_asks_at_a_time(programs):
++    programs()
++    file = native_models.kept_file()
++    before = os.stat(file).st_mtime_ns
++    programs()
++    assert os.stat(file).st_mtime_ns == before
++    assert native_models.refresh(file, older_than=600) == {}
++    said = {**CLAUDE_SAID["response"]["response"], "models": [OPUS, NEW], "account": {"subscriptionType": "max"}}
++    assert native_models.keep(file, "claude-code", native_models.claude_answer(said)) is True
++    assert "claude-nova-9" in ids("claude-code")
++    assert native_models.keep(file, "claude-code", {"models": []}, "2.1.356") is False
++
++
++def test_one_reader_of_groks_list(programs, monkeypatch):
++    from workers_projects_runtime import native_model_selection
++    programs()
++    monkeypatch.setenv("WPR_GROK_BIN", str(programs.tools / "grok"))
++    asked = []
++    monkeypatch.setattr(native_models, "ask_grok", lambda binary, wait: asked.append(binary) or {"models": [{"id": "grok-one-reader"}]})
++    assert native_model_selection.native_grok_models() == ["grok-one-reader"] and asked == [str(programs.tools / "grok")]
++
++
++def test_an_offered_model_is_in_the_catalog_and_a_reviewed_row_stands(programs):
++    reviewed = GLASSHIVE_MODELS["claude-code:claude-opus-5-5"]
++    assert "claude-code:claude-nova-9" not in GLASSHIVE_MODELS and GLASSHIVE_MODELS.get("codex-cli:gpt-9-nova") is None
++    programs(claude=(*raw("claude-2.1.332.json")[0]["response"]["response"]["models"], NEW))
++    assert "claude-opus-5-5" in ids("claude-code") and GLASSHIVE_MODELS["claude-code:claude-opus-5-5"] is reviewed
++    row = GLASSHIVE_MODELS.get("claude-code:claude-nova-9")
++    assert (row.harness_profile, row.native_model, row.recommended_effort) == ("claude-code", "claude-nova-9", "high")
++    assert row.effort_choices == ("default", "low", "medium", "high", "xhigh", "max") and row.context_window == 200_000
++    assert dict(GLASSHIVE_MODELS)["codex-cli:gpt-9-nova"].recommended_effort == "low"
++    assert {**GLASSHIVE_MODELS}.keys() == set(GLASSHIVE_MODELS) and len(GLASSHIVE_MODELS) == len(list(GLASSHIVE_MODELS.values()))
++    assert GLASSHIVE_MODELS["grok-build:grok-5-made-up"].effort_choices == ("default",)  # (Grok names no levels)
++
++
++def test_a_made_up_model_is_refused_by_nothing_on_its_way_to_a_turn(programs, monkeypatch):
++    from workers_projects_runtime.conversation_provider import ConversationProvider
++    programs(claude=(OPUS, NEW))
++    provider = object.__new__(ConversationProvider)
++    monkeypatch.setattr(native_models, "refresh_soon", lambda: pytest.fail("a list of models starts no program"))
++    monkeypatch.setattr(ConversationProvider, "_bedrock_models", lambda *_: [])
++    monkeypatch.setattr(ConversationProvider, "_selected_grok_model", lambda *_: None)
++    assert provider._model("claude-code:claude-nova-9").native_model == "claude-nova-9"
++    listed = {row["id"]: row for row in provider.models_payload()["data"]}
++    assert listed["claude-code:claude-nova-9"]["display_name"] == "Claude / Nova 9" and "codex-cli:gpt-9-nova" in listed
++
++
++def test_fast_is_used_only_when_chosen_and_only_where_the_program_has_it(programs, monkeypatch):
++    programs(codex=[CODEX_ROWS["gpt-6.3-astra"], NEW_CODEX, NO_TIER])
++    fast = native_models.fast_tier
++    assert fast("claude-code", "claude-fable-5-2") == "" and fast("codex-cli", "gpt-9-nova") == ""
++    monkeypatch.setenv("WPR_CLAUDE_CODE_FAST", "claude-fable-5-2,claude-opus-5-6")
++    monkeypatch.setenv("WPR_CODEX_CLI_FAST", "gpt-9-nova,gpt-no-tier")
++    assert fast("claude-code", "claude-fable-5-2") == "fast" and fast("claude-code", "claude-opus-5-6") == ""
++    assert fast("codex-cli", "gpt-9-nova") == "priority" and fast("codex-cli", "gpt-no-tier") == ""
++    assert fast("codex-cli", "gpt-6.3-astra") == ""  # (it has the tier; it was chosen for another model)
++    assert fast("codex-cli", "gpt-nobodys") == "" and fast("grok-build", "grok-4.7") == ""
++
++
++@pytest.mark.parametrize("chosen", [False, True])
++def test_the_real_commands_of_a_job_carry_the_choice(programs, tmp_path, monkeypatch, chosen):
++    from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime, HostCodexCliRuntime
++    programs(codex=[NEW_CODEX, NO_TIER])
++    monkeypatch.setenv("HOME", str(tmp_path / "home"))
++    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "a-made-up-token")  # (so no one's own sign-in is looked for)
++    monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
++    monkeypatch.setenv("WPR_CLAUDE_CODE_FAST", "claude-fable-5-2,claude-opus-5-6" if chosen else "")
++    monkeypatch.setenv("WPR_CODEX_CLI_FAST", "gpt-9-nova,gpt-no-tier" if chosen else "")
++
++    def command(kind, profile, model, name):
++        runtime = kind(base_dir=str(tmp_path / f"data-{name}"))
++        runtime.binary = "/bin/echo"
++        worker = {"worker_id": f"wrk_{name}", "name": "A worker", "profile": profile, "model": model,
++                  "execution_mode": "host", "workspace_root": str(tmp_path / "work")}
++        return runtime._build_command(worker, "do the work", runtime._host_runtime_info(worker))[0]
++
++    def claude_fast(model, name):
++        said = command(HostClaudeCodeRuntime, "claude-code", model, name)
++        settings = [json.loads(said[i + 1]) for i, word in enumerate(said) if word == "--settings"]
++        assert len(settings) <= 1 and said[said.index("--model") + 1] == model
++        return bool(settings and settings[0].get("fastMode"))
++
++    assert claude_fast("claude-fable-5-2", "fable") is chosen
++    assert claude_fast("claude-opus-5-6", "opus") is False  # (its program does not say this model has it)
++    assert ('service_tier="priority"' in command(HostCodexCliRuntime, "codex-cli", "gpt-9-nova", "nova")) is chosen
++    assert not any("service_tier" in word for word in command(HostCodexCliRuntime, "codex-cli", "gpt-no-tier", "plain"))
++
++
++def test_a_file_that_is_no_list_is_no_list(tmp_path):
++    kept = tmp_path / "native-models.json"
++    for shape in ("3", "[3]", '[{"id": "--help"}]', '[{"id": "a", "name": 3}]', '[{"id": "a", "efforts": "low"}]', '[{"id": "a", "tiers": [3]}]',
++                  '[{"id": "a", "tiers": [{"id": "fast"}]}]', '[{"id": "a"}], "gone": [1]', '[{"id": "a"}], "gone": {"b": 1}', '[{"id": "a"}], "version": 2'):
++        kept.write_text('{"programs": {"claude-code": {"models": ' + shape + "}}}")
++        assert native_models.read(kept) == {}, shape
++    for text in ("", "[]", '{"programs": 3}'):
++        kept.write_text(text)
++        assert native_models.read(kept) == {}
++    assert native_models.read(tmp_path / "none") == {} and time.time() - native_models.asked_at(tmp_path / "none") > 1e6

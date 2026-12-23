@@ -759,7 +759,7 @@ export const SAMPLES = {
         {
           id: 'wing',
           name: 'Was that said to Viventium?',
-          text: 'In Wing: were those words for it?',
+          text: 'In Quiet: were those words for it?',
         },
         { id: 'whose', name: 'Whose job is this?', text: 'Which Worker your words name.' },
         {

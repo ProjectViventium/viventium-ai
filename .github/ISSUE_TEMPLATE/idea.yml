@@ -1,5 +1,5 @@
 name: An idea
-description: Something Viventium could do, or do better.
+description: Something Viventium AI could do, or do better.
 labels: [enhancement]
 body:
   - type: textarea

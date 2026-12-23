@@ -15,24 +15,6 @@
   font-weight: 600;
   letter-spacing: -0.025em;
 }
-.vs-access strong {
-  font:
-    600 1.5rem ui-monospace,
-    monospace;
-  letter-spacing: 0.1em;
-}
-.vs-grant {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-top: 14px;
-  flex-wrap: wrap;
-}
-.vs-grant strong {
-  font-family: ui-monospace, monospace;
-  margin-right: auto;
-}
-.vs .vs-grant button,
 .vs .vs-access button {
   background: var(--text);
   color: var(--bg);
@@ -41,10 +23,6 @@
   font-weight: 600;
   min-height: 44px;
   cursor: pointer;
-}
-.vs .vs-grant button:last-child {
-  background: var(--tone);
-  color: var(--text);
 }
 .vs-account-status {
   margin: 12px 0;

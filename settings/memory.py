@@ -16,8 +16,10 @@ from core import life, memory
 
 CONVERSATIONS = 12  # the latest conversation summaries shown
 # Where a fact of a conversation was that you asked not to bring up: said in its place (never as if never said).
-LEFT_OUT = "Something you asked Viventium not to bring up."
-PART_LEFT_OUT = "(Part of this is something you asked Viventium not to bring up.)"
+LEFT_OUT = "Something you asked Viventium AI not to bring up."
+PART_LEFT_OUT = "(Part of this is something you asked Viventium AI not to bring up.)"
+# A title as the page shows it, where that is not how it is stored (core/life.CORE_SECTIONS, a key in every Life).
+SHOWN = {"Who you are (Viventium)": "Who you are (Viventium AI)"}
 
 
 def _standing(live: list[dict] | None = None) -> list[dict]:
@@ -54,7 +56,7 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
         if not left.strip():
             continue  # (forgotten)
         fix = life.latest_fix(live, lambda c: life._names(c, rel, line, number))
-        out.append({"id": f"{rel}:{number}", "section": section, "text": left.strip().lstrip("-*• ").strip(),
+        out.append({"id": f"{rel}:{number}", "section": SHOWN.get(section, section), "text": left.strip().lstrip("-*• ").strip(),
                     "mark": life.line_mark(line), **({"now": fix["said"], "corrected": fix["at"]} if fix else {})})
     return out
 

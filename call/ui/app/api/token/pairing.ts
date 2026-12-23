@@ -110,8 +110,7 @@ const tagOf = (key: string, purpose: string, id: string, identity: string) =>
     .update(JSON.stringify([purpose, id, identity]))
     .digest('hex');
 
-function cookie(key: string, origin: string, turn: string, id: string): string {
-  const root = rootNow().mark;
+function cookie(key: string, origin: string, turn: string, id: string, root: string): string {
   return `${COOKIE}=${id}.${root}.${sign(key, origin, turn, id, root)}; Path=/api/token; Max-Age=31536000; HttpOnly; Secure; SameSite=Strict`;
 }
 
@@ -156,8 +155,9 @@ export async function trusted(req: Request): Promise<string | null> {
   const lan = arrivedAt(req)?.origin;
   const now = round();
   if (!was || !key || !lan || !now) return null;
-  await keepTrusted(was.id, rootNow().mark);
-  return cookie(key, lan.origin, now, was.id);
+  const { mark } = rootNow();
+  await keepTrusted(was.id, mark);
+  return cookie(key, lan.origin, now, was.id, mark);
 }
 
 // A new code for the phone, asked by this Mac's own page: one at a time, for a few minutes and a few tries.
@@ -206,10 +206,13 @@ export async function redeem(req: Request, code: unknown): Promise<Phone | null>
     await writePrivate(ROUND, randomBytes(16).toString('hex'), { exclusive: true }).catch(() => {});
   const now = round();
   if (!now) return null;
-  const id = randomBytes(16).toString('base64url');
-  await keepTrusted(id, rootNow().mark);
+  // (a phone that is paired already stays the one it is, with the root it trusts: a scan says nothing of a newer root)
+  const was = shown(req);
+  const id = was?.id ?? randomBytes(16).toString('base64url');
+  const root = was?.root ?? rootNow().mark;
+  await keepTrusted(id, root);
   return {
-    cookie: cookie(key, lan.origin, now, id),
+    cookie: cookie(key, lan.origin, now, id, root),
     settings: tagOf(key, 'settings', id, 'v1'),
     before: phoneTag(req, 'settings', 'v1'),
   };

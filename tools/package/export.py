@@ -103,12 +103,15 @@ APPROVED_ADDRESSES = {
     "brain/night.py": {b"night" b"@viventium.invalid"},  # synthetic record source
     "brain/patches/xperfect-0058-a-failure-reason-keeps-no-e-mail-address-id-or-token.patch":
         {b"pat.quill" b"@example.invalid"},  # the made-up address its own test redacts
+    "brain/patches/xperfect-0064-what-the-programs-offer.patch":
+        {b"one" b"@example.test", b"two" b"@example.test"},  # made-up accounts of its own test, never kept by it
 }
 APPROVED_PATHS = {  # made-up paths in a patch's own test, kept byte for byte so the patch still applies
     "tools/companion-relay/README.md": {b"/ho" b"me/data/"},  # the relay host's own storage mount, no person's folder
     "brain/patches/xperfect-0041-a-failed-workers-own-reason-beside-its-class.patch": {b"/Us" b"ers/someone/"},
     "brain/patches/xperfect-0044-a-claude-worker-that-links-no-file-delivers-the-files-its-tools-wrote.patch": {b"/Us" b"ers/synthetic/"},
     "brain/patches/xperfect-0058-a-failure-reason-keeps-no-e-mail-address-id-or-token.patch": {b"/Us" b"ers/synthetic-person/"},
+    "brain/patches/xperfect-0064-what-the-programs-offer.patch": {b"/Us" b"ers/someone/"},
 }
 APPROVED_NAME_LINES = {  # the maker's own lines, by the SHA-256 of each exact line: the name passes there and nowhere else
     "README.md": {

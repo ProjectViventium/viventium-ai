@@ -163,6 +163,17 @@ extension PeerRouteTests {
         XCTAssertTrue(PeerRoute.replacingLocalCall([.call, .media], enrolled: true))
         XCTAssertTrue(PeerRoute.replacingLocalCall([.datagram, .call], enrolled: true))
     }
+
+    func testThePageIsCutOnlyWhenNoStreamOfItsRoomIsLeft() {
+        let things = (0..<3).map { _ in NSObject() }, ids = things.map(ObjectIdentifier.init)
+        let file = ids[0], room = ids[1], newer = ids[2]
+        XCTAssertTrue(PeerRoute.cutsPage([file, room], room: [room]))
+        XCTAssertFalse(PeerRoute.cutsPage([file], room: []), "a file of the page alone")
+        XCTAssertFalse(PeerRoute.cutsPage([file], room: [newer]), "its room already runs over the relay")
+        XCTAssertFalse(PeerRoute.cutsPage([file, room], room: [room, newer]), "an old stream of a room that runs another way")
+        XCTAssertFalse(PeerRoute.cutsPage([], room: [room]))
+        withExtendedLifetime(things) {}
+    }
 }
 
 extension PeerRouteTests {

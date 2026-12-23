@@ -207,7 +207,7 @@ def stop(logs, exclude=()):
             if not targets:
                 return
             time.sleep(.05)
-    raise RuntimeError('Viventium processes did not stop: ' + ', '.join(map(str, targets)))
+    raise RuntimeError('Viventium AI processes did not stop: ' + ', '.join(map(str, targets)))
 
 
 def launch(logs, name, command):
@@ -250,6 +250,12 @@ def launch(logs, name, command):
         time.sleep(1 if result is not None else .1)
     # Natural helper exit leaves its descendants supervised until they finish or down stops them.
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    # The Workers' manager is told first, alone, and ends its Workers itself: it then knows the stop for what it is and
+    # keeps their jobs for the next start. Told together, a Worker could be gone first, and its job was written as failed.
+    if stopping and name.startswith('xperfect') and child.poll() is None:
+        child.terminate()
+        try: child.wait(8)  # (within the 15 s xPerfect gives each of its services)
+        except subprocess.TimeoutExpired: pass
     for member in members(pid):
         if member != pid:
             try: os.kill(member, signal.SIGTERM)
@@ -276,6 +282,6 @@ if __name__ == '__main__':
         stop(sys.argv[2], sys.argv[3:])
     elif sys.argv[1] == 'check':
         if live := groups(sys.argv[2], sys.argv[3:]):
-            raise RuntimeError('Viventium processes are still alive: ' + str(live))
+            raise RuntimeError('Viventium AI processes are still alive: ' + str(live))
     else:
         sys.exit(launch(sys.argv[2], sys.argv[3], sys.argv[4:]))

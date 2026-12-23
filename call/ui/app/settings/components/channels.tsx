@@ -6,6 +6,7 @@ import { type Settings, save as apply } from '../lib/api';
 import { Away } from './away';
 import { type Save, restsAt } from './choices';
 import { Advanced, Expand, Pane, Row, Switch } from './glass';
+import { PhoneRows } from './phone-access';
 
 // Where you reach Viventium: four chips (Telegram, Web, Phone, and + to add one), each opening in place. What most people
 // need is in view; the rest (ids, addresses, the certificate) is behind Advanced. Nothing here is a secret: a bot's
@@ -25,7 +26,7 @@ async function newPairing(): Promise<{ pairing?: Pairing; why?: string; off?: bo
     if (reply.ok) return { pairing: await reply.json() };
     return { why: await reply.text(), off: reply.status === 409 };
   } catch {
-    return { why: 'Viventium could not be reached.' };
+    return { why: 'Viventium AI could not be reached.' };
   }
 }
 
@@ -147,12 +148,7 @@ function AppSoon() {
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img src="/marks/viventium-v.svg" alt="" />
       </span>
-      <span className="vs-kv">
-        <span className="vs-name">Viventium AI</span>
-        <span className="vs-hint">
-          Until then, calls open in the app where it is installed, or in your phone&rsquo;s browser.
-        </span>
-      </span>
+      <span className="vs-name">Viventium AI</span>
       <span className="vs-soon-tag">Coming soon</span>
     </div>
   );
@@ -220,7 +216,7 @@ function TelegramPairing({ done }: { done: boolean }) {
       setLink(reply.telegram_approval_link || '');
       setWhy(reply.ok ? '' : reply.why || 'Telegram could not be reached.');
     } catch {
-      setWhy('Viventium could not be reached.');
+      setWhy('Viventium AI could not be reached.');
     } finally {
       setBusy(false);
     }
@@ -467,7 +463,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                     : tg.paired
                       ? undefined
                       : tg.id && tg.on
-                        ? 'Pair it, so Viventium knows it is you'
+                        ? 'Pair it, so Viventium AI knows it is you'
                         : 'Turn Telegram on to pair your chat'
                 }
               >
@@ -557,7 +553,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
             ) : (
               <div className="vs-phone-start">
                 <ChannelMark id="phone" />
-                <span className="vs-h3">Call Viventium from your phone</span>
+                <span className="vs-h3">Call Viventium AI from your phone</span>
                 <span className="vs-hint">On the same Wi-Fi as this Mac.</span>
                 <button
                   type="button"
@@ -592,19 +588,16 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                   </Row>
                 </>
               )}
+              {/* (also while calls from the phone are off: a phone let into Settings can still be removed) */}
+              <PhoneRows />
+              <Away settings={settings} save={save} />
               <AppSoon />
             </div>
           </div>
-          <Away settings={settings} save={save} />
           {phone.renewed && (
             <p className="vs-warn">
-              Viventium&rsquo;s certificate is new: your phone needs it once more. Scan the code and
-              get the certificate on your phone; its fingerprint is under Advanced.
-            </p>
-          )}
-          {!phone.on && phone.still && (
-            <p className="vs-warn">
-              Something still answers where the phone&rsquo;s doors were: ./vx status says what.
+              Viventium AI&rsquo;s certificate is new: your phone needs it once more. Scan the code
+              and get the certificate on your phone; its fingerprint is under Advanced.
             </p>
           )}
           {phone.on && phone.elsewhere && (
@@ -631,7 +624,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                   name="Certificate fingerprint"
                   hint={
                     <>
-                      Your phone shows it before it trusts Viventium, once.
+                      Your phone shows it before it trusts Viventium AI, once.
                       <code className="vs-select vs-print">{phone.fingerprint}</code>
                     </>
                   }

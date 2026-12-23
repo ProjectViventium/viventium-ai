@@ -2,7 +2,7 @@
 name: Emotional reaction
 group: feel
 region: Limbic system
-does: Moves Viventium's own Feelings in answer to what you just said.
+does: Moves Viventium AI's own Feelings in answer to what you just said.
 sign: heart-pulse
 runs_on: helpers
 on: yes

@@ -257,7 +257,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
       (person) => person.kind === ParticipantKind.AGENT
     );
     if (!agent) {
-      if (!show) setError('Reconnect to Viventium to download this file.');
+      if (!show) setError('Reconnect to Viventium AI to download this file.');
       return;
     }
     const request: DownloadRequest = { id: ++nextRequest, reading: false, show, label };
@@ -281,7 +281,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
           setError(
             error instanceof RpcError && error.code === 2000
               ? error.message
-              : 'File unavailable. Ask Viventium to send it again.'
+              : 'File unavailable. Ask Viventium AI to send it again.'
           );
       }
     }

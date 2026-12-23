@@ -1,3 +1,5 @@
+import { RoomServiceClient } from 'livekit-server-sdk';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../../../lib/paths';
@@ -89,6 +91,87 @@ export async function full(): Promise<boolean> {
   }
 }
 
+const AGENT = 4; // (ParticipantInfo.Kind AGENT in LiveKit's protocol)
+export const rooms = () =>
+  new RoomServiceClient(
+    process.env.LIVEKIT_URL!,
+    process.env.LIVEKIT_API_KEY,
+    process.env.LIVEKIT_API_SECRET,
+    { failover: false, requestTimeout: 5 }
+  );
+
+const ROOMS = path.join(STATE, 'core', 'conversations'); // (core/live.py: her rooms' own status)
+const since = async (name: string) =>
+  Date.now() - (await fs.stat(path.join(ROOMS, name)).catch(() => ({ mtimeMs: 0 }))).mtimeMs;
+
+const markOf = (room: string) => createHash('sha256').update(room).digest('hex').slice(0, 16);
+
+/** Whether that room is hers: her agent waits in it for a return (route.ts KEPT), or is on her way to it. */
+export async function hers(room: string): Promise<boolean> {
+  if ((await since(`${markOf(room)}.coming`)) < 90_000) return true;
+  return (await rooms().listParticipants(room)).some((one) => one.kind === AGENT);
+}
+
+/** Her conversations with somebody in them now, by LiveKit's own list: one that could be closed. Hers that is only starting, or
+ * ending, or waits for a phone to come back, is none. */
+async function open(): Promise<string[]> {
+  const names = (await fs.readdir(ROOMS).catch(() => [] as string[])).filter((name) =>
+    name.endsWith('.json')
+  );
+  const found = await Promise.all(
+    names.map(async (name) => {
+      try {
+        const { room } = JSON.parse(await fs.readFile(path.join(ROOMS, name), 'utf8'));
+        const there = await rooms().listParticipants(room);
+        return there.some((one) => one.kind !== AGENT) ? name : '';
+      } catch {
+        return (await since(name)) < 60_000 ? name : ''; // (not known: as her own status says)
+      }
+    })
+  );
+  return found.filter(Boolean);
+}
+
+/** The places of rooms their page has left, given back at once: one she is only on her way to (closed, or loaded again, while
+ * she was starting: her worker ends it, call/agent.py look_after_starts), and one whose goodbye she has not heard yet (LiveKit
+ * tells her up to 3 s later; she writes it open again if somebody is there after all). How many. */
+async function free(stay: string[]): Promise<number> {
+  const names = await fs.readdir(ROOMS);
+  const coming = names.filter((name) => name.endsWith('.coming'));
+  const left = names.filter((name) => name.endsWith('.json') && !stay.includes(name));
+  if (coming.length) {
+    const waited = new Set<string>();
+    for (const { name: room } of await rooms().listRooms()) {
+      const mark = markOf(room);
+      if (!coming.includes(`${mark}.coming`)) continue;
+      if ((await rooms().listParticipants(room)).length) waited.add(`${mark}.coming`);
+      else await rooms().deleteRoom(room);
+    }
+    left.push(...coming.filter((name) => !waited.has(name)));
+  }
+  for (const name of left) {
+    const apart = path.join(ROOMS, `${path.parse(name).name}.apart`);
+    await fs
+      .rename(path.join(ROOMS, name), apart)
+      .then(() => fs.utimes(apart, new Date(), new Date())) // (since now: core/live.py left_alone)
+      .catch(() => undefined); // (she did it herself meanwhile)
+  }
+  return left.length;
+}
+
+let gave = 0; // (when a place was last given back: her worker counts it within half a second)
+
+/** Whether a conversation can open now, in a moment, or only once one that is open is closed. */
+async function place(): Promise<'free' | 'soon' | 'taken'> {
+  if (!(await full())) return 'free';
+  const stay = await open();
+  if (await free(stay).catch(() => 0)) gave = Date.now();
+  return stay.length && Date.now() - gave > 1500 ? 'taken' : 'soon';
+}
+
+/** Every conversation she takes at once is open, and one of them can be closed. */
+export const taken = async () => (await place()) === 'taken';
+
 // A call is starting: the same mark her agent keeps while a call is on (core/state.py), so a settings change
 // waits for the call instead of restarting her under it. Then one more look, in case a restart began just before.
 // Only the user can access this mark. It is never written through a link (private.ts). The click never waits for the check that
@@ -99,8 +182,9 @@ export async function full(): Promise<boolean> {
 export async function claim(seconds: number): Promise<boolean | 'full'> {
   const until = Date.now() + seconds * 1000;
   for (;;) {
-    if (await ready()) {
-      if (await full()) return 'full';
+    const now = await place();
+    if (now === 'taken') return 'full';
+    if (now === 'free' && (await ready())) {
       // Its own mark among those who hold call-live first, then the shared one (core/state.py release_call: a room
       // ending meanwhile, which looks under its lock, then sees this one before the shared mark can be lost).
       for (const mark of [HOLDS, LIVE])
@@ -110,6 +194,6 @@ export async function claim(seconds: number): Promise<boolean | 'full'> {
       if (!(await restarting())) return true;
     }
     if (Date.now() > until) return false;
-    await new Promise((done) => setTimeout(done, 400));
+    await new Promise((done) => setTimeout(done, now === 'free' ? 400 : 150));
   }
 }

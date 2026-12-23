@@ -1,7 +1,7 @@
 # Viventium LIFE v0.01
 
 This is the public-safe additive bootstrap for each local user's canonical Viventium LIFE folder.
-It provides a stable working context for harness-backed Viventium agents without activating the
+It provides a stable working context for harness-backed Viventium AI agents without activating the
 broader night-worker, Brain Pack, or Insights automation thesis.
 
 ## Start here
@@ -39,7 +39,7 @@ LIFE may organize and summarize those sources; it must not silently rewrite them
 derived summary is the original.
 
 Never store credentials here. Keep runtime logs, harness transcripts, execution metadata, and
-authentication state in Viventium's private Application Support state.
+authentication state in Viventium AI's private Application Support state.
 
 ## Bootstrap behavior
 

@@ -307,8 +307,10 @@ struct Field: View {
     }
 }
 
-/// While connecting after a scan or launch, show the mark in the field's glow instead of a blank screen.
-/// If the Mac is unreachable, show the connection state and possible actions while retrying automatically.
+/// While connecting after a scan or launch, show the mark in the field's glow instead of a blank screen, and the page's
+/// three modes in their own place: a tap on one counts at once and starts when the page is there. An ordinary connect
+/// says nothing; a wait that has become one is said. If the Mac is unreachable, show the connection state and possible
+/// actions while retrying automatically.
 struct Reaching: View {
     let paired: Paired
     private var needsLocalNetwork: Bool {
@@ -318,8 +320,9 @@ struct Reaching: View {
         ""
     }
 
-    @State private var status = false
+    @State private var long = false  // (this connect has taken long enough to be said)
     @Environment(\.scenePhase) private var phase
+    private var told: Bool { long || needsLocalNetwork || paired.missed > 0 || paired.problem != nil }
     private var retrying: Bool {
         phase == .active && !needsLocalNetwork && paired.problem == .unreachable
     }
@@ -330,32 +333,43 @@ struct Reaching: View {
 
     private var line: String? {
         needsLocalNetwork ? "Turn on Local Network for Viventium AI in Settings, and it connects on its own."
-            : paired.missed > 0 ? "I’ll reconnect as soon as Viventium is open on your Mac." : nil
+            : paired.missed > 0 ? "I’ll reconnect as soon as Viventium AI is open on your Mac." : nil
     }
 
     var body: some View {
-        Notice(title: title, line: line, interactive: true) {  // (one screen whose words change: the field and her mark stay)
+        Notice(title: title, line: line, interactive: true, quiet: !told) {  // (one screen whose words change: the field and her mark stay)
             if needsLocalNetwork {
                 Button("Open Settings") {
                     if let settings = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(settings) }
                 }
                 .buttonStyle(Pill())
             }
+            if told && (!paired.pendingScan || paired.missed > 0) {  // (a first scan too, once its Mac has not answered: nothing else leads on)
+                Button("Scan a new code") { paired.startScan() }
+                    .buttonStyle(Pill(main: false))
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("viv-reaching")
         .accessibilityValue(miss)
-        .overlay(alignment: .topTrailing) {
-            Button { status = true } label: {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 20, weight: .regular))
-                    .foregroundStyle(Look.soft)
-                    .frame(width: 44, height: 44)
+        .overlay(alignment: .top) {
+            // (the places of the page's bar: LightApp's CallBar and the page's own .vx-phone-tools)
+            HStack(spacing: 4) {
+                Color.clear.frame(width: 92, height: 44)
+                if (paired.problem == nil || paired.problem == .unreachable) && !needsLocalNetwork && !paired.pendingScan {
+                    ModeCapsule(selection: paired.tapped, ready: false, settled: false, tap: paired.tap) { _ in false }
+                } else {
+                    Spacer(minLength: 0)
+                }
+                Color.clear.frame(width: 92, height: 44)
             }
-            .padding(.trailing, 12)
-            .accessibilityLabel("How it connects")
+            .padding(.horizontal, 10)
+            .frame(height: 58)
         }
-        .sheet(isPresented: $status) { Status(paired: paired).presentationDetents([.medium, .large]) }
+        .task {
+            try? await Task.sleep(for: .milliseconds(2500))
+            if !Task.isCancelled { long = true }
+        }
         .onChange(of: Nearby.shared.endpoints) { old, new in
             guard retrying, let home = paired.address,
                   new.subtracting(old).contains(where: {
@@ -380,57 +394,13 @@ struct Reaching: View {
     }
 }
 
-/// The (i): how this iPhone reaches the Mac now, each way's last word, and what can be done. Everything here happens by
-/// itself; these are only the status and the options.
-struct Status: View {
-    let paired: Paired
-    @Environment(\.dismiss) private var close
-
-    private func said(_ word: String) -> String { word.isEmpty ? "not tried yet" : word }
-
-    var body: some View {
-        NavigationStack {
-            List {
-                Section {
-                    row("This iPhone", paired.network.isEmpty ? "looking" : "on \(paired.network)")
-                    row("Nearby", said(paired.homeSaid))
-                    if paired.away != nil { row("Private network", said(paired.awaySaid)) }
-                } footer: {
-                    Text(paired.away == nil
-                         ? "Keep your Mac awake with Viventium AI open. Turn on Wi-Fi on both devices. Viventium tries a direct connection when you’re nearby."
-                         : "Keep your Mac awake with Viventium AI open. Away from your Mac, check that both devices are connected to your private network.")
-                }
-                Section {
-                    if paired.problem == .unreachable {
-                        Button("Try now") {
-                            paired.wake()
-                            close()
-                        }
-                    }
-                    Button("Scan a new code", role: .destructive) {
-                        close()
-                        paired.startScan()
-                    }
-                }
-            }
-            .navigationTitle("How it connects")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { close() } } }
-        }
-        .preferredColorScheme(.dark)
-    }
-
-    private func row(_ name: String, _ value: String) -> some View {
-        LabeledContent(name) { Text(value).foregroundStyle(.secondary) }
-    }
-}
-
 /// Every message of the app, in one shape: her calm field, her mark in its glow, the title, one line, and what to do
 /// (the one thing first, ivory; a quieter one under it). The words change in place; the screen never goes blank.
 struct Notice<Actions: View>: View {
     let title: String
     let line: String?
     var interactive = false
+    var quiet = false  // (the words wait: only the field and her mark)
     @ViewBuilder let actions: Actions
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var breathe = false
@@ -482,8 +452,10 @@ struct Notice<Actions: View>: View {
                     .padding(.top, 26)
                 Spacer().frame(height: 44)
             }
-            .opacity(shown ? 1 : 0)
-            .offset(y: shown || still ? 0 : 10)
+            .opacity(shown && !quiet ? 1 : 0)
+            .offset(y: (shown && !quiet) || still ? 0 : 10)
+            .animation(still ? nil : Look.settle, value: quiet)
+            .accessibilityHidden(quiet)
         }
         .preferredColorScheme(.dark)
         .onAppear {

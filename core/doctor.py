@@ -79,13 +79,13 @@ def report(facts: dict) -> tuple[list[str], list[str]]:
                 lines.append("         " + fix)
             wrong.append(bad)
 
-    name = str(facts.get("profile") or "").capitalize() or "Viventium"
+    name = str(facts.get("profile") or "").capitalize() or "Viventium AI"
     missing = facts.get("missing") or []
     # (vx keep look: the parts gone, then "held:" and the ones whose port another program holds, so they cannot start)
     held = missing[missing.index("held:") + 1:] if "held:" in missing else []
     missing = missing[:missing.index("held:")] if "held:" in missing else missing
     if facts.get("stopped"):
-        lines.append("  --   Viventium is stopped, because you stopped it. Start it: ./vx up")
+        lines.append("  --   Viventium AI is stopped, because you stopped it. Start it: ./vx up")
     else:
         parts = ", ".join(PARTS.get(m, m) for m in missing)
         say(not missing, f"Running: everything {name} needs is up.", f"Not running: {parts}.",
@@ -106,19 +106,19 @@ def report(facts: dict) -> tuple[list[str], list[str]]:
     say(have >= need.memory_gb, f"Memory: {have:.0f} GB; this profile needs {need.memory_gb}.",
         f"Memory: this Mac has {have:.0f} GB and this profile needs {need.memory_gb}.", resources.recovery(have))
     say(facts.get("pressure", 1) < 2, "Memory right now: not under pressure.",
-        "Memory right now: macOS says this Mac is " + ("critically " if facts.get("pressure", 1) >= 4 else "") + "short. Viventium will be slow.",
+        "Memory right now: macOS says this Mac is " + ("critically " if facts.get("pressure", 1) >= 4 else "") + "short. Viventium AI will be slow.",
         "Close other heavy programs.")
     if facts.get("autostart"):
         keeper = facts.get("keeper", "ok")  # what the keeper last wrote: let in, held back, or nothing for a while
         if keeper == "blocked":
             say(False, "", "Starting with this Mac: on, but macOS is holding it back, so nothing starts by itself.",
-                "System Settings › Privacy & Security › Files and Folders: allow Viventium (macOS asks once).")
+                "System Settings › Privacy & Security › Files and Folders: allow Viventium AI (macOS asks once).")
         elif keeper == "waits":  # (set by her first start; macOS reads it at login: ./vx open_at_login)
             say(True, "Starting with this Mac: on, from your next login.", "", "")
         else:
             say(keeper == "ok", "Starting with this Mac: on, and macOS lets it.",
                 "Starting with this Mac: on, but its keeper has not been heard from (it looks every two minutes).",
-                "Quit Viventium and open it again, or: ./vx autostart on")
+                "Quit Viventium AI and open it again, or: ./vx autostart on")
     else:
         lines.append("  --   Starting with this Mac: off. (Settings › System turns it on.)")
     count = facts.get("reminders", 0)
@@ -257,7 +257,7 @@ def main(argv: list[str]) -> int:
         ask.add_argument(f"--{flag}", action="store_true")
     args = ask.parse_args(argv)
     lines, wrong = report({**gather(args), "source": args.source})
-    print(f"Viventium, checked {dt.datetime.now():%A %H:%M}\n")
+    print(f"Viventium AI, checked {dt.datetime.now():%A %H:%M}\n")
     print("\n".join(lines))
     print("\nNothing is wrong." if not wrong else f"\n{len(wrong)} thing(s) need you (marked !!).")
     return 0 if not wrong else 1

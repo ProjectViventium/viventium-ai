@@ -61,6 +61,7 @@ from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 
 from core import chatgpt_authorization as plan_auth
+from core import offered
 from settings import catalog, models
 from settings import subconscious as page
 
@@ -727,7 +728,7 @@ async def _helpers(where: Place, system: str, user, max_tokens: int, wait: float
                    tried=[list(step) for step in answer.tried])
         if answer.route:
             effort = (card or "none") if exact else _own_level(answer.route, think)
-            if answer.route == "claude" and answer.model in helpers.CLAUDE_REASONS:
+            if answer.route == "claude" and offered.always_thinks(answer.model):
                 effort = helpers.claude_effort(think, kwargs.get("effort", ""))
             elif answer.route == "openai":
                 effort = helpers.openai_effort(answer.model, think, kwargs.get("effort", ""))

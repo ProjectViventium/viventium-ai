@@ -13,12 +13,7 @@ import { Character } from './components/character';
 import { goToAccount, restsAt } from './components/choices';
 import { Field } from './components/field';
 import { Segmented } from './components/glass';
-import {
-  PhoneAccess,
-  PhoneAccessManager,
-  PhoneChannels,
-  PhoneSystem,
-} from './components/phone-access';
+import { PhoneAccess, PhoneSystem } from './components/phone-access';
 import { System } from './components/system';
 import { Media, Voice } from './components/voice';
 import { chatStatus, selectedMind } from './lib/connection';
@@ -86,7 +81,12 @@ function Settings({ phone = false }: { phone?: boolean }) {
       : applying?.state === 'restarting'
         ? { tone: 'busy', text: 'Switching over. Up to half a minute.' }
         : applying?.state === 'waiting'
-          ? { tone: 'busy', text: WAITING[applying.for ?? 'settling'] ?? 'Saved.' }
+          ? {
+              tone: 'busy',
+              text: applying.now
+                ? 'Saved. Used from the next reply on.'
+                : (WAITING[applying.for ?? 'settling'] ?? 'Saved.'),
+            }
           : {
               tone: '',
               text: settings?.mix ? 'Your own choice for each part.' : (profile?.line ?? ''),
@@ -145,7 +145,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
             <>
               {/* (parts moved off a profile's places are "Custom": always one of these is lit) */}
               <Segmented
-                label="Where Viventium runs"
+                label="Where Viventium AI runs"
                 value={settings.mix ? 'mix' : settings.profile}
                 options={[
                   ...settings.profiles,
@@ -179,15 +179,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
         </header>
         {settings && (
           <>
-            {phone ? (
-              <PhoneChannels settings={settings} />
-            ) : (
-              <>
-                <Channels settings={settings} save={save} />
-                {/* A saved grant must remain removable when the Phone channel is off. */}
-                <PhoneAccessManager />
-              </>
-            )}
+            {!phone && <Channels settings={settings} save={save} />}
             <Voice settings={settings} save={save} />
             <div className="vs-media" id="media">
               <button

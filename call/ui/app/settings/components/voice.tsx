@@ -5,13 +5,13 @@ import { Pair, type Save } from './choices';
 import { Pane, Segmented } from './glass';
 
 // What each call mode does, as her agent does it (call/agent.py switch_to, brain/queen.py): Talk answers and brings
-// things up; Wing keeps what it hears, answers only words said to it, and still tells finished work; Listen only never
+// things up; Quiet keeps what it hears, answers only words said to it, and still tells finished work; Listen never
 // speaks (it stops at once) and holds finished work. A mode is for calls: typed messages are always answered.
 const MODE_SAYS: Record<string, string> = {
-  talk: 'A normal conversation. Viventium answers what you say, and can bring things up by itself.',
-  wing: 'For when you talk with other people. Viventium hears and remembers it all, answers only when you speak to it, and still tells you when its work is done.',
+  talk: 'A normal conversation. Viventium AI answers what you say, and can bring things up by itself.',
+  wing: 'For when you talk with other people. Viventium AI hears and remembers it all, answers only when you speak to it, and still tells you when its work is done.',
   listen:
-    'Viventium hears and remembers, and never speaks. It stops at once if it is talking. Finished work waits until you switch back.',
+    'Viventium AI hears and remembers, and never speaks. It stops at once if it is talking. Finished work waits until you switch back.',
 };
 
 // Ears and voice, side by side, sharing their groups; a recording to hear a voice first; and the call mode.

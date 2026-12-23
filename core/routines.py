@@ -530,6 +530,15 @@ def _decides() -> tuple[bool, bool]:
     # none of its authority, hands it to her backup on this Mac (brain/queen.py request_decides), so the beat is that
     # model's short path (_gate_turn). Before, it was her own turn of her whole conversation, about 47k tokens, on that
     # model: slow, a third empty, and copying its own last check-in)
+    # (her chosen mind rests, at its limit: a check-in is asked of their next subscription, brain/queen.py asked_now; and
+    # once one of theirs has room again it is asked, though this Mac's model gave the last answer)
+    who = bq.asked_now() if hasattr(bq, "asked_now") else ""
+    if who and (aside or who != os.environ.get("QUEEN", "ollama")):
+        return _decides_alone(who), False
+    # (each of theirs at its limit or silent just now: this Mac's model from the start, before the event that says so. Her
+    # own turn, begun on her chain, was stopped by that event and the check-in was lost)
+    if not who and _backup_here() and hasattr(bq, "_stands_in") and bq._stands_in():
+        return False, True
     flag = getattr(bq, "request_decides", None) or getattr(bq, "mind_decides", None)
     if callable(flag):
         try:
@@ -664,15 +673,21 @@ def _backup_here() -> bool:
     return bq._mind_backup_available(os.environ.get("QUEEN", "ollama")) == "local"
 
 
-async def _watched(queen, speech, item: dict, started_turn: int) -> str:
+SET_ASIDE = "the mind was set aside for its backup"
+
+
+async def _watched(queen, speech, item: dict, started_turn: int, own: bool = False) -> str:
     """Her beat's reply, watched while it is written: stopped, never sent, if it stops being current or her online mind
     is set aside for its backup (LiveKit can switch inside a reply). Why it was stopped, or ""."""
     import brain.queen as bq
     why = {"": ""}
+    already = not own and bool(getattr(bq, "MIND", {}).get("aside"))  # (this Mac's model answers as it begins: nothing moves
+    # to it. own: her own whole turn, never this Mac's to write)
 
     def moved() -> None:
-        if getattr(bq, "MIND", {}).get("aside") and not speech.done():
-            why[""] = "the mind was set aside for its backup"
+        handed = (getattr(speech, "_waiting", None) or {}).get("slot") == "backup"  # (asked of the one after her chosen mind)
+        if getattr(bq, "MIND", {}).get("aside") and not (already or handed) and not speech.done():
+            why[""] = SET_ASIDE
             speech.interrupt()
     listeners = getattr(bq, "LISTENERS", None)
     if isinstance(listeners, list):
@@ -730,38 +745,50 @@ async def _forget(queen, speech) -> None:
     await queen.update_chat_ctx(chat)
 
 
-async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, note: bool = False, plan=None) -> dict:
+async def _own_turn(queen, item: dict, told: str, sees: str, started_turn: int, note: bool = False, plan=None,
+                    slot: str = "", primary_failure: Exception | None = None) -> dict:
     """The beat as one turn of her own mind: her instructions, her conversation, her tools (with plan: the ChatGPT plan's
-    admission for this check-in, beat). Its outcome."""
+    admission for this check-in, beat; slot, primary_failure: her chosen mind failed it, so the next one is asked).
+    Its outcome."""
     for again in (False, True):
         if why := _not_now(item, started_turn, queen, note=note):
             return _stopped(why)
         turn = TURN.replace("\nNever mention", f" {NIGHT_THOUGHT}\nNever mention", 1) if note else TURN
-        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n{turn}", **({"plan": plan} if plan else {})))
-        stopped = await _watched(queen, speech, item, started_turn)
+        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n{turn}", **({"plan": plan} if plan else {})),
+                               slot, primary_failure)
+        stopped = await _watched(queen, speech, item, started_turn, own=True)
         calls = _calls(speech)
         names = [c.name for c in calls]
         started = accepted(speech)
-        if stopped:
+        failure, went = _failed_now(speech)
+        # (each of theirs failed it before a word, and this Mac's model took her own long turn over, or the news that it answers
+        # came late, from the message before: stopped, nothing sent. The next one of theirs has it, at last that model's own
+        # short choice, below, as when it is asked alone: never a check-in lost for being stopped)
+        aside = stopped == SET_ASIDE and not (started or calls or _spoken(speech))
+        if stopped and not aside:
             return _stopped(stopped, started)
         if same := repeated(queen, item, speech):  # (work an earlier step of it started stands)
             return _stopped(same["why"], started) if started else same
         words = _spoken(speech)
         if words or calls:  # (any word or tool call is her answer, no_reply's chosen silence included)
             break
-        if not again:
+        moved = _next_mind(plan, rested=not slot) if failure is not None else ""
+        if not again and not (moved or aside or went):
             _empty(queen, item)
-    else:
+            continue
         # (her chosen mind failed before a word, asked once more fresh too: timed out, refused or not reached, by the
         # error its request kept, never an empty answer. With her backup on this Mac, the beat is that model's typed
         # choice, decided and written by it, asked alone, nothing set aside for user turns; a morning note it does not
         # say waits for the next beat (note_waits). Without this, a check-in whose chosen mind could not be reached
         # failed with this Mac's backup up and never asked)
-        failure = (getattr(speech, "_waiting", None) or {}).get("failed")
-        if failure is not None and _backup_here():
-            outcome = await _gate_turn(queen, item, told, sees, started_turn, slot="backup", primary_failure=failure)
+        # (met its limit or hung just now, with another subscription of theirs that has room: that one has it at once)
+        who = moved or (_next_mind(plan) if (failure is not None or aside) and not slot else "")
+        if who and _decides_alone(who):  # (their next subscription, which decides its own tools: her own turn there)
+            return await _own_turn(queen, item, told, sees, started_turn, note, plan, "backup", failure)
+        if (failure is not None or aside) and (who or _backup_here()):
+            outcome = await _gate_turn(queen, item, told, sees, started_turn, slot="backup", primary_failure=failure, plan=plan)
             return {**outcome, "note_waits": True} if note else outcome
-        return {"how": "failed", "why": "its reply was empty twice"}
+        return _stopped(stopped) if aside else {"how": "failed", "why": "its reply was empty twice"}
     got = await _delivery(queen, speech) if words else ""
     heard = {"result": words, "delivery": got} if words else {}
     if started:
@@ -790,11 +817,13 @@ def _next_ask(queen, item: dict, speech, slot: str, asked: int, asks: int) -> tu
     alone, nothing set aside for his turns, as when her choice itself failed (_gate_turn) and as _own_turn does; newly
     asked, it has its own retry (it may still be loading). Before, words her chosen mind could not write failed the
     check-in with her backup up and never asked."""
+    failure, went = _failed_now(speech)
+    if went:  # (one that stood in for her chosen one: the next one of theirs has it, at last this Mac's)
+        return "backup", failure, 0
     if asked < (2 if slot else asks):
         _empty(queen, item)
         return slot, (getattr(speech, "_waiting", None) or {}).get("primary_failure"), asked
-    failure = (getattr(speech, "_waiting", None) or {}).get("failed")
-    if failure is not None and not slot and _backup_here() and not _decides()[1]:
+    if failure is not None and not slot and _backup_here():  # (kept only for one asked alone, never for her whole chain)
         return "backup", failure, 0
     return None
 
@@ -956,16 +985,74 @@ async def _next_after_note(queen, item: dict, told: str, sees: str) -> None:
                  next_look_asked=decision.next_look, **({"why": decision.why} if not decision.choice else {}))
 
 
+def _failed_now(speech) -> tuple[Exception | None, bool]:
+    """A check-in's reply that ended before a word: its error (None: it did not fail), and whether one of their next
+    subscriptions failed it just now. Kept for this check-in, so none of them is asked twice in it (brain/queen.py FAILED)."""
+    import brain.queen as bq
+    waiting = getattr(speech, "_waiting", None) or {}
+    known = bq.FAILED.get() if hasattr(bq, "FAILED") else None
+    new = set(waiting.get("failed_by") or ()) - known if known is not None else set()
+    if new:
+        known |= new
+    return waiting.get("failed"), bool(new & set(bq.NEXT)) if new else False
+
+
+def _next_mind(plan=None, rested: bool = False) -> str:
+    """Their next subscription with room, once her chosen mind failed this check-in; "" for none (brain/queen.py asked_now).
+    rested: only when the chosen one rests now (its limit met, or it hung), so asking it once more is no use."""
+    import brain.queen as bq
+    from core import chatgpt_authorization as auth
+    if rested and not (hasattr(bq, "_rests") and bq._rests(os.environ.get("QUEEN", "ollama"))):
+        return ""
+    with auth.use(plan):
+        return bq.asked_now(passed=True) if hasattr(bq, "asked_now") else ""
+
+
+def _asked_of(plan=None) -> str:
+    """The one a check-in is asked of now, by the same rule."""
+    import brain.queen as bq
+    from core import chatgpt_authorization as auth
+    with auth.use(plan):
+        return bq.asked_now() if hasattr(bq, "asked_now") else ""
+
+
+def _decides_alone(who: str) -> bool:
+    import brain.queen as bq
+    return bq.decides(who, bq.NEXT_MODEL.get(who) or os.environ.get("QUEEN_MODEL", ""))
+
+
 async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int, slot: str = "",
-                     primary_failure: Exception | None = None) -> dict:
+                     primary_failure: Exception | None = None, plan=None) -> dict:
     """The mind's typed quiet/speak/act choice. Keep the routine facts, wording and action permissions.
     Only an explicitly unsupported route uses the legacy word gate. Invalid structure fails without a guess.
     slot="backup": decided and written by her backup on this Mac, asked alone (her chosen mind failed this check-in).
     """
-    from brain.queen import beat_decision
+    from brain import queen as bq
+    from core import chatgpt_authorization as auth
+
+    async def beat_decision(*asked, **options):  # (its structure is the asked mind's own: asked_now)
+        with auth.use(plan):
+            who = bq.asked_now(passed=bool(options.get("slot"))) if hasattr(bq, "asked_now") else ""
+            return await bq.beat_decision(*asked, **options, **({"provider": who} if who else {}))
     system, question, feels = await _gate_question(queen, told, sees)
+    here, who = _decides()[1], _next_mind(plan) if slot else _asked_of(plan)
+    chosen = os.environ.get("QUEEN", "ollama")
+    if here and not (slot or who) and bq._rests(chosen) and not bq._limited(chosen):
+        slot = "backup"  # (silent a moment ago, and no other has room: this Mac's model by name. Her chain, new in each
+        # conversation, knows nothing of that silence: it waited for the silent one again, and the check-in was lost)
     decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
                                    primary_failure=primary_failure)
+    while decision.failure is not None and who:
+        # (one of theirs failed: the next one with room has it at once, at last this Mac's. Her chosen mind, and a fault of
+        # its own that may pass in a moment: asked again first, below)
+        after = _next_mind(plan, rested=not slot)
+        if after == who or not after and not (slot and _backup_here()):
+            break
+        slot, primary_failure, who = "backup", decision.failure, after
+        if who and _decides_alone(who):
+            return await _own_turn(queen, item, told, sees, started_turn, plan=plan, slot=slot, primary_failure=primary_failure)
+        decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                       primary_failure=primary_failure)
     if decision.again and not decision.choice:
         # Give the chosen mind its two-minute re-ask before an explicit handover.
         queen.record("beat", routine=item["routine"], beat_id=f"{item['id']}:{item['occurrence']}" if item.get("id") and item.get("occurrence") else "",
@@ -973,14 +1060,24 @@ async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int,
         await asyncio.sleep(BEAT_AGAIN)
         if why := _not_now(item, started_turn, queen):
             return _stopped(why)
+        here = here and not _asked_of(plan)  # (one of theirs has room by now, and is the one asked)
         decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
                                        primary_failure=primary_failure)
-        if decision.again and not decision.choice and not slot and _backup_here() and not _decides()[1]:
+        if decision.again and not decision.choice and not slot and _backup_here() and not here:
             if why := _not_now(item, started_turn, queen):
                 return _stopped(why)
-            slot, primary_failure = "backup", decision.failure
-            decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
-                                           primary_failure=primary_failure)
+            asked = None
+            while True:  # (each of theirs left, once, then this Mac's)
+                slot, primary_failure, who = "backup", decision.failure, _next_mind(plan)
+                if who == asked:
+                    break
+                asked = who
+                decision = await beat_decision(queen.session.llm, system, question, wait=CHECKIN_WAIT, slot=slot,
+                                               primary_failure=primary_failure)
+                if decision.failure is None or not who:
+                    break
+                if why := _not_now(item, started_turn, queen):
+                    return _stopped(why)
             if decision.again and not decision.choice:  # (her backup newly asked: its own one retry, as a cold start
                 if why := _not_now(item, started_turn, queen):  # may miss its first wait; the beat checked again first)
                     return _stopped(why)
@@ -1019,8 +1116,8 @@ async def _gate_turn(queen, item: dict, told: str, sees: str, started_turn: int,
     while True:
         if why := _not_now(item, started_turn, queen):
             return _stopped(why)
-        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n" + (f"{feels}\n\n" if feels else "") + SPEAK, tools=[]),
-                               slot, primary_failure)
+        speech = _nobody_waits(queen._reply(instructions=f"{told}\n\n{sees}\n\n" + (f"{feels}\n\n" if feels else "") + SPEAK, tools=[],
+                                            **({"plan": plan} if plan else {})), slot, primary_failure)
         stopped = await _watched(queen, speech, item, started_turn)
         if stopped:
             return _stopped(stopped)
@@ -1183,6 +1280,9 @@ def beat(queen, item: dict) -> asyncio.Task:
         direct = {}
         DIRECT.set(direct)
         try:
+            import brain.queen as bq
+            if hasattr(bq, "FAILED"):
+                bq.FAILED.set(set())
             if not call_live():
                 await queen._quiet()
                 catch_up = getattr(queen, "_catch_up", None)
@@ -1208,7 +1308,7 @@ def beat(queen, item: dict) -> asyncio.Task:
                     # yes: captured for this beat alone, and only for the check-in. Signed out, stale or refused, it carries
                     # none, and the beat is this Mac's short path, as before)
                     plan = None
-                    if os.environ.get("QUEEN") == "chatgpt_plan":
+                    if "chatgpt_plan" in (os.environ.get("QUEEN"), *getattr(bq, "NEXT", ())):
                         plan = await asyncio.to_thread(auth.capture, auth.Purpose.CHECK_IN, attended=True)
                         plan = None if plan.denied else plan
                     with auth.use(plan):
@@ -1234,7 +1334,7 @@ def beat(queen, item: dict) -> asyncio.Task:
                         elif stale := _still(item, started_turn, queen):
                             outcome = _stopped(stale)
                         else:
-                            outcome = await _gate_turn(queen, item, told, facts(queen) + morning, started_turn)
+                            outcome = await _gate_turn(queen, item, told, facts(queen) + morning, started_turn, plan=plan)
                     tokens = _spent(used, _usage(queen))
                     if direct:  # (her one word and second question, asked directly: counted apart)
                         tokens = {**tokens, "direct": dict(direct)}

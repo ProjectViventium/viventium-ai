@@ -100,7 +100,7 @@ def place(root: Path, rel: str) -> Path:
     where this instance keeps them (VX_STATE, VX_LOGS: core/state.py), so a backup of an instance with its own state is
     of that state, never the checkout's (with VX_STATE set, a save kept the default state and said it worked)."""
     if not _allowed(rel) and rel != "state/":
-        raise OSError(f"This backup names a file outside Viventium's backup scope: {rel}")
+        raise OSError(f"This backup names a file outside Viventium AI's backup scope: {rel}")
     top, _, rest = rel.partition("/")
     return _path(_base(root, top), rest)
 
@@ -456,7 +456,7 @@ def restore(root: Path, folder: Path) -> Path:
     if bad := damaged(folder):
         raise OSError("This backup is damaged and was not used: " + ", ".join(bad[:5]))
     if _incomplete(folder):
-        raise OSError("This copy keeps incomplete files. Choose a complete backup to restart Viventium")
+        raise OSError("This copy keeps incomplete files. Choose a complete backup to restart Viventium AI")
     plan(root, folder)
     before = save(root, tag=UNDO, protect=(folder,))
     _record(root, {"source": str(folder.absolute()), "before": str(before.absolute()), "roots": _roots(root)})
@@ -633,7 +633,7 @@ def main(argv: list[str]) -> int:
             print(f"The backup {folder.name} is damaged and was not used: " + ", ".join(bad[:5]))
             return 1
         if _incomplete(folder):
-            raise OSError("This copy keeps incomplete files. Choose a complete backup to restart Viventium")
+            raise OSError("This copy keeps incomplete files. Choose a complete backup to restart Viventium AI")
         todo = plan(ROOT, folder)
         if not pending() and not (todo["replace"] or todo["bring_back"] or todo["take_away"]):
             print(f"Everything is already as it was in {folder.name} ({_when(folder)}). Nothing to do.")
@@ -652,7 +652,7 @@ def main(argv: list[str]) -> int:
                 return 1
         before = restore(ROOT, folder)
         print(f"Restored. To undo: ./vx restore {before.name}")
-        print("Start Viventium again: ./vx up")
+        print("Start Viventium AI again: ./vx up")
         return 0
     print("python -m core.backup save | list | restore [NAME] [--yes]")
     return 1

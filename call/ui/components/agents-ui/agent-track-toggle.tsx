@@ -157,7 +157,7 @@ export function AgentTrackToggle({
       )}
       {...props}
     >
-      <IconComponent className={cn(pending && 'animate-spin')} />
+      <IconComponent className={cn(pending && 'motion-safe:animate-spin')} />
       {props.children}
     </Toggle>
   );

@@ -597,8 +597,37 @@ class _ObservedStream(lk_llm.LLMStream):
                 self.ended = True
 
 
+# A mind that gave no word in its time (it hung). With another subscription of theirs behind it, the next one has NEXT_WAIT for
+# its first word instead of a whole wait of its own (their plans' first words: 3 s, 6 s for 19 in 20), a third is not waited
+# for, and none that hung is asked again for HUNG_REST: before, three that hang were waited for one after the other, at
+# every reply, 45 s to this Mac's answer.
+NEXT_WAIT = float(os.environ.get("NEXT_WAIT") or 10)
+HUNG_REST = 60.0
+_HUNG: dict[str, float] = {}  # by provider: when this process last waited its whole time for it
+
+
+async def _first_within(events, wait: float):
+    """That mind's answer, ended as its own whole wait would be when it gives no word within this one."""
+    from livekit.agents import APITimeoutError
+    until, worded = time.monotonic() + wait, False
+    try:
+        while True:
+            try:
+                chunk = await (anext(events) if worded else asyncio.wait_for(anext(events), max(0.0, until - time.monotonic())))
+            except StopAsyncIteration:
+                return
+            except asyncio.TimeoutError:
+                error = APITimeoutError(retryable=False)
+                error.wait_seconds = wait
+                raise error from None
+            worded = worded or chunk.has_response()
+            yield chunk
+    finally:
+        await events.aclose()
+
+
 def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped="", attempts=(), slots=("primary", "backup"),
-                   sibling: tuple[str, str] | None = None, hedge: float | None = None, announce: tuple[str, ...] | None = None):
+                   siblings: tuple = (), hedge: float | None = None, announce: tuple[str, ...] | None = None):
     """Metadata only. Read backup readiness at its start and first token/failure; never hold a word."""
     if record is None:
         return mind
@@ -632,8 +661,8 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                                    os.environ.get("QUEEN_FALLBACK_MODEL", "gpt-6.1-sol"),
                           "outcome": "not_attempted", "readiness": "unknown", "load_seconds": None,
                           "load_time_source": "not_reported"} if backup else None,
-               **({"sibling": {"provider": (sibling or (SIBLING["provider"], model))[0], "model": (sibling or ("", model))[1],
-                               "outcome": "not_attempted"}} if "sibling" in slots else {}),
+               **{slot: {"provider": who[0], "model": who[1], "outcome": "not_attempted"}
+                  for slot, who in zip([slot for slot in slots if slot in SIBLINGS], (*siblings, *[("", "")] * len(SIBLINGS)))},
                "context_chars": sum(len(value) for item in kwargs["chat_ctx"].items
                    for value in (getattr(item, "text_content", None), getattr(item, "arguments", None),
                                  getattr(item, "output", None)) if isinstance(value, str))}
@@ -672,13 +701,20 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                     if chunk.has_response() and "first_token_seconds" not in data:
                         data["first_token_seconds"] = round(time.monotonic() - started, 4)
                         data["outcome"] = "first_token"
+                        _HUNG.pop(data["provider"], None)
                         row["answered_by"] = {"provider": data["provider"], "model": data["model"]}
                         if (marked := _WAITING.get()) is not None:  # (its caller reads who answered: nobody_waiting)
                             marked["answered_by"] = dict(row["answered_by"])
                         if is_fallback or primary_skipped:  # (a mind with a backup: the person is told who answers)
-                            by = "backup" if is_backup else "sibling" if data is row.get("sibling") else "chosen"
+                            by = "backup" if is_backup else "chosen" if data is row["primary"] or data is row.get("fresh") else "sibling"
+                            if by == "chosen" and announce is None and (MIND["aside"] or MIND.get("by")):
+                                _aside(False, of=mind)  # (her chosen mind has answered: no other stands in for it now)
+                            if by == "sibling":
+                                SIBLING.update(provider=data["provider"], model=data["model"])
                             if announce is None or by in announce:  # (a call's own chain: only this Mac's backup is news)
-                                _answering(by, primary_skipped or _why(row["primary"]), speech)
+                                passed = any((row.get(name) or {}).get("outcome") == "not_authorized" for name in slots) \
+                                    or by == "sibling" and marked is not None and not marked["later"]  # (a check-in, asked alone)
+                                _answering(by, primary_skipped or (NOT_ASKED if passed else _why(row["primary"])), speech, of=mind)
                         if is_backup:
                             sample()
                     if chunk.usage is not None:
@@ -704,8 +740,16 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                             elapsed_seconds=round(elapsed, 4))
                 if at_wait:
                     data["wait_seconds"] = wait
+                    if mind not in RETIRED and wait >= min(NEXT_WAIT, QUEEN_BACKUP_WAIT):  # (a caller's own short wait
+                        _HUNG[data["provider"]] = time.monotonic()  # says nothing of it, nor a mind given up for another)
+                elif getattr(error, "plan_state", "") == "timeout" and "first_token_seconds" not in data and mind not in RETIRED \
+                        and (mark is not None and not mark["later"] or elapsed >= min(NEXT_WAIT, QUEEN_BACKUP_WAIT)):
+                    _HUNG[data["provider"]] = time.monotonic()  # (her plan's own word wait, which ends it first: silent, no fault)
                 if mark is not None and "first_token_seconds" not in data:  # (its caller reads why: _WAITING)
-                    mark["failed"] = error
+                    mark.update(failed=error, failed_by=[*mark.get("failed_by", []), data["provider"]])
+                    if data["provider"] == "xai_plan" and (cls := accounts.failure_of(getattr(error, "status_code", -1), subscription=True)):
+                        await asyncio.to_thread(accounts.down, "grok_mind", cls)  # (asked alone: no chain's event keeps
+                        # it, and her other plans keep their own; the next one of theirs is asked by it, asked_now)
                 raise
             finally:
                 if is_backup and len(samples) < 2:
@@ -745,13 +789,17 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
         # Set the attempt context before chat creates the provider's native task (including an internal 5xx retry).
         is_fallback = isinstance(mind, lk_llm.FallbackAdapter)
         mark = _WAITING.get()
-        if mark and not mark["later"] and is_fallback and attempts and not MIND["aside"] and provider != "chatgpt_plan" \
-                and mark.get("slot", slots[0]) in slots:
+        if mark and not mark["later"] and is_fallback and attempts and mark.get("slot", slots[0]) in slots \
+                and (mark.get("slot") == "backup" or provider != "chatgpt_plan" and (not MIND["aside"] or asked_now())):
             # (its caller allows no later mind: the mind answering the person, asked alone for the caller's wait, never
             # the chain, so a miss ends this request and sets nothing aside; the backup answering: the chain, below. The
             # ChatGPT plan's chain keeps its own rule: a request without the plan's authority goes to its backup. A mark
-            # naming her backup asks it alone the same way: her chosen mind failed this check-in, and nothing is set aside)
+            # naming her backup asks it alone, with that plan chosen too: her chosen mind failed this check-in, and nothing is set aside.
+            # Their next subscription with room comes before the backup, and in place of a chosen mind that rests: asked_now)
             slot = mark.get("slot", slots[0])
+            if slot in ("primary", "backup") and slots[0] == "primary" and (slot == "backup" or _rests(row["primary"]["provider"])):
+                who = asked_now(passed=True)
+                slot = next((name for name in SIBLINGS if who and name in slots and row[name]["provider"] == who), slot)
             first = attempts[slots.index(slot)]
             if slot == "backup":
                 if (failure := mark.get("primary_failure")) is not None:
@@ -782,7 +830,7 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                     signature = inspect.signature(generate)
                     signature.bind(llm=None, check_recovery=False)
                     if tuple(signature.parameters) != ("llm", "check_recovery") or len(attempts) != len(slots) \
-                            or len(attempts) not in (2, 3):
+                            or not 2 <= len(attempts) <= 2 + len(SIBLINGS):
                         return stream
                 except (TypeError, ValueError):
                     return stream
@@ -799,11 +847,28 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                         _another_mind_asked()
                         row[slot]["window_from_seconds"] = round(time.monotonic() - began, 3)  # (its own window)
                     first = row[slots[0]]
+                    if slot in ("primary", *SIBLINGS) and row[slot]["provider"] == "chatgpt_plan" and plan_auth.current.get() is None:
+                        row[slot]["outcome"] = "not_authorized"  # (never asked: the next one is)
+                        _pass_over(mind, llm)
+                        raise APIConnectionError("this request carries none of her plan's authority", retryable=False)
+                    several = slot in ("primary", *SIBLINGS) and slots[0] == "primary" and "sibling" in slots and "backup" in slots
+                    hung = [row[name].get("outcome") for name in slots[:slots.index(slot)]] if several else []
+                    known = several and time.monotonic() - _HUNG.get(row[slot]["provider"], -1e9) < HUNG_REST
+                    if known and slot == slots[0]:  # (her chosen mind is passed over only for another one with room)
+                        behind = [row[name]["provider"] for name in slots if name in SIBLINGS]
+                        known = not await asyncio.to_thread(lambda: all(map(_rests, behind)))
+                    if known or hung.count("timeout") > 1:
+                        row[slot]["outcome"] = "hung_before"
+                        raise APIConnectionError("it gave no word in its time a moment ago", retryable=False)
                     if hedge is not None and slot == slots[0] and "sibling" in slots:
                         events = _hedged(generate, llm, attempts[slots.index("sibling")])
-                    elif (slot == "backup" and slots == ("primary", "backup") and (_WAITING.get() or {}).get("fresh")
+                    elif (slot == "backup" and slots[0] == "primary" and (_WAITING.get() or {}).get("fresh")
+                            and all(row.get(slot, {}).get("outcome") != "timeout" for slot in SIBLINGS)  # (two hung: the backup)
                             and first.get("outcome") in ("timeout", "empty") and first.get("taken_seconds") is not None):
                         events = _fresh_or_backup(generate, attempts[0], llm)
+                    elif {"timeout", "hung_before"} & set(hung):
+                        wait = min(NEXT_WAIT, QUEEN_BACKUP_WAIT)
+                        events = attempt(_first_within(generate(llm=llm), wait), row[slot], wait)
                     elif slot != "backup":
                         events = _again_on_empty(generate, llm, row[slot])
                     else:
@@ -1021,27 +1086,54 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
     return mind
 
 
-def _watch(chain, others: list, keys: list, chosen=None) -> None:
+def _watch(chain, others: list, keys: list, siblings: tuple, chosen=None, backed: bool = True) -> None:
     """The other connection's account found down or back (core/accounts, by its provider's own status, as the chosen
-    mind's), and the backup said to answer only when no online connection of their is left (MIND["aside"] keeps meaning
-    "the backup on this Mac answers")."""
+    mind's; the plan transports keep their own), and the backup said to answer only when no online connection of their is
+    left (MIND["aside"] keeps meaning "the backup on this Mac answers"; backed False: there is none). siblings: each one's
+    provider and model. One that a request passed over (_pass_over) is as it was: nothing was found out about it."""
     failed = {}
     for llm, key in zip(others, keys):
         llm.on("error", lambda event, key=key: failed.__setitem__(key, accounts.failure_of(
             getattr(getattr(event, "error", None), "status_code", -1), subscription=key in accounts.OWN)))
 
+    plan_chosen = os.environ.get("QUEEN") == "chatgpt_plan"  # (this chain's own: another may be picked while it answers)
+
     def changed(event) -> None:
         llm = getattr(event, "llm", None)
+        if _passed_over(chain, event):
+            return
         if llm in others:
             key = keys[others.index(llm)]
-            if getattr(event, "available", False):
+            if key in ("chatgpt_mind", fastmind.NEEDS):
+                pass
+            elif getattr(event, "available", False):
                 accounts.up(key)
             else:
                 accounts.down(key, failed.get(key, ""))
-        online = [i for i, status in enumerate(getattr(chain, "_status", [])) if chain._llm_instances[i] in [chosen, *others]]
-        if online and (llm in others or llm is chosen):
-            _aside(not any(chain._status[i].available for i in online))
+        online = [(mind, status.available) for mind, status in zip(chain._llm_instances, getattr(chain, "_status", []))
+                  if mind in [chosen, *others]]
+        # (a request that may not ask her chosen ChatGPT plan, a result's telling, says nothing of who answers them)
+        unasked = plan_chosen and chosen is not None and plan_auth.current.get() is None
+        if online and not unasked and (llm in others or llm is chosen):
+            stands = next((mind for mind, available in online if available), None)
+            _aside(backed and stands is None, siblings[others.index(stands)] if stands in others else None, of=chain)
     chain.on("llm_availability_changed", changed)
+
+
+def _pass_over(chain, mind) -> None:
+    """This request goes on without that mind, which it may not ask (no plan authority): LiveKit sets a mind aside for any
+    error, so the availability it is about to change is given back (_passed_over)."""
+    if any(each is mind and status.available for each, status in zip(chain._llm_instances, chain._status)):
+        chain._passing = mind
+
+
+def _passed_over(chain, event) -> bool:
+    mind = getattr(chain, "_passing", None)
+    if mind is None or getattr(event, "llm", None) is not mind or getattr(event, "available", True):
+        return False
+    chain._passing, chain._passed = None, event  # (the one who hears it next leaves it too: _text_mind's changed)
+    next(status for each, status in zip(chain._llm_instances, chain._status) if each is mind).available = True
+    return True
 
 
 def _grok_client():
@@ -1312,7 +1404,49 @@ def _mind_backup(backup):
     return None
 
 
-SIBLING = {"provider": ""}  # the other connection of their this process tries before the backup (queen_llm), for the notice
+def _limited(name: str) -> bool:
+    """Whether this mind of theirs was found at its limit or refused and still rests (core/accounts)."""
+    return accounts.resting(fastmind.next_route() if name == fastmind.PROVIDER else KEY_OF.get(name, name))
+
+
+def _rests(name: str) -> bool:
+    """The same, or it hung just now."""
+    return time.monotonic() - _HUNG.get(name, -1e9) < HUNG_REST or _limited(name)
+
+
+# Those that failed the check-in under way (core/routines.beat gives each its own set): none is asked twice in it. A fault
+# of theirs, no limit, leaves no mark anywhere else, and the same one was named again until the check-in was lost.
+FAILED: "contextvars.ContextVar[set | None]" = contextvars.ContextVar("failed", default=None)
+
+
+def asked_now(passed: bool = False) -> str:
+    """The mind a moment nobody asked for is asked of, alone (a check-in: core/routines.beat): her chosen one, unless it
+    rests or failed this very check-in (passed); then the first of their next subscriptions that does not (FAILED). "":
+    none of theirs has room now. Her ChatGPT plan only with its own admission. (Before, with the chosen one at its limit, such a
+    message went past their other subscriptions to this Mac's model, which mixed two matters up and pressed them.) With
+    that plan chosen but signed out or off, a request without its admission is this Mac's (_text_mind): none is named."""
+    if os.environ.get("QUEEN") == "chatgpt_plan" and plan_auth.current.get() is None and not _passed_on():
+        return ""
+    failed = FAILED.get() or () if passed else ()
+    for name in [*([] if passed else [os.environ.get("QUEEN", "ollama")]), *NEXT]:
+        if name not in failed and not (name == "chatgpt_plan" and plan_auth.current.get() is None) and not _rests(name):
+            return name
+    return ""
+
+
+def _stands_in() -> bool:
+    """Whether this Mac's model answers her chat as her backup: it gave the last answer (MIND["aside"]), or each mind before
+    it was found at its limit or refused and still rests (core/accounts), as when a conversation begins at a limit. Read
+    from a file: never on her loop."""
+    return MIND["aside"] or all(map(_rests, [os.environ.get("QUEEN", "ollama"), *NEXT]))
+
+
+# The other connections of theirs this process tries before the backup (_text_mind): in order, for what may be asked of
+# them; and the one that answered last, for the notice.
+NEXT: list[str] = []
+NEXT_MODEL: dict[str, str] = {}  # (each one's model)
+SIBLING = {"provider": "", "model": ""}
+SIBLINGS = ("sibling", "sibling2")  # (their places in a chain and in its record, _observed_mind)
 
 
 def _sibling(provider: str, model: str) -> str:
@@ -1341,6 +1475,42 @@ def _sibling(provider: str, model: str) -> str:
         if key and _usable(key) and accounts.states().get(accounts.route(key), {}).get("state") not in accounts.NEEDS_CHANGE:
             return other
     return ""
+
+
+_READY: contextvars.ContextVar = contextvars.ContextVar("next_subscriptions", default=None)  # (provider, them): read just
+# before, off a call's voice loop, by who makes the mind there (brain/live_mind.swap)
+
+
+def _next_subscriptions(provider: str) -> list[tuple[str, str, str]]:
+    """The subscriptions of theirs her chat goes on with, one after the other, when the one she is on cannot answer (at its
+    limit, refused, not answering), before this Mac's own model: (provider, model, effort) of each, in the order their
+    Workers use them (WORKER_PROFILE, then WORKER_FALLBACK), signed in and not turned off. (A whole call was answered by
+    this Mac's model, 17 to 24 s after each of their words, while their other subscription had room and was never asked.)
+    One known to be at its limit keeps its place: its limit may lift before the conversation ends, and until then its
+    own transport refuses it at once. A mind on a key, or on this Mac, keeps the backup declared."""
+    if (ready := _READY.get()) and ready[0] == provider:
+        return list(ready[1])
+    try:
+        from settings import minds
+        options = minds.next_minds({**os.environ, "QUEEN": provider})
+    except Exception:  # noqa: BLE001 (the catalog is the page's: never a failed start)
+        return []
+    found, effort = [], os.environ.get("QUEEN_EFFORT", "")
+    for option in options:
+        name = option["env"]["QUEEN"]
+        if not _usable(KEY_OF[name]):
+            continue
+        account = fastmind.next_route() if name == fastmind.PROVIDER else KEY_OF[name]
+        if accounts.states().get(accounts.route(account), {}).get("state") not in accounts.NEEDS_CHANGE:
+            found.append((name, option["env"].get("QUEEN_MODEL", ""),
+                          effort if effort in option.get("efforts", ()) else option.get("effort", "")))
+    return found[:len(SIBLINGS)]
+
+
+def _passed_on() -> bool:
+    """Whether her ChatGPT plan was just found at its limit or refused while another subscription stands next: a request
+    the plan is never asked (no plan authority: a result's telling, a thought) goes to that one too, not to this Mac's model."""
+    return bool(NEXT) and os.environ.get("QUEEN") == "chatgpt_plan" and accounts.resting(KEY_OF["chatgpt_plan"])
 
 
 # Seconds the call's own mind has for its first word before the next cloud mind is asked beside it (_hedged): set near
@@ -1385,10 +1555,11 @@ def _plan_of(queen, speech):
 
 def _plan_channel(channel: str) -> bool:
     """Whether a reply on this channel may be asked of your ChatGPT plan, so an attended turn there carries the plan's
-    admission (core/chatgpt_authorization): her chosen mind on the plan, or, on a call, a call's own mind on it
-    (_call_mind). Without it a call's mind on the plan was refused at every turn and the next mind in its chain
+    admission (core/chatgpt_authorization): her chosen mind on the plan, one that answers next (_next_subscriptions),
+    or, on a call, a call's own mind on it (_call_mind). Without it a call's mind on the plan was refused at every turn and the next mind in its chain
     answered, the paid key when that is her chosen mind."""
-    return os.environ.get("QUEEN") == "chatgpt_plan" or (channel == "call" and os.environ.get("CALL_QUEEN") == "chatgpt_plan")
+    return "chatgpt_plan" in (os.environ.get("QUEEN"), *NEXT) or (
+        channel == "call" and os.environ.get("CALL_QUEEN") == "chatgpt_plan")
 
 
 def _call_mind(record=None):
@@ -1421,7 +1592,7 @@ def _call_mind(record=None):
         return _observed_mind(first, record, provider, model)
     slots = ("primary", *(("sibling",) if after is not None else ()), *(("backup",) if second is not None else ()))
     return _observed_mind(_chain(chain), record, provider, model, backup=backup if second is not None else "",
-                          attempts=tuple(chain), slots=slots, sibling=(chosen, chosen_model) if after is not None else None,
+                          attempts=tuple(chain), slots=slots, siblings=((chosen, chosen_model),) if after is not None else (),
                           hedge=CALL_HEDGE if after is not None and not paid_after else None,
                           announce=("backup",))
 
@@ -1430,7 +1601,8 @@ def _text_mind(record=None):
     """Her mind, and its declared backup. With QUEEN_FALLBACK=local and an online mind, this Mac's own model
     (the helper server's, MEMORY_URL) answers whenever the online one is limited, refused or not answering:
     LiveKit's FallbackAdapter sets the first aside, tries it again in the background and takes it back when it
-    answers. Declared in the profile and shown on the settings page, never a silent switch; a local mind declares
+    answers. Before it, another connection to the same model (_sibling), or their next subscriptions (_next_subscriptions).
+    Declared in the profile and shown on the settings page, never a silent switch; a local mind declares
     none. An online mind whose key is off (or missing) is not built at all: its backup answers, and says so in the
     record. Each switch is kept (core/accounts) for the settings page."""
     from core import accounts
@@ -1439,32 +1611,36 @@ def _text_mind(record=None):
     second = _mind_backup(backup)
     key = KEY_OF.get(provider, "")
     sibling = _sibling(provider, model) if second is not None else ""
-    SIBLING["provider"] = sibling
-    other = _mind(sibling, model, os.environ.get("QUEEN_EFFORT"), None, backed=True) if sibling else None
+    nexts = [(sibling, model, os.environ.get("QUEEN_EFFORT"))] if sibling else _next_subscriptions(provider)
+    NEXT[:] = [name for name, _, _ in nexts]
+    NEXT_MODEL.update({name: answers for name, answers, _ in nexts})
+    SIBLING.update(provider=nexts[0][0] if nexts else "", model=nexts[0][1] if nexts else "")
+    others = [_mind(name, answers, effort, None, backed=True) for name, answers, effort in nexts]
+    keys, siblings = [KEY_OF.get(name, name) for name in NEXT], tuple((name, answers) for name, answers, _ in nexts)
     if second is not None and key and key != "chatgpt_mind" and not _usable(key):
         accounts.down(key, "provider_auth_missing")
-        if other is None:
+        if not others:
             log.warning("her mind's key (%s) is off or missing: her backup answers", key)
             _aside(True)
             return _observed_mind(second, record, provider, model, backup=backup, primary_skipped="key_unavailable")
-        log.warning("her mind's key (%s) is off or missing: her other connection (%s) answers", key, sibling)
-        _aside(False)
-        pair = _chain([other, second])
-        _watch(pair, [other], [KEY_OF.get(sibling, sibling)])
-        return _observed_mind(pair, record, provider, model, backup=backup, primary_skipped="key_unavailable",
-                              attempts=(other, second), slots=("sibling", "backup"))
-    first = _mind(provider, model, os.environ.get("QUEEN_EFFORT"), os.environ.get("QUEEN_URL"), backed=second is not None,
-                  alone=second is None)
+        log.warning("her mind's key (%s) is off or missing: her other connection (%s) answers", key, NEXT[0])
+        _aside(False, siblings[0])
+        chain = _chain([*others, second])
+        _watch(chain, others, keys, siblings)
+        return _observed_mind(chain, record, provider, model, backup=backup, primary_skipped="key_unavailable",
+                              attempts=(*others, second), slots=(*SIBLINGS[:len(others)], "backup"), siblings=siblings)
+    alone = second is None and not others
+    first = _mind(provider, model, os.environ.get("QUEEN_EFFORT"), os.environ.get("QUEEN_URL"), backed=not alone, alone=alone)
     if provider == "chatgpt_plan" or os.environ.get("SMALL_MAC_TIER"):
         first = _small_mind(first, provider, model)
-    if second is None:
+    if alone:
         if key == "grok_mind" and not _usable(key):  # (no backup declared: she says so at each turn, nothing is sent)
             log.warning("her mind's Grok subscription is off or not signed in, and no backup is declared: she cannot answer")
         return _observed_mind(first, record, provider, model)
-    chain = [first, *([other] if other is not None else []), second]
+    chain = [first, *others, *([second] if second is not None else [])]
     both = _chain(chain)
-    if other is not None:
-        _watch(both, [other], [KEY_OF.get(sibling, sibling)], chosen=first)
+    if others:
+        _watch(both, others, keys, siblings, chosen=first, backed=second is not None)
 
     failed = {"class": ""}  # (why her online mind last failed, by its provider's own status: core/accounts.failure_of)
 
@@ -1473,7 +1649,7 @@ def _text_mind(record=None):
     first.on("error", errored)
 
     def changed(event) -> None:  # (LiveKit's llm_availability_changed: her online mind set aside, or back)
-        if getattr(event, "llm", None) is first:
+        if getattr(event, "llm", None) is first and getattr(both, "_passed", None) is not event:
             # (for her Grok subscription, kept behind her backup's answer, never before it: a held account file never holds
             # it; a key's as main keeps it)
             keep = (lambda f: threading.Thread(target=f, name="grok-found", daemon=True).start()) if key in accounts.OWN else (lambda f: f())
@@ -1486,24 +1662,27 @@ def _text_mind(record=None):
                 else:
                     keep(lambda cls=failed["class"]: accounts.down(key or provider, cls, seen=seen))
             log.warning("her mind %s: %s", model, "back" if getattr(event, "available", False) else "set aside")
-            if other is None:  # (with another connection of their, _watch says when the backup answers)
-                _aside(not getattr(event, "available", False))
+            if not others:  # (with another connection of their, _watch says when the backup answers)
+                _aside(not getattr(event, "available", False), of=both)
     both.on("llm_availability_changed", changed)
     if provider == "chatgpt_plan":
         chat = both.chat
 
         def plan_chat(**kwargs):
-            if plan_auth.current.get() is None:
+            if plan_auth.current.get() is None and second is not None and not _passed_on():
                 return second.chat(**kwargs)
             # A new user request can recover the plan. LiveKit's discarded background probe
             # would repeat the request and use plan capacity without a separate owner action.
-            was_aside = not both._status[0].available
             both._status[0].available = True
             stream = chat(**kwargs)
-            # Keep both reasons in the scope of this reply, even with concurrent turns.
-            both._status[1].available = True
+            # Keep each reason in the scope of this reply, even with concurrent turns.
+            for status in both._status[1:]:
+                status.available = True
             generate, run = stream._try_generate, stream._run
-            failures = {}
+            failures = []
+
+            def failed_by(mind):
+                return next((error for llm, error in reversed(failures) if llm is mind), None)
 
             async def attempt(*, llm, check_recovery=False):
                 from settings.probe import Unanswered
@@ -1512,24 +1691,31 @@ def _text_mind(record=None):
                     async for chunk in generate(llm=llm, check_recovery=check_recovery):
                         delta = chunk.delta
                         answered |= bool(delta and ((delta.content or "").strip() or delta.tool_calls))
+                        if answered and plan_auth.current.get() is not None \
+                                and (who := next((s for each, s in zip(others, siblings) if each is llm), None)) \
+                                and (MIND["aside"] or MIND.get("by") != who):
+                            _aside(False, who, of=both)  # (their next one answers again)
                         yield chunk
                     if not answered:
                         raise Unanswered
                 except Exception as error:
                     if not check_recovery:
-                        failures[llm] = error
+                        failures.append((llm, error))
+                        if (mark := _WAITING.get()) and not mark["later"] and llm is not second:
+                            who = provider if llm is first else next((name for each, (name, _) in zip(others, siblings) if each is llm), "")
+                            mark.update(failed=error, failed_by=[*mark.get("failed_by", []), who])
                     raise
 
             async def report_both():
                 try:
                     await run()
                 except Exception:
-                    state = getattr(failures.get(first), "plan_state", "")
-                    if state and second in failures:
+                    state = getattr(failed_by(first), "plan_state", "")
+                    if state and failed_by(second) is not None:
                         from settings.probe import happened
                         name = "ollama" if backup == "local" else "openai"
-                        _, reason = happened(failures[second], name)
-                        error = failures[first]
+                        _, reason = happened(failed_by(second), name)
+                        error = failed_by(first)
                         error.backup_outcome = reason.replace("Ollama", "This Mac's backup", 1) + "."
                         raise error from None
                     raise
@@ -1537,24 +1723,12 @@ def _text_mind(record=None):
             stream._try_generate = attempt
             stream._run = report_both
             stream._try_recovery = lambda mind: None
-            if was_aside:
-                events = stream._event_aiter
-
-                async def restore():
-                    restored = False
-                    async for chunk in events:
-                        if not restored and isinstance(chunk, _MindChunk) and chunk._mind[0] == "ChatGPT":
-                            restored = True
-                            _aside(False)
-                        yield chunk
-
-                stream._event_aiter = restore()
             return stream
 
         both.chat = plan_chat
-    if other is not None:
-        return _observed_mind(both, record, provider, model, backup=backup, attempts=(first, other, second),
-                              slots=("primary", "sibling", "backup"))
+    if others:
+        return _observed_mind(both, record, provider, model, backup=backup, attempts=tuple(chain), siblings=siblings,
+                              slots=("primary", *SIBLINGS[:len(others)], *(("backup",) if second is not None else ())))
     return _observed_mind(both, record, provider, model, backup=backup, attempts=(first, second))
 
 
@@ -1579,18 +1753,28 @@ def _usable(key: str) -> bool:
 
 # Her online mind set aside by LiveKit's FallbackAdapter, so its declared backup on this Mac answers (this process). Queens
 # listening are told the moment it changes: a turn already begun then gets the check its backup needs (Queen._mind_moved).
-MIND = {"aside": False}
+# checked: another subscription of theirs answers for now that does not decide its own tools (Grok), so it has the check
+# too, as it has when it is chosen (mind_decides).
+# by: which one that is, or another of theirs (provider, model); None for her chosen mind and for her backup.
+MIND = {"aside": False, "checked": False, "by": None}
+RETIRED: "weakref.WeakSet" = weakref.WeakSet()  # (minds another took the place of in a conversation: what still ends on one
+# of them says nothing of who answers now, brain/live_mind.py)
 LISTENERS: list = []
 
 
-def _aside(aside: bool) -> None:
-    MIND["aside"] = aside
+def _aside(aside: bool, by: tuple[str, str] | None = None, of=None) -> None:
+    checked = bool(by) and not decides(*by)
+    if old := of is not None and of in RETIRED:  # (a reply still under way on it: whether it needs its check, no more)
+        if not (aside or checked):
+            return
+    else:
+        MIND.update(aside=aside, by=by, checked=checked)
     for ref in list(LISTENERS):
         if (listener := ref()) is None:  # (a Queen that is gone)
             LISTENERS.remove(ref)
             continue
         try:
-            listener()
+            listener(**({"checked": True} if old else {}))
         except Exception:  # noqa: BLE001 (a closed channel's Queen)
             log.debug("mind listener failed", exc_info=True)
 
@@ -1601,7 +1785,9 @@ def _aside(aside: bool) -> None:
 ANSWERING: list = []  # Queens listening: each tells it for a reply of its own
 
 
-def _answering(by: str, why: str, speech) -> None:
+def _answering(by: str, why: str, speech, of=None) -> None:
+    if of is not None and of in RETIRED:
+        return
     for ref in list(ANSWERING):
         if (listener := ref()) is None:
             ANSWERING.remove(ref)
@@ -1648,17 +1834,18 @@ def mind_names() -> tuple[str, str]:
         option = next((o for o in catalog.PARTS["mind"]["options"] if o.get("env", {}).get("QUEEN") == provider
                        and o.get("env", {}).get("QUEEN_MODEL") == model), None)
         chosen = f"{option['model']} ({CONNECTION.get(option.get('where'), option.get('where'))})" if option else model
-        backup = service.backup(dict(os.environ), {"mind": option or {}}) if option else ""
+        backup = service.own_backup(dict(os.environ), {"mind": option or {}}) if option else ""
         return chosen, backup or "Your backup mind"
     except Exception:  # noqa: BLE001 (the catalog is the page's: never a failed reply)
         return os.environ.get("QUEEN_MODEL", "Your chosen mind"), "Your backup mind"
 
 
-def connection_name(provider: str) -> str:
-    """A connection of their as Settings names it: its model and how it is reached (the catalog)."""
+def connection_name(provider: str, model: str = "") -> str:
+    """A connection of their as Settings names it: its model (her chosen one's, when none is given) and how it is reached
+    (the catalog)."""
     try:
         from settings import catalog
-        model = os.environ.get("QUEEN_MODEL", "")
+        model = model or os.environ.get("QUEEN_MODEL", "")
         option = next((o for o in catalog.PARTS["mind"]["options"] if o.get("env", {}).get("QUEEN") == provider
                        and o.get("env", {}).get("QUEEN_MODEL") == model), None)
         return f"{option['model']} ({CONNECTION.get(option.get('where'), option.get('where'))})" if option else provider
@@ -1705,7 +1892,7 @@ def given_up(row: dict) -> dict:
     """A reply given up before its mind ended (their next words, most often): a mind still waiting for its first word then
     is recorded as cancelled, never as an empty answer. An empty answer ends with its own time (EmptyFinish); a stream
     given up is recorded before its mind hears of it, so it would keep the "empty" it starts with."""
-    for slot in ("primary", "sibling", "backup", "fresh"):
+    for slot in ("primary", *SIBLINGS, "backup", "fresh"):
         data = row.get(slot)
         if isinstance(data, dict) and data.get("outcome") == "empty" and "elapsed_seconds" not in data:
             data["outcome"] = "cancelled"
@@ -1721,6 +1908,7 @@ def mind_notice(by: str, why: str, where: str = "") -> str:
     told, about, given = said.get("told", "chosen"), said.get("mind"), said.get("why")
     reason = WHY_NOW.get(why, WHY_NOW["down"])
     if by == told and (by == "chosen" or ((about is None or about == _chosen_now())
+                                          and (by != "sibling" or said.get("who") in (None, SIBLING["provider"]))
                                           and (not given or WHY_NOW.get(given, WHY_NOW["down"]) == reason))):
         return ""
     if chosen_since_told(by, where):  # (the mind answering was chosen after that notice: it never stood aside, so
@@ -1728,9 +1916,30 @@ def mind_notice(by: str, why: str, where: str = "") -> str:
     chosen, backup = mind_names()
     if by == "chosen":
         return f"{chosen} is answering again."
-    if by == "sibling":
-        return f"{connection_name(SIBLING['provider'])} is answering for now: {chosen} {WHY_NOW.get(why, WHY_NOW['down'])}."
-    return f"{backup} is answering for now: {chosen} {WHY_NOW.get(why, WHY_NOW['down'])}."
+    answers = connection_name(SIBLING["provider"], SIBLING["model"]) if by == "sibling" else backup
+    end = _resets(os.environ.get("QUEEN", "ollama")) if why == "limited" else ""
+    return f"{answers} is answering for now: {chosen} {reason}{end}."
+
+
+def _resets(provider: str) -> str:
+    """When a mind at its limit answers again, where its provider said so: its plan's own reset (accounts.down keeps it),
+    and of several Claude sign-ins the first to come back; in their own hours, the day with it on another day, else ""."""
+    try:
+        if provider == "chatgpt_plan":
+            ends = [chatgpt_sign_in.connection.status().get("reset")]
+        else:
+            from core import helpers
+            names = ([f"{fastmind.NEEDS}@{a}" if a else fastmind.NEEDS for a in helpers._sign_ins()]
+                     if provider == fastmind.PROVIDER else [KEY_OF.get(provider, provider)])
+            found = [accounts.states().get(accounts.route(name)) or {} for name in names]
+            ends = [one.get("until") for one in found if one.get("state") == "limited"]
+        end, now = min(float(end or 0) for end in ends), time.time()
+        if end <= now:
+            return ""
+        day = time.localtime(end)[:3] != time.localtime(now)[:3]
+        return time.strftime(", which resets %b %-d at %-I:%M %p" if day else ", which resets at %-I:%M %p", time.localtime(end))
+    except Exception:  # noqa: BLE001 (never a failed reply: the limit is said without its end)
+        return ""
 
 
 def notice_room(queen) -> str:
@@ -1744,7 +1953,8 @@ def mind_told(by: str, why: str = "", where: str = "") -> None:
     """The notice told, kept where it was heard: a room's own record, or the one the other channels share (_told)."""
     with contextlib.suppress(OSError):
         TOLD.parent.mkdir(parents=True, exist_ok=True)
-        entry = {"told": by, "mind": _chosen_now(), **({"why": why} if why else {}), "at": round(time.time(), 1)}
+        entry = {"told": by, "mind": _chosen_now(), **({"why": why} if why else {}),
+                 **({"who": SIBLING["provider"]} if by == "sibling" else {}), "at": round(time.time(), 1)}
         try:
             saved = json.loads(TOLD.read_text())
         except (OSError, ValueError):
@@ -1781,23 +1991,26 @@ def mind_decides(now: bool = True) -> bool:
     settings catalog's "decides"; else DECIDES, measured), and never while its backup on this Mac answers for it.
     now=False: the configured mind's own declaration, whoever answers this moment (her tools are built from it: a Queen
     made while the backup answered keeps her told; each reply is judged by the model that made it, Queen._decided)."""
-    if now and MIND["aside"]:
+    if now and (MIND["aside"] or MIND.get("checked")):
         return False
     if said := os.environ.get("QUEEN_DECIDES", "").strip().lower():
         return said not in ("0", "no", "false", "off")
-    if os.environ.get("QUEEN") == fastmind.PROVIDER:  # (her tools are its own calls, in process: brain/fastmind)
+    return decides(os.environ.get("QUEEN", "ollama"), os.environ.get("QUEEN_MODEL", ""))
+
+
+def decides(provider: str, model: str) -> bool:
+    """Whether this mind decides its own tools, by the settings catalog ("decides"), else as measured (DECIDES)."""
+    if provider == fastmind.PROVIDER:  # (her tools are its own calls, in process: brain/fastmind)
         return True
-    model = os.environ.get("QUEEN_MODEL", "")
-    try:
+    try:  # (one model may be offered two ways: Grok on a key and on a plan)
         from settings import catalog
-        provider = os.environ.get("QUEEN", "ollama")  # (one model may be offered two ways: Grok on a key and on a plan)
         same = [o for o in catalog.PARTS["mind"]["options"] if o.get("env", {}).get("QUEEN_MODEL") == model]
         option = next((o for o in same if o["env"].get("QUEEN") == provider), same[0] if same else {})
         if "decides" in option:
             return bool(option["decides"])
     except Exception:  # noqa: BLE001 (the catalog is the page's: never a failed turn)
         pass
-    return os.environ.get("QUEEN", "ollama") != "ollama" and model in DECIDES
+    return provider != "ollama" and model in DECIDES
 
 
 def deciding(queen, speech) -> bool:
@@ -1815,8 +2028,8 @@ def request_decides() -> bool:
     who answers it; her tools stay as her configured mind's (mind_decides(now=False))."""
     if os.environ.get("QUEEN") == "chatgpt_plan":
         admitted = plan_auth.current.get()
-        if admitted is None:
-            return False
+        if admitted is None:  # (at the plan's limit their next subscription answers it: _passed_on)
+            return _passed_on() and mind_decides(now=True)
         # (her plan set aside for one account's usage limit, and this request admitted on his next account, which met no
         # limit since: the plan answers it, her own turn. Before, a check-in after the move was this Mac's model's)
         return mind_decides(now=not _moved_from_limit(admitted))
@@ -2751,8 +2964,14 @@ async def beat_decision(mind, system: str, question: str, *, provider: str | Non
                                 spent["out"] = spent.get("out", 0) + int(chunk.usage.completion_tokens or 0)
             except Exception as failed:  # no error body or model text in the failure record
                 error = failed
+                if provider and (those := FAILED.get()) is not None:
+                    those.add(provider)
+                if provider and isinstance(failed, TimeoutError):  # (a check-in's whole wait: the next one is asked)
+                    _HUNG[provider] = time.monotonic()
         behind = len(getattr(mind, "_llm_instances", ()) or ()) > 1  # (a mind behind her chosen one in her chain)
-        if error is None or later or slot or not behind or not cannot_decide_now(error):
+        if error is None or later or slot or not behind or not cannot_decide_now(error) \
+                or provider and _rests(os.environ.get("QUEEN", "ollama")) and asked_now(passed=True):  # (a check-in: that
+                # one has it in its own form. Any other choice has nobody who goes on to it: her chain does)
             break
         calls, first = [], None
     if error is not None:
@@ -3031,7 +3250,7 @@ HARNESS = {"codex-cli": "their ChatGPT sign-in", "claude-code": "their Claude si
 # one thing. Its row in Settings, Accounts shows it meanwhile (settings/service.standing).
 ACCOUNT_SAID = {"sign_in": "{name} needs signing in again: Sign in again on its row in Settings, Accounts.",
                 "refused": "{name} was refused by its provider (for a plan, most often a payment due): settle it with the "
-                           "provider, and Viventium tries it again by itself."}
+                           "provider, and Viventium AI tries it again by itself."}
 
 
 def account_notices() -> str:
@@ -3253,8 +3472,7 @@ class Workers(Toolset):
         look_into_only.__doc__ = LOOK
         # Its quiet only for a mind that decides its own tools (GPT-6.1 Sol: none spurious in 240 jobs). This Mac's
         # model filled such fields unasked (a place on 7 of 193 jobs): there what she names alone, and it is told.
-        self.fields = mind_decides(now=False)
-        look_into = function_tool()(look_into) if self.fields else function_tool(name="look_into")(look_into_only)
+        looks = {True: function_tool()(look_into), False: function_tool(name="look_into")(look_into_only)}
 
         async def how_to_tell(ctx: RunContext, quiet: bool = False, tell_on: str = "", tell_at: str = "",
                               job: str = "") -> ToolResult:
@@ -3499,8 +3717,13 @@ class Workers(Toolset):
             return [{"job": j["job_id"], "request": j.get("request", ""), "state": state} for j, state in work_states(xperfect.slots())] \
                 or [{"state": "no background work"}]
 
-        super().__init__(id="workers", tools=[hand_off_to, look_into, *([how_to_tell] if self.fields else []),
-                                               update_worker, cancel_job, list_workers, worker_sign_in_told])
+        self._for_mind = lambda own: [hand_off_to, looks[own], *([how_to_tell] if own else []), update_worker, cancel_job,
+                                      list_workers, worker_sign_in_told]
+        super().__init__(id="workers", tools=self._for_mind(mind_decides(now=False)))
+
+    def mind_changed(self) -> None:
+        """Another mind was chosen in the middle of a conversation (Queen.mind_changed): her work's tools as that one gets them."""
+        self._tools[:] = self._for_mind(mind_decides(now=False))
 
     def worker_sign_in_notice(self, *replies, delivered=lambda _item: True) -> str:
         """Take one notice for a turn, including any redo. Use the declaration and the channel's record of its reply."""
@@ -4203,20 +4426,19 @@ class Workers(Toolset):
                 break
             harness = xperfect.parts((saved.get("fallback") or "").split(",")[-1] or saved.get("harness", ""))[0]
             page = getattr(queen, "call_id", "") if getattr(queen, "channel", "") in ("typed", "call") else ""
-            approvals = {key: value for key, value in (saved.get("approvals") or {}).items()
-                         if value["expires_at"] > time.time()}
+            approvals = self.live_approvals(saved)
             with self.activity() if self.activity else contextlib.nullcontext() as observe:
                 outcome = await xp.settle(conversation, own_words=own_words, **_offered(
                     xp.settle, activity=observe, waiting=self._waiting(job, xp, conversation),
                     prior_runs=saved.get("published_runs") or [],
                     **({"goal_id": saved["goal_id"]} if saved.get("goal_id") else {}),
                     grok_worker=saved.get("worker_id") if queen is not None and harness == "grok-build" else "",
+                    held_open=self._held_open(job),
                     seen_approval=tuple(key for key, value in approvals.items()
                                         if page and value.get("shown") == page
                                         and value.get("preview_version") == xperfect.APPROVAL_PREVIEW_VERSION)))
             saved = jobs.get(job) or saved  # (as it is now: they may have answered while this waited)
-            approvals = {key: value for key, value in (saved.get("approvals") or {}).items()  # (an answered one is gone:
-                         if value["expires_at"] > time.time()}                                  # never put back)
+            approvals = self.live_approvals(saved)  # (an answered one is gone: never put back)
             if not (offer := outcome.get("approval")):
                 if (saved.get("approvals") or saved.get("asking")) and not self.live_approvals(saved) \
                         and not saved.get("question"):  # (a Worker's own question told to them is still asked)
@@ -4226,28 +4448,34 @@ class Workers(Toolset):
             if request in _REFUSED:  # (refused for them a moment ago: xPerfect has not dropped it yet)
                 await asyncio.sleep(1.0)
                 continue
+            offer["asked_at"] = (approvals.get(request) or {}).get("asked_at") or time.time()
+            offer["sentence"] = outcome["approval_sentence"]
+            if (offer.get("kind") == "fetch" and "fetch" in (saved.get("allowed_kinds") or []) and not offer.get("each_time")
+                    and (address := outcome.get("approval_address")) and not await xperfect.reaches_public(address)):
+                offer["each_time"] = True  # (a name of this Mac or a machine around it)
             if (offer.get("kind") in (saved.get("allowed_kinds") or []) and offer.get("kind") in self.JOB_SCOPES
+                    and not offer.get("each_time")
                     and "allow_once" in offer["choices"] and offer.get("preview_complete") is True):
                 try:  # (they allowed this kind for the rest of this job: answered for them, and kept in the log)
                     await xp.answer(conversation, request[:10], "Allow once", approval=offer)
+                    jobs.amend(job, answered_at=time.time())
                     self.record("worker", event="answered", job=job, choice="Allowed for this job", request_kind=offer["kind"],
                                 request_hash=offer["request_hash"])
                     continue
                 except (RuntimeError, httpx.HTTPError) as e:  # (it is asked as any other request instead)
                     self.record("worker", event="allow_for_job_failed", job=job, why=str(e)[:160])
-            approvals[request] = offer
-            if not jobs.amend(job, approvals=approvals, asking=True):
+            if not self._ask(job, offer):
                 break
             if request not in _REFUSAL_ARMED:  # (once per request, whether or not anyone sees it)
                 _REFUSAL_ARMED.add(request)
                 self._track(asyncio.create_task(self._refuse_unanswered(
-                    queen, job, xp, conversation, offer, outcome["approval_sentence"])))
+                    queen, job, xp, conversation, offer, outcome["approval_sentence"]), name="refuse"))
             if not queen.present():
                 await asyncio.sleep(1.5)
                 continue
             code = offer["request_id"][:10]
             history = outcome["approval_sentence"]
-            mac = "Approve in Viventium on this Mac.\n" if "allow_once" in offer["choices"] else ""
+            mac = "Approve in Viventium AI on this Mac.\n" if "allow_once" in offer["choices"] else ""
             sentence = outcome["approval_sentence"]
             remote = f"{sentence}\n\n{mac}Reply Deny {code} to refuse."
             show = getattr(queen, "show_approval", None)
@@ -4257,28 +4485,52 @@ class Workers(Toolset):
             if show and getattr(queen, "channel", "") == "telegram":
                 await show(remote, history)
             elif show:
-                shown = await show(remote, history, local_text=sentence, native_request=outcome["approval_request"],
+                address = outcome.get("approval_address")  # (whole, on this Mac's own page only)
+                shown = await show(remote, history, local_text=f"{sentence}\n{address}" if address else sentence,
+                                   native_request=outcome["approval_request"],
                                    approval={"code": code, "expires_at": offer["expires_at"],
                                              "choices": list(offer["choices"]),
                                              **({"job_scope": scope[0]} if (scope := self.JOB_SCOPES.get(offer.get("kind") or ""))
-                                                and "allow_once" in offer["choices"] else {})})
+                                                and "allow_once" in offer["choices"] and not offer.get("each_time") else {})})
             if not shown:
                 jobs.amend(job, owner=None, approval_page_until=offer["expires_at"])
                 return {"state": "approval_on_page"}
-            approvals[request] = {**offer, "shown": page}
-            jobs.amend(job, approvals=approvals)
+            if request in self.live_approvals(jobs.get(job) or {}):  # (never one they answered while it was shown)
+                self._ask(job, {**offer, "shown": page})
         return {"state": "cancelled"}
 
+    def _ask(self, job: str, offer: dict) -> bool:
+        """Put a request on the job as open, beside those open on it now."""
+        return jobs.amend(job, approvals={**self.live_approvals(jobs.get(job) or {}), offer["request_id"]: offer},
+                          asking=True)
+
+    def _held_open(self, job: str):
+        """What xPerfect holds open for the job's Worker, at each look: a request it no longer has (its Worker was ended
+        and started again) is not open here either."""
+        def heard(held: set) -> None:
+            saved = jobs.get(job) or {}
+            had = saved.get("approvals") or {}
+            if had.keys() - held:
+                left = {key: value for key, value in had.items() if key in held}
+                jobs.amend(job, approvals=left, asking=bool(left or saved.get("question")))
+        return heard
+
     REFUSE_BEFORE = 4.0  # s before a request expires that nobody answered: refused for them, and said so
+    DENY_ONLY_WAIT = 60.0  # s from when it was asked for one they could only deny: it holds no Worker's place for longer
 
     async def _refuse_unanswered(self, queen, job: str, xp: XPerfect, conversation: str, offer: dict, sentence: str) -> None:
-        """A request nobody answers is refused for them a few seconds before it expires, and they are told. Refusing is
-        always safe; an expiry stops the Worker's whole job with no word of why (a tool whose effect
-        cannot be shown expired unanswered and a 15-minute job ended there). A refused Grok Worker stops too (two
-        lab runs), so the gain is an honest answer, never a rescued job: a job finishes with nobody there only when each
-        request can be shown and is of a kind they allowed for the job. Told on its own approval card when they are
-        there, else with the job's result when it is told (_follow)."""
-        await asyncio.sleep(max(0.0, offer["expires_at"] - time.time() - self.REFUSE_BEFORE))
+        """Silence is no answer: what they can allow waits for them (as long as xPerfect keeps it open, patch 0064). What
+        they could only deny, and what is about to expire, is refused for them, and they are told. Refusing is always
+        safe; an expiry stops the Worker's whole job with no word of why (a tool whose effect cannot be shown expired
+        unanswered and a 15-minute job ended there). A refused Grok Worker stops too (two lab runs), so the gain is an
+        honest answer, never a rescued job. Told on its own approval card when they are there, else with the job's
+        result when it is told (_follow)."""
+        now = time.time()
+        wait = offer["expires_at"] - now - self.REFUSE_BEFORE
+        if "allow_once" not in offer["choices"]:  # (asked long ago, her page closed since: seen on its card, then refused)
+            left = offer.get("asked_at", now) + self.DENY_ONLY_WAIT - now - self.REFUSE_BEFORE
+            wait = min(wait, max(self.REFUSE_BEFORE, left))
+        await asyncio.sleep(max(0.0, wait))
         current = jobs.get(job) or {}
         if offer["request_id"] not in self.live_approvals(current) or current.get("state") in (*jobs.STOPPING, "stopped"):
             return  # (answered, or the job ended)
@@ -4317,8 +4569,7 @@ class Workers(Toolset):
         """The approval requests still open on a job: not answered (answered ones are dropped at once) and not expired.
         A 15-minute task: answered and expired requests stayed on the job, so it read as "waiting for their
         answer to its question" with no question, and her correction was refused for the rest of the job."""
-        return {key: value for key, value in (job.get("approvals") or {}).items()
-                if isinstance(value, dict) and value.get("expires_at", 0) > time.time()}
+        return jobs.open_questions(job)
 
     @staticmethod
     def approval_choice(text: str) -> tuple[str, str] | None:
@@ -4335,30 +4586,30 @@ class Workers(Toolset):
             return None
         answer, code = parsed
         matches = [(job, offer) for job in jobs.open_jobs()
-                   for offer in (job.get("approvals") or {}).values()
-                   if offer["request_id"][:10] == code and offer["expires_at"] > time.time()]
+                   for offer in self.live_approvals(job).values() if offer["request_id"][:10] == code]
         if len(matches) != 1:
             return "That approval request is no longer open."
         job, offer = matches[0]
         if jobs.retire_plan(job["job_id"]):
             return jobs.PLAN_RETIRED
-        scope = self.JOB_SCOPES.get(offer.get("kind") or "")
+        scope = None if offer.get("each_time") else self.JOB_SCOPES.get(offer.get("kind") or "")
         if answer == "Allow for this job" and not scope:
             return "This request can only be allowed once."
         if answer != "Deny" and (not local_page or offer.get("shown") != local_page):
-            return "Approve in Viventium on this Mac."
+            return "Approve in Viventium AI on this Mac."
         try:  # (allowing for the job answers this request once, natively; later ones of the kinds it names, in _settle)
             await self._at(job).answer(job["conversation_id"], code, "Deny" if answer == "Deny" else "Allow once",
                                        approval=offer)
         except RuntimeError as exc:
             return str(exc)
         except httpx.HTTPError:
-            return "Viventium could not confirm that the reply reached the Worker."
+            return "Viventium AI could not confirm that the reply reached the Worker."
+        job = jobs.get(job["job_id"]) or job  # (as it is now: another may have been asked while this one went)
         open_ = {key: value for key, value in self.live_approvals(job).items() if key != offer["request_id"]}
         kinds = sorted({*(job.get("allowed_kinds") or []), *scope[1]}) if answer == "Allow for this job" else \
             job.get("allowed_kinds") or []
         jobs.amend(job["job_id"], approvals=open_, asking=bool(open_ or job.get("question")), allowed_kinds=kinds,
-                   declined=answer == "Deny")
+                   answered_at=time.time(), declined=answer == "Deny")
         self.record("worker", event="answered", job=job["job_id"], choice=answer,
                     **({"scope": scope[0]} if answer == "Allow for this job" else {}))  # (what they pressed, in words)
         if answer == "Allow for this job":
@@ -4608,14 +4859,24 @@ class Workers(Toolset):
             on = rounds.runs_on(jobs.get(job))  # (the Worker it waits on: a wait said on one it fell back from is not this)
             told = (jobs.get(job) or {}).get("state") == jobs.ROOM_OUT  # (its wait already said: it stays said)
             if not jobs.amend(job, **({} if told else {"state": "queued"}),
-                              waiting={"reason": info.get("reason") or "", "since": time.time(),
+                              waiting={"reason": self._room(info), "since": time.time(),
                                        "class": (info.get("facts") or {}).get("class", ""), "on": on}):
                 return  # (cancelled meanwhile)
-            self.record("worker", event="waiting", job=job, why=info.get("reason", ""))
+            self.record("worker", event="waiting", job=job, why=self._room(info))
             if job not in self._watching and hasattr(xp, "wait_reason"):
                 self._watching.add(job)
                 self._track(asyncio.create_task(self._watch_wait(job, xp, conversation)))
         return heard
+
+    @staticmethod
+    def _room(info: dict) -> str:
+        """Why a job waits for room; when every place is taken, also how many of those wait for an answer: that is what
+        the person can do about it."""
+        why = info.get("reason") or ""
+        if (info.get("facts") or {}).get("class") != "family_lane":
+            return why
+        asked = sum(bool(jobs.open_questions(job)) for job in jobs.open_jobs())
+        return why + (f", and {asked} wait{'s' if asked == 1 else ''} for an answer" if asked else "")
 
     async def _watch_wait(self, job: str, xp: XPerfect, conversation: str) -> None:
         """A job held for room: once xPerfect no longer holds it (its run started, or ended), it is no longer waiting, and
@@ -4635,8 +4896,8 @@ class Workers(Toolset):
                         {"clear": ("result", "plain_result", "told", "telling"), "version": None}
                         if saved.get("state") == jobs.ROOM_OUT else {}))
                     self.record("worker", event="room", job=job)
-                elif info.get("reason") and info["reason"] != saved["waiting"].get("reason"):
-                    jobs.amend(job, waiting={**saved["waiting"], "reason": info["reason"]})
+                elif (why := self._room(info)) and why != saved["waiting"].get("reason"):
+                    jobs.amend(job, waiting={**saved["waiting"], "reason": why})
         finally:
             self._watching.discard(job)
 
@@ -4745,11 +5006,26 @@ class Workers(Toolset):
         jobs.release()  # Telegram (always on) adopts what is still running
         await super().aclose()
 
+    def starting(self) -> bool:
+        return any(task.get_name() == "worker-start" and not task.done() for task in self.tasks)
+
+    async def let_go(self, queen: "Queen") -> None:
+        """As at a hang-up, in a conversation that waits for a return (call/agent.py gives_back): what it follows and holds
+        untold is free for another channel. Back in it, resume takes up what nobody took. A request that stands open is
+        still refused in time from here: another channel may not take its job before it expires (jobs.claim)."""
+        for task in list(self.tasks):
+            if task.get_name() != "refuse":
+                task.cancel()
+        self.following.clear()
+        queen.untold.clear()
+        queen.untold_v.clear()
+        await asyncio.to_thread(jobs.release)
+
 
 @function_tool()
 async def read_viventium_guide() -> dict[str, str | dict[str, str | bool]]:
-    """Look up product facts before answering questions about Viventium, including what makes it different,
-    Settings, Personality, Feelings, voice, modes and where data goes."""
+    """Look up product facts before answering questions about the app: what makes it different, Settings,
+    Personality, Feelings, voice, modes and where data goes. Never for who you are: that you answer yourself."""
     guide = (HERE / "viventium-guide.md").read_text(encoding="utf-8")
     facts = dict(section.strip().split("\n", 1) for section in guide.split("\n## ")[1:])
     return {"features": facts["What it does"].strip(), "settings": facts["Settings"].strip(),
@@ -4759,11 +5035,25 @@ async def read_viventium_guide() -> dict[str, str | dict[str, str | bool]]:
                         "processing": facts["Processing"].strip()}}
 
 
+def _folder_names(folder: Path) -> tuple[int, list[str]]:
+    """How many entries a folder holds, and up to 60 names of them, in order: of a full one what was changed last, a hidden
+    one after every other. One that goes meanwhile (a download that ends) counts as the oldest."""
+    def changed(entry: Path) -> tuple[bool, float]:
+        try:
+            return not entry.name.startswith("."), entry.lstat().st_mtime
+        except OSError:
+            return False, 0.0
+    entries = list(folder.iterdir())
+    last = sorted(entries, key=changed)[-60:] if len(entries) > 60 else entries
+    return len(entries), [f"{life.summary_label(entry, entry.name)}{'/' if entry.is_dir() else ''}" for entry in sorted(last)]
+
+
 @function_tool()
 async def read_file(ctx: RunContext, path: str) -> str:
     """Read a text file on this Mac right now, or list a folder: whenever the user wants to know what
-    a file or folder holds. Instant, and it never changes anything. To change files, search widely or
-    do anything more, use hand_off_to.
+    a file or folder holds, or what a note of theirs says (their list, a plan) that you do not have
+    yet: list ~/Documents, then read the one that fits. Instant, and it never changes anything. To
+    change files, search widely or do anything more, use hand_off_to.
 
     Args:
         path: The full path, e.g. ~/notes.txt or ~/Documents (as the user gave it), or a past
@@ -4791,9 +5081,9 @@ async def read_file(ctx: RunContext, path: str) -> str:
               if agent is not None and attachments.from_files(getattr(agent, "chat_ctx", None), path) else "")
     try:
         if target.is_dir():
-            entries = sorted(target.iterdir())
-            shown = [f"{life.summary_label(entry, entry.name)}{'/' if entry.is_dir() else ''}" for entry in entries[:60]]
-            return f"{target} holds {len(entries)} items: " + ", ".join(shown) + (" …" if len(entries) > 60 else "")
+            count, shown = await asyncio.to_thread(_folder_names, target)
+            return f"{target} holds {count} items: " + ", ".join(shown) + (
+                " … (only the 60 changed last; a Worker can search the rest)" if count > 60 else "")
         with target.open("rb") as f:
             data = f.read(12_000)
     except FileNotFoundError:
@@ -5009,6 +5299,8 @@ class Queen(Agent):
     # Whether they may have left this channel though it still counts them there (call/agent.py away: a call page hidden, or
     # muted with nothing from them for a while): a result told then is never marked told on that guess. None: never.
     away = None
+    # Her greeting, being written since her page opened (call/agent.py greeting_ready), for greet. None: nothing is.
+    opening: asyncio.Task | None = None
 
     def __init__(self, history: list[dict] | None = None, call_id: str = "", record=None,
                  channel: str = "call", show=None, mode: str = "call", present=None, extra_tools=None,
@@ -5095,7 +5387,8 @@ class Queen(Agent):
         self._first_index = 0
         self._first_playing = False
         self._direct_replies = weakref.WeakSet()
-        self._tools_sent, self._ahead = None, None  # (see _read_ahead)
+        self._tools_sent, self._ahead, self._near = None, None, None  # (see _read_ahead)
+        self.opening_words = asyncio.Event()  # (the first words of the one being written, opening, are there)
         # Drafts of her reply that LiveKit starts at their words' transcript, before their turn has ended (preemptive
         # generation, on a mind that decides its own tools): a reply's id -> the words and the notes it was asked with
         # (Queen._draft); kept only when their turn asks the same (Queen._adopt). And the last per-turn memory lookup.
@@ -5308,8 +5601,12 @@ class Queen(Agent):
         to read your new words. Her model server (Ollama 0.40 on this model) can reuse what it has read only up
         to the exact end of an earlier request, and each turn's notes go in just before your words, so without
         this every reply re-read her tools and the whole conversation: 2,000 tokens and 0.7 to 0.8 s at the
-        start of a call, more as it grows. Local model only: a cloud Queen caches by prefix."""
-        if os.environ.get("QUEEN", "ollama") != "ollama" or getattr(self, "_activity", None) is None:
+        start of a call, more as it grows. This Mac's model only: a cloud Queen caches by prefix. The same while it
+        stands in for her chosen mind (_stands_in), asked itself, never through that mind: in a call at a limit it read
+        12,000 to 21,000 tokens again for every answer, 7.9 to 16.8 s to her first word."""
+        own = os.environ.get("QUEEN", "ollama") == "ollama"
+        if getattr(self, "_activity", None) is None or not own and (_mind_backup_available(os.environ["QUEEN"]) != "local"
+                or self.channel == "call" and os.environ.get("CALL_QUEEN")):  # (a call's own mind answers there)
             return
         if self._ahead is not None and not self._ahead.done():
             self._ahead.cancel()
@@ -5317,6 +5614,8 @@ class Queen(Agent):
         async def read() -> None:
             try:
                 from livekit.agents.voice.generation import update_instructions  # (as the pipeline places them)
+                if not own and not MIND["aside"] and not await asyncio.to_thread(_stands_in):
+                    return
                 chat = for_model(self.chat_ctx, call=self.channel == "call")  # (as her next answer's own step will: the same messages, the same
                 attachments.settle(chat)         # pictures, so the same start)
                 update_instructions(chat, instructions=self.instructions, add_if_missing=True)
@@ -5326,7 +5625,9 @@ class Queen(Agent):
                 tools = lk_llm.ToolContext(activity.tools).flatten() if activity is not None else self._tools_sent
                 if not self._worker_sign_in_required:
                     tools = [tool for tool in tools or () if tool.id != "worker_sign_in_told"]
-                async with self.session.llm.chat(chat_ctx=chat, tools=tools, extra_kwargs={"max_tokens": 1}) as stream:
+                if not own and self._near is None:
+                    self._near = _mind_backup("local")
+                async with (self.session.llm if own else self._near).chat(chat_ctx=chat, tools=tools, extra_kwargs={"max_tokens": 1}) as stream:
                     async for _ in stream:
                         pass
             except asyncio.CancelledError:
@@ -5508,7 +5809,7 @@ class Queen(Agent):
                     accounts.mind_first_failure(error)
                 log.info("first greeting draft unavailable: %s", type(error).__name__)
             if not self.first_segments:
-                chat_ctx.add_message(role="system", content=greeting.FIRST_CLOSE)
+                chat_ctx.add_message(role="system", content=greeting.first_close(self._first_instructions))
                 async for chunk in bounded(Agent.default.llm_node(self, chat_ctx, [], ModelSettings())):
                     yield chunk
                 return
@@ -5556,8 +5857,8 @@ class Queen(Agent):
         """The notes for a draft of her reply (LiveKit's preemptive generation: her mind starts at their words' transcript,
         while the end of their turn is still being judged, so her first words come sooner). They are the notes their turn
         would get now (_turn_notes and _turn_memory, peeking: nothing is taken or marked). None, and nothing is asked, where
-        their turn would change her context first (a result being told or untold) or another path decides (Wing or
-        Listen only, her backup answering, a mind given a check): then she answers after their turn, as always."""
+        their turn would change her context first (a result being told or untold) or another path decides (Quiet or
+        Listen, her backup answering, a mind given a check): then she answers after their turn, as always."""
         if not self.drafting():
             return None
         his = next((item for item in reversed(chat_ctx.items) if item.type == "message" and item.role == "user"), None)
@@ -5914,7 +6215,7 @@ class Queen(Agent):
         any of its tool calls runs (_observed_mind reports it before the chunk goes on), on every path its backup
         answers: her mind set aside, its key unavailable, or a request it was never asked (no plan authority), where
         MIND["aside"] stays False. A reply's id is its own session's, so only the Queen it belongs to ever reads it."""
-        if by == "backup":
+        if by == "backup" or (by == "sibling" and not decides(SIBLING["provider"], SIBLING["model"])):
             self._aside_made(speech)
         if why == NOT_ASKED:  # (her plan was not asked: nothing changed to tell, and no "answering again" after it. Recorded:
             return            # "is answering for now: ChatGPT is not answering", the plan fine)
@@ -5953,13 +6254,16 @@ class Queen(Agent):
         task.add_done_callback(self._telling_tasks.discard)
         return task
 
-    def _mind_moved(self) -> None:
+    def _mind_moved(self, checked: bool = False) -> None:
         """Her online mind was set aside while a turn of their is being answered: its backup on this Mac answers, and gets
         the check it needs, asked now (an in-flight fallback: LiveKit tries the backup only after the first fails). The
-        reply it happened in is the backup's from then on (Queen._decided)."""
-        if MIND["aside"]:
+        reply it happened in is the backup's from then on (Queen._decided). checked: it is a reply still under way on a
+        mind another was chosen for meanwhile (_aside): the work they asked for in it starts all the same."""
+        checked = checked or MIND["aside"] or MIND.get("checked")  # (or another of theirs that is checked too)
+        if checked:
             self._aside_made(_speech_now(self))
-        if MIND["aside"] and not self._worker_sign_in_required and self._words.get("turn") == self.turn and self._gate is None \
+        if checked and not self._worker_sign_in_required and self._words.get("turn") == self.turn and self._gate is None \
+                and self._words.get("check") is None \
                 and not (self._words.get("speech") is not None and self._words["speech"].done()):
             self._ask_check(self._words, mid=True)
 
@@ -5997,6 +6301,16 @@ class Queen(Agent):
             his = "" if item.get("files") and item["text"] == attachments.reference_text(item["files"]) else item["text"]
             if text := "\n".join(filter(None, [his, *attachments.lines(item.get("files"))])):
                 chat_ctx.add_message(role="user", content=text, extra={"said": his, **row, **({"files": item["files"]} if item.get("files") else {})}, **when)
+
+    async def update_tools(self, tools) -> None:
+        """Her tools change (Talk on or off, another mind chosen). LiveKit keeps, of what she called before, only the calls
+        of the agent's own tools, and her Workers' are the session's: her hand-offs and what came of them were gone from her
+        conversation each time. They stay, wherever a tool of hers now has that name."""
+        before = list(self._chat_ctx.items)
+        await super().update_tools(tools)
+        if getattr(self, "_activity", None) is not None:
+            known = {item.id for item in before}
+            await self.update_chat_ctx(ChatContext(before + [item for item in self._chat_ctx.items if item.id not in known]))
 
     async def update_instructions(self, instructions) -> None:
         await super().update_instructions(instructions)
@@ -6088,7 +6402,7 @@ class Queen(Agent):
                 await self._quiet(settled)  # the user speaks first? Their answer comes first; this one after
                 while not self.present() or (self.mode == "call" and self.call_mode == "listen"  # nobody there to hear
                                              and self.result_voice is None):  # it (a call dropped, a Telegram with no
-                    await asyncio.sleep(1.0)  # owner yet), or Listen only where the call cannot show it unspoken
+                    await asyncio.sleep(1.0)  # owner yet), or Listen where the call cannot show it unspoken
                 if self.untold and not self.telling:
                     job, result = self.untold.pop(0)  # one per reply: its words are its own
                     popped = job
@@ -6431,7 +6745,7 @@ class Queen(Agent):
             if self.offer_worker_file:  # (offered with her reply, by their receipts: what her judge is told went, _said)
                 presenting["offered"] = [Path(ref["path"]).name for ref in offers.values()]
         if plain and (not self.present() or (self.mode == "call" and self.call_mode == "listen")):
-            self.tell(job, result, version)  # (Listen only, or nobody there, since it was taken: it waits, _deliver)
+            self.tell(job, result, version)  # (Listen, or nobody there, since it was taken: it waits, _deliver)
             return
         if plain or (os.environ.get("QUEEN") == "chatgpt_plan" and not _mind_backup_available("chatgpt_plan")):
             presenting["verbatim"] = True
@@ -6446,7 +6760,7 @@ class Queen(Agent):
             if declares and not self.untold and not await asyncio.to_thread(another_untold, job):
                 mark, tools = "", [t for t in tools if t != "told"]
                 presenting["decides"] = False
-            if not self.present():  # (nobody there for it now, as its way out was readied: they left, or picked Listen only
+            if not self.present():  # (nobody there for it now, as its way out was readied: they left, or picked Listen
                 self.tell(job, result, version)  # where nothing is shown, call/agent.py someone_to_tell; it waits, _deliver)
                 return
             presenting.update(channel=self.channel, away=self._away(saved), at=time.time())  # (as it is when told: if so, its delivery never
@@ -6929,9 +7243,29 @@ class Queen(Agent):
         if already_opened:
             pass  # the first greeting or the user's own turn opened the room
         elif self.mode == "call" and self.call_mode == "talk":  # (beside you, only listening, or typed to: she arrives quietly)
-            if line := greeting.kept():  # written ahead by her own mind when the conversation paused: said at once
+            began, line = time.monotonic(), greeting.kept()
+            draft = self.opening
+            if not line and draft is not None and draft.cancelled():
+                line = None  # (given up since the microphone went on: they began, so she listens)
+            elif not line and draft is not None and not draft.done():
+                # Being written since her page opened (call/agent.py): that one is waited for, never a second one begun.
+                # Said by the same rule as a line written now: an online mind's if its first words come within
+                # greeting.WAIT, this Mac's whenever it is there.
+                words = asyncio.ensure_future(self.opening_words.wait())
+                await asyncio.wait({draft, words}, return_when=asyncio.FIRST_COMPLETED,
+                                   timeout=None if os.environ.get("QUEEN", "ollama") == "ollama" else greeting.WAIT)
+                words.cancel()
+                if self.opening_words.is_set():
+                    await asyncio.wait({draft})
+                line = greeting.kept()
+                if (not line and (not draft.done() or draft.cancelled())  # (late, or they began: she listens)
+                        or (self.mode, self.call_mode) != ("call", "talk")):  # (or another mode was chosen meanwhile)
+                    line = None
+            if line is None:
+                self.record("greeting", ahead=False, said=False)
+            elif line:  # written ahead by her own mind when the conversation paused: said at once
                 greeting.used()
-                self.record("greeting", ahead=True)
+                self.record("greeting", ahead=True, waited=round(time.monotonic() - began, 2))
                 await delivery.say_greeting(self.session, line)
             elif os.environ.get("QUEEN", "ollama") == "ollama":  # this Mac's mind writes it now: it starts in 0.2 s
                 feels = await feelings.capsule(self.call_id, self.turn, "")
@@ -7226,6 +7560,8 @@ class Queen(Agent):
         if MIND["aside"] and os.environ.get("QUEEN_FALLBACK") != "openai":
             add(f"Your usual mind is not answering right now, so {os.environ.get('MEMORY_MODEL', 'the model')} on this Mac "
                 "is answering for you.")
+        elif by := MIND.get("by"):  # (what she runs on, asked now: her instructions name her chosen mind)
+            add(f"Your usual mind is not answering right now, so {connection_name(*by).split(' (')[0]} is answering for you.")
         # Her roster of work still running, every turn, so she always sees and controls it (main
         # Viventium's Parallel Work contract): with it in view she used cancel_job instead of only saying so.
         # Running or queued as xPerfect really runs them: in admission order, as many at once as it has room for.
@@ -7356,17 +7692,17 @@ class Queen(Agent):
 
     async def on_user_turn_completed(self, turn_ctx, new_message) -> None:
         text = new_message.text_content or ""
-        # Their words hold her until they are a turn of hers or not (Wing's check, too, however long it takes), by their
+        # Their words hold her until they are a turn of hers or not (Quiet's check, too, however long it takes), by their
         # speech's own marker; then they let go, whatever came of them: a turn of hers, or a reply still running from
-        # before, keeps its own (Listen and Wing once released a live turn's marker).
+        # before, keeps its own (Listen and Quiet once released a live turn's marker).
         feelings._mark_speech(self.call_id)
         try:
-            if self.mode == "call" and self.call_mode == "listen":  # Listen only: heard and kept, never answered
+            if self.mode == "call" and self.call_mode == "listen":  # Listen: heard and kept, never answered
                 await self.heard(text)
                 await _tell_quiet(self, "listen", text, new_message.id)
                 raise StopResponse()
             if self.mode == "call" and self.call_mode == "wing" and not await self.spoken_to(text):
-                await self.heard(text)  # Wing: words meant for someone else are kept, and she stays quiet
+                await self.heard(text)  # Quiet: words meant for someone else are kept, and she stays quiet
                 await _tell_quiet(self, "wing", text, new_message.id)
                 raise StopResponse()
             before = {item.id for item in turn_ctx.items}
@@ -7376,7 +7712,7 @@ class Queen(Agent):
             feelings._end_speech(self.call_id)
 
     async def spoken_to(self, text: str) -> bool:
-        """Wing mode's one question, asked of her own model: were these words said to her? Only a yes is a yes. With no
+        """Quiet mode's one question, asked of her own model: were these words said to her? Only a yes is a yes. With no
         answer in time she stays quiet and keeps the words as heard, and the page says so. (If no answer counted as
         yes, a slow model would have her answer words meant for someone else.)"""
         said = self._talk(4)  # (their own words, never what a file says)
@@ -7404,7 +7740,7 @@ class Queen(Agent):
         """A reply was just made (every channel calls this on speech_created): if it answers words that
         prepare just saw, link them, and settle them (and any owed words it was shown) when it ends. began: when it was
         begun (a kept draft: when it was drafted), else now."""
-        if MIND["aside"]:  # (made while her backup answers: judged as the backup's, Queen._decided)
+        if MIND["aside"] or MIND.get("checked"):  # (made while her backup answers: judged as the backup's, Queen._decided)
             self._aside_made(speech)
         answering, self._answering = self._answering, None
         if answering is not None and time.monotonic() - answering[0] > LINK_WINDOW:  # (their words' reply never came:
@@ -7445,8 +7781,21 @@ class Queen(Agent):
                     self.subconscious.after(round_turn)
         speech.add_done_callback(settle)
 
+    async def mind_changed(self) -> None:
+        """Another mind was chosen in the middle of this conversation (brain/live_mind.py): her tools as that one gets them
+        (__init__): told, a reminder's channel and how a job is told, only for a mind that decides its own tools."""
+        own = mind_decides(now=False)
+        for workers in {self._workers, *self.session.tools} if self._workers else self.session.tools:
+            if isinstance(workers, Workers):
+                workers.mind_changed()
+        kept = [tool for tool in self.tools if tool not in (told, schedule, schedule_here)]
+        await self.update_tools([*kept, schedule if own else schedule_here, *([told] if own else [])])
+
     async def on_exit(self) -> None:
         feelings._end_turn(self.call_id)
+        if self._near is not None:
+            self._ahead.cancel()
+            await self._near.aclose()
 
     # -- The Subconscious: a round after every answer (brain/rounds.py), and her own thoughts coming back --
 
@@ -7597,7 +7946,7 @@ class Queen(Agent):
         if not all(self.subconscious.stands(getattr(t, "refs", []) or []) for t in thoughts):
             return "forgotten"  # (made from what they asked to forget since: never said; its note in her context is empty)
         if not self.present() or (self.mode == "call" and self.call_mode != "talk"):
-            return "kept"  # (Wing speaks only when spoken to; Listen only never speaks)
+            return "kept"  # (Quiet speaks only when spoken to; Listen never speaks)
         mine = "\n\n".join(f"{t.name}: {t.text}" for t in thoughts)
         system = (HERE / "modes" / "surfacing_gate.md").read_text().split("\n---\n", 1)[-1].strip()
         # Whole lines (before, each was cut at 400 characters, so a caution she had already given further on looked
@@ -7925,7 +8274,9 @@ def work_states(slots: int) -> list[tuple[dict, str]]:
         elif job.get("state") in ("stopping", "stopped"):
             out.append((job, job["state"]))
         elif job.get("asking") and (job.get("question") or job.get("approval") or Workers.live_approvals(job)):
-            out.append((job, f'waiting for their answer to its question: "{job.get("output") or job.get("result", "")}"'))
+            asked = " ".join(value["sentence"] for value in Workers.live_approvals(job).values() if value.get("sentence"))
+            out.append((job, 'waiting for their answer to its question: '
+                        f'"{asked or job.get("output") or job.get("result", "")}"'))
         elif "result" in job:
             out.append((job, _settled_state(job, told)))
         elif job.get("unreachable_since"):
@@ -8186,12 +8537,12 @@ def mind_silent_words(streak: int, *, speech=None) -> str:
     # on this Mac, which needs no connection, that is not why there is no reply)
     mind = os.environ.get("QUEEN", "ollama")
     if mind != "ollama" and _mind_backup_available(mind) != "local" and mac_offline():
-        return ("This Mac is not online, and Viventium's mind needs a connection, so there is no reply. It answers again "
+        return ("This Mac is not online, and Viventium AI's mind needs a connection, so there is no reply. It answers again "
                 "once this Mac is back online.")
     from core import accounts
     if streak + (1 if accounts.mind_down() else 0) < 2:
-        return "Viventium's mind did not answer, so there is no reply. Ask again."
-    return ("Viventium's mind is still not answering, so there is no reply. It may not be able to start here: in Settings, "
+        return "Viventium AI's mind did not answer, so there is no reply. Ask again."
+    return ("Viventium AI's mind is still not answering, so there is no reply. It may not be able to start here: in Settings, "
             "Brain, choose another Conscious mind.")
 
 
@@ -8230,7 +8581,9 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                 raise APITimeoutError(f"her mind's step {why}", retryable=False) from None
             except Exception as error:  # (her model's own error, after its retries)
                 MIND_FAILED["at"] = time.time()
-                if record_mind and plan_auth.current.get() is not None and (
+                alone = (_WAITING.get() or {}).get("later") is False  # (a check-in: nobody asked, so its failure is no
+                # message of hers; the next one is asked, core/routines.py)
+                if record_mind and not alone and plan_auth.current.get() is not None and (
                         notice := chatgpt_sign_in.STOP_WORDS.get(getattr(error, "plan_state", ""))):
                     accounts.mind_first_failure(error)
                     # Preserve any text already spoken. The provider error is
@@ -8714,7 +9067,7 @@ def own_setup(*, worker_sign_in_required: bool = False) -> str:
     hand off what is hers to keep (an ask to remember something: 6/10, as without any note, against 10/10 without that
     line), and so did "settings" in the heading (3/6). "" when it cannot be read (never a failed start)."""
     try:
-        from settings import catalog
+        from settings import catalog, models
         parts, env, said = catalog.PARTS, os.environ, []
 
         def named(part: str, **match: str) -> dict | None:
@@ -8729,8 +9082,12 @@ def own_setup(*, worker_sign_in_required: bool = False) -> str:
             said.append(f"Your mind, the one thinking now: {mind['model']} ({where(mind)}"
                         + (f", {catalog.EFFORT.get(effort, effort).lower()} effort" if effort and effort != "none" else "") + ").")
             backup = next((o for o in parts["mind"]["options"] if o["where"] == "mac"), None)
+            # (their other subscriptions this process goes on with first: _text_mind)
+            others = [o["model"] for name in NEXT if (o := models.chosen_mind(name, env))]
             if env.get("QUEEN_FALLBACK") == "local" and mind["where"] != "mac" and backup:
-                said.append(f"When it does not answer, {backup['model']} on this Mac answers for you.")
+                others.append(f"{backup['model']} on this Mac")
+            if others and mind["where"] != "mac":
+                said.append(f"When it does not answer, {', then '.join(others)} answers for you.")
         if ears := named("listen", STT=env.get("STT", "")):
             said.append(f"Your ears: {ears['title']} ({where(ears)}).")
         if voice := named("talk", TTS=env.get("TTS", "")):

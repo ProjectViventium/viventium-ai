@@ -42,7 +42,42 @@ final class Paired {
 
     /// A room that actually connected determines the preferred route for later launches.
     private var firstAway: Bool { pendingScan ? viaAway : away != nil && kept.string(forKey: "way") == "away" }
-    private(set) var problem: Problem?
+    private(set) var problem: Problem? { didSet { if let problem, problem != .unreachable { dropTap() } } }
+    /// A mode tapped on the opening screen, before the page stands: kept for the page, which starts it by itself the moment
+    /// she is here (call/ui/lib/native-call.ts whenHere). A second tap takes it back; no microphone opens meanwhile.
+    private(set) var tapped: String?
+    @ObservationIgnored private var tappedUntil = ContinuousClock.now
+    /// What the page itself keeps now, and until when: the page may be lost before its call begins (roomLost).
+    @ObservationIgnored private var held: (mode: String, until: ContinuousClock.Instant)?
+
+    func tap(_ mode: String) { keep(tapped == mode ? nil : mode, until: .now + .seconds(20)) }
+
+    private func keep(_ mode: String?, until: ContinuousClock.Instant) {
+        tapped = mode
+        tappedUntil = until
+        guard mode != nil else { return }
+        Task { [weak self] in
+            try? await Task.sleep(until: until, clock: .continuous)
+            if let self, self.tappedUntil == until { self.tapped = nil }
+        }
+    }
+
+    func dropTap() { (tapped, held) = (nil, nil) }
+
+    /// Once, for the page, with the milliseconds it is still good for.
+    func takeTap() -> (mode: String, left: Int)? {
+        defer { tapped = nil }
+        let left = ContinuousClock.now.duration(to: tappedUntil)
+        guard let tapped, left > .zero else { return nil }
+        return (tapped, Int(left / .milliseconds(1)))
+    }
+
+    /// The page's own word about its kept tap: "talk:15000" (a mode and its milliseconds), or "" when it is over.
+    func pageKeeps(_ word: Substring) {
+        let part = word.split(separator: ":")
+        held = part.count == 2 ? Int(part[1]).map { (String(part[0]), .now + .milliseconds(min(max($0, 0), 20_000))) } : nil
+    }
+
     private(set) var round = 0  // (each try again loads the page afresh)
     /// True from a scan, cold start or retry until the page loads or fails.
     private(set) var reaching = false
@@ -280,6 +315,7 @@ final class Paired {
         openedAt = link == nil ? nil : .now
         checkingNames = false
         round += 1  // (a new code on the same Mac pairs afresh too)
+        dropTap()
         if origin != address || named != scanned {  // A new issuer must tell us its own alternate.
             away = nil
         }
@@ -358,6 +394,8 @@ final class Paired {
     func roomLost(onPeer: Bool) {
         guard problem == nil else { return }
         if calling { afterCall = { $0.roomLost(onPeer: onPeer) }; return }
+        if let held, held.until > .now { keep(held.mode, until: held.until) }  // (for the page that comes)
+        held = nil
         if !viaAway, !onPeer, !preferNearby, address?.host?.hasSuffix(".local") == true,
            scanned != nil || root != nil {
             preferNearby = true

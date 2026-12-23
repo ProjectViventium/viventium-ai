@@ -45,8 +45,8 @@ def append(role: str, text: str, channel: str, call_id: str = "", files: list[di
     """One message into the log. Her replies are kept exactly as she wrote them, their outer spaces and line breaks too
     (literal text); his words and Worker results as they came, trimmed at their ends. The log is
     only ever appended to, so the row a message lands on is its one identity for her memory (every
-    reader carries it, a change names it): returned, 0 when nothing was kept. heard: words only heard (Wing,
-    Listen only), maybe not said to her, maybe someone else's: a summary says so. item: the live conversation's own id
+    reader carries it, a change names it): returned, 0 when nothing was kept. heard: words only heard (Quiet,
+    Listen), maybe not said to her, maybe someone else's: a summary says so. item: the live conversation's own id
     of the message (its row is found by it). file_offer links a delivery receipt to an existing offer.
     at: the event's time when a call queues the write off its audio loop. notice: a notice of Light's shown to the
     person (who answers for her mind, and why), kept with its line and read back to her mind as a fact, not her words."""

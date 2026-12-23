@@ -24,7 +24,7 @@ const FOUND: Record<string, string> = {
 
 // A subscription its provider refused (core/accounts "refused": most often a payment due): nothing to press here.
 const refusedBy = (name: string) =>
-  `Refused by ${name}, most often a payment due. Viventium tries it again by itself.`;
+  `Refused by ${name}, most often a payment due. Viventium AI tries it again by itself.`;
 
 // How the last sign-in for her chat ended, when it did not.
 const LAST: Record<string, string> = {
@@ -46,7 +46,7 @@ const CHATGPT_STATE: Record<string, string> = {
   sign_in: 'Log in again',
   refused: 'Plan access refused',
   revoked: 'Disconnected',
-  revocation_unconfirmed: 'Revocation unconfirmed',
+  revocation_unconfirmed: 'Disconnected',
   revoking: 'Disconnecting',
 };
 
@@ -413,7 +413,6 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
 function Company({
   account,
   roles,
-  usageNote,
   parts,
   open,
   onOpen,
@@ -421,7 +420,6 @@ function Company({
 }: {
   account: Account;
   roles: Uses;
-  usageNote: string;
   parts: VoiceParts;
   open: boolean;
   onOpen: (open: boolean) => void;
@@ -652,9 +650,9 @@ function Company({
   // Its second line, as every sign-in's: its plan if known, then how much is left; nothing known, "Signed in" (a problem
   // is said on its own line instead). A ChatGPT sign-in named by its company says its address here.
   const second = chatgpt?.checking
-    ? 'Checking chat plan…'
+    ? ''
     : linked
-      ? [chatgpt.plan, 'via Codex', plan?.line].filter(Boolean).join(' · ')
+      ? [chatgpt.plan, plan?.line].filter(Boolean).join(' · ')
       : plan?.on
         ? planLine(plan.plan_name || plan.job_plan_name, plan.line) ||
           (chatgpt?.email && chatgpt.email !== chatLabel ? chatgpt.email : '') ||
@@ -712,9 +710,9 @@ function Company({
     subRoles.length > 1
       ? `${subRoles.slice(0, -1).join(', ')} and ${subRoles[subRoles.length - 1]}`
       : subRoles[0];
-  const stopping = users ? `${users} will no longer use it` : 'Viventium stops using it';
+  const stopping = users ? `${users} will no longer use it` : 'Viventium AI stops using it';
   const removeSaid =
-    `Remove ${ownLabel}? ${stopping}${chatgptKept ? ', and Viventium ends the ChatGPT sign-in it made' : ''}.` +
+    `Remove ${ownLabel}? ${stopping}${chatgptKept ? ', and Viventium AI ends the ChatGPT sign-in it made' : ''}.` +
     (ownListed && plan?.on ? ` You stay signed in to ${name} on this Mac.` : '');
   // (this Mac's own sign-in of a company with a subscription; none for a key alone)
   const ownLine = (mind || plan) && (
@@ -740,7 +738,6 @@ function Company({
             <small className="vs-hint">{ask}</small>
           )}
           {!signing && off && <small className="vs-hint">{off}</small>}
-          {!signing && plan?.on && usageNote && <small className="vs-hint">{usageNote}</small>}
         </span>
         <span className="vs-co-acts">{planActs}</span>
         {subOn && (!signing || chatReady) && (
@@ -786,7 +783,6 @@ function Company({
         <Expand open={connecting && !chatgpt.pending}>
           <div className="vs-account-form">
             <div className="vs-kv">
-              <span className="vs-hint">{chatgpt.privacy}</span>
               {!!chatgpt.registrations?.length && (
                 <select
                   aria-label="ChatGPT account"
@@ -1073,13 +1069,6 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
       <span className="vs-name">{title}</span>
     </label>
   );
-  // How much is left, said once for the page: "No usage reported." only when no
-  // subscription has any report, so no report reads as zero left; a part not answering is said beside the reports.
-  const hasUsage = settings.accounts.some(
-    ({ plan }) => plan?.line || plan?.accounts.some((added) => added.line)
-  );
-  const usageNote =
-    settings.usage_status === 'partial' && hasUsage ? 'Some usage reports are unavailable.' : '';
   const parts = { talk: settings.parts.talk.name, listen: settings.parts.listen.name };
   const listed = settings.accounts.map((account) => ({
     account,
@@ -1108,7 +1097,6 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
             key={account.id}
             account={account}
             roles={roles}
-            usageNote={usageNote}
             parts={parts}
             open={open === account.id}
             onOpen={(now) => openOne(account.id, now)}
@@ -1216,7 +1204,7 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
             <p className="vs-blocked" role="status">
               <span>
                 macOS is asking whether Viventium AI may read its own folder. Until you allow it,
-                Viventium cannot start by itself.
+                Viventium AI cannot start by itself.
               </span>
               <button type="button" className="vs-act" onClick={() => save({ show: 'privacy' })}>
                 Show me where

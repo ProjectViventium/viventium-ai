@@ -26,7 +26,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from core import routines, schedules, xclock
+from core import offered, routines, schedules, xclock
 
 log = logging.getLogger("doorbell")
 ITEM = ("viventium-light", "schedule-doorbell")  # the Keychain item: service, account
@@ -108,6 +108,7 @@ def main() -> None:
     while True:
         try:  # her own routines, as they are set (the heartbeat's beat), also when the Scheduling page was never opened
             routines.ensure()
+            offered.refresh_soon(6 * 3600)  # (new models, also when no one opens Settings)
         except Exception:
             log.exception("routines")
         if xclock.on():

@@ -17,9 +17,11 @@ The plugin's own request, errors and language stay as they are: only the answer 
 """
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import re
+import time
 import wave
 
 FILLERS = frozenset(("thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching",
@@ -57,6 +59,33 @@ def ears(made, note, where):
 
     made._client = _As(client, audio=_As(client.audio, transcriptions=_As(transcriptions, create=create)))
     return made
+
+
+async def wake(made, note) -> None:
+    """This Mac's Whisper made ready before his first words. Left alone for an hour or two, macOS had put its model's memory
+    aside, and the first words of the next call waited for it: 6.1 s once, against 0.2 s. Half a second of silence, asked for with
+    the server's own voice filter off: with it on, silence is dropped before the model is ever read. What Whisper says of
+    it is thrown away. Never a provider's hearing: that one is asked only for his own words."""
+    client = getattr(made, "_client", None)
+    if os.environ.get("STT", "whisper_local") != "whisper_local" or client is None:
+        return
+    client = getattr(client, "_real", client)  # (not through heard(): nothing was said)
+    began = time.monotonic()
+    with contextlib.suppress(Exception):  # (his words wake it then, as before)
+        await client.audio.transcriptions.create(file=("wake.wav", _silence(), "audio/wav"), model="whisper-1",
+                                                 language=os.environ.get("STT_LANGUAGE", "en"),
+                                                 extra_body={"vad": "false"}, timeout=60)
+        note("hearing_ready", seconds=round(time.monotonic() - began, 2))
+
+
+def _silence(seconds: float = 0.5, rate: int = 16000) -> bytes:
+    with io.BytesIO() as out:
+        with wave.open(out, "wb") as sound:
+            sound.setnchannels(1)
+            sound.setsampwidth(2)
+            sound.setframerate(rate)
+            sound.writeframes(bytes(int(seconds * rate) * 2))
+        return out.getvalue()
 
 
 def heard(answer, file, note, where):

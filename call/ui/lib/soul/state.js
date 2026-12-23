@@ -172,7 +172,7 @@ export const PARTICIPATION = [
   },
   {
     id: 'wing',
-    label: 'Wing',
+    label: 'Quiet',
     word: 'wing',
     speaks: true,
     hush: 0.35,
@@ -182,7 +182,7 @@ export const PARTICIPATION = [
   },
   {
     id: 'listen',
-    label: 'Listen only',
+    label: 'Listen',
     word: 'listening only',
     speaks: false,
     hush: 1,

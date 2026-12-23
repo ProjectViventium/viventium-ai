@@ -1,8 +1,8 @@
-# Viventium on iPhone
+# Viventium AI on iPhone
 
 Use the iPhone app to type and call in the same conversation as your Mac.
 The Mac runs the assistant. The iPhone uses that connection and needs no
-separate Viventium account.
+separate Viventium AI account.
 
 ## Install and pair
 
@@ -21,11 +21,11 @@ separate Viventium account.
    identifier you chose. Then open **Window → Devices and Simulators** in Xcode, select
    your iPhone, click **+** under **Installed Apps** and choose `Light.app` in
    `~/Library/Developer/Xcode/DerivedData/Light-Receiver/Build/Build/Products/Debug-iphoneos`.
-3. Keep both devices on the same Wi-Fi. In Viventium on the Mac, open
+3. Keep both devices on the same Wi-Fi. In Viventium AI on the Mac, open
    **Settings → Channels → Phone** and select **Connect your phone** if shown.
-4. Open Viventium on the iPhone and scan the code on the Mac. Allow local
-   network access when asked. Chat opens after pairing. Tap **Talk**, **Wing** or
-   **Listen only** in the top bar to start voice. Allow microphone access when asked.
+4. Open Viventium AI on the iPhone and scan the code on the Mac. Allow local
+   network access when asked. Chat opens after pairing. Tap **Talk**, **Quiet** or
+   **Listen** in the top bar to start voice. Allow microphone access when asked.
 
 ## The experience
 
@@ -33,26 +33,24 @@ separate Viventium account.
    and the Mac’s certificate fingerprint. The app checks the pin and remembers
    a successful pairing when the room connects. A failed replacement can return
    to the previous Mac.
-2. Chat opens automatically. The top bar holds **Settings**, **Talk**, **Wing**,
-   **Listen only** and playback sound. (The narrow bar shows Listen; VoiceOver says
-   Listen only.) The typing area stays available. Scroll the
+2. Chat opens automatically. The top bar holds **Settings**, **Talk**, **Quiet**,
+   **Listen** and playback sound. The typing area stays available. Scroll the
    messages to reveal a temporary divider. Tap to expand or restore the
    conversation, or drag to choose its height. The transcript floats over the
    face without resizing it. On iOS 26 and later the sheet under the raised
    transcript is native Liquid Glass, and the face glows through. On earlier
    iOS versions WebKit blurs what is behind the text.
-   Open **Settings** once. **This iPhone** contains appearance, Soulface size
-   (**Auto**, **Small**, **Large**) and permissions. Mac settings
-   follow in the same sheet: scanning the Mac's code opens them too. A phone
-   paired before that, or removed on the Mac, taps **Request access**; match its
-   code under **iPhone access** on the Mac and choose **Allow settings**.
+   Open **Settings** once. The Mac's settings come first: scanning its code
+   opens them too. **This iPhone** stands at the end of the same sheet with
+   appearance, Soulface size (**Auto**, **Small**, **Large**) and permissions. A
+   phone paired before that, or removed on the Mac, scans the code once more.
    The sheet keeps the room and draft open. **Soulface** is in the shared settings. The phone remembers its
    own size for each paired Mac.
    Manage keys, sign-ins, channel setup, files, memory, prompts, installations
-   and system actions on the Mac. **Remove access** stops settings access
+   and system actions on the Mac. **Remove** stops settings access
    without ending chat or calls. Forgetting paired phones also ends all grants.
    A temporary call visit does not include settings.
-3. Tap **Talk**, **Wing** or **Listen only** to start voice in chat. Tap another
+3. Tap **Talk**, **Quiet** or **Listen** to start voice in chat. Tap another
    mode to switch. Tap the selected mode again to stop, including while it
    starts. Mute the microphone or playback in the top bar. The voice plays from
    the iPhone's loud speaker, or in the headphones or car that are connected. The
@@ -65,7 +63,7 @@ separate Viventium account.
 4. Live words and completed replies appear in the conversation. If its page
    loses the connection during a call, for example behind a lock, the words it
    missed stand under the top bar until the next reply (an
-   older Viventium on the Mac does not tell the phone of this). Muting the
+   older Viventium AI on the Mac does not tell the phone of this). Muting the
    microphone during an answer lets playback and the words finish. The
    microphone stays muted until you unmute it. Ending voice releases it and
    keeps the open draft in place.
@@ -111,7 +109,7 @@ network permission. The helper does not provide an internet relay.
 
 At home the phone reaches the Mac by itself; nothing is set up for that.
 
-Away from home the phone uses Viventium's relay, whose address comes with the
+Away from home the phone uses Viventium AI's relay, whose address comes with the
 Mac app and this source. To use your own instead (see the
 [relay guide](../tools/companion-relay/README.md)), give its address with the
 command under [Set up the Mac](#set-up-the-mac). The same command with `off`
@@ -171,7 +169,7 @@ With no cellular service a working Wi-Fi call can continue. Losing both
 paths can still cause an ordinary LiveKit reconnect. Forgetting a device
 or disabling remote access retires the private route.
 
-The Mac must be awake, online and running Viventium on its saved home
+The Mac must be awake, online and running Viventium AI on its saved home
 network. The relay only carries existing paired sessions. A new QR exchange
 still requires a local route. Mobile coverage, the carrier and recovery of
 WebRTC media can all interrupt speech. A successful signaling reconnect does
@@ -190,8 +188,8 @@ This grace period does not bound total network or join time.
 
 ### Set up the Mac
 
-Viventium's relay needs no setup. To use none, or your own, run one command in
-Terminal, in the folder Viventium runs from. For the Mac download and Homebrew
+Viventium AI's relay needs no setup. To use none, or your own, run one command in
+Terminal, in the folder Viventium AI runs from. For the Mac download and Homebrew
 that is `~/.viventium-light`; for a source install it is your own folder.
 
 To use no relay:
@@ -206,7 +204,7 @@ It prints nothing when it worked. To use your own relay, give its address:
 cd ~/.viventium-light && .venv/bin/python -B -m call.relay.access wss://relay.example.org
 ```
 
-It prints the Mac's public key. Viventium's relay takes any Mac that proves its
+It prints the Mac's public key. Viventium AI's relay takes any Mac that proves its
 own key, so there is nothing to register. Only a relay that lists its Macs needs
 that key on its list; a Mac it does not list works at home only. `default`
 instead of an address goes back to the relay this release came with.
@@ -215,7 +213,7 @@ Use a secure DNS origin without a path, credentials or port. See the
 verification. The phone automatically refreshes the choice on its next
 successful local join. For a lost device, use **Forget paired phones**
 on the Mac and pair remaining phones again. A paired group shares one transport
-credential. Mac settings access still requires its own approval.
+credential.
 
 ### Device build
 

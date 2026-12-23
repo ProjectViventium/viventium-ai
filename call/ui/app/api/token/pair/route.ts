@@ -14,7 +14,7 @@ export async function POST(req: Request) {
   try {
     made = await newCode();
   } catch {
-    return new NextResponse('Viventium could not keep a code privately on this Mac.', {
+    return new NextResponse('Viventium AI could not keep a code privately on this Mac.', {
       status: 503,
       headers,
     });
@@ -48,7 +48,7 @@ export async function PUT(req: Request) {
       status: 403,
       headers,
     });
-  // (kept or not, the phone is paired: without it, Settings on the phone asks this Mac, as a phone paired before does)
+  // (kept or not, the phone is paired: without it, Settings on the phone asks for one more scan)
   await scanned(phone.settings, phone.before).catch(() => {});
   return new NextResponse(null, {
     status: 204,

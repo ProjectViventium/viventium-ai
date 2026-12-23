@@ -2,7 +2,7 @@
 purpose: The heartbeat's one question, asked of her own model at every beat (brain/queen.py, Queen._beat). Her main
   reply could not be trusted with it: given the heartbeat's words and asked to act, reach out or stay quiet, qwen3.6
   wrote something on nearly every beat, also where nothing was owed (tests/heartbeat_eval.py). So it is its own
-  one-word question, as Wing's is. What to choose is in the heartbeat's own words (brain/routines/heartbeat.md, the
+  one-word question, as Quiet's is. What to choose is in the heartbeat's own words (brain/routines/heartbeat.md, the
   Scheduling page); this only asks for the choice, and its choices follow those words: a moment of continuous
   awareness brings her alive unasked, with her own freedom, never a hardcoded rubric, so speaking is no longer
   narrowed to a promised check-in.

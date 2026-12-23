@@ -1,40 +1,255 @@
-"""Models offered beside the ones settings/catalog.py names. That file also holds her voices' own texts and is kept byte
-for byte, so a newer model of a program already there is one line here: it is that row again, with the model's own name.
+"""The models beside the ones settings/catalog.py names: what the programs on this Mac say they offer (core/offered.py),
+so a new one is a choice as soon as its program has it, with the program's own name, levels and faster tier for it.
 
-Loaded with the package (settings/__init__.py), so whoever reads catalog.PARTS finds these rows in it.
+catalog.py also holds her voices' own texts and is kept byte for byte. Each of its rows on a subscription stands for one
+program; a model that program offers is that row again under the model's name. Whoever reads catalog.PARTS finds these
+rows in it, also in a process that has run for days: they are read again when the list has changed.
 """
+from core import offered
 from settings import catalog
 
-# part, the row it is a newer model of, its own id, its name on the page, its provider's id for it
-NEWER = (
-    ("mind", "claude-opus", "claude-opus-56", "Claude Opus 5.6", "claude-opus-5-6"),
-    ("mind", "claude-plan", "claude-plan-56", "Claude Opus 5.6", "claude-opus-5-6"),
-    ("hands", "claude", "claude-56", "Claude Opus 5.6", "claude-opus-5-6"),
-)
+MEASURED = ("timed", "pick", "decides", "speed", "smart")  # (found out for the row's own model, never said of another)
+# Ids saved by version 0.5.3's first builds, whose rows for this model were written by hand.
+RENAMED = {"claude-56": "claude:claude-opus-5-6", "claude-plan-56": "claude-plan:claude-opus-5-6",
+           "claude-opus-56": "claude-opus:claude-opus-5-6"}
+OLDER = {now: then for then, now in RENAMED.items()}
+WHOLE = {part: tuple(catalog.PARTS[part]["options"]) for part in ("mind", "hands")}  # (catalog.py's own rows, reviewed)
 
 
-def _add() -> None:
-    for part, older, own, name, exact in NEWER:
-        rows = catalog.PARTS[part]["options"]
-        at = next(i for i, row in enumerate(rows) if row["id"] == older)
-        row = {k: v for k, v in rows[at].items() if k not in ("timed", "pick")}  # (measured, and recommended, for that one)
-        row.update(id=own, model=name, tried=False)
-        if part == "mind":
-            row["env"] = {**row["env"], "QUEEN_MODEL": exact}
-        else:
-            # Another model of the same Worker program. A program runs one model at a time, so this one is chosen instead
-            # of the row it names, never beside it (WORKER_MODEL_<HARNESS>); wherever only the program counts (a card, a
-            # routine, the manager), that row stands for both.
-            row.update(instead=older, exact=exact)
-        rows.insert(at + 1, row)
+def exact(part: str, row: dict) -> str:
+    """The provider's own id of a row's model."""
+    return (row["env"]["QUEEN_MODEL"] if part == "mind" else row.get("exact")) or ""
 
 
-_add()
+def _program(part: str, row: dict) -> str:
+    if part == "mind":
+        return offered.PROGRAM.get(row["env"]["QUEEN"], "")
+    return row["harness"] if row["where"] == "plan" else ""
+
+
+NAMES = {exact(part, row): row["model"] for part in WHOLE for row in WHOLE[part] if exact(part, row)}
+
+
+def _name(model_id: str, said: str, where: str) -> str:
+    """catalog.py's name for a model it knows, so one model has one name on the page; else its program's own for it. Where
+    the program has only the id (Grok), that id written as a name ("grok-4.6": Grok 4.6)."""
+    own = said if said != model_id or where == "mac" else ""
+    return NAMES.get(model_id) or own or (model_id[:1].upper() + model_id[1:]).replace("-", " ")
+
+
+def _first(kept: dict) -> str:
+    """The model a program puts first: the one it marks as its default, else the first it names."""
+    listed = kept.get("models") or [{}]
+    return next((m for m in listed if m.get("default")), listed[0]).get("id", "")
+
+
+def _said_of(found: dict) -> dict:
+    """What is true of a model on the page. `unlisted`: its program hides it, no longer names it, or names the model its
+    maker has replaced it by, so it is shown only where it is your choice. `gone`: that it is no longer offered is certain
+    (another sign-in or an older program also leaves models out: then nothing is said)."""
+    facts = {"unlisted": bool(found.get("hidden") or found.get("dropped") or found.get("replaced_by")), "gone": found.get("sure")}
+    return {name: fact for name, fact in facts.items() if fact}
+
+
+def _own(part: str, row: dict) -> dict:
+    """catalog.py's row, in the place its program gives its model for the person signed in to it: one it does not put first
+    is `more`. Where no one is signed in, or the program does not name the model, the row stays as it is."""
+    kept = offered.programs().get(_program(part, row)) or {}
+    if row["where"] != "plan" or not kept.get("signed_in") or not exact(part, row):
+        return row
+    found = next((m for m in [*kept["models"], *_gone(kept)] if m["id"] == exact(part, row)), None)
+    if found is None or found["id"] == _first(kept):
+        return row
+    return {**row, "more": True, **_said_of(found)}
+
+
+def _gone(kept: dict) -> list[dict]:
+    return [{"id": i, "name": was.get("name", ""), "dropped": True, "sure": was.get("sure") is True}
+            for i, was in (kept.get("gone") or {}).items()]
+
+
+def _rows(part: str) -> list[dict]:
+    """catalog.py's rows, each followed by what else its program offers. `more`: not the one the program itself puts first
+    for the person signed in to it."""
+    out, whole = [], WHOLE[part]
+    for at, row in enumerate(whole):
+        out.append(_own(part, row))
+        program = _program(part, row)
+        same = [r for r in whole if _program(part, r) == program and r.get("needs") == row.get("needs")]
+        if not program or row is not same[-1]:
+            continue
+        kept, named = offered.programs().get(program) or {}, {exact(part, r) for r in same}
+        whose = "" in named  # (a row that names no model runs the one its program puts first)
+        first = _first(kept) if row["where"] != "mac" else ""  # (the local server puts none first)
+        for found in [*(kept.get("models") or ()), *_gone(kept)]:
+            if found["id"] in named or (found["id"] == first and whose) or (row["where"] == "key" and found["id"] != first):
+                continue  # (an API key's own offer is not the program's to tell: there only the model it puts first)
+            new = {k: v for k, v in same[0].items() if k not in (*MEASURED, "local_model")}
+            new.update(id=f"{same[0]['id']}:{found['id']}", model=_name(found["id"], found.get("name", ""), row["where"]), tried=False)
+            levels = [e for e in found.get("efforts") or () if e in (new.get("efforts") or () if part == "mind" else catalog.EFFORT)]
+            if levels:  # (chat keeps to the levels its row has; a Worker has every one its program names)
+                usual = new.get("effort", "")
+                new.update(efforts=levels, effort=usual if usual in levels else found.get("effort") or levels[0])
+            elif part == "hands":  # (it names none: it thinks as its program sets it)
+                new = {k: v for k, v in new.items() if k not in ("efforts", "effort")}
+            if part == "mind":
+                new["env"] = {**same[0]["env"], "QUEEN_MODEL": found["id"]}
+                if row["where"] == "mac":
+                    new["local_model"] = found["id"]
+            else:
+                # Another model of the same Worker program. A program runs one model at a time, so this one is chosen instead
+                # of the row it names, never beside it (WORKER_MODEL_<HARNESS>); wherever only the program counts (a card, a
+                # routine, the manager), that row stands for both.
+                new.update(instead=same[0]["id"], exact=found["id"])
+            if row["where"] == "key" or not kept.get("signed_in") or found["id"] != first or _said_of(found):
+                new["more"] = True
+            new.update(_said_of(found), **({"alias": found["alias"]} if found.get("alias") else {}))
+            out.append(new)
+    return out
+
+
+def reviewed(part: str, row: dict) -> bool:
+    """Whether this is a row of catalog.py: it stands for its program wherever only the program counts."""
+    return part not in WHOLE or any(r["id"] == row["id"] for r in WHOLE[part])
+
+
+def in_order(part: str, rows: list[dict]) -> list[dict]:
+    """These rows with the models of each subscription in the order its program names them, in the places they had."""
+    rows = list(rows)
+    out = list(rows)
+    for program in {_program(part, r) for r in rows if r["where"] == "plan"} if part in WHOLE else ():
+        kept = offered.programs().get(program) or {}
+        order = {m["id"]: at for at, m in enumerate(kept.get("models") or ())}
+        order[""] = order.get(_first(kept), -1)
+        places = [at for at, r in enumerate(rows) if r["where"] == "plan" and _program(part, r) == program]
+        for at, row in zip(places, sorted((rows[at] for at in places), key=lambda r: order.get(exact(part, r), -1))):
+            out[at] = row
+    return out
+
+
+class _Rows(list):
+    """A part's rows, as they are now."""
+
+    def __init__(self, part: str) -> None:
+        super().__init__(WHOLE[part])
+        self.part, self.key = part, None
+
+    def __iter__(self):
+        if (key := offered.changed()) != self.key:
+            self.key, self[:] = key, _rows(self.part)
+        return iter(tuple(list.__iter__(self)))
+
+
+for _part in WHOLE:
+    catalog.PARTS[_part]["options"] = _Rows(_part)
+
+
+# What faster replies cost, where they are not part of the plan (its maker bills them apart, from the first word).
+PAID_APART = {"claude-code": "Paid on top of your plan"}
+
+
+def tiers(part: str, row: dict) -> list[dict]:
+    """The faster tiers this row's program says its model has."""
+    return offered.model(_program(part, row), exact(part, row)).get("tiers") or [] if row["where"] == "plan" else []
+
+
+def fast(part: str, row: dict, env) -> dict | None:
+    """The page's switch for them, off until you turn it on; None where this model has none."""
+    if not (found := tiers(part, row)):
+        return None
+    price = PAID_APART.get(_program(part, row))
+    return {"name": found[0]["name"], "on": fast_on(part, row, env), **({"price": price} if price else {})}
+
+
+def fast_line(part: str, row: dict) -> str:
+    """This Mac's line of the models on this subscription you chose them for, by id."""
+    return f"QUEEN_FAST_{row['env']['QUEEN'].upper()}" if part == "mind" else f"WORKER_FAST_{catalog.HARNESS_ENV[row['harness']]}"
+
+
+def fast_on(part: str, row: dict, env) -> bool:
+    return exact(part, row) in env.get(fast_line(part, row), "").split(",") if exact(part, row) else False
+
+
+def said(part: str, row: dict, env) -> str:
+    """What is to be said of this row where it is your choice: its program no longer offers the model, or fast replies are
+    on and the program answers at normal speed. "" for nothing."""
+    whose = {**catalog.SIGN_INS, **catalog.OWN_SIGN_INS}.get(row.get("needs", ""), {}).get("name", "")
+    if part not in WHOLE or not whose:
+        return ""
+    if row.get("gone"):
+        return f"{whose} no longer offers this model."
+    if tiers(part, row) and fast_on(part, row, env) and (why := offered.fast_said().get(_program(part, row))):
+        return f"{whose}: {why}. Replies run at normal speed."
+    return ""
+
+
+def older(option_id: str) -> str:
+    """The id an earlier version has for this row: the same model's own where it knew it, else the row of the same place."""
+    return OLDER.get(option_id) or option_id.partition(":")[0]
+
+
+def to_keep(part: str, choice: dict) -> dict:
+    """A choice as it is kept: in ids and levels an earlier version reads as the same place, with the choice itself beside
+    them ("now"). One that met an id it did not know put the shipped choice in its place: from a plan to a key you pay."""
+    if part not in WHOLE:
+        return choice
+
+    def levels(option_id: str, level: str | None) -> dict:
+        row = next((r for r in WHOLE[part] if r["id"] == option_id.partition(":")[0]), {})
+        return {older(option_id): level} if level in (row.get("efforts") or ()) else {}
+    if part == "hands":
+        said = {"use": list(dict.fromkeys(older(i) for i in choice["use"])),
+                "effort": {k: v for i, level in (choice.get("effort") or {}).items() for k, v in levels(i, level).items()}}
+    else:
+        level = levels(choice["id"], choice.get("effort"))
+        said = {"id": older(choice["id"]), **({"effort": next(iter(level.values()))} if level else {})}
+    now = {k: v for k, v in choice.items() if k != "now"}
+    return now if said == now else {**said, "now": now}
+
+
+def renamed(saved: dict) -> dict:
+    """Her saved choices as they are now: rows once written by hand by their ids now, and each choice kept for an earlier
+    version (to_keep) as it was made, while its model is still known here."""
+    def new(value):
+        if isinstance(value, dict):
+            return {RENAMED.get(k, k): new(v) for k, v in value.items()}
+        return [new(v) for v in value] if isinstance(value, list) else RENAMED.get(value, value) if isinstance(value, str) else value
+
+    def made(part: str, choice):
+        if not isinstance(choice, dict) or not isinstance(now := choice.get("now"), dict):
+            return choice
+        ids = now.get("use") if part == "hands" else [now.get("id")]
+        known = isinstance(ids, list) and ids and all(catalog.option(part, i) for i in ids)
+        return now if known else {k: v for k, v in choice.items() if k != "now"}
+    for name in ("last", "private"):
+        if name in saved:
+            saved[name] = new(saved[name])
+    if isinstance(saved.get("last"), dict):
+        saved["last"] = {part: {where: made(part, choice) for where, choice in places.items()} if isinstance(places, dict) else places
+                         for part, places in saved["last"].items()}
+    return saved
 
 
 def program(option_id: str) -> str:
     """The row that stands for a Worker's program: a row that is another model of it names that one ("instead")."""
     return str((catalog.option("hands", option_id) or {}).get("instead", option_id))
+
+
+def mind_line(provider: str) -> str:
+    """This Mac's line for the model you chose last for chat on this subscription, when it is not its first row."""
+    return f"QUEEN_LAST_{provider.upper()}"
+
+
+# (each subscription that can carry her chat, each with its lines' names: settings/service.py keeps them)
+MINDS = tuple(dict.fromkeys(row["env"]["QUEEN"] for row in WHOLE["mind"] if row["where"] == "plan"))
+FAST = tuple(dict.fromkeys(fast_line(part, row) for part in WHOLE for row in WHOLE[part] if row["where"] == "plan"))
+
+
+def chosen_mind(provider: str, env) -> dict | None:
+    """The row chat goes on with on this subscription: the model you chose last there, else its first row."""
+    rows = [o for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan" and o["env"]["QUEEN"] == provider]
+    last = env.get("QUEEN_MODEL", "") if env.get("QUEEN") == provider else env.get(mind_line(provider), "")
+    return next((o for o in rows if last and o["env"]["QUEEN_MODEL"] == last), rows[0] if rows else None)
 
 
 def running(option: dict, env) -> dict:

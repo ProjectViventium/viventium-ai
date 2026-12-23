@@ -580,7 +580,7 @@ def _allowed(source: dict, given: dict) -> str:
     if given.get("browser") is False:
         return "not allowed"
     if not all_here():
-        return "kept on this Mac: read only when Viventium runs fully on this Mac"
+        return "kept on this Mac: read only when Viventium AI runs fully on this Mac"
     return ""
 
 

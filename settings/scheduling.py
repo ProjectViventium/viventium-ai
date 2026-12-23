@@ -119,7 +119,7 @@ def apply(want: dict) -> dict:
     from core import schedules
     from settings import runtime
     if runtime.tests_running():
-        return no("Viventium is being tested right now. Try again when it ends.")
+        return no("Viventium AI is being tested right now. Try again when it ends.")
 
     if "add" in want:
         what = str(want["add"].get("what", "")).strip()[:2000]  # (a longer prompt, written under its time)

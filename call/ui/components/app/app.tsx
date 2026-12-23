@@ -1,7 +1,15 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { DefaultReconnectPolicy, ParticipantEvent, Room, TokenSource, Track } from 'livekit-client';
+import {
+  DefaultReconnectPolicy,
+  DisconnectReason,
+  ParticipantEvent,
+  Room,
+  RoomEvent,
+  TokenSource,
+  Track,
+} from 'livekit-client';
 import {
   usePersistentUserChoices,
   useRemoteParticipants,
@@ -15,10 +23,11 @@ import { SoundOn } from '@/components/app/sound-on';
 import { ViewController } from '@/components/app/view-controller';
 import { Toaster } from '@/components/ui/sonner';
 import { useSpeakerOff } from '@/hooks/use-speaker';
-import { useAgentErrors } from '@/hooks/useAgentErrors';
+import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
 import { holdMicrophoneWish } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
+import { useAway } from '@/lib/put-away';
 import { SAY, claimResult, open, ready } from '@/lib/start-call';
 import './conversation.css';
 
@@ -63,9 +72,32 @@ const AGAIN_MS = 3000;
 // settings restart back, and a restart may be what fixes it) and says so, with one way to ask again.
 const MOST_FAILURES = 3;
 
-function AppSetup({ onFailed, onHere }: { onFailed: () => void; onHere: () => void }) {
+const PASS_KEY = 'viv.pass';
+const keptPass = () => {
+  try {
+    return (nativePair() && window.localStorage.getItem(PASS_KEY)) || '';
+  } catch {
+    return '';
+  }
+};
+const keepPass = (pass: string) => {
+  try {
+    if (!nativePair()) return;
+    if (pass) window.localStorage.setItem(PASS_KEY, pass);
+    else window.localStorage.removeItem(PASS_KEY);
+  } catch {
+    // (only this page's own return then)
+  }
+};
+const returning = (pass: string): Record<string, string> => (pass ? { 'X-Viv-Pass': pass } : {});
+
+function AppSetup(at: {
+  onFailed: () => void;
+  onHere: () => void;
+  coming: () => Promise<boolean | undefined>;
+}) {
   useDebugMode({ enabled: IN_DEVELOPMENT });
-  useAgentErrors({ onFailed, onHere });
+  useAgentErrors(at);
 
   return null;
 }
@@ -85,24 +117,37 @@ export function App({
   isVideoInputSupported,
   onTalkingChange,
 }: AppProps) {
-  const tokenSource = useMemo(
-    () =>
-      tokenServerId
-        ? TokenSource.developmentTokenServer(tokenServerId)
-        : TokenSource.endpoint(
-            tokenEndpoint,
-            nativePair()
-              ? {
-                  // The SDK fetches a token before connecting, and prefetches on
-                  // disconnect. Each request needs its own deadline, including prefetch.
-                  get signal() {
-                    return AbortSignal.timeout(6000);
-                  },
-                }
-              : {}
-          ),
-    [tokenServerId, tokenEndpoint]
-  );
+  // Her room, to come back to: the pass this page was last given. While she waits there (app/api/token KEPT), a return is
+  // the same room; a room she left or could not answer in is never asked for again.
+  // iOS may throw a sleeping page away: the app's next page then comes back to the same room too. A page that closes or
+  // reloads says goodbye, and leaves nothing to come back to.
+  const pass = useRef('');
+  useEffect(() => {
+    if (!nativePair()) return;
+    const goodbye = () => keepPass('');
+    window.addEventListener('pagehide', goodbye);
+    return () => window.removeEventListener('pagehide', goodbye);
+  }, []);
+  const tokenSource = useMemo(() => {
+    if (tokenServerId) return TokenSource.developmentTokenServer(tokenServerId);
+    const endpoint = TokenSource.endpoint(tokenEndpoint, {
+      get headers() {
+        return returning(pass.current);
+      },
+      // The SDK fetches a token before connecting, and prefetches on
+      // disconnect. Each request needs its own deadline, including prefetch.
+      get signal() {
+        return nativePair() ? AbortSignal.timeout(6000) : null;
+      },
+    });
+    return TokenSource.custom(async (options) => {
+      pass.current ||= keptPass();
+      const said = await endpoint.fetch(options, true);
+      pass.current = said.participantToken;
+      keepPass(pass.current);
+      return said;
+    });
+  }, [tokenServerId, tokenEndpoint]);
 
   // The microphone the person picked last time. LiveKit keeps it in this page's storage when they pick one and leaves
   // reading it back to the page. Asked for exactly, as LiveKit's own list does: a preferred one may be passed over for
@@ -145,8 +190,24 @@ export function App({
       ]),
     [ownRoom]
   ); // (an off tap wins: lib/microphone-wish.ts)
+  const forget = useCallback(() => {
+    pass.current = '';
+    keepPass('');
+  }, []);
+  useEffect(() => {
+    // (another page sits in this one's seat: this page gets a room of its own, or the two would push each other out in
+    // turns. Before useSession: LiveKit asks for the next pass the moment it is out)
+    const out = (reason?: DisconnectReason) => {
+      if (reason === DisconnectReason.DUPLICATE_IDENTITY) forget();
+    };
+    ownRoom.on(RoomEvent.Disconnected, out);
+    return () => {
+      ownRoom.off(RoomEvent.Disconnected, out);
+    };
+  }, [ownRoom, forget]);
   const session = useSession(tokenSource, {
     room: ownRoom,
+    agentConnectTimeoutMilliseconds: HER_START_MS,
     ...(agentName && { agentName }),
     ...(!tokenServerId && nativePair() && { participantMetadata: NATIVE_AUDIO }),
   });
@@ -160,10 +221,10 @@ export function App({
   const retryTimer = useRef<number | undefined>(undefined);
   const joined = useRef(false); // (it was in the room before: a rejoin after a restart waits a moment first)
   const failures = useRef(0); // (her side failed to start this many times in a row: each rejoin waits longer)
-  const wasFull = useRef(false); // (the last answer was that every conversation she takes at once is open)
   // A native call keeps the page's room even when WebKit sleeps. Never start a
   // second room alongside that leg. Swift owns route changes and any deferred retry.
   const [onCall, setOnCall] = useState(false);
+  const away = useAway(); // (closed on this Mac, kept behind its window: it asks for no room until it is opened again)
   useEffect(() => {
     if (!nativePair()) return;
     const read = () => setOnCall(window.vivCallActive === true);
@@ -210,11 +271,25 @@ export function App({
     };
   }, [room]);
   const onFailed = useCallback(() => {
+    forget();
     failures.current += 1;
-    setProblem('Viventium could not join. Trying again…');
-  }, []);
+    setProblem('Viventium AI could not join. Trying again…');
+  }, [forget]);
   const onHere = useCallback(() => {
     failures.current = 0;
+  }, []);
+  const coming = useCallback(async () => {
+    try {
+      const look = await fetch('/api/token', {
+        cache: 'no-store',
+        headers: returning(pass.current),
+        signal: AbortSignal.timeout(6000),
+      });
+      const said = await look.json();
+      return said.ready ? !!said.kept : undefined;
+    } catch {
+      return undefined; // (not known: this Mac is busy, or the line is down)
+    }
   }, []);
   useEffect(() => {
     mounted.current = true;
@@ -233,7 +308,7 @@ export function App({
     }
     const bridge = nativePair();
     if (bridge && (onCall || window.vivCallActive)) return;
-    if (joining.current || retryTimer.current !== undefined) return;
+    if (away || joining.current || retryTimer.current !== undefined) return;
     if (failures.current >= MOST_FAILURES) {
       if (bridge && !window.vivDraft) {
         bridge.postMessage('lost');
@@ -248,7 +323,7 @@ export function App({
         }, AGAIN_MS);
         return;
       }
-      setProblem('Viventium could not answer. Try now, or open Settings.');
+      setProblem('Viventium AI could not answer. Try now, or open Settings.');
       return;
     }
     // A single timer owns both startup retries and reconnects. An explicit retry replaces
@@ -261,7 +336,7 @@ export function App({
     };
     if (joined.current) {
       joined.current = false;
-      later((bridge ? 200 : AGAIN_MS / 3) * 2 ** failures.current);
+      later(pass.current ? 0 : (bridge ? 200 : AGAIN_MS / 3) * 2 ** failures.current);
       return;
     }
     // Keep the last result readable through the next check. The server waits up
@@ -277,7 +352,11 @@ export function App({
         microphone: async () => undefined, // (the microphone is asked for only when the user turns it on)
         claim: async () => {
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
-          const probe = await fetch('/api/token', { cache: 'no-store', signal });
+          const probe = await fetch('/api/token', {
+            cache: 'no-store',
+            headers: returning(pass.current),
+            signal,
+          });
           const look = await probe.json().catch(() => null);
           signal.throwIfAborted();
           if (bridge) {
@@ -294,21 +373,15 @@ export function App({
           }
           if (!probe.ok) return claimResult(probe.status);
           if (typeof look?.ready !== 'boolean') return 'failed';
+          if (look.kept) return true; // (she is in this page's room already: nothing to claim)
           if (!look.ready) setProblem((previous) => previous || SAY.waiting);
           // Every conversation she takes at once is open (app/api/token: her agent's own load): said, nothing claimed, and
           // asked again by itself. She is up and answering, so a room she did not join before this is no failure of hers.
           const busy = () => {
             failures.current = 0;
-            wasFull.current = true;
             return 'full' as const;
           };
           if (look?.full) return busy();
-          if (wasFull.current) {
-            // A place came free: LiveKit's server hears of it at her next status, within 1.5 s (agents/worker.py
-            // UPDATE_STATUS_INTERVAL), and a room opened before that never gets her. One status later, then on.
-            wasFull.current = false;
-            await new Promise((resolve) => setTimeout(resolve, 2000));
-          }
           signal.throwIfAborted();
           const reply = await fetch('/api/token', { method: 'PUT', signal });
           signal.throwIfAborted();
@@ -354,7 +427,10 @@ export function App({
       if (joining.current !== request) return;
       // A room that could not open is a failed start too: after a few in a row the page stops asking, so a join that
       // keeps failing at once never keeps her call mark (app/api/token claim) and with it a settings restart held.
-      if (failed) failures.current += 1;
+      if (failed) {
+        failures.current += 1;
+        forget();
+      }
       setProblem(failed);
       if (failed) later();
     })().finally(() => {
@@ -363,7 +439,7 @@ export function App({
       joining.current = null;
       setChecking(false);
     });
-  }, [connectionState, round, start, end, room, onCall]);
+  }, [connectionState, round, start, end, room, onCall, away, forget]);
 
   function retry() {
     if (joining.current || connectionState !== 'disconnected') return;
@@ -379,13 +455,14 @@ export function App({
   // (their phone's app has the call: this page's own leg is in, so her voice plays there, never twice: lib/native-call.ts)
   const others = useRemoteParticipants({ room: ownRoom });
   const onPhone = legIn(ownRoom.localParticipant.identity, others);
+  const silent = speakerOff || onPhone || onCall || away;
   return (
-    <AgentSessionProvider session={session} muted={speakerOff || onPhone || onCall}>
-      <AppSetup onFailed={onFailed} onHere={onHere} />
+    <AgentSessionProvider session={session} muted={silent}>
+      <AppSetup onFailed={onFailed} onHere={onHere} coming={coming} />
       <main className="vx-chat" data-on-call={onCall || undefined}>
         {/* These warnings have their own space, even at large text sizes or in a short window. */}
         <MindLine {...status} />
-        <SoundOn muted={speakerOff || onPhone || onCall} />
+        <SoundOn muted={silent} />
         <Hearing.Provider value={status.hearing}>
           <ConversationDraft room={room} joining={checking}>
             <ViewController

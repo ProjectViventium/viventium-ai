@@ -754,7 +754,7 @@ export default function LivePage() {
         <section
           ref={stage}
           className="vlx-stage"
-          aria-label="Viventium's brain, region by region"
+          aria-label="Viventium AI's brain, region by region"
           data-draw={flat ? 'flat' : (draw ?? '')}
           data-drawn={drawn && !flat}
           data-bloom={bloom}
@@ -845,7 +845,9 @@ export default function LivePage() {
             (spoke >= 0 ? upto >= spoke : upto >= shownTrace.steps.length - 1) && (
               <div className="vlx-reply" key={`${shownTrace.id}:reply`}>
                 <span className="vlx-who">
-                  {shownTrace.voiceOutcome === 'interrupted' ? 'Voice · Interrupted' : 'Viventium'}
+                  {shownTrace.voiceOutcome === 'interrupted'
+                    ? 'Voice · Interrupted'
+                    : 'Viventium AI'}
                 </span>
                 <p>
                   {shownTrace.voiceOutcome === 'lost' ? (
@@ -1055,7 +1057,7 @@ export default function LivePage() {
             <p className="vlx-none" role="status">
               {traces
                 ? 'Showing the last saved view. Retrying…'
-                : 'It could not be read. Is Viventium running?'}
+                : 'It could not be read. Is Viventium AI running?'}
             </p>
           )}
           {!failed && feelingsIssue && (

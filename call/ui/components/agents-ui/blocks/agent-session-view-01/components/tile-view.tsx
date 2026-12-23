@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
 import { Track } from 'livekit-client';
 import { AnimatePresence, type MotionProps, motion } from 'motion/react';
@@ -75,7 +75,7 @@ interface TileLayoutProps {
   presence: ReturnType<typeof usePresence>;
   joined: boolean;
   isChatOpen: boolean;
-  /** The microphone is on: a call (Soulface listens and hushes by the call mode: Talk, Wing, Listen only). */
+  /** The microphone is on: a call (Soulface listens and hushes by the call mode: Talk, Quiet, Listen). */
   talking?: boolean;
   mode?: string;
   audioVisualizerType?: 'bar' | 'wave' | 'grid' | 'radial';
@@ -127,6 +127,24 @@ export function TileLayout({
   useEffect(() => {
     if (soulfaceFailed) return soulBodyPreference.subscribe(() => setSoulfaceFailed(false));
   }, [soulfaceFailed]);
+  // One that stood and lost its drawing surface (macOS takes it back now and then) is drawn again a moment later, three tries
+  // at most until it has stood for a minute. One that never stood here is not tried again.
+  const tries = useRef<number>(undefined);
+  const lostFace = (stood: number) => {
+    if (stood > 60_000 || (stood && tries.current === undefined)) tries.current = 3;
+    setSoulfaceFailed(true);
+  };
+  useEffect(() => {
+    if (!soulfaceFailed || !tries.current) return;
+    const again = window.setTimeout(
+      () => {
+        tries.current = (tries.current ?? 1) - 1;
+        setSoulfaceFailed(false);
+      },
+      1000 * (4 - tries.current)
+    );
+    return () => window.clearTimeout(again);
+  }, [soulfaceFailed]);
   useEffect(() => {
     if (presence.shown === 'dots') setSoulfaceFailed(false);
   }, [presence.shown]);
@@ -171,7 +189,7 @@ export function TileLayout({
                       talking={talking}
                       mode={mode}
                       bands={presence.bands}
-                      onFailed={() => setSoulfaceFailed(true)}
+                      onFailed={lostFace}
                       className="vx-soul absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2"
                     />
                   ) : !talking ? (

@@ -2,7 +2,7 @@
 
 import { type Settings } from '../lib/api';
 import type { Save } from './choices';
-import { Switch } from './glass';
+import { Row, Switch } from './glass';
 
 // Calling from away, through Tailscale (settings/service.py away, call/tailnet.py): one switch under calling from the
 // phone, then the one step left, as Tailscale on this Mac says it is (the page looks again by itself every few
@@ -37,8 +37,7 @@ export function Away({ settings, save }: { settings: Settings; save: Save }) {
   const next = away.on && away.step ? NEXT[away.step] : null;
   return (
     <>
-      <span className="vs-kv">
-        <span className="vs-hint">Away from home too, through Tailscale</span>
+      <Row name="Away from home too, through Tailscale">
         <Switch
           label="Call from anywhere"
           on={away.on}
@@ -52,7 +51,7 @@ export function Away({ settings, save }: { settings: Settings; save: Save }) {
             }))
           }
         />
-      </span>
+      </Row>
       {next && (
         <span className="vs-kv" data-step={away.step}>
           <span className="vs-hint">{next.say}</span>

@@ -1,5 +1,5 @@
 name: Something broke
-description: Viventium did something wrong or unclear.
+description: Viventium AI did something wrong or unclear.
 labels: [bug]
 body:
   - type: markdown
@@ -22,7 +22,7 @@ body:
   - type: dropdown
     id: mode
     attributes:
-      label: Where Viventium runs
+      label: Where Viventium AI runs
       options: [Local, Hybrid, Cloud, Not sure]
     validations:
       required: true

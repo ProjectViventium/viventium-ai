@@ -186,7 +186,7 @@ def _helpers(env: dict) -> dict:
     """Her quick helpers as a choice for a card: they follow the profile (core/helpers.py)."""
     kinds = [part.split(":", 1)[0].strip() for part in (env.get("HELPERS") or "mac").split(",") if part.strip()] or ["mac"]
     names = [HELPER_NAMES.get(k, k) for k in kinds]
-    return {"id": HELPERS, "provider": "Viventium", "model": "Quick helpers", "mark": HELPER_MARKS.get(kinds[0], "ollama"),
+    return {"id": HELPERS, "provider": "Viventium AI", "model": "Quick helpers", "mark": HELPER_MARKS.get(kinds[0], "ollama"),
             "where": "mac" if kinds == ["mac"] else "key", "tried": True, "needs": "", "efforts": list(HELPER_EFFORTS),
             "effort": "none",
             "detail": "Follows your profile: " + ", then ".join(names) + "."}
@@ -225,7 +225,7 @@ def _who(part: str, runs_on, effort) -> tuple[str, str] | str:
 def apply(want: dict) -> dict:
     from settings import runtime
     if runtime.tests_running():
-        return no("Viventium is being tested right now. Try again when it ends.")
+        return no("Viventium AI is being tested right now. Try again when it ends.")
     base = defaults()
     by_id = {c["id"]: c for c in base["cortices"]}
     added = None
@@ -314,7 +314,7 @@ def apply(want: dict) -> dict:
     if "remove" in want:
         card_id = str(want["remove"])
         if card_id in by_id:
-            return no("A cortex that comes with Viventium can be switched off, not removed.")
+            return no("A cortex that comes with Viventium AI can be switched off, not removed.")
 
         def drop(s: dict) -> None:
             s["own"] = [c for c in s.get("own", []) if c["id"] != card_id]

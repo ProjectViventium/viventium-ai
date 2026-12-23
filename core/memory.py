@@ -2473,7 +2473,7 @@ def _said(row: dict, text: str, score: float) -> dict:
     """One message as a look shows it: its full reference (row:<n>:<digest>), who said it, where and when, its words as
     they stand now; a Worker's result as a result of background work, in plain words (work_words)."""
     import datetime as dt
-    who = {"user": "you said", "assistant": "Viventium said", "worker": "a result of background work"}.get(
+    who = {"user": "you said", "assistant": "Viventium AI said", "worker": "a result of background work"}.get(
         row.get("role"), "said")
     where = {"telegram": "on Telegram", "typed": "in the chat", "call": "on a call"}.get(row.get("channel"), "")
     when = dt.datetime.fromtimestamp(float(row.get("t") or 0))

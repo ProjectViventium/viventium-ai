@@ -289,14 +289,17 @@ KEYS = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "xai": "XA
 
 
 def answering() -> tuple[str, str, str]:
-    """The mind answering now, as (provider, model, address): hers, or its declared backup on this Mac while LiveKit has
-    set hers aside in this process (brain/queen.MIND, from LiveKit's own availability event): never a failure kept on
-    disk from before a restart."""
+    """The mind answering now, as (provider, model, address): hers, or, while LiveKit has set hers aside in this process,
+    the next subscription of theirs that answers for it or its declared backup on this Mac (brain/queen.MIND, from
+    LiveKit's own availability event): never a failure kept on disk from before a restart."""
     import sys
     provider = os.environ.get("QUEEN", "ollama")
     mind = (provider, os.environ.get("QUEEN_MODEL", ""), os.environ.get("QUEEN_URL", ""))
     queen = sys.modules.get("brain.queen")
-    aside = bool((getattr(queen, "MIND", None) or {}).get("aside")) if queen is not None else False
+    now = (getattr(queen, "MIND", None) or {}) if queen is not None else {}
+    aside = bool(now.get("aside"))
+    if by := now.get("by"):
+        return *by, ""
     if aside and provider != "ollama" and os.environ.get("QUEEN_FALLBACK", "") == "local" and os.environ.get("MEMORY_URL"):
         return "ollama", os.environ.get("MEMORY_MODEL", "qwen3.6:latest"), os.environ["MEMORY_URL"]
     return mind
@@ -838,7 +841,9 @@ class Inbox:
     def _allowed(self, identity: str) -> bool:
         from livekit import rtc
         person, owner = self.room.remote_participants.get(identity), self.owner()
-        return person is not None and person.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT and (not owner or identity == owner)
+        if person is None:  # (his page, back a moment ago: LiveKit tells of a person who shows no track up to 3 s later. The
+            return bool(owner) and identity == owner  # identity is LiveKit's own, from the signed token, never the message's)
+        return person.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT and (not owner or identity == owner)
 
     def _slot(self, stream_id: str) -> asyncio.Future:
         now = time.monotonic()
@@ -1100,11 +1105,11 @@ def offered_file(identifier: str, *, visible: bool = False) -> tuple[dict, bytes
             return ref, worker_file(ref)
         else:
             if not file.is_file():
-                raise ValueError("That file is no longer available. Ask Viventium to send it again.")
+                raise ValueError("That file is no longer available. Ask Viventium AI to send it again.")
             with file.open("rb") as source:
                 content = source.read(MAX_BYTES + 1)
         if len(content) > MAX_BYTES or hashlib.sha256(content).hexdigest() != ref["sha256"]:
-            raise ValueError("That file changed. Ask Viventium to send the current version.")
+            raise ValueError("That file changed. Ask Viventium AI to send the current version.")
         return ref, content
     raise ValueError("That file reference is not available.")
 

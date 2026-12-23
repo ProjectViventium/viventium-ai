@@ -89,7 +89,7 @@
 </table>
 
 Talk, type, call it, or write on Telegram. It is one conversation.
-In the top bar, **Mode** holds **Talk**, **Wing** (it answers only when you speak to it) and **Listen only**: tap one to turn voice on, tap it again to turn it off.
+In the top bar, **Mode** holds **Talk**, **Quiet** (it answers only when you speak to it) and **Listen**: tap one to turn voice on, tap it again to turn it off.
 [Pair an iPhone](docs/install.md#pair-an-iphone) to keep talking while you move around.
 
 ## How it fits together
@@ -109,7 +109,7 @@ The talk never waits for the work.
 Open the disk image, drag **Viventium AI** into **Applications** and open it from there. Apple has not notarized the app
 yet, so macOS stops the disk image or the app the first time: go to **System Settings › Privacy & Security**, click
 **Open Anyway**, enter your Mac password if prompted, and open it again.
-Viventium uses the tools already on your Mac and downloads what it needs.
+Viventium AI uses the tools already on your Mac and downloads what it needs.
 [Each step, with a picture](docs/install.md).
 
 **Homebrew.** One line, and updates the same way.
@@ -124,7 +124,7 @@ macOS stops the app the first time here too: go to **System Settings › Privacy
 
 Read it, change it, build your own.
 
-On an 8, 16 or 24 GB Mac, setup in Terminal uses an AI account you already connected in Viventium.
+On an 8, 16 or 24 GB Mac, setup in Terminal uses an AI account you already connected in Viventium AI.
 If asked, choose a listed plan for Claude, ChatGPT or Grok and approve access in your browser.
 
 You can chat without Apple’s developer tools. To build the menu bar app and nearby iPhone helper
@@ -137,18 +137,18 @@ Open Terminal in Applications › Utilities and paste both lines together.
 cd viventium-ai-main && ./vx up
 ```
 
-Keep Terminal open until setup finishes or Viventium says you can close it.
-Keep `viventium-ai-main`. It holds your history and settings. Run `./vx up` there to start Viventium again.
+Keep Terminal open until setup finishes or Viventium AI says you can close it.
+Keep `viventium-ai-main`. It holds your history and settings. Run `./vx up` there to start Viventium AI again.
 
 ### Updating a source install
 
-Turn Viventium off from the V panel. If there is no V, run `./vx down` in `viventium-ai-main`.
+Turn Viventium AI off from the V panel. If there is no V, run `./vx down` in `viventium-ai-main`.
 Run the two install lines again from the folder that contains `viventium-ai-main`.
-The download replaces Viventium's code in that folder and leaves its conversation history and
+The download replaces Viventium AI's code in that folder and leaves its conversation history and
 settings (its state and logs folders) as they are; `./vx up` then installs what changed and starts the new version.
-Reload any Viventium page that was open.
+Reload any Viventium AI page that was open.
 
-Known limit: a file that a later release removes stays in the folder, and Viventium reads some of its folders by
+Known limit: a file that a later release removes stays in the folder, and Viventium AI reads some of its folders by
 name (its changes to xPerfect, the program that runs its Workers, and its prompts), so such a leftover could still
 be used. A release that removes one of those says so in the [changelog](CHANGELOG.md), with what to delete.
 
@@ -171,6 +171,7 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 
 What you say goes to the AI account you chose, so it can answer. Fully local, it stays on your Mac, except what you
 ask it to look up. Your history, notes and memory are files on your Mac either way.
+Viventium AI sends no usage data. The AI program you connect may report its use to its maker.
 
 In more detail: sign-ins and keys are kept in the macOS Keychain. When a part is set to an online service, that
 service receives what the request needs, through your own account: your words for an online mind (with the time, and
@@ -182,9 +183,9 @@ once you turn it on, reaches this Mac through your own Tailscale network, encryp
 and each can be moved to this Mac where it has the memory for it.
 
 The iPhone app reaches your Mac directly on your Wi-Fi. Once any phone is paired, in the app or in its browser, your Mac
-also keeps a connection open to Viventium's relay, so the iPhone app reaches it away from home too. What you say and see passes
+also keeps a connection open to Viventium AI's relay, so the iPhone app reaches it away from home too. What you say and see passes
 through it encrypted between the phone and your Mac. The relay sees the internet addresses of the two, your Mac's
-public key, and how much passes and when. Viventium's makers run it. The relay itself saves only how much passed in
+public key, and how much passes and when. Viventium AI's makers run it. The relay itself saves only how much passed in
 the month, no key and no address. It has one monthly limit for everyone who uses it, and one Mac can use a twentieth
 of it. Once either is used up, the phone works at home only until the next month. With no phone paired, your Mac
 never contacts it. The [iPhone guide](ios/README.md#away-from-home) says how to use your own relay, or none.
@@ -192,7 +193,7 @@ never contacts it. The [iPhone guide](ios/README.md#away-from-home) says how to 
 To get to know you, it summarizes your conversations in Claude Code and Codex on this Mac, starting at its first run
 with the newest month. This runs by itself while the Mac has 30 GB of free space, and the app has no switch for it.
 A Claude Worker on your Claude account reads Claude Code's, a Codex Worker reads Codex's; a source with no Worker
-set up is not read. On a new Mac, or where Viventium has not got to know you yet, its first look, and only that one,
+set up is not read. On a new Mac, or where Viventium AI has not got to know you yet, its first look, and only that one,
 also goes through what else macOS lets it read: the folders you allowed at setup, what your other apps keep in
 `~/Library/Application Support`, and your messages and mail. macOS asks you about the folders, but not about most of
 what those apps keep. Every later pass reads only those conversations. What it reads goes to the AI it runs on.
@@ -207,11 +208,11 @@ On Macs with a local memory model (16 GB of memory or more), that model also rea
 documents and message exports in the Documents, Desktop and Downloads folders you allowed. It does this at setup,
 and after an update from a version without it, until it has found something once. It is told to pick everyday topics
 and leave out anything private. Up to three short phrases, copied from those files and at most eight words each,
-then join what Viventium knows about you, with the file's date. Your chosen AI reads them, also when it runs online.
+then join what Viventium AI knows about you, with the file's date. Your chosen AI reads them, also when it runs online.
 This check sends it neither the files nor their names. The first look above is different: it reads the folders you
 allowed too, and what it reads there goes to the AI it runs on.
 
-Viventium is an AI. Its mood is simulated, and it is not a therapist.
+Viventium AI's mood is simulated, and it is not a therapist.
 
 ## Help
 

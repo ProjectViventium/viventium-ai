@@ -12,6 +12,7 @@ checked, and a refusal says why in plain words.
 from contextlib import contextmanager, suppress
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -533,8 +534,8 @@ def refuse(item: str) -> str:
         present = sum(f.stat().st_size for f in folder.rglob("*") if f.is_file()) if folder.is_dir() else 0
     more, free, margin = max(0, size(item) - present), free_bytes(), TOOL_MARGIN if kind(item) == "tool" else MARGIN
     if more + margin > free:
-        big = f"{name(item)} is {more / 1e9:.0f} GB, and " if more else ""
-        return (f"Not enough free space: {big}Viventium keeps {margin / 1e9:.0f} GB free so this "
+        big = f"{name(item)} needs {math.ceil(more / 1e9)} GB, and " if more else ""  # (rounded up: what it names never fits the room it says there is)
+        return (f"Not enough free space: {big}Viventium AI keeps {margin / 1e9:.0f} GB free so this "
                 f"Mac stays healthy. It has {int(free / 1e9)} GB free.")
     return ""
 
@@ -718,7 +719,7 @@ def tool(item: str) -> None:
         linked.parent.mkdir(parents=True, exist_ok=True)
         linked.symlink_to(Path(home).expanduser())
     if not tool_ready(item):
-        raise Stop(f"{name(item)} was installed, but Viventium cannot find it yet. Turn Viventium off and open it again.")
+        raise Stop(f"{name(item)} was installed, but Viventium AI cannot find it yet. Turn Viventium AI off and open it again.")
 
 
 def pretend(item: str) -> None:

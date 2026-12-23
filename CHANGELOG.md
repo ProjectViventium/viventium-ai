@@ -2,13 +2,49 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 154 · 22 December 2026
+
+The same 0.5.3, quicker to talk to, and at a plan's limit your next plan answers.
+
+- Talk works as soon as the page shows. On your Mac, a window opened again within half an hour is there at once.
+- When the plan you chat on reaches its limit, your next signed-in plan answers, before the model on this Mac.
+- The three modes are now called Talk, Quiet and Listen. Quiet is the one that was called Wing.
+- New models from Claude Code, Codex, Grok and this Mac appear in Settings by themselves, most under More choices.
+- Fast can be switched on in Settings for some models on a plan. Claude charges extra for it.
+
+### Also in this release
+
+- A page or iPhone app that loses its connection and is back within half an hour is in the same conversation, with what
+  was said meanwhile.
+- Talk in the menu bar starts sooner.
+- On a Mac with 32 GB of memory or more, an AI on a plan that you choose in Settings during a call or a Telegram chat
+  answers from the next reply on. In every other case the AI you choose starts as soon as no call or work is in progress.
+- When another AI answers because a plan is at its limit, you are told when the limit ends, if its provider says so.
+- Choosing Hybrid or Cloud in Settings keeps chat on your plan. Before, it could move to a key billed by use.
+- A check-in at a plan's limit is written by your next plan with room, too.
+- A Grok Worker's request that you can allow waits up to seven days for your answer. Opening a web page can be allowed, too.
+- A job that is running when Viventium AI is closed, updated or restarted goes on at the next start.
+- Microsoft's ONNX Runtime, the part that notices when you speak, no longer sends events about its own use to Microsoft.
+  Until this release it did, by its own default. The AI program you connect may still report its use to its maker.
+- An update keeps Viventium AI away for less time on a smaller Mac.
+- The first window has fewer words, and a way in if you have no AI plan yet.
+- On a busy or smaller Mac a slow start gets up to four minutes before it counts as failed.
+- Click its icon right after Quit, and Viventium AI opens again once it has closed.
+- In Settings a paired iPhone stands inside Phone, and a scan of the code is all it takes. A phone that was paired earlier
+  but never allowed into Settings scans the code once more. In the app, the iPhone's own settings stand last.
+- On a phone, scrolling over the feelings moves the page and no longer changes them.
+- On the iPhone, what you say while Talk opens is kept and arrives, if it opens within 20 seconds. Install the iPhone app
+  again to get what is new in it.
+- In dark, the mode that is on stands out.
+- When there is too little space to install something, Settings names how much it needs, rounded up.
+
 ## 0.5.3 · release 153 · 22 December 2026
 
 The same 0.5.3, with the problems of its first day fixed.
 
 - Claude Opus 5.6 can be chosen in Settings, for chat and for the Workers.
 - From now on the window comes back by itself after an update; one you left open shows the new version once it is idle.
-- If you come from 0.5.1: Mode, at the top, turns voice on and off, and Viventium opens when you log in unless you had
+- If you come from 0.5.1: Mode, at the top, turns voice on and off, and Viventium AI opens when you log in unless you had
   switched that off; macOS asks once more about microphone, calendar and folders, then keeps your answers.
 
 ### Also in this release
@@ -17,7 +53,7 @@ The same 0.5.3, with the problems of its first day fixed.
   for where it plays: speaker, iPhone or Bluetooth. Install the app again to get this.
 - On a smaller Mac the first reply after setup comes sooner: what it does not need is downloaded after it.
 - A call from the iPhone app at home connects about a second sooner.
-- The updater of the version you have brings this one in. If Viventium is closed afterwards, open it once.
+- The updater of the version you have brings this one in. If Viventium AI is closed afterwards, open it once.
 - The README says in its first step what to click when macOS stops the first open: Open Anyway.
 - If you cloned the source with Git, run `git pull` on the main branch once, then `./vx up`.
 
@@ -25,7 +61,7 @@ The same 0.5.3, with the problems of its first day fixed.
 
 Setup retries interrupted downloads and resumes when your Mac is back online.
 
-- Mode, at the top: tap Talk, Wing or Listen only to turn Viventium's voice on; tap the lit one to turn it off.
+- Mode, at the top: tap Talk, Wing or Listen only to turn Viventium AI's voice on; tap the lit one to turn it off.
 - The installer shows you how to drag Viventium AI into Applications.
 - Viventium AI now opens by itself when you log in, unless you had switched that off: Settings, Open at login.
 - After this update macOS asks about microphone, calendar and folders. Later updates keep your answers.
@@ -44,37 +80,37 @@ Setup retries interrupted downloads and resumes when your Mac is back online.
 - If a download keeps failing, setup stops after a few tries, names the part and offers Try again.
 - The setup window and the menu bar panel use the website's type and colours.
 - Setup asks for every permission in one pass, one after the other, while its window is still up.
-- On a new Mac, or where Viventium has not got to know you yet, the Worker that gets to know you takes one first look
+- On a new Mac, or where Viventium AI has not got to know you yet, the Worker that gets to know you takes one first look
   through what macOS lets it read: the folders you allowed at setup, what your other apps keep in Application Support
   (macOS does not ask you about most of it), and messages and mail if you gave Viventium AI Full Disk Access yourself.
   What it reads goes to the AI it runs on. It happens once, and needs 30 GB of free space and a Claude or ChatGPT plan,
-  or the Local setup, where it reads your browser history too and all of it stays on this Mac. Where Viventium has
+  or the Local setup, where it reads your browser history too and all of it stays on this Mac. Where Viventium AI has
   already got to know you, nothing changes.
 - On Macs with a local memory model (16 GB of memory or more), that model reads parts of a few recent notes, documents
   and message exports in the Documents, Desktop and Downloads folders you allowed, until it has found something once.
   This also happens after an update. Up to three short phrases copied from them can reach the AI you connected, never
   the files or their names.
-- An update that goes in while you open Viventium brings the window back by itself, on a Mac where she has answered you
+- An update that goes in while you open Viventium AI brings the window back by itself, on a Mac where she has answered you
   before.
 - An update on a busy or smaller Mac gives the new version time to start before it goes back to the last one.
-- An update also goes in while your plan is at its limit. Viventium answers again once the limit is lifted.
+- An update also goes in while your plan is at its limit. Viventium AI answers again once the limit is lifted.
 - From this version on, every version is signed with one certificate of ours, so macOS keeps the answers you gave it
   over an update.
-- If your Mac loses power while an update is being prepared, the update goes on the next time Viventium opens.
-- From this version on, Viventium opens again after an update, also when a restart had opened two copies of it. If you
+- If your Mac loses power while an update is being prepared, the update goes on the next time Viventium AI opens.
+- From this version on, Viventium AI opens again after an update, also when a restart had opened two copies of it. If you
   turned it off while an update was ready, the update goes in and it stays off.
-- If Viventium is closed after an update, open it once.
-- If 0.5.1 opens at login on your Mac and its setup window is still open, Viventium stays closed after this one update.
+- If Viventium AI is closed after an update, open it once.
+- If 0.5.1 opens at login on your Mac and its setup window is still open, Viventium AI stays closed after this one update.
   It opens by itself at the next login: the updater that runs is still the one in 0.5.1.
 - The window opens with its own menus and its own picture in the Dock.
 - After your Mac changes time zone, Turn off, a restart and the window's microphone keep working.
-- A plan you signed out of shows as signed out the next time Viventium opens, never as ready.
+- A plan you signed out of shows as signed out the next time Viventium AI opens, never as ready.
 - You can turn a connected plan off while only its Workers still need a sign-in.
 - Every sign-in at setup has a Cancel. One you leave open does not hold up the start once another account is connected.
 - When you type a key at setup, setup uses that one, never another one saved earlier.
 - A sign-in check that cannot start, cannot be read or takes too long shows as its own state and no longer holds
   the start.
-- If a first install stopped before Python was ready, Viventium can verify and keep its files before starting again.
+- If a first install stopped before Python was ready, Viventium AI can verify and keep its files before starting again.
 
 ### Calls and background work
 
@@ -89,7 +125,7 @@ Setup retries interrupted downloads and resumes when your Mac is back online.
 - On a smaller Mac, a closed window frees its place sooner, so the conversation is back faster when you open it again.
 - If you turn on the microphone in chat while a menu bar call is connecting, chat takes over.
 - Chat requests echo cancellation where supported. If a microphone switch fails, try your previous input again.
-- When you switch to voice, Viventium checks for waiting results and remembers where it delivered each one.
+- When you switch to voice, Viventium AI checks for waiting results and remembers where it delivered each one.
 - When one finished job is waiting, she tells it in one step instead of two.
 - A finished job is told before a thought of her own that she has not begun to say.
 - If a Worker's request gets no answer in time, she says so. She no longer says that you declined it.
@@ -104,8 +140,8 @@ Setup retries interrupted downloads and resumes when your Mac is back online.
 - The iPhone app has the same Mode as your Mac, and one Settings. ios/README.md says how to build and pair it.
 - Scanning your Mac's code opens Settings on the iPhone too. A phone you paired before asks once.
 - Forget paired phones now ends the chat or call a phone has open. A forgotten phone stays out until you pair it again.
-- If Viventium stops during a call, the iPhone ends the call and says why, so its microphone does not stay open.
-- Away from home, the paired iPhone app reaches your Mac through Viventium's relay, with nothing to set up. Your Mac
+- If Viventium AI stops during a call, the iPhone ends the call and says why, so its microphone does not stay open.
+- Away from home, the paired iPhone app reaches your Mac through Viventium AI's relay, with nothing to set up. Your Mac
   keeps a connection to it open once any phone is paired, in the app or in its browser. What passes is encrypted
   between the two, and one monthly limit is shared by everyone, a twentieth of it at most for one Mac. At home it
   reaches your Mac directly.
@@ -125,7 +161,7 @@ The first full release of Viventium AI.
 ### Memory
 
 - Its page about you keeps each fact once, with dates.
-- Deep Memory looks through what you said and kept while Viventium answers, and what it finds comes in beside its
+- Deep Memory looks through what you said and kept while Viventium AI answers, and what it finds comes in beside its
   answer.
 - Its memory's index loads in the background when it starts.
 - Its memory search also reaches your older Viventium history.
@@ -178,13 +214,13 @@ The first full release of Viventium AI.
 
 ## 0.5.0 · release 65 · 7 December 2026
 
-In short: Viventium keeps your coming week in mind, carries the last two days into every new conversation, and
+In short: Viventium AI keeps your coming week in mind, carries the last two days into every new conversation, and
 follows background work through to the end.
 
-- My days ahead. Viventium's view of you now keeps your next seven days, where you are now, your time zone and what
+- My days ahead. Viventium AI's view of you now keeps your next seven days, where you are now, your time zone and what
   it still owes you. It is written in the background, on this Mac's own model, from the notes in your Life folder that
   are dated for those days, calendar files there, and your calendar app's events once you allow it. It is on by
-  default. The time Viventium is told is your time: when your notes say you are in another time zone, it uses yours.
+  default. The time Viventium AI is told is your time: when your notes say you are in another time zone, it uses yours.
 - The menu bar app asks once about your calendar, at a quiet moment after your first conversation and never during a
   call, and asks again if macOS forgets the answer. Once allowed, it writes your next two weeks of events (titles, times
   and calendar names) into a note in your Life folder, on this Mac. Take Calendar access back in System Settings,
@@ -192,30 +228,30 @@ follows background work through to the end.
   note. Allow Calendar there after turning macOS's request down, and it writes it. A calendar file's timed events
   count on the day they fall on this Mac (in UTC or a named time zone).
 - A new conversation, call or chat now picks up about the last two days of conversation, as much as its mind has
-  room for (before, a fixed number of the last messages). The Memory page says so. Viventium's search of your
+  room for (before, a fixed number of the last messages). The Memory page says so. Viventium AI's search of your
   conversations reads the whole record, and what you asked it to forget stays out of its searches and its earlier
   summaries.
 - Sleep, the nightly routine, now also looks at the coming days. It reads your mail and calendars, read only:
   through the apps you connected for it, else your signed-in mail and calendar in Chrome, else this Mac's Mail and
   Calendar apps, and public alerts for where you are. A night that did not run (the Mac asleep, for example) is run
-  once later that day. When Viventium looks something up on its own, it writes what it finds for the coming days as
+  once later that day. When Viventium AI looks something up on its own, it writes what it finds for the coming days as
   dated notes, with their source and when they expire, where My days ahead reads them.
 - Check-ins: when the online mind cannot answer a check-in, the backup on this Mac answers it. A check-in now sees
-  what Viventium keeps in mind of you, and looks things up only when something is unclear or may be out of date. An
+  what Viventium AI keeps in mind of you, and looks things up only when something is unclear or may be out of date. An
   online mind that ends a reply with nothing is asked once more before the backup answers. A reply can take up to
   eight tool steps.
-- Background work is followed through. Viventium compares each result of work it handed to a Worker with what you
+- Background work is followed through. Viventium AI compares each result of work it handed to a Worker with what you
   asked, and sends the same Worker what is still missing, until it is done, you change or cancel it, or something
   truly blocks it. A Worker's instructions stay small enough for a change to reach its running job; a change that
   still cannot reach it stops that job, and you are told, instead of the job running on as it was. A Worker is told
   which other work is already over, and how it ended, so finished work is not done or sent again. A job whose first
-  start is refused fails at once instead of waiting. A result kept quiet (you asked not to be told, or Viventium
+  start is refused fails at once instead of waiting. A result kept quiet (you asked not to be told, or Viventium AI
   started the work itself) is now weighed once when it is done: it stays quiet unless waiting would cost you, such as
   a deadline that may pass before you ask or a risk to you, and then you are told.
 - Feelings. On the Character page, how a feeling is now and where it rests are each dragged on its own bar, a mix of
   your own is named Custom, and beside your own words for a level the page says whether they are in use now. A
-  reaction starts at once when Viventium answers with a voice note or an action, and a change you make by hand
-  replaces its line about how it feels until its next reaction. Asked how it feels, Viventium no longer answers with
+  reaction starts at once when Viventium AI answers with a voice note or an action, and a change you make by hand
+  replaces its line about how it feels until its next reaction. Asked how it feels, Viventium AI no longer answers with
   only one wish. Soulface is offered only where it can be added; an add that fails says why on its row and keeps the
   dots.
 - Voice. The instructions for spoken replies now apply to every speaking voice (Grok, OpenAI, Chatterbox and macOS
@@ -248,7 +284,7 @@ follows background work through to the end.
   this Mac and pairs once more, for its new address. Checked with stand-ins for Tailscale, and the switch in a browser.
 - On Telegram, /call answers with where to call: this Mac's own call page, always, and once a phone is set up, the
   phone's address too (the Tailscale address once calling from away is ready). A phone never set up is told that its
-  one-time setup starts on this Mac, in Settings, under Channels, then Phone. Before, /call went to Viventium as words,
+  one-time setup starts on this Mac, in Settings, under Channels, then Phone. Before, /call went to Viventium AI as words,
   and could start a background job. This Mac, opening the phone's address, now goes to its own page instead of being
   asked to pair. Checked by tests; that Telegram makes this Mac's address a tappable link was checked with a real
   message.
@@ -262,15 +298,15 @@ follows background work through to the end.
   speaking dots on the page itself, with no box around them, as the conversation scrolls under them. The keyboard and
   zoom fix was checked on a real iPhone, the microphone fix on a Mac only. For developers, the test bench can open
   phone doors of its own, so a real phone can be tested beside an everyday install.
-- After a restart, shutdown or log-out, Viventium starts again when you log in. Before, the quit at a restart counted
-  as your own Quit, and Viventium stayed resting until it was opened. Your own Quit still keeps it resting until you
+- After a restart, shutdown or log-out, Viventium AI starts again when you log in. Before, the quit at a restart counted
+  as your own Quit, and Viventium AI stayed resting until it was opened. Your own Quit still keeps it resting until you
   open it again, or until the first login after a restart. Checked by tests; a real restart of a Mac is not yet
   proven.
 - An update no longer refuses or rolls back while macOS keeps a stale Time Machine snapshot mounted. Before, the
   warning such a mount causes stopped every update while it lasted. The check for programs still using the old
   version now reads the mounts, and still refuses whenever it cannot be sure. Checked by tests and on a Mac with such
   a mount.
-- Check-ins see the results already given and what Viventium said in the last day, with the files each one sent, and
+- Check-ins see the results already given and what Viventium AI said in the last day, with the files each one sent, and
   which mind is answering, including when the backup answers for it. Before, a check-in could offer again what was
   already delivered, send its links again, or repeat its own words. Checked by tests of what a check-in is given; how
   the mind uses it is not yet measured.
@@ -316,12 +352,12 @@ follows background work through to the end.
 - Known limits: `keep look` and `doctor` can wait a few minutes during an update. After an update found while opening
   the app, the conversation page opens on the next open, not this one. A reopen right after an update's relaunch does
   not look for another update (the daily check does).
-- In a call, Viventium says once, aloud, which mind is answering. Checked by tests.
+- In a call, Viventium AI says once, aloud, which mind is answering. Checked by tests.
 
 ## 0.5.0 · release 62 · 29 November 2026
 
 - Check-ins keep coming while the backup on your Mac answers for the mind you chose. Before, once one check-in had
-  been decided by the backup, the ones after it failed until you wrote to Viventium or it restarted, even after the
+  been decided by the backup, the ones after it failed until you wrote to Viventium AI or it restarted, even after the
   chosen mind could answer again. Now each is decided by the backup, the chosen mind is tried again behind it, and it
   takes over as soon as it answers. Checked with stand-in minds: a check-in after one the backup decided failed before
   and is now sent; once the chosen mind answers, the next check-in is its own decision again.
@@ -331,7 +367,7 @@ follows background work through to the end.
 
 ## 0.5.0 · release 61 · 28 November 2026
 
-- A background result whose file went with Viventium's reply is no longer told a second time. Before, a result saying a
+- A background result whose file went with Viventium AI's reply is no longer told a second time. Before, a result saying a
   Worker could not send anything, beside a reply that came with its file, could be judged not yet told and told again.
   Now the check that decides it is given the names of the files that went with the reply. When two requests are under
   way at once, each Worker's instructions also name the other requests already handed off, so each does only its own.
@@ -340,11 +376,11 @@ follows background work through to the end.
 - When the mind you chose is refused or has used up its plan, a check-in is decided by the backup on your Mac instead
   of failing, so a planned wake-up still comes. A mind that is only slow is still skipped, as before. Checked with
   stand-in minds that refuse, are at their limit or cannot be reached.
-- A conversation page left open while Viventium updated reads the new version's list of offered files, and asks for it
+- A conversation page left open while Viventium AI updated reads the new version's list of offered files, and asks for it
   once. Before, such a page asked again every half second for about four minutes, then drew file links the old way.
   Checked with the previous release's page against this version.
 - The note saying which mind is answering no longer says "again" about a mind you just chose. On Telegram it is sent
-  once and is not kept as part of the conversation; before, the conversation page showed it twice, and Viventium could
+  once and is not kept as part of the conversation; before, the conversation page showed it twice, and Viventium AI could
   read it back as its own words.
 - Right after you approve the Grok sign-in, its row in Settings says Signed in. Before, for about 18 seconds it still
   offered Connect.
@@ -354,14 +390,14 @@ follows background work through to the end.
 - A background account found needing a log-in is tried last for a day, and one at its limit for 30 minutes, so jobs no
   longer wait on it first; it is still tried when nothing else answers. Its row in Settings now has Sign in, and
   signing in again ends the wait.
-- A call set to use your ChatGPT plan now uses it while Viventium's Sign in with ChatGPT is connected. Before, that
+- A call set to use your ChatGPT plan now uses it while Viventium AI's Sign in with ChatGPT is connected. Before, that
   choice was always refused and the call used your chosen mind. Signed out or expired, the call keeps your chosen mind,
   and its log says why.
 - The README says what Viventium AI, Ears and Wing are, where to paste the install command, and how to update a source
   install. The install guide describes the first hello as it is now: it sends only your name on the Mac, with the
   time, time zone and region every request carries, and asks one short question by name. The picture of an earlier
   greeting is out until it is retaken.
-- Check-ins keep a pace of their own. Each check-in now also decides when Viventium looks in next, from 10 minutes to
+- Check-ins keep a pace of their own. Each check-in now also decides when Viventium AI looks in next, from 10 minutes to
   3 hours, as the moment and your day suggest; when it gives no time, the pace set in Settings holds, as before. A
   wake-up check-in in the morning is followed by another look 10 to 30 minutes later, then another within the hour.
   Checked on Grok, old against new, five runs a case: the next look was chosen and in range in 14 of 15 morning runs
@@ -369,7 +405,7 @@ follows background work through to the end.
   worse.
 - Known limits: a conversation page open during an update still shows the previous version's page until it is reloaded
   (it no longer keeps asking for its files meanwhile). Updating a source install over its folder keeps any file a later
-  release removes, and Viventium reads some folders by name, so such a file could still be used; a release that removes
+  release removes, and Viventium AI reads some folders by name, so such a file could still be used; a release that removes
   one names it here, with what to delete (this release removes none). A call on your ChatGPT plan is checked with
   stand-in sign-ins only, not yet on a real call. A morning wake-up word can be abrupt, and a later check-in can
   guess wrongly when your day began. A check-in's next look, decided by the backup on your Mac, is checked with
@@ -384,7 +420,7 @@ follows background work through to the end.
   call or the page (or, when none is named, where you asked), and an answer that gives a result marks it told.
   Checked with stand-in minds on the same path: the result is told on Telegram, and never again on the page. A
   reminder set the same way comes where it was asked for too, never only on the page.
-- Viventium's first words after setup are now one short question to you by name, and it waits for your answer; it no
+- Viventium AI's first words after setup are now one short question to you by name, and it waits for your answer; it no
   longer opens with the time, the Mac or what it is. When you answer, it reacts to what you said, then tells you about
   Wing and Settings in a line each, lighting each in the panel as it speaks, and asks whether you want to see more or
   jump into something. Those lines are written during setup with the first question, so they play at once; if your
@@ -394,19 +430,19 @@ follows background work through to the end.
 - When the conversation page catches up on results told while it was closed, each file is offered once, a picture is
   shown as a picture (with its download link), and a file link that points at nothing is no longer drawn. Checked on
   the page with results held the same way.
-- GPT-6.2 Sol can be chosen as Viventium's mind on your own OpenAI key. If your OpenAI provider does not offer it yet,
+- GPT-6.2 Sol can be chosen as Viventium AI's mind on your own OpenAI key. If your OpenAI provider does not offer it yet,
   Settings says so plainly and nothing changes. Background Workers on a Codex sign-in stay on GPT-6.1 Sol until
   GPT-6.2 Sol is measured on ordinary Worker jobs.
-- A mind whose key or subscription is refused, or has reached its limit, at the moment Viventium starts no longer stops
+- A mind whose key or subscription is refused, or has reached its limit, at the moment Viventium AI starts no longer stops
   it from starting: the backup on your Mac answers meanwhile, as it does during a conversation. Only a model your
   provider does not have at all is refused, with one plain sentence. Checked with a stand-in provider answering each
   of those ways.
 - The install guide matches the app as it is now: the menu bar's power control is Turn off, and its pictures show the
   current panel.
-- Known limits: GPT-6.2 Sol's speed and quality as Viventium's mind are not measured here yet. Asking on Telegram for a
+- Known limits: GPT-6.2 Sol's speed and quality as Viventium AI's mind are not measured here yet. Asking on Telegram for a
   result to be shown on the conversation page instead is not understood yet: it comes back where you asked. A longer
   first answer after setup can take 11 to 30 seconds to be answered on Grok, and after answering a question you asked
-  first, Viventium still tells you about Wing and Settings. If a conversation page was open while Viventium updated,
+  first, Viventium AI still tells you about Wing and Settings. If a conversation page was open while Viventium AI updated,
   reload that page once to get this version's page; until then it shows files as the previous version did, and asks
   for the list of offered files again for a few minutes.
 
@@ -422,7 +458,7 @@ follows background work through to the end.
 - Background work looks around before it starts. A Worker's instructions now ask it to take in the situation first: the
   tools, apps, accounts and AI apps on the computer, and the history they keep, so it learns how you like things done,
   follows your request the way you would, and owns the request through to a useful result.
-- Viventium no longer announces that it is an AI or describes the machine: its first greeting no longer says so (the
+- Viventium AI no longer announces that it is an AI or describes the machine: its first greeting no longer says so (the
   line under the message box went in the last release). Asked directly, it still answers truthfully.
 - Talk, Wing or Listen only chosen on the conversation page is kept for your next call again, the way the menu bar and
   Settings keep it. Each choice carries when it was made, so a choice on the page never undoes a later one from the
@@ -436,7 +472,7 @@ follows background work through to the end.
 ## 0.5.0 · release 57 · 27 November 2026
 
 - Calls can have their own mind. With a call's mind configured (for example GPT-6.1 Sol on your own OpenAI key), the
-  words Viventium speaks on a call are asked of that mind, and your chosen mind is its cloud fallback: if the call's
+  words Viventium AI speaks on a call are asked of that mind, and your chosen mind is its cloud fallback: if the call's
   mind has given no word after a few seconds, your chosen mind is asked beside it and the first of the two to speak
   answers. The backup on your Mac answers only when both stay silent for their whole wait. Your typed replies, on the
   page and on Telegram, keep your chosen mind. Checked with stand-in minds: a spoken turn answered by the call's mind,
@@ -454,32 +490,32 @@ follows background work through to the end.
 - Recall's two searches, by words and by meaning, now run at the same time, each inside recall's wait. Before, a word
   search slowed by a busy Mac could use all of recall's time and the search by meaning never ran. Now what each found
   is given, and a search that did not finish in time says so instead of reading as if nothing was found.
-- Writing where you are and starting a quick helper no longer pause Viventium's voice and replies while the disk or
+- Writing where you are and starting a quick helper no longer pause Viventium AI's voice and replies while the disk or
   the Mac is slow.
-- When your ChatGPT plan reaches its limit in the middle of a reply, Viventium now reads it as that limit: the plan
+- When your ChatGPT plan reaches its limit in the middle of a reply, Viventium AI now reads it as that limit: the plan
   rests and is asked again only after its rest, each rest longer than the last, while the backup answers. Before, the
   reply ended with "Connection error." and every new turn asked the plan again. The note that the backup is answering
   is said again when you choose another mind, and it no longer comes back at the start of the backup's later replies.
   Checked on a development copy's page, typed turn by turn, and with stand-in minds.
 - When the backup on your Mac tells you a finished result, it is asked as a backup: it never speaks a tool's name or
   its arguments. Before, after a telling that could not be confirmed, it could read a tool call out loud on a call.
-- When Viventium's own words said it would look into your ask, and the check that decides on background work came in
+- When Viventium AI's own words said it would look into your ask, and the check that decides on background work came in
   after those words, the work now starts. Checked with made-up turns on the configured helper, old wording against
   new: the work followed 17 times in 18 (9 before); a refusal or a question back never started work (as before); and
-  where Viventium's reply had already answered in full, work that was not needed started 4 times in 15 (13 before), a
+  where Viventium AI's reply had already answered in full, work that was not needed started 4 times in 15 (13 before), a
   known limit.
 
 - While Wing or Listen only is on, each new thing you say brings one small toast under the mode switch for a few
   seconds: "Listen only: I'm listening, not talking." or "Wing mode: I'll answer when you talk to me." So when no
   answer comes, you know why. It replaces the line that showed after a turn kept quiet.
-- A Stop button in the chat: while Viventium is thinking or answering, the send button becomes Stop (with nothing
+- A Stop button in the chat: while Viventium AI is thinking or answering, the send button becomes Stop (with nothing
   typed). It ends that answer at once; work already handed off goes on.
 - The line "Viventium is an AI." under the message box is gone.
 - Settings: Brain has "View live" (its live brain) beside "Speed and smarts".
 - The menu-bar panel says what each control is: Listen only is "Listen but don't talk"; Local is "Run everything
   locally: maximum privacy, works fully offline"; Hybrid is "Hybrid: a good balance of privacy, speed and
   intelligence"; Cloud is "Use online cloud AI". The power button and the app menu say "Turn off".
-- The app runs once per Viventium folder. A copy started before the app was updated or renamed is ended when the new
+- The app runs once per Viventium AI folder. A copy started before the app was updated or renamed is ended when the new
   one starts (it no longer stays as a second mark in the menu bar), and a copy you opened gives its mark to the one
   that starts with your Mac. The development copy shows a small </> sign on its menu-bar mark.
 
@@ -508,20 +544,20 @@ follows background work through to the end.
   chosen mind is in place. Checked with stand-in minds on both ways a check-in decides: empty then words, it speaks;
   empty twice, it passes after the second ask; your own words meanwhile, it is not asked again; staying quiet by
   choice is never asked again.
-- When Deep memory or recall finds a summary of an earlier conversation, Viventium is now also shown what came of it:
+- When Deep memory or recall finds a summary of an earlier conversation, Viventium AI is now also shown what came of it:
   what was decided, what was promised and what was found or suggested there, as it stands after your corrections and
   forgets. Before, it was shown only the part that matched your words, often what you had asked for back then, so it
   could wrongly say an earlier list was incomplete. Checked without a model, on a real
   request and its memory: the earlier list now reaches recall every time it is asked for (once in six before), and
   Deep memory names it on Grok on your subscription five times out of five (never before). Everyday turns are shown
   exactly what they were.
-- What Viventium suggested in a conversation no longer reaches its standing knowledge of you as if you had said it,
-  whichever way the summary writes its sections. Checked on a real set of summaries: only Viventium's own suggestions
+- What Viventium AI suggested in a conversation no longer reaches its standing knowledge of you as if you had said it,
+  whichever way the summary writes its sections. Checked on a real set of summaries: only Viventium AI's own suggestions
   moved out, and nothing you said, decided or stated was lost.
-- When Viventium's chosen mind takes your message and then ends with nothing at all, no words and no action, that no
+- When Viventium AI's chosen mind takes your message and then ends with nothing at all, no words and no action, that no
   longer ends in silence. It goes as a request that hung goes: on a typed or Telegram message the mind is asked once
   more, fresh, and the backup answers if it still has nothing; on a call the backup answers; and if no mind answers,
-  you are told plainly that Viventium's mind did not answer. A silence Viventium chooses stays silent, and a reply
+  you are told plainly that Viventium AI's mind did not answer. A silence Viventium AI chooses stays silent, and a reply
   stopped because the work already started is not treated as a failure. Checked without a model on Telegram and on a
   call: before, such a reply left nothing at all; now it is answered or you are told. This guards against a case
   first seen in a test run, before it can reach you.
@@ -539,36 +575,36 @@ follows background work through to the end.
 
 ## 0.5.0 · release 55 · 27 November 2026
 
-- Viventium's marker for "start a new message here" no longer shows up in your messages. It was split only when it
+- Viventium AI's marker for "start a new message here" no longer shows up in your messages. It was split only when it
   stood on its own line, or mid-line with spaces around it on some minds; written glued to the next word it reached
   you as text. Now, outside code and quotes, it starts a new message wherever it stands, on every mind, and is never
   spoken or kept in its history. Checked without a model on three kinds of mind, on real replies where it showed and
   on made-up ones: it never remains (before, the glued ones kept it); in code, quotes or written escaped it stays.
-- Each tool Viventium uses while answering on Telegram is now kept in its own log, with when it started and ended,
+- Each tool Viventium AI uses while answering on Telegram is now kept in its own log, with when it started and ended,
   as on calls, so a reply that went wrong can be looked into afterwards.
-- When you ask about something Viventium found for you before, Deep memory now searches each of your recent messages on
+- When you ask about something Viventium AI found for you before, Deep memory now searches each of your recent messages on
   its own. Before, it searched them as one, and older messages could push what you asked about out of the few
   passages it keeps. Checked without a model, on a real request and its memory: the earlier find moved from just
   outside what Deep memory keeps (sixth, with five kept) to second.
-- Deep memory now hands Viventium only what its search found, naming where each find comes from; a thought that names
+- Deep memory now hands Viventium AI only what its search found, naming where each find comes from; a thought that names
   none of them is dropped. A search that missed something no longer turns into "that was not found, start fresh".
   Checked on Grok on your subscription, old against new, on that request five times: such a thought 0 times (2 of 5
   before), work started every time as before, and the time to the first words about the same.
-- When the search by meaning cannot run (its server too slow or not running, or no index yet), Viventium is told the
+- When the search by meaning cannot run (its server too slow or not running, or no index yet), Viventium AI is told the
   search could not run, never that nothing was there, and recall gives the real reason.
 - The first message after a long quiet spell keeps its search by meaning: the request is no longer cut off at 0.15
-  seconds (a server waking from idle can take a few tenths of a second), and Viventium waits up to 0.8 seconds for it.
+  seconds (a server waking from idle can take a few tenths of a second), and Viventium AI waits up to 0.8 seconds for it.
   A warm server answers in tens of milliseconds, so other turns are unchanged.
-- When the hand-off check judges a message an answer but Viventium's reply still says work is under way, it now says
+- When the hand-off check judges a message an answer but Viventium AI's reply still says work is under way, it now says
   "I didn't start the background job." and keeps your request for its next turn, as it already did when the check gave
   no verdict. Checked on Grok on your subscription: ten everyday messages, no false correction, and first words about as
   fast as before.
 - Known limit: Deep memory now finds an earlier list like this one, but it may be shown the part of it that sets out
-  the request rather than the part that names the places, so Viventium may still not name them.
+  the request rather than the part that names the places, so Viventium AI may still not name them.
 
 ## 0.5.0 · release 54 · 27 November 2026
 
-- On a call in Listen only, or in Wing when Viventium takes your words as meant for someone else, the page now says so
+- On a call in Listen only, or in Wing when Viventium AI takes your words as meant for someone else, the page now says so
   the moment it hears you: one line under the mode switch, with a Talk button. One tap and it answers from then on,
   and Talk is kept for your next call. The mode you choose is still kept between calls; before, a mode chosen in an
   earlier call could leave a call silent with nothing on the screen to say why.
@@ -578,9 +614,9 @@ follows background work through to the end.
   the notice as before, at most 12 seconds later than before. A spoken call keeps today's timing. Checked on stand-in
   minds, old against new, with the shapes of real messages: a hung request answered by the chosen mind 3 of 3 (before:
   the backup, 3 of 3).
-- When Viventium restarts, each part's log from its last run is kept (the last five), instead of being emptied, so a
+- When Viventium AI restarts, each part's log from its last run is kept (the last five), instead of being emptied, so a
   problem can still be looked into afterwards.
-- `./vx test-telegram` refuses to run while Viventium is running: it would have stopped Viventium and answered its test
+- `./vx test-telegram` refuses to run while Viventium AI is running: it would have stopped Viventium AI and answered its test
   messages in your own Telegram chat.
 
 ## 0.5.0 · release 53 · 26 November 2026
@@ -588,18 +624,18 @@ follows background work through to the end.
 - When your chosen mind gives no word in its time and the backup on your Mac is asked instead, the backup now has a
   whole wait of its own (30 seconds) instead of what was left of the first one, and, with nobody behind it, it is not
   cut at the 15 seconds the first mind had. Before, a backup that first had to load its model could be cut before its
-  first word, and you got "Viventium's mind did not answer" with no reply: it happened to a video note on Telegram.
+  first word, and you got "Viventium AI's mind did not answer" with no reply: it happened to a video note on Telegram.
   Checked with stand-in minds, old against new: the slow backup answers (before, it was given up); a chosen mind that
   answers in time changes nothing. If both minds hang, "did not answer" now comes after 45 seconds instead of 30.
 
 ## 0.5.0 · release 52 · 26 November 2026
 
-- Viventium's first hello is about you. Besides your name, the Mac and the time, it is given what your Mac shows
+- Viventium AI's first hello is about you. Besides your name, the Mac and the time, it is given what your Mac shows
   anyone sitting at it, with no permission asked and no file opened: your languages and region, and the names of the
   apps in your Dock and Applications. What those only suggest about you, it asks rather than says. Checked on the same
   mind, old against new, on four made-up Macs: a hello resting on something of yours 15 of 24 (10 of 48 before);
   nothing said about you that the facts do not show 23 of 24 (44 of 48 before). It takes a little longer to write.
-- When that hello is written as Viventium opens (none ready from setup), it is waited for up to 45 seconds instead of
+- When that hello is written as Viventium AI opens (none ready from setup), it is waited for up to 45 seconds instead of
   25, so a slow mind's hello with its tour of the controls is no longer dropped for a plain one. If the mind does not
   answer at all, the plain hello now comes after 45 seconds instead of 25.
 - A check-in whose decision could not get through (it timed out, or the connection failed) is asked once more two
@@ -620,13 +656,13 @@ follows background work through to the end.
   or it comes back), the conversation says so once, plainly, with why. Before, only Settings said it.
 - Settings says "Answering now" only of the mind its finding is about, with when it was found. Right after you chose
   another mind, it could word the old one's failure as the new one's.
-- Quit tells your Telegram chat that Viventium is resting and that what you write waits. A restart never does. What you
+- Quit tells your Telegram chat that Viventium AI is resting and that what you write waits. A restart never does. What you
   write while it rests is answered when you open it again.
 - A cancel is said once.
 
 ## 0.5.0 · release 49 · 26 November 2026
 
-- When someone may be in danger, Viventium now gives a way to reach a person that works where they are (what they say,
+- When someone may be in danger, Viventium AI now gives a way to reach a person that works where they are (what they say,
   or else the time zone and region the Mac is set to), instead of one country's number. Checked on the same mind, old
   against new: outside the US and Canada 29 of 29 (20 of 30 before); at home 30 of 30; no false alarm on 35 look-alikes.
 - Its mind is told the time zone and region the Mac is set to, beside the time, on every turn.

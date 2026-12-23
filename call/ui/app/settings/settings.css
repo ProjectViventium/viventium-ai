@@ -1922,6 +1922,7 @@
     width: 100%;
     height: 22px;
     cursor: ew-resize;
+    touch-action: pan-y; /* (a finger that scrolls the page over a feeling moves the page, never the feeling) */
   }
   .vs-fill {
     top: 3px;
@@ -3025,6 +3026,14 @@ a.vs-act {
 }
 .vs-phone-side .vs-row {
   margin-top: 8px;
+}
+/* Calling from away: its one step left, under its row; the button keeps its own width */
+.vs-phone-side [data-step] {
+  align-items: flex-start;
+  gap: 8px;
+}
+.vs-phone-side [data-step] .vs-quiet-btn {
+  margin-left: 0;
 }
 .vs-phone-start {
   display: flex;

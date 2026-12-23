@@ -84,3 +84,28 @@ export function repeatsDownload(
     (label.startsWith('Download ') ? files?.get(label.slice('Download '.length)) : undefined);
   return !!id && (!offered.known || offered.ids.has(id));
 }
+
+// A line that dropped and came back without the page closing it: her history comes again and holds what this page has
+// already received, so those lines are shown once, from the history. A line it does not hold (one just sent, an answer
+// still being said) stays.
+const alike = (a: string, b: string) =>
+  a === b || (a.length > 40 && b.length > 40 && a.slice(0, 40) === b.slice(0, 40)); // (an answer cut short ends earlier)
+
+/** The ids of the received lines that the history holds too, each of its lines standing for one of them. */
+export function shownInHistory<T extends Said & { id: string }>(
+  history: T[],
+  received: T[]
+): Set<string> {
+  const left = history.map((one) => ({ his: !!one.from?.isLocal, said: one.message.trim() }));
+  const held = new Set<string>();
+  for (const line of [...received].reverse()) {
+    const said = line.message.trim();
+    const at = left.findLastIndex(
+      (one) => one.his === !!line.from?.isLocal && alike(one.said, said)
+    );
+    if (at < 0) continue;
+    held.add(line.id);
+    left.splice(at, 1);
+  }
+  return held;
+}

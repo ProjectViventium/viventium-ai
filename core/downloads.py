@@ -130,7 +130,7 @@ def voice_notice():
         return ""
     status = voice_status()
     if status == "failed":
-        return "The local voice download paused. The backup voice is available. Restart Viventium to retry."
+        return "The local voice download paused. The backup voice is available. Restart Viventium AI to retry."
     if status == "preparing":
         return "The local voice is getting ready. The backup voice is available. You can keep talking or typing."
     if status == "downloading":
@@ -606,7 +606,7 @@ def main():
         if isinstance(error, (ToolUnavailable, Unverified)):
             print(f"  {error}", file=sys.stderr)
             return 78 if isinstance(error, ToolUnavailable) else 65
-        repair = ("Keep this copy and install a fresh copy of Viventium." if args.part == "xperfect" else
+        repair = ("Keep this copy and install a fresh copy of Viventium AI." if args.part == "xperfect" else
                   "Run ./vx up again to repair it.")
         print(f"  {args.part} is not ready. {repair}", file=sys.stderr)
         print(f"  Detail: {error}", file=sys.stderr)

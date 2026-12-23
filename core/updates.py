@@ -18,7 +18,7 @@ import urllib.request
 PYTHON = os.path.realpath(sys.executable)
 SCHEMA = 1
 LIMIT = 3
-SWITCH_SECONDS = 600  # (her parts wait one after another, her local model's first load alone up to 180 s: a slow Mac's start fits)
+SWITCH_SECONDS = 720  # (her parts wait one after another, her local model's first load alone up to 180 s: a slow Mac's start fits)
 OPEN = '/usr/bin/open'
 # A start that stops at a step only the person can take (vx's typed logs/blocked kinds: a sign-in, a key) is a new
 # install's normal state before that step. When the old release stood at that step or before it (not signed in yet),
@@ -306,7 +306,7 @@ def adoption_steps(root: Path, home: Path, moves) -> list[list[str]]:
     link or another volume where her data is, and anything else already in the home."""
     device = volume(root)
     if volume(home if home.exists() else home.parent) != device:
-        raise RuntimeError('Viventium’s folder and the place beside it for your files are on different disks.')
+        raise RuntimeError('Viventium AI’s folder and the place beside it for your files are on different disks.')
     steps = []
     def take(src, dst):
         source = root / src
@@ -320,7 +320,7 @@ def adoption_steps(root: Path, home: Path, moves) -> list[list[str]]:
         if not os.path.lexists(target):
             steps.append(['move', src, dst]); return
         if not (source.is_dir() and target.is_dir() and not target.is_symlink()):
-            raise RuntimeError(f'{dst} is already beside Viventium’s folder; your files were left where they are.')
+            raise RuntimeError(f'{dst} is already beside Viventium AI’s folder; your files were left where they are.')
         for child in sorted(source.iterdir()):
             inner = f'{dst}/{child.name}'
             if os.path.lexists(home / inner):
@@ -708,12 +708,12 @@ class Runtime:
             # Only recorded sessions are ours to stop. Other holders get time to leave.
             stop(self.home / 'logs', exclude=('menubar',))
             if time.monotonic() >= deadline:
-                raise ReleaseHeld('Viventium did not stop: release held by PIDs ' + str(holders))
+                raise ReleaseHeld('Viventium AI did not stop: release held by PIDs ' + str(holders))
             time.sleep(.1)
         alive = groups(self.home / 'logs', exclude=('menubar',))
         states = [p for p in (self.home / 'brain').glob('state-*') if running_instance(p)]
         if alive or states:
-            raise RuntimeError('Viventium did not stop: ' + str(alive + [str(p) for p in states]))
+            raise RuntimeError('Viventium AI did not stop: ' + str(alive + [str(p) for p in states]))
 
     def start(self, same_as=None, judge=True):
         """Release-owned waits and mind_answers are the health gate. A start that stops at the step the old release
@@ -827,10 +827,10 @@ class OlderRuntime(Runtime):
         deadline = time.monotonic() + 10
         while holders := self.holders(*others):
             if time.monotonic() >= deadline:
-                raise ReleaseHeld('Viventium did not stop: release held by PIDs ' + str(holders))
+                raise ReleaseHeld('Viventium AI did not stop: release held by PIDs ' + str(holders))
             time.sleep(.2)
         if states := [str(p) for p in (self.root / 'brain').glob('state-*') if running_instance(p)]:
-            raise RuntimeError('Viventium did not stop: ' + str(states))
+            raise RuntimeError('Viventium AI did not stop: ' + str(states))
 
     def own_backup_bytes(self):
         """About what its own backup takes: the files a backup keeps of the data in its folder, as this release reads
@@ -872,7 +872,7 @@ def signals() -> list[str]:
         busy.append('call')
     if her_turn():
         busy.append('turn')
-    if any('result' not in j for j in jobs.open_jobs(strict=True)):
+    if jobs.at_work(strict=True):
         busy.append('worker')  # unreachable work is still owed; never assume it stopped
     if any(e.get('running') if e.get('id') in schedules.NIGHT else e.get('firing_at') for e in schedules._load('due')):
         busy.append('scheduled')  # includes awareness beats until schedules.done; a night routine only while its run is
@@ -894,6 +894,7 @@ def signals() -> list[str]:
         busy.append('telegram-delivery')
     configured = os.environ.get('VX_SIGNAL_STATES', '')
     folders = [Path(p) for p in configured.split(os.pathsep) if p]
+    active = queued = 0
     for folder in folders:
         if not running_instance(folder):
             continue
@@ -905,10 +906,15 @@ def signals() -> list[str]:
             request = urllib.request.Request(f'http://127.0.0.1:{port}/v1/metrics/summary', headers={'Authorization': 'Bearer ' + token})
             with urllib.request.urlopen(request, timeout=5) as reply:
                 counts = json.load(reply)
-            if any(counts[k] for k in ('active_runs', 'queued_runs', 'due_schedules', 'callback_pending', 'callback_delivering')):
+            active, queued = active + counts['active_runs'], queued + counts['queued_runs']
+            if any(counts[k] for k in ('due_schedules', 'callback_pending', 'callback_delivering')):
                 busy.append('xperfect')
         except Exception:
             busy.append('xperfect-unknown')
+    # (xPerfect counts a Worker that waits for an answer as active: only an answer moves those)
+    asking = sum(map(jobs.waits_for_them, jobs.open_jobs(strict=True)))
+    if active > asking or (queued and not active):
+        busy.append('xperfect')
     return busy
 
 
@@ -1193,7 +1199,7 @@ class Update:
         if not self.prepared():
             return 'waiting'
         if old.busy():
-            return self.adoption_waits('Moves to this version once Viventium is not busy.')
+            return self.adoption_waits('Moves to this version once Viventium AI is not busy.')
         documents_answered()
         with closed(self.root):
             if self._recover():
@@ -1201,7 +1207,7 @@ class Update:
             if not older(self.root) or not (self.staged / '.vx-complete').exists():  # (a newer copy took its place)
                 return 'waiting'
             if old.busy():
-                return self.adoption_waits('Moves to this version once Viventium is not busy.')
+                return self.adoption_waits('Moves to this version once Viventium AI is not busy.')
             before = read(self.notice, {})
             release = (self.staged / '.vx-release').read_text()
             failures = before.get('failures', 0) if before.get('to_release') == release else 0
@@ -1247,7 +1253,7 @@ class Update:
                 self.step('adopt_check')
                 for b, listed in was.items():
                     if not same_listing(listed, listing(home / b), growing=b == 'logs' or b.startswith('logs/')):
-                        raise RuntimeError(f'{b} did not arrive whole beside Viventium’s folder.')
+                        raise RuntimeError(f'{b} did not arrive whole beside Viventium AI’s folder.')
                 # (each whole state folder, wherever its entries moved one by one: a database in it is checked)
                 tops = sorted({'state' if b.split('/')[0] == 'state' else '/'.join(b.split('/')[:2])
                                for _, _, b in steps if b.split('/')[0] == 'state' or b.startswith('brain/state-')})
@@ -1289,7 +1295,7 @@ class Update:
                 if waits:
                     return self.receipt('waiting', str(error))
                 if held:
-                    return self.receipt('waiting', 'Moves to this version once nothing else uses Viventium’s folder.')
+                    return self.receipt('waiting', 'Moves to this version once nothing else uses Viventium AI’s folder.')
                 if self.record['failures'] >= LIMIT:
                     return self.receipt('rolled_back', 'Not moved to this version · Your files are where they were. '
                                                        'A newer version will try again by itself.')
@@ -1421,7 +1427,7 @@ class Update:
                 if waits:
                     return self.receipt('waiting', str(error))
                 if held:
-                    return self.receipt('waiting', 'Update waits · Another app is using Viventium’s folder.')
+                    return self.receipt('waiting', 'Update waits · Another app is using Viventium AI’s folder.')
                 return self.receipt('rolled_back', 'Update paused · Current version kept.')
             # (the switch has ended, its receipt written: nothing after this undoes it)
             self.name_way_back()

@@ -23,6 +23,14 @@ function unavailable(setSeen: (seen: Seen) => void, fallback: Seen = 'away') {
   setSeen('looking');
 }
 
+const spend = (code: string) =>
+  fetch('/api/token/pair', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+    signal: AbortSignal.timeout(WAIT_MS),
+  });
+
 // The app keeps waiting and retries a stalled navigation itself. Only older versions need a fallback link.
 function open(setSeen: (seen: Seen) => void) {
   window.location.replace('/');
@@ -66,6 +74,9 @@ export default function PairPage() {
         if (r.status >= 500) return unavailable(setSeen);
         const said = r.ok ? await r.json() : {};
         if (said.here === 'mac') return setSeen('mac');
+        // (a paired phone that scans is let into Settings again, where it was removed from them; it stays paired whatever
+        // the answer to its code is)
+        if (r.ok && scanned.length === 8) await spend(scanned).catch(() => {});
         if (r.ok && nativeCall()) return open(setSeen);
         if (r.status === 403 && scanned.length === 8) return pair(scanned, true);
         setSeen(r.ok ? 'paired' : r.status === 403 ? 'unpaired' : 'away');
@@ -79,12 +90,7 @@ export default function PairPage() {
   }, [check]);
   const pair = async (typed: string, scanned = false) => {
     try {
-      const reply = await fetch('/api/token/pair', {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: typed }),
-        signal: AbortSignal.timeout(WAIT_MS),
-      });
+      const reply = await spend(typed);
       if (reply.status >= 500) return unavailable(setSeen, 'wrong');
       if (reply.status !== 204) return setSeen('wrong');
       // (in their phone's app the page came over a connection the app trusted: straight to the conversation)
@@ -140,13 +146,14 @@ export default function PairPage() {
     );
   return (
     <main className="mx-auto flex min-h-svh max-w-md flex-col justify-center gap-8 px-6 py-16">
-      <h1 className="text-3xl font-semibold tracking-tight">Call Viventium from this phone</h1>
+      <h1 className="text-3xl font-semibold tracking-tight">Call Viventium AI from this phone</h1>
       {seen === 'paired' ? (
         <section className="flex flex-col gap-4">
           {renewal ? (
             <>
               <p>
-                Viventium&rsquo;s certificate on your Mac is new. Trust it on this phone once more.
+                Viventium AI&rsquo;s certificate on your Mac is new. Trust it on this phone once
+                more.
               </p>
               <a
                 href="/pair/certificate"
@@ -158,7 +165,7 @@ export default function PairPage() {
                 Then in Settings: General, VPN &amp; Device Management, install it, after checking
                 its SHA-256 fingerprint is this one, as your Mac shows it:{' '}
                 <span className="font-mono break-all">{renewal.fingerprint}</span>. Then General,
-                About, Certificate Trust Settings, turn on Viventium. Come back to this page.
+                About, Certificate Trust Settings, turn on Viventium AI. Come back to this page.
               </p>
               <button
                 type="button"
@@ -172,7 +179,7 @@ export default function PairPage() {
             <>
               <p>This phone is paired.</p>
               <p className="text-muted-foreground text-sm leading-relaxed">
-                If this phone has not trusted Viventium yet, do it once before your first call:
+                If this phone has not trusted Viventium AI yet, do it once before your first call:
               </p>
               <a
                 href="/pair/certificate"
@@ -183,7 +190,7 @@ export default function PairPage() {
               <p className="text-muted-foreground text-sm leading-relaxed">
                 Then in Settings: General, VPN &amp; Device Management, install it, after checking
                 its SHA-256 fingerprint is the one your Mac shows (Settings, Channels, Phone,
-                Advanced). Then General, About, Certificate Trust Settings, turn on Viventium.
+                Advanced). Then General, About, Certificate Trust Settings, turn on Viventium AI.
               </p>
             </>
           ) : (
@@ -200,7 +207,7 @@ export default function PairPage() {
         <>
           <section className="flex flex-col gap-3" aria-labelledby="trust">
             <h2 id="trust" className="text-lg font-semibold">
-              1. Trust Viventium on this phone, once
+              1. Trust Viventium AI on this phone, once
             </h2>
             <a
               href="/pair/certificate"
@@ -211,7 +218,7 @@ export default function PairPage() {
             <p className="text-muted-foreground text-sm leading-relaxed">
               Then in Settings: General, VPN &amp; Device Management, install it, after checking its
               SHA-256 fingerprint is the one your Mac shows (Settings, Channels, Phone, Advanced).
-              Then General, About, Certificate Trust Settings, turn on Viventium. Come back and
+              Then General, About, Certificate Trust Settings, turn on Viventium AI. Come back and
               reload this page.
             </p>
           </section>
@@ -253,7 +260,8 @@ export default function PairPage() {
             </form>
             <p role="status" aria-live="polite" className="text-sm">
               {seen === 'wrong' && 'That code did not work. Ask your Mac for a new one.'}
-              {seen === 'away' && 'Viventium could not be reached. Is your Mac on the same Wi-Fi?'}
+              {seen === 'away' &&
+                'Viventium AI could not be reached. Is your Mac on the same Wi-Fi?'}
             </p>
           </section>
         </>

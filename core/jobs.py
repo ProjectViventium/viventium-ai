@@ -29,7 +29,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from core.state import STATE_ROOT
+from core.state import STATE_ROOT, logs
 
 FILE = STATE_ROOT / "core" / "jobs.json"
 HERE = "here.json"  # beside the jobs file: the channels that can tell now, {pid: {"channel", "at"}}
@@ -256,6 +256,50 @@ def working(job: dict) -> bool:
     return job["state"] in WORKING if job.get("state") else not job.get("unreachable_since")
 
 
+def _workers_began(job: dict) -> float:
+    """When the Workers of the job's place were last started on this Mac (core/processes.py keeps each service's start,
+    named after its folder: online Workers and those on this Mac have one each)."""
+    began, now = 0.0, time.time()
+    folder = (job.get("place") == "local" and os.environ.get("XPERFECT_LOCAL_STATE")) or os.environ.get("XPERFECT_STATE")
+    name = "xperfect-" + os.path.basename(folder.rstrip("/")) if folder else ""
+    for file in (logs() / "processes").glob("*.json"):
+        with contextlib.suppress(OSError, ValueError, TypeError, AttributeError):  # (a service ending meanwhile)
+            service = json.loads(file.read_text())
+            start = float(service.get("start") or 0)
+            if (service["name"] == name if name else service["name"].startswith("xperfect")) and start <= now:
+                began = max(began, start)  # (never one still to come: the clock was set back since)
+    return began
+
+
+def open_questions(job: dict) -> dict:
+    """The requests of its Worker they can still answer: not answered (those are dropped at once), not expired, and
+    asked since the Workers were last started. A question goes with its Worker: started again, it asks again or not at
+    all, and one kept open here held the job's result back and let an update stop work that was running."""
+    asked = {key: value for key, value in (job.get("approvals") or {}).items()
+             if isinstance(value, dict) and value.get("expires_at", 0) > time.time()}
+    began = _workers_began(job) if asked else 0.0
+    return {key: value for key, value in asked.items() if value.get("asked_at", began) >= began}
+
+
+ANSWER_SOON = 600  # s a question may hold up what waits for her work to end (they may be reading it now)
+
+
+def waits_for_them(job: dict) -> bool:
+    """Only their answer moves it, and they left its question open: it can stay so for days, so a night, an update and
+    a restart do not wait for it (it goes on after a restart and asks again). It still has its Worker's place. One just
+    answered is at work again, whatever else is still open."""
+    asked = [value.get("asked_at") or time.time() for value in open_questions(job).values()]
+    return "result" not in job and bool(asked) and time.time() - max(*asked, job.get("answered_at") or 0) > ANSWER_SOON
+
+
+def at_work(*, strict: bool = False) -> bool:
+    """Whether an update or a restart would break into work now. A job in line for a place, while Workers wait for an
+    answer, keeps its place in that line."""
+    owed = [job for job in open_jobs(strict=strict) if "result" not in job]
+    asking = any(map(waits_for_them, owed))
+    return any(not waits_for_them(job) and not (asking and job.get("waiting")) for job in owed)
+
+
 def weighed_tell(job: dict) -> bool:
     """A quiet outcome her mind weighed and chose to tell now (brain/queen.py Queen._weigh): told as any result is."""
     weighed = job.get("weighed") or {}
@@ -352,7 +396,7 @@ def _call_due() -> bool:
 def here(channel: str, *, results_only: bool = False) -> None:
     """This process can tell results on `channel` now: a call in Talk with him there, a typed chat around his turns,
     Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his microphone
-    muted, Wing or Listen only: the call's mode says how, call/agent.py result_voice); his moments keep to present().
+    muted, Quiet or Listen: the call's mode says how, call/agent.py result_voice); his moments keep to present().
     Said every 20 s; it lapses after FRESH or when this process ends."""
     pid = str(os.getpid())
     with _locked(_here_file()) as seen:
@@ -427,7 +471,7 @@ def claim(channel: str = "", *, page_approvals: bool = True, approvals_only: boo
                 job["owner"] = os.getpid()
                 mine.append(job)
                 continue
-            page_approval = time.time() < (job.get("approval_page_until") or 0)
+            page_approval = time.time() < (job.get("approval_page_until") or 0) and bool(open_questions(job))
             # An idle page may finish a saved receipt's file without speaking again.
             file_debt = (channel in ("call", "typed") and job.get("worker_files_pending")
                          and job["worker_files_pending"].get("version") == job.get("version")

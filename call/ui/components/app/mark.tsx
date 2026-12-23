@@ -145,7 +145,7 @@ export function Mark({
   return (
     <span
       role="img"
-      aria-label="Viventium"
+      aria-label="Viventium AI"
       data-mark={plain ? 'picture' : 'liquid'}
       className={styles.mark}
       style={{ width: size, height: size }}

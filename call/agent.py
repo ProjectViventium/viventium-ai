@@ -6,6 +6,7 @@ Every user and assistant turn, with LiveKit's own latency metrics, goes to logs/
 import asyncio
 import contextlib
 import json
+import logging
 import mimetypes
 import os
 import subprocess
@@ -20,7 +21,7 @@ sys.path.insert(0, str(ROOT))
 from core.paths import data
 from call.playout import PhoneOutput, PhoneWords, resumes_call
 
-from livekit import rtc  # noqa: E402
+from livekit import api, rtc  # noqa: E402
 from livekit.agents import NOT_GIVEN, AgentServer, AgentSession, JobContext, JobProcess, JobRequest, RunContext, cli, function_tool, inference  # noqa: E402,E501
 from livekit.agents.llm import ChatMessage, ImageContent, ToolError, ToolResult  # noqa: E402
 from livekit.agents.voice import room_io  # noqa: E402
@@ -40,7 +41,7 @@ if os.environ.get("STT") != "off":
         from livekit.plugins.turn_detector.english import EnglishModel  # noqa: E402
         from livekit.plugins.turn_detector.multilingual import MultilingualModel  # noqa: E402
 
-from brain import feelings, memory_tools  # noqa: E402
+from brain import feelings, greeting, memory_tools  # noqa: E402
 from brain import prompts as ledger  # noqa: E402
 from brain.queen import MIND_FAILED, TOOL_STEPS, Queen, Workers, _spoke, code_pieces, drafts, history_room, mind_silent_words, put_in_chat, queen_llm, speakable, unbroken, voice_only, written_call  # noqa: E402
 from core import attachments, brain_trace, clock, jobs, life, relationship, schedules, state  # noqa: E402
@@ -51,9 +52,10 @@ from core.offloop import OrderedIO  # noqa: E402
 from call.no_network import reach_this_mac  # noqa: E402
 from call.voice_key import VoiceKey  # noqa: E402
 from speech import live as live_voice  # noqa: E402
+from brain import live_mind  # noqa: E402
 from speech import sounds  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
-from call.ears import ears as without_fillers  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
+from call.ears import ears as without_fillers, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
 
 TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
 disk = OrderedIO()
@@ -82,7 +84,7 @@ TIMING = {name: float(os.environ.get(name, default)) for name, default in
 # they go to Whisper after 0.35 s of quiet, so her mind is asked about 0.2 s sooner, while his turn ends no sooner than
 # 1.0 s after his last word, later than before, so she cuts in less (bench: "pauses" kept as 2 turns where the old
 # timing made 6), and free, since her draft is already on its way. Each turn he starts gets one or the other
-# (drafts_his_turn, time_his_words), so a turn with no draft (Wing, Listen, her backup answering, a result untold or being
+# (drafts_his_turn, time_his_words), so a turn with no draft (Quiet, Listen, her backup answering, a result untold or being
 # told, or one he starts while she speaks) keeps exactly the old timing and is never answered later than before.
 # A draft thrown away at his turn's end (his last words differ, or her context changed) costs that turn the 0.17 s
 # between the two waits. A profile's own VAD_SILENCE or TURN_MIN_DELAY line sets that value for every turn.
@@ -130,10 +132,44 @@ def prewarm(proc: JobProcess) -> None:
     if os.environ.get("STT") != "off":
         proc.userdata["vad"] = silero.VAD.load(min_silence_duration=TIMING["VAD_SILENCE"])
     feelings.init()
+    rehearse()
+
+
+async def room_library() -> None:
+    """LiveKit's native library started (its threads, its network client, its media engine), by the one public way there is:
+    a room asked for where none can be, a closed door of this Mac. Refused at once, before anything is sent. (Two seconds
+    in all, should anything answer there: connect_timeout alone is per try, and the library tries again.)"""
+    said = logging.getLogger("livekit")
+    level = said.level
+    said.setLevel(logging.CRITICAL + 1)  # (its own words on that refusal: no error of anyone's)
+    try:
+        with contextlib.suppress(rtc.ConnectError, asyncio.TimeoutError):
+            await asyncio.wait_for(rtc.Room().connect("ws://127.0.0.1:9", "none", rtc.RoomOptions(connect_timeout=1.0)), 2.0)
+        await asyncio.sleep(0.05)  # (its last words come a moment after)
+    finally:
+        said.setLevel(level)
+
+
+def rehearse() -> None:
+    """The parts of a conversation made once and thrown away, while this process waits for one: the first of each reads
+    code and settings a second one finds ready, and the page that was opening waited for it (0.1 s here, and 0.3 s for the
+    first room LiveKit's library joins in a process: room_library). A conversation makes its own, on the settings of its
+    moment. Her mind and her voice are not among them: making those reads a sign-in or a key, and what it finds (or does
+    not) stays with the process, here hours before anybody comes."""
+    with contextlib.suppress(Exception):
+        asyncio.run(room_library())
+    for part in (*((stt,) if os.environ.get("STT") != "off" else ()), turn_model, Workers,
+                 lambda: relationship.recent(history_room(call=True)), lambda: Queen(channel="typed", mode="chat")):
+        with contextlib.suppress(Exception):  # (what cannot be made says so in the conversation, as before)
+            part()
 
 
 # Two spare processes, ready for the next conversation. LiveKit's production default keeps one per CPU core (gigabytes
-# held on a large Mac, and ten seconds before she could take a call after every start).
+# held on a large Mac, and ten seconds before she could take a call after every start). On a small Mac too: with one, the
+# second of two pages that open together (this Mac's and the phone's, after she restarts) waited 3 to 5 s for a new one.
+# Never more than can still be used (Her.keep_ready): where two conversations are the most, two wait while none is open
+# (230 MB more than one did), one while one is, and none while both are (230 MB less).
+SPARE = 2
 # Her health page (127.0.0.1:AGENT_PORT, "OK" once LiveKit knows her) is what the call page waits for before it
 # opens a room: a room opened before she registered never gets her. A personal agent takes every call:
 # LiveKit's production default refuses new calls above 0.7 CPU load, which the local models alone can reach. Its load
@@ -158,6 +194,10 @@ MOST_CALLS = max(1, int(os.environ.get("VX_MOST_CALLS", "3")))  # (talking at on
 # the same call, with half again as margin. No out-of-view stretch has been measured
 # yet (the page's viv.seen is new), so a hidden page waits the same. Few stretches back it: change it here.
 AWAY_AFTER = 25 * 60
+HEARING_STAYS = 120  # s: how long her hearing, once woken, is left as it is (call/ears.py wake)
+GREETING_REST = 600  # s: a greeting written while her page opens that failed is not tried again sooner (a mind at its limit)
+TOLD_LATE = 5  # s: LiveKit tells her of a page that is back, and shows no track, up to 3 s after it is
+COMES_BACK = 8  # (seconds she waits in a room she found empty: LiveKit's own full rejoin takes a page 2 to 4)
 
 
 def share(conversations: int) -> float:
@@ -187,16 +227,82 @@ class Her(AgentServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.joining: set[str] = set()  # (the jobs whose rooms she said yes to and whose request has not ended)
+        self.on_the_way: dict[str, str] = {}  # (job: room, from her yes until she has been in it, or her start failed)
+        self.ending: dict[str, asyncio.Task] = {}  # (the starts nobody waits for any more, by job)
+        self.making: set[asyncio.Task] = set()  # (make_room)
 
     def held(self) -> int:
-        running = {info.job.id for info in self.active_jobs}
-        return len(running) + max(0, self._reserved_slots - len(running & self.joining))
+        """Her conversations: a room nobody of his is in now (a phone locked in a pocket: apart, or one she is closing)
+        is none, so it never keeps a page waiting."""
+        running = {info.job.id: room_name(info) for info in self.active_jobs}
+        starting = max(0, self._reserved_slots - len(self.joining.intersection(running)))
+        return sum(conversation.left_alone(room) is None for room in running.values()) + starting
+
+    def keep_ready(self) -> None:
+        """How many spare processes to keep, told to LiveKit's pool as a room is said yes to. LiveKit counts it by itself
+        only once the room has its process, after the pool has already made a new one, and it never takes one back
+        (worker.py _load_task, ipc/proc_pool.py _main_task)."""
+        with contextlib.suppress(AttributeError):  # (another LiveKit: its own count, a moment later)
+            self._proc_pool.set_target_idle_processes(max(0, min(SPARE, MOST_CONVERSATIONS - self.held())))
 
     def _get_effective_load(self) -> float:
         try:
             return share(self.held())
         except AttributeError:  # (another LiveKit: its own count; tests/capacity_test.py names the one this is for)
             return super()._get_effective_load()
+
+    async def _invoke_load_fnc(self) -> float:
+        """LiveKit's own look at her load (twice a second, and before each yes), and its server told at once when a place came
+        free: it hears of that every 1.5 s only (UPDATE_STATUS_INTERVAL), and a room opened in between never got her."""
+        with contextlib.suppress(Exception):
+            self.look_after_starts()
+        load, was = await super()._invoke_load_fnc(), self._worker_load
+        if load < FULL <= was:
+            self._worker_load = load
+            await self._update_worker_status()
+        return load
+
+    def look_after_starts(self) -> None:
+        """A start that failed is told to its page, which waits for her (core/live.py coming). One whose page has gone
+        meanwhile is ended: a small Mac kept a process for each time its page was loaded again."""
+        running = {info.job.id: room_name(info) for info in self.active_jobs}
+        for job, room in list(self.on_the_way.items()):
+            if job not in running and job not in self.joining:
+                del self.on_the_way[job]
+                conversation.not_coming(room)
+        for job, room in running.items():
+            if job not in self.ending and conversation.never_opened(room):
+                process = self._proc_pool.get_by_job_id(job)
+                if process is not None:
+                    self.ending[job] = asyncio.create_task(process.aclose())
+        for job in [job for job in self.ending if job not in running]:
+            del self.ending[job]
+
+
+def room_name(info) -> str:
+    return getattr(getattr(info.job, "room", None), "name", "") or ""
+
+
+DECIDES = 20  # s: what his last seconds in a room still decide is decided by then (call's over)
+
+
+async def make_room() -> None:
+    """A small Mac keeps one or two of her processes at once (MOST_CONVERSATIONS): with one more open now, the room she
+    has waited in longest for a return is ended, once nothing he said there is still being decided. The page that came
+    does not wait for that."""
+    while True:
+        alone = sorted((since, name) for name in map(room_name, server.active_jobs)
+                       if (since := conversation.left_alone(name)) is not None)
+        if not alone or server.held() + len(alone) <= MOST_CONVERSATIONS:
+            return
+        since, name = alone[0]
+        if (still := since + DECIDES - time.time()) > 0:
+            await asyncio.sleep(min(still, 2))
+            continue
+        async with api.LiveKitAPI() as lk:
+            with contextlib.suppress(Exception):  # (it ended meanwhile)
+                await lk.room.delete_room(api.DeleteRoomRequest(room=name))
+        await asyncio.sleep(2)  # (her process there ends)
 
 
 async def her_request(request: JobRequest) -> None:
@@ -206,14 +312,24 @@ async def her_request(request: JobRequest) -> None:
     task = asyncio.current_task()
     if task is not None:
         task.add_done_callback(lambda _task: server.joining.discard(request.id))
-    await request.accept()
+    server.keep_ready()
+    room = server.on_the_way[request.id] = request.room.name
+    conversation.coming(room)
+    try:
+        await request.accept()
+    except BaseException:
+        conversation.not_coming(room)
+        raise
+    making = asyncio.create_task(make_room())
+    server.making.add(making)
+    making.add_done_callback(lambda task: (server.making.discard(task), task.cancelled() or task.exception()))
 
 
 server = Her(setup_fnc=prewarm, host="127.0.0.1", port=int(os.environ.get("AGENT_PORT", "8870")),
-             # Under load the SDK's 10s default can kill every process during prewarm. Leave time
-             # inside the launcher's 60s registration deadline for imports and the connection.
-             initialize_process_timeout=30,
-             load_threshold=FULL, load_fnc=her_load, num_idle_processes=1 if os.environ.get("SMALL_MAC_TIER") else 2)
+             # Under load the SDK's 10s default can kill every process during prewarm, and 30 s ended two that then
+             # needed 29 s more (an update on a busy Mac). vx waits for her as long as this part lives (wait_agent).
+             initialize_process_timeout=60,
+             load_threshold=FULL, load_fnc=her_load, num_idle_processes=min(SPARE, MOST_CONVERSATIONS))
 
 
 def turn_model():
@@ -429,7 +545,7 @@ class His:
             return [p for p in self.room.remote_participants.values() if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT]
         return [p for p in self.room.remote_participants.values() if p.identity == self.page() or self.leg(p)]
 
-    def counts(self, identity: str) -> bool:  # (what he asks from the room, from his page or a leg of it: Talk, Wing or Listen only)
+    def counts(self, identity: str) -> bool:  # (what he asks from the room, from his page or a leg of it: Talk, Quiet or Listen)
         return any(p.identity == identity for p in self.people())
 
     def sources(self) -> list:
@@ -718,19 +834,24 @@ async def call(ctx: JobContext) -> None:
         await ctx.room.local_participant.send_text(text, topic="lk.chat")
         note("shown", text=text)
 
+    def unlisted() -> list[str]:  # (his page, back by its own word and not in LiveKit's list yet: at_page)
+        page = linked()
+        return [page] if page is not None and page not in ctx.room.remote_participants and at_page() else []
+
     def approval_recipients() -> list[str]:
-        return [p.identity for p in ctx.room.remote_participants.values()
-                if mac_participant(p.identity) and p.connection_quality != rtc.ConnectionQuality.QUALITY_LOST]
+        return [p.identity for p in ctx.room.remote_participants.values() if mac_participant(p.identity)
+                and not put_away(p) and p.connection_quality != rtc.ConnectionQuality.QUALITY_LOST
+                ] + [page for page in unlisted() if mac_participant(page)]
 
     async def show_approval(remote: str, history: str, *, local_text: str, native_request: str, approval: dict) -> bool:
         if not approval_recipients():
             # A paired phone can deny, but never receives the private request or an Allow control.
-            recipients = [p.identity for p in ctx.room.remote_participants.values()
+            recipients = [p.identity for p in ctx.room.remote_participants.values() if not put_away(p)
                           if p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT]
-            instruction = "\nApprove in Viventium on this Mac." if "allow_once" in approval["choices"] else ""
+            instruction = "\nApprove in Viventium AI on this Mac." if "allow_once" in approval["choices"] else ""
             await show_worker_approval(ctx.room.local_participant, note,
-                                       local_text + instruction, history,
-                                       recipients=recipients,
+                                       history + instruction, history,
+                                       recipients=recipients + unlisted(),
                                        approval={**approval, "choices": ["reject_once"]})
             relationship.append("assistant", history, channel_now(), call_id=ctx.room.name)
             return False
@@ -747,7 +868,8 @@ async def call(ctx: JobContext) -> None:
 
     async def download_file(request: rtc.RpcInvocationData) -> str:
         person = ctx.room.remote_participants.get(request.caller_identity)
-        if person is None or person.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
+        known = person is not None and person.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+        if not known and request.caller_identity != linked():
             raise rtc.RpcError(2000, "This download belongs to the current chat.")
         try:
             payload = json.loads(request.payload)
@@ -780,6 +902,22 @@ async def call(ctx: JobContext) -> None:
     def channel_now() -> str:
         return "call" if voice["on"] else "typed"
 
+    def put_away(person) -> bool:
+        """His page behind her app's closed window on this Mac: still in the room, so opening it again is at once there, with
+        all that was said. Nobody sees it, so for her he is as gone as a phone that dropped off: nothing told there counts,
+        no place is held, and she waits for its return (seen)."""
+        return bool(voice.get("put")) and person.identity == linked()
+
+    def at_page() -> bool:
+        """Whether his page is in the room, not put away, and its connection holds. One that is back says so itself
+        ("viv.seen"), up to 3 s before LiveKit tells of a person who shows no track: it counts from its own word."""
+        person = ctx.room.remote_participants.get(linked())
+        if voice.get("put"):
+            return False
+        if person is None:
+            return time.time() - voice.get("came", 0.0) < TOLD_LATE
+        return person.connection_quality != rtc.ConnectionQuality.QUALITY_LOST
+
     def screen() -> bool:
         """Whether this call shows a file: the page her session linked, while it is in the room and its connection
         holds (LiveKit still lists a page that is reconnecting; nobody linked yet counts as a page). Her voice in the
@@ -787,21 +925,19 @@ async def call(ctx: JobContext) -> None:
         its connection, so a Worker's file and its notice wait for a page, and this room claims no job owed only a file
         (brain/queen.py)."""
         page = linked()
-        person = ctx.room.remote_participants.get(page) if page else None
-        return whose(page) != "voice" and (page is None or (
-            person is not None and person.connection_quality != rtc.ConnectionQuality.QUALITY_LOST))
+        return whose(page) != "voice" and (at_page() if page else not voice.get("put"))
 
     def someone_to_tell() -> bool:
         """Whether a telling here reaches anyone (Queen.present): someone connected, who sees it (a page shows what she
-        does not say) or hears it (her voice speaking: Talk or Wing). Her voice in the menu bar has no screen, so in
-        Listen only, or before its microphone is on, a result or thought shown there unspoken would reach nobody and
+        does not say) or hears it (her voice speaking: Talk or Quiet). Her voice in the menu bar has no screen, so in
+        Listen, or before its microphone is on, a result or thought shown there unspoken would reach nobody and
         still count as told. Nobody is there for it: what this call holds waits until she speaks here or it ends, and
         it claims no other result (can_tell), so the rest goes where he is (core/jobs)."""
         if not screen() and not (queen.mode == "call" and queen.call_mode != "listen"):
             return False
-        return any(p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
-                   and p.connection_quality != rtc.ConnectionQuality.QUALITY_LOST
-                   for p in ctx.room.remote_participants.values())
+        return at_page() or any(p.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+                                and p.connection_quality != rtc.ConnectionQuality.QUALITY_LOST
+                                for p in ctx.room.remote_participants.values() if p.identity != linked())
 
     async def offer_worker_file(ref: dict, _content: bytes) -> None:
         if not page_listening.is_set():
@@ -823,6 +959,8 @@ async def call(ctx: JobContext) -> None:
     # Her ears and voice for when his microphone is on. A Mac whose voice parts are not set up still types with her: they
     # are made here, and if one cannot be, typing goes on and talking says plainly why it cannot start (set_voice).
     await asyncio.to_thread(live_voice.now)  # (the voice set now: this process may have started, prewarmed, before it was chosen)
+    if await asyncio.to_thread(live_mind.now):  # (and the mind, chosen while its restart still waits)
+        workers.mind_changed()
     ears = mouth = None
     if os.environ.get("STT") != "off":
         try:
@@ -831,6 +969,19 @@ async def call(ctx: JobContext) -> None:
             record("error", room=ctx.room.name, source="voice parts", error=f"{type(e).__name__}: {str(e)[:160]}")
     voice_key = VoiceKey(disk.submit)  # (her voice's own word on its key: call/voice_key.py)
     voice_key.watch(mouth)
+    getting_ready: set[asyncio.Task] = set()
+    woken = {"at": 0.0}
+
+    def hearing_ready() -> None:
+        """Her hearing on this Mac awake before his first words, asked for when he may be about to talk: her page opens, comes
+        back into view, or his microphone turns on (a page can stay open for hours). Beside everything else, never
+        waited for; not again within HEARING_STAYS."""
+        if ears is None or time.monotonic() - woken["at"] < HEARING_STAYS:
+            return
+        woken["at"] = time.monotonic()
+        task = asyncio.create_task(wake_hearing(ears, note))
+        getting_ready.add(task)
+        task.add_done_callback(getting_ready.discard)
     session = AgentSession(
         stt=ears, llm=queen_llm(record=note), tts=mouth, vad=ctx.proc.userdata.get("vad"),
         # The app uses native voice processing. A second warmup replaces the first words
@@ -885,8 +1036,14 @@ async def call(ctx: JobContext) -> None:
                                       item=item.id)
             if on_phone:
                 phone_output.committed(speech, item, row)
+            if item.role == "assistant" and row and voice.pop("behind", False):
+                late = asyncio.create_task(show_again())
+                switching.add(late)
+                late.add_done_callback(switching.discard)
             if row and isinstance(getattr(item, "extra", None), dict):
                 item.extra.update({"memory_row": row, "memory_digest": life.row_ref(row)["digest"]})
+            if item.role == "user":
+                they_began()
             if (item.text_content or "").strip():
                 worded["at"] = time.time()
                 said_here["any"] = True
@@ -923,7 +1080,7 @@ async def call(ctx: JobContext) -> None:
     def mind_silent(handle, begun: float) -> None:
         """His turn got no words because her mind failed past its own retries (and her backup's): say so, once, in
         plain words on this channel, and keep it in the record. Decided by structure only: a mind error LiveKit marks
-        unrecoverable during this reply, and no words of hers in it (a reply she chose not to give, in Wing or Listen
+        unrecoverable during this reply, and no words of hers in it (a reply she chose not to give, in Quiet or Listen
         only, has no such error, so it stays silent)."""
         if handle.interrupted or any(getattr(item, "type", "") == "message" and getattr(item, "role", "") == "assistant"
                                      and (item.text_content or "").strip() for item in handle.chat_items):
@@ -962,6 +1119,7 @@ async def call(ctx: JobContext) -> None:
     @session.on("user_state_changed")
     def _on_user_state(ev) -> None:
         if ev.new_state == "speaking" and voice["on"]:
+            they_began()
             first = queen.first_speech
             if first is not None and not first.done():
                 first.interrupt()  # also while the mind is still writing the first words
@@ -1046,8 +1204,6 @@ async def call(ctx: JobContext) -> None:
     async def next_greeting() -> None:
         # After hang-up: the next call's first line, written now by her own mind (brain/greeting.py), in its own
         # process for the same reason as the summary below.
-        from brain import greeting
-
         greeting.soon()
 
     ctx.add_shutdown_callback(next_greeting)
@@ -1076,6 +1232,7 @@ async def call(ctx: JobContext) -> None:
             disk.submit(hold)
 
     worded = {"at": 0.0}  # when the conversation last had words
+    rung = asyncio.Event()  # (look for results to tell now: keep_telling)
 
     async def beat() -> None:
         """While his microphone is on, she is live from its first second to its last. While he types, the page can stay
@@ -1108,6 +1265,9 @@ async def call(ctx: JobContext) -> None:
         disk.close()  # stale status/telemetry is optional; it must not consume the SDK's shutdown budget
         state.release_call(ctx.room.name)  # (only its own: another page's call keeps her from a restart)
         conversation.gone(ctx.room.name)  # (this room's own status: another page's stays)
+        if voice.get("over"):  # (nobody comes back to it: LiveKit would keep it as long as for a return, route.ts KEPT)
+            with contextlib.suppress(Exception):
+                await ctx.delete_room()
     ctx.add_shutdown_callback(ended)
     # Someone is there to hear her: an abrupt hang-up leaves the session open for a reconnect, and a
     # result said then would be lost (it stays owed until they are back, or for the next channel).
@@ -1146,8 +1306,42 @@ async def call(ctx: JobContext) -> None:
         note("quiet_told", mode=mode)
     queen.quiet_heard = quiet_heard
 
+    def they_began() -> None:  # (a greeting still being written is of no use now, and this Mac's mind has one place)
+        if queen.opening is not None:
+            queen.opening.cancel()
+            if not voice["on"]:  # (typed, an answer to a question of hers: a microphone turned on later is still greeted)
+                queen.opening = None
+
+    async def write_greeting() -> None:
+        if (await mode_now() != "talk"  # (Quiet and Listen: no greeting is said)
+                or resumes_call(await asyncio.to_thread(relationship.recent), time.time())
+                or conversation.first_conversation(claim=False) is not None):
+            return
+        await greeting.write(queen.opening_words)
+
+    unwritten = {"at": float("-inf")}  # (when one last failed: not tried again within GREETING_REST)
+
+    def written(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:  # (a refusal, or too late: greet writes it live)
+            unwritten["at"] = time.monotonic()
+
+    def greeting_ready() -> None:
+        """Her next first words written while her page opens or comes back into view, if none written ahead still hold
+        (older than greeting.FRESH, or something was said or done since), so a tap finds them there or on their way
+        (Queen.greet). Only where the next microphone on would be greeted, never in place of her first hello; given up
+        at his first word (they_began). Not on her ChatGPT plan: it answers only what is asked, so another mind would write
+        this, slower than the plan answers the tap itself."""
+        if (voice["greeted"] or said_here["any"] or voice.get("ended") or ears is None or mouth is None
+                or os.environ.get("QUEEN") == "chatgpt_plan" or time.monotonic() - unwritten["at"] < GREETING_REST
+                or queen.opening is not None and not queen.opening.done()):
+            return
+        queen.opening_words.clear()
+        queen.opening = asyncio.create_task(write_greeting(), name="greeting")
+        queen.opening.add_done_callback(written)
+
     async def typed(sess: AgentSession, words: ChatMessage, sender: str) -> None:  # typed on the page, while talking or not
         alive()                                                       # same per-turn notes as speech (LiveKit's own default, plus prepare)
+        they_began()
         page_listening.set()
         if phone_output is not None:
             phone_output.cancel_pending()
@@ -1175,7 +1369,7 @@ async def call(ctx: JobContext) -> None:
             await queen.prepare(turn_ctx, text, words.created_at, attended=True, turn_id=words.id)
             Queen.reply_to_turn(queen, sess, user_input=words, chat_ctx=turn_ctx)  # (one that fails to start ends its turn)
 
-    # Talk, Wing or Listen only: talking starts the way the settings page says, and the page switches it live.
+    # Talk, Quiet or Listen: talking starts the way the settings page says, and the page switches it live.
     # (While he types it is always a conversation: she answers what is typed to her.)
 
     def his_microphone(muted: bool = False) -> bool:
@@ -1205,8 +1399,8 @@ async def call(ctx: JobContext) -> None:
     @contextlib.asynccontextmanager
     async def result_voice():
         """One result's telling here (Queen._present). While he is connected to the call it follows the mode he picked,
-        never his microphone: in Talk and Wing it is spoken, muted or not, if this room has a place to talk (MOST_CALLS;
-        none: typed, as before); in Listen only it is shown, never spoken. Her voice is set for this telling only; after
+        never his microphone: in Talk and Quiet it is spoken, muted or not, if this room has a place to talk (MOST_CALLS;
+        none: typed, as before); in Listen it is shown, never spoken. Her voice is set for this telling only; after
         it, it follows his microphone again, as set_voice keeps it, and a place taken for it is given back."""
         if not in_the_call():
             yield
@@ -1233,12 +1427,12 @@ async def call(ctx: JobContext) -> None:
 
     def can_tell() -> bool:  # talking in Talk with him there; typing only around his turns (core/jobs)
         if not voice["on"]:
-            return time.time() - worded["at"] < 60
+            return time.time() - max(worded["at"], voice.get("back", 0.0)) < 60 and not voice.get("apart")
         return queen.call_mode == "talk" and queen.present()
     switching_voice = asyncio.Lock()
 
     async def set_voice(opening: bool = True) -> None:
-        """His microphone decides, read now: on, she hears and speaks (a call: her voice style, Talk, Wing or Listen as
+        """His microphone decides, read now: on, she hears and speaks (a call: her voice style, Talk, Quiet or Listen as
         the settings page says, she is live throughout); off, she hears nothing and writes (her chat style, live only
         around turns). A reply she is speaking when it goes off finishes aloud (a microphone muted for a cough is not a
         hang-up); her next ones are written unless it is back on. The same session, context, work and room either way."""
@@ -1281,10 +1475,12 @@ async def call(ctx: JobContext) -> None:
                 voice["waits"] = True
                 note("call_waits", most=MOST_CALLS)
                 with contextlib.suppress(Exception):  # (a notice that cannot be sent now: the call still waits)
-                    await show(f"Viventium is already talking in {MOST_CALLS} other conversations on this Mac. "
+                    await show(f"Viventium AI is already talking in {MOST_CALLS} other conversations on this Mac. "
                                "Talking here starts by itself when one of them ends; typing works now.")
             return
         voice["on"] = on
+        if on:
+            hearing_ready()
         told_menu(call=on)  # (a call now, or not: its place among the calls at once is kept or freed)
         session.input.set_audio_enabled(on)
         speaking = session.current_speech
@@ -1359,13 +1555,16 @@ async def call(ctx: JobContext) -> None:
         moving.add(task)
         task.add_done_callback(moving.discard)
 
-    async def switch(reader, person) -> None:
+    async def switch(reader, person) -> None:  # (person: None for his page back before LiveKit lists it)
         mode = (await reader.read_all()).strip()
-        if (ctx.room.remote_participants.get(person.identity) is person
+        if person is None:
+            if not voice.get("ended"):
+                await switch_to(mode)
+        elif (ctx.room.remote_participants.get(person.identity) is person
                 and (phone_start is None or phone_start.live(person, mode))):
             await switch_to(mode)
 
-    async def switch_to(mode: str) -> bool:  # Talk, Wing or Listen only, now (the page's switch, or the menu bar's)
+    async def switch_to(mode: str) -> bool:  # Talk, Quiet or Listen, now (the page's switch, or the menu bar's)
         if mode not in ("talk", "wing", "listen") or mode == queen.call_mode:
             return False
         if phone_output is not None:
@@ -1394,7 +1593,11 @@ async def call(ctx: JobContext) -> None:
         here = on_this_mac(followed)  # (whose microphone her ears follow: this Mac's shows the menu bar's dot, a phone's not)
         of = whose(followed)  # (and which: her voice here coming back after a crash waits for its old self to go)
 
+        waits = voice.get("apart", False)
+
         def write() -> None:
+            if waits:  # (nobody of his here: no conversation is open)
+                return conversation.apart(ctx.room.name)
             with contextlib.suppress(OSError):
                 conversation.write(ctx.room.name, ears_now, mode if mode is not None else state.setting("call_mode", "talk"),
                                    call=call, here=here, whose=of)
@@ -1407,7 +1610,7 @@ async def call(ctx: JobContext) -> None:
             activity.cue("feelings")
         if "mode" in told:
             if told["mode"] in ("talk", "wing", "listen"):
-                # (already so here, the page is still told: it can show another, e.g. Listen only saved and a typed-only
+                # (already so here, the page is still told: it can show another, e.g. Listen saved and a typed-only
                 # page, then Talk from the menu bar)
                 await switch_to(told["mode"])
                 voice["mode_read"] = True
@@ -1419,20 +1622,42 @@ async def call(ctx: JobContext) -> None:
     switching: set[asyncio.Task] = set()
 
     def on_mode(reader, who) -> None:  # (from his page or a call leg of it: His.counts)
-        if not his.counts(who):
+        if who != linked() and not his.counts(who):
             return
-        task = asyncio.create_task(switch(reader, ctx.room.remote_participants[who]))
+        task = asyncio.create_task(switch(reader, ctx.room.remote_participants.get(who)))
         switching.add(task)
         task.add_done_callback(switching.discard)
     ctx.room.register_text_stream_handler("viv.mode", on_mode)
 
-    async def seen(reader, identity: str) -> None:  # the page in view or not ("visible" or "hidden": call-mode.tsx useSeen)
-        hidden = (await reader.read_all()).strip() == "hidden"
+    async def seen(reader, identity: str) -> None:  # the page in view or not ("visible", "hidden", "away": call-mode.tsx useSeen)
+        said = (await reader.read_all()).strip()
+        hidden = said != "visible"
         if identity == linked() or linked() is None:
             voice["hidden"] = hidden
             if not hidden:
                 voice["heard"] = time.time()  # (back in view: he is there)
+                hearing_ready()
+                greeting_ready()
             note("page_seen", visible=not hidden)
+            was, voice["put"] = voice.get("put", 0.0), said == "away" and (voice.get("put") or time.time())
+            if voice["put"]:  # (the window of her app here was closed, its page kept behind it: tools/menubar windowShouldClose)
+                if identity not in ctx.room.remote_participants:  # (its line made again there: the goodbye before was none)
+                    voice["came"] = time.time()
+                while linked() is None and identity in ctx.room.remote_participants and not voice.get("over"):
+                    await asyncio.sleep(0.2)  # (her session still starts, and knows the page then)
+                if voice["put"] and not others(identity):
+                    stands_by()
+            elif linked() is not None and (was or not hidden):
+                late = identity not in ctx.room.remote_participants
+                if late:
+                    voice["came"] = time.time()
+                came_back()
+                if was and voice["opened"] and page_listening.is_set() and not voice.get("missed"):
+                    await show_again(since=was)  # (one that lost its line asks by itself: files_asked)
+                if late:
+                    await asyncio.sleep(TOLD_LATE)
+                    if not his.people():  # (a last word of a page that is gone)
+                        stands_by()
 
     def on_seen(reader, who) -> None:
         task = asyncio.create_task(seen(reader, who))
@@ -1453,9 +1678,11 @@ async def call(ctx: JobContext) -> None:
         except Exception as e:  # noqa: BLE001 (a voice that cannot be made: said in the log, the next change still applies)
             note("error", source="voice change", error=f"{type(e).__name__}: {str(e)[:160]}")
     voicing = asyncio.create_task(live_voice.follow(voice_changed))
+    minding = asyncio.create_task(live_mind.follow(queen, session, note))  # (her mind chosen there: her next reply)
 
     async def stop_voicing() -> None:
         voicing.cancel()
+        minding.cancel()
     ctx.add_shutdown_callback(stop_voicing)
 
     def transcript_ready(_reader, identity: str) -> None:
@@ -1497,20 +1724,130 @@ async def call(ctx: JobContext) -> None:
     session.input.set_audio_enabled(False)  # (typing until his microphone is on: set_voice, once started, below; set
     session.output.set_audio_enabled(False)  # before the room is attached, so nothing is heard or said meanwhile)
 
-    def his_left(person) -> None:  # the last of his gone, for LiveKit's own reasons: the conversation ends, as before
-        if his.closes(person):
-            note("closing", who=person.identity[-8:])
-            # (her process goes with her session: left alone in the room until LiveKit closed it, 20 s later, it held its
-            # place, and a Mac with room for two said it had as many conversations open as it takes. While something of
-            # his last seconds is still being decided, it ends as before: Queen.settled)
-            session.once("close", lambda _: queen.settled() and ctx.shutdown("they left"))
-            session.shutdown(drain=False)  # (LiveKit's public close: the one its own room input makes, not waiting
-            # for her words to finish)
+    leaving: list[asyncio.Task] = []
+
+    async def over() -> None:  # (what his last seconds still decide, then the end: LiveKit's own departure time, 20 s)
+        for _ in range(20):
+            await asyncio.sleep(1)
+            if queen.settled():
+                break
+        ctx.shutdown("they left")
+
+    async def somebody() -> bool:
+        """Whether anybody is in the room she has come to. Her start can take half a minute on a busy Mac, and a page that was
+        closed or loaded again meanwhile never comes back to it: such a room once kept the one place of a small Mac for
+        five minutes, until LiveKit closed it. A page whose line is being made again is given a moment."""
+        await ctx.connect()
+        if his.people():
+            return True
+        await disk.run(conversation.apart, ctx.room.name)  # (no conversation of theirs, and no place of one: core/live.py)
+        try:
+            await asyncio.wait_for(ctx.wait_for_participant(), COMES_BACK)
+        except asyncio.TimeoutError:
+            note("nobody")
+            voice["over"] = True
+            ctx.shutdown("nobody came")
+            return False
+        return True
+
+    async def closing(person) -> None:
+        """His goodbye ends the conversation. A page that makes its line again says it too, and is back within a second."""
+        await asyncio.sleep(1.5)
+        back = his.people() or time.time() - voice.get("came", 0.0) < TOLD_LATE  # (its own word: at_page)
+        if back or voice.get("over") or voice.get("dropped"):  # (back, and then really dropped off, meanwhile)
+            if voice.get("apart") and not voice.get("over"):  # (back, but nobody sees it: his window is closed)
+                lets_go()
+            return
+        note("closing", who=person.identity[-8:])
+        voice["over"] = True
+        # (her process goes with her session: left alone in the room until LiveKit closed it, 20 s later, it held its
+        # place, and a Mac with room for two said it had as many conversations open as it takes. While something of
+        # his last seconds is still being decided, it ends as before: Queen.settled)
+        session.once("close", lambda _: ctx.shutdown("they left") if queen.settled() else leaving.append(
+            asyncio.create_task(over())))
+        session.shutdown(drain=False)  # (LiveKit's public close: the one its own room input makes, not waiting
+        # for her words to finish)
+
+    def his_left(person) -> None:
+        """The last of his gone. For one of LiveKit's own closing reasons the conversation ends, as before. Dropped off
+        without a goodbye, she waits here for a return (route.ts KEPT): his page, or the call a locked phone was still on,
+        whose page had dropped off before it."""
+        page = person.identity == his.page()
+        if not page and not his.leg(person):
+            return
+        closes = his.closes(person) and not (voice.get("dropped") and not page)
+        if page:  # (a page that makes its line again says goodbye too, and starts with nothing of hers on it)
+            voice["missed"], voice["came"] = True, 0.0
+            voice["dropped"] = person.disconnect_reason not in room_io.types.DEFAULT_CLOSE_ON_DISCONNECT_REASONS
+        if others(person.identity):
+            return
+        if closes:
+            voice["apart"] = True
+            told_menu()
+            leaving.append(asyncio.create_task(closing(person)))
+        else:
+            stands_by()
+
+    def others(identity: str) -> list:  # (his page and its legs here beside this one, who see or hear her)
+        return [p for p in his.people() if p.identity != identity and not put_away(p)]
+
+    def stands_by() -> None:  # (no conversation any more, and no place of one: a page loaded again gets her at once)
+        if not voice.get("over") and not voice.get("apart"):
+            voice["apart"] = True
+            told_menu()
+            note("apart")
+            lets_go()
+
+    def lets_go() -> None:
+        task = asyncio.create_task(gives_back())
+        switching.add(task)
+        task.add_done_callback(switching.discard)
+
+    async def gives_back() -> None:
+        """Nobody of his here for longer than a line takes to be made again, and she waits for a return: the work she follows
+        and the results she owes go where he is, as at a hang-up. Back here, she takes up what nobody took (keep_telling)."""
+        mine = voice["stands"] = object()
+
+        def now() -> bool:  # (still nobody, and nothing under way that would start or tell one: that is finished first)
+            return (alone() and queen.telling is None and session.current_speech is None and queen.settled()
+                    and not workers.starting())
+
+        def alone() -> bool:
+            return bool(voice.get("apart")) and voice["stands"] is mine and not voice.get("over")
+        await asyncio.sleep(COMES_BACK)
+        while alone():
+            if now():
+                await disk.run(no_channel)
+                if gone := now():
+                    await workers.let_go(queen)
+                    note("gave_back")
+                rung.set()  # (back meanwhile: she says at once that she is here, and takes up what is there)
+                if gone:
+                    return
+            await asyncio.sleep(1)
+
+    def no_channel() -> None:  # (nothing is told here now: her results and the moments this room took go elsewhere at once)
+        jobs.gone()
+        if hasattr(schedules, "release"):
+            for kind in ("call", "typed"):  # (what it claimed while talking and while typing)
+                schedules.release(kind, os.getpid())
+
+    def his_back(person) -> None:  # the same page again: the conversation goes on, and what it missed is shown (files_asked)
+        if person.identity == his.page() and not put_away(person) or his.leg(person):
+            came_back()
+
+    def came_back() -> None:
+        if not voice.get("over") and voice.pop("apart", False):
+            voice["heard"] = voice["back"] = time.time()
+            note("back")
+            told_menu()
+            rung.set()  # (results that waited: told now)
     # (on the room before her session starts: it then runs ahead of LiveKit's own room input, which forgets its link to
     # his page when he leaves, so it reads his page while that link is there and a page that leaves at once still ends
     # the conversation; before she links anyone it closes nothing, and a close asked while she is still starting waits
     # for her start, then ends it)
     ctx.room.on("participant_disconnected", his_left)
+    ctx.room.on("participant_connected", his_back)
     words = PhoneWords() if ctx.job.room.metadata == "viv.native-audio.v1" else None
     options = room_options()
     if words is not None:
@@ -1521,7 +1858,11 @@ async def call(ctx: JobContext) -> None:
             note("no_network")
     ctx.room.on("reconnecting", no_network)
     await asyncio.to_thread(no_network)
+    if not await somebody():
+        return
+    greeting_ready()  # (her page is here: beside her start, never waited for)
     await session.start(room=ctx.room, agent=queen, room_options=options)
+    hearing_ready()
 
     # A room opened inside the conversation pause (a phone's cold return, the menu bar opened again, a call after
     # typing) continues the same conversation without another opener. First hello and owed results still follow
@@ -1529,6 +1870,7 @@ async def call(ctx: JobContext) -> None:
     resuming = resumes_call(earlier, time.time())
     if resuming:
         voice["greeted"] = resuming
+
     if words is not None and session.output.audio is not None:
         phone_output = PhoneOutput(session.output.audio, ctx.room, his, lambda: session.current_speech, note,
                                    agent_input=session.input, mode=lambda: queen.call_mode if "mode_read" in voice else None)
@@ -1584,19 +1926,28 @@ async def call(ctx: JobContext) -> None:
 
     async def files_asked(request: rtc.RpcInvocationData) -> str:  # (the page's ask, once it listens: FilesTold)
         person = ctx.room.remote_participants.get(request.caller_identity)
-        if person is None or person.kind == rtc.ParticipantKind.PARTICIPANT_KIND_AGENT:
+        known = person is not None and person.kind != rtc.ParticipantKind.PARTICIPANT_KIND_AGENT
+        if not known and request.caller_identity != linked():  # (his page may be back before LiveKit tells of it: Inbox)
             raise rtc.RpcError(2000, "This belongs to the current chat.")
         page_listening.set()
         try:
-            return await files.answer(request.payload)
+            answer = await files.answer(request.payload)
         except Exception as e:  # noqa: BLE001 (the page asks again)
             raise rtc.RpcError(2000, "The files are not known yet.") from e
+        if voice.pop("missed", False):  # (back after a loss: what was said meanwhile, as a page opened now would have it)
+            task = asyncio.create_task(show_again())
+            switching.add(task)
+            task.add_done_callback(switching.discard)
+            # (an answer she was writing as he came back: LiveKit shows none of a text whose beginning was missed)
+            voice["behind"] = session.current_speech is not None and not session.current_speech.done()
+        return answer
     ctx.room.local_participant.register_rpc_method("viv.files", files_asked)
     if ctx.room.metadata == "viv.native-audio.v1":
         # A paired editor can check the same data channel it will send on.
         # No text, files, model turns, presence writes or persisted state.
         async def reachable(request: rtc.RpcInvocationData) -> str:
-            return "ok" if request.caller_identity in ctx.room.remote_participants else ""
+            who = request.caller_identity  # (his page: also before LiveKit lists it again)
+            return "ok" if who == linked() or who in ctx.room.remote_participants else ""
 
         ctx.room.local_participant.register_rpc_method("viv.reachable", reachable)
     for person in ctx.room.remote_participants.values():  # (what was published before she joined)
@@ -1612,6 +1963,19 @@ async def call(ctx: JobContext) -> None:
                 **({"files": [{"name": f.get("name", ""), "type": f.get("type", ""), "bytes": f.get("bytes", 0)}
                               for f in item["files"]]} if item["role"] == "user" and item.get("files") else {})}
 
+    async def show_history(rows: list[dict]) -> None:
+        with contextlib.suppress(Exception):  # (only a courtesy: the conversation works without it)
+            await ctx.room.local_participant.send_text(json.dumps(
+                [_on_page(item) for item in rows if item.get("role") in ("user", "assistant")]), topic="viv.history")
+
+    async def show_again(since: float | None = None) -> None:
+        """The page is back: the last of the conversation, as it is now. since: it never left, and only something said
+        elsewhere after that moment (a result told on Telegram) is new to it; else nothing on it moves."""
+        rows = await asyncio.to_thread(relationship.recent, history_room(call=True))
+        if since is None or any(row["t"] > since and row.get("call_id") != ctx.room.name and row.get("role") in ("user", "assistant")
+                                for row in rows):
+            await show_history(rows)
+
     # LiveKit can send before React has subscribed to chat. In particular, resettling a
     # saved text receipt can offer its file immediately and finish the durable job.
     # Give the page time to subscribe, but let the conversation start if its signal
@@ -1621,14 +1985,12 @@ async def call(ctx: JobContext) -> None:
     note("page_ready", listening=page_listening.is_set())
     await files.whole()  # (which files she offered, before what the page shows: FilesTold)
     # The page opens on the last of the one conversation, from any channel, exactly as she remembers it.
-    with contextlib.suppress(Exception):  # (only a courtesy: the conversation works without it)
-        await ctx.room.local_participant.send_text(json.dumps(
-            [_on_page(item) for item in earlier if item.get("role") in ("user", "assistant")]), topic="viv.history")
+    await show_history(earlier)
 
     if can_tell():  # (Telegram leaves what nobody owns to this conversation from now on; off the loop, in order)
         await disk.run(jobs.here, channel_now())
     try:  # work from earlier calls: results to tell now, Workers still running
-        # (a room with no screen and nobody to tell, her voice in the menu bar in Listen only, takes no result:
+        # (a room with no screen and nobody to tell, her voice in the menu bar in Listen, takes no result:
         # each goes as with no call up; someone_to_tell)
         ready, running = await workers.resume(queen, page_approvals=bool(approval_recipients()),
                                               approvals_only=not screen() and not someone_to_tell())
@@ -1695,9 +2057,8 @@ async def call(ctx: JobContext) -> None:
         Telegram hands to the call he is on): this channel says so, takes the results nobody owns (core/jobs.claim: a
         talking call before a typed chat before Telegram; one asked to be told elsewhere goes there), and the clock's
         moments for the channel he is on (core/clock), the same shared path as Telegram's. While he is connected to the
-        call and she cannot tell everything (his microphone muted, Wing, Listen only), it tells his results only: the
+        call and she cannot tell everything (his microphone muted, Quiet, Listen), it tells his results only: the
         call's mode says how (result_voice), and his moments go where they went before."""
-        rung = asyncio.Event()
         try:
             stop = await jobs.listen(rung.set)
         except OSError as e:  # (no ear: its 20 s look still takes them)
@@ -1740,12 +2101,10 @@ async def call(ctx: JobContext) -> None:
 
     async def stop_telling() -> None:  # hung up: what this channel took and did not finish goes elsewhere at once
         telling.cancel()
-        jobs.gone()
-        if hasattr(schedules, "release"):  # (its moments too: core/schedules)
-            for kind in ("call", "typed"):  # (what it claimed while talking and while typing)
-                schedules.release(kind, os.getpid())
+        no_channel()
     ctx.add_shutdown_callback(stop_telling)
 
 
 if __name__ == "__main__":
+    conversation.coming(None)
     cli.run_app(server)

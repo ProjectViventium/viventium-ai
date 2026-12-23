@@ -481,6 +481,12 @@ def resting(name: str, now: float | None = None, alone: bool = False) -> bool:
     return (time.time() if now is None else now) < rest_end(last)
 
 
+def at_limit(name: str) -> bool:
+    """Whether this account is known to be at its usage limit now: its provider gave the reset, and it has not come."""
+    last = states().get(route(name)) or {}
+    return last.get("state") == "limited" and time.time() < (_epoch(last.get("until")) or 0.0)
+
+
 def last_found(name: str, known: dict, now: float | None = None) -> dict | None:
     """What holds this route back for a run nobody asked for, as down() kept it: its program's own sign-in while that
     rests as missing (ALONE), else what its account was last found."""

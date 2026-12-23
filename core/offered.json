@@ -1,0 +1,366 @@
+{
+ "programs": {
+  "claude-code": {
+   "gone": {},
+   "models": [
+    {
+     "alias": "opus",
+     "always_thinks": true,
+     "default": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-opus-5-6",
+     "name": "Opus 5.6",
+     "tiers": []
+    },
+    {
+     "alias": "fable",
+     "always_thinks": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-fable-5-2",
+     "name": "Fable 5.2",
+     "tiers": [
+      {
+       "id": "fast",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "alias": "sonnet",
+     "always_thinks": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-sonnet-5-6",
+     "name": "Sonnet 5.6",
+     "tiers": []
+    },
+    {
+     "alias": "haiku",
+     "always_thinks": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-haiku-5-5",
+     "name": "Haiku 5.5",
+     "tiers": []
+    },
+    {
+     "alias": "opus",
+     "always_thinks": true,
+     "earlier": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-opus-5-5",
+     "name": "Opus 5.5"
+    },
+    {
+     "alias": "sonnet",
+     "always_thinks": true,
+     "earlier": true,
+     "effort": "",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "claude-sonnet-5-5",
+     "name": "Sonnet 5.5"
+    }
+   ],
+   "signed_in": false,
+   "version": "2.1.356"
+  },
+  "codex-cli": {
+   "gone": {},
+   "models": [
+    {
+     "default": true,
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra",
+      "persistent"
+     ],
+     "id": "gpt-6.3-astra",
+     "name": "GPT-6.3-Astra",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6.2-sol",
+     "name": "GPT-6.2-Sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6.2-astra",
+     "name": "GPT-6.2-Astra",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6.1-terra",
+     "name": "GPT-6.1 Terra",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6.1-sol",
+     "name": "GPT-6.1-Sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6-astra",
+     "name": "GPT-6-Astra",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-6-sol",
+     "name": "GPT-6-Sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "gpt-6-luna",
+     "name": "GPT-6-Luna",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "low",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-5.6-sol",
+     "name": "GPT-5.6-Sol",
+     "replaced_by": "gpt-6-sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra"
+     ],
+     "id": "gpt-5.6-terra",
+     "name": "GPT-5.6-Terra",
+     "replaced_by": "gpt-6-sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max"
+     ],
+     "id": "gpt-5.6-luna",
+     "name": "GPT-5.6-Luna",
+     "replaced_by": "gpt-6-luna",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    },
+    {
+     "effort": "medium",
+     "efforts": [
+      "low",
+      "medium",
+      "high",
+      "xhigh"
+     ],
+     "id": "gpt-5.5",
+     "name": "GPT-5.5",
+     "replaced_by": "gpt-6-sol",
+     "tiers": [
+      {
+       "id": "priority",
+       "name": "Fast"
+      }
+     ]
+    }
+   ],
+   "signed_in": false,
+   "version": "0.179.0"
+  },
+  "grok-build": {
+   "gone": {},
+   "models": [
+    {
+     "default": true,
+     "effort": "",
+     "efforts": [],
+     "id": "grok-4.6",
+     "name": "grok-4.6",
+     "tiers": []
+    },
+    {
+     "effort": "",
+     "efforts": [],
+     "id": "grok-4.5",
+     "name": "grok-4.5",
+     "tiers": []
+    }
+   ],
+   "signed_in": false,
+   "version": "1.0.50"
+  }
+ }
+}

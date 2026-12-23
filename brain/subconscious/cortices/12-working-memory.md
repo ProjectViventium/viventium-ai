@@ -13,7 +13,7 @@ then_from: prompts/light/days_ahead.md
 
 ## When
 
-By itself, in the background, on this Mac, never while you wait. It is written once the rest of what Viventium keeps in mind about you is, and again:
+By itself, in the background, on this Mac, never while you wait. It is written once the rest of what Viventium AI keeps in mind about you is, and again:
 - at the start of each new day;
 - when one of your notes it reads changes (CURRENT.md, Calendar, Plans, Events, Places);
 - after you talk, once its last writing is an hour old;

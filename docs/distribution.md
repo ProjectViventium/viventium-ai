@@ -115,7 +115,7 @@ Before an exchange, anything outside the release manifest and explicit rebuild o
 Lifecycle commands, settings restarts and native open/reopen/keeper/relaunch paths share the same lock. Data
 writers do not take it. Marker files are display/recovery hints. Helpers inherit recorded sessions; native
 xPerfect subprocesses retain separate cancellation groups within that session. The optional generic session
-launcher and managed-environment hooks contain no Viventium paths or admission middleware.
+launcher and managed-environment hooks contain no Viventium AI paths or admission middleware.
 
 Rollback exchanges release directories back and starts the old release with the same home. Current data stays.
 A build whose switch did not end is never left as previous: rollback puts it back in its stage.
@@ -155,7 +155,7 @@ could run inside it with what the person allowed. Run
 `tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.3-153 0.5.3 153 \
+tools/package/release.sh --dry-run v0.5.3-154 0.5.3 154 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 

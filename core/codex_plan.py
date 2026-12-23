@@ -19,6 +19,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from core import offered
+
 
 class CodexPlanError(Exception):
     def __init__(self, state: str, reset: int = 0):
@@ -152,6 +154,7 @@ class _Client:
         self.serial = 0
         self.pending = deque()
         self.thread = self.turn = ""
+        self.version = ""  # (the program's own, as it names itself)
         self.identity = ""
         self.same = False
 
@@ -235,10 +238,13 @@ class _Client:
         return None
 
     async def models(self, model, effort):
-        cursor = None
+        cursor, listed = None, []
         for _ in range(16):
-            page = await self.call("model/list", {"modelProvider": "openai", "includeHidden": False, "limit": 100,
+            page = await self.call("model/list", {"modelProvider": "openai", "includeHidden": True, "limit": 100,
                                                  **({"cursor": cursor} if cursor else {})})
+            listed += page["data"]
+            if not page.get("nextCursor"):  # (its whole list, asked for anyway: it is the one Settings offers)
+                offered.keep("codex-cli", listed, self.version)
             for item in page["data"]:
                 if item.get("hidden") or not isinstance(item.get("model"), str):
                     continue
@@ -292,10 +298,11 @@ async def _open(tool, timeout):
                     stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL, limit=_BOUND)
             client = _Client(child, deadline)
             try:
-                await client.call("initialize", {
+                told = await client.call("initialize", {
                     "clientInfo": {"name": "viventium", "title": "Viventium AI", "version": "0.5.3"},
                     "capabilities": {"experimentalApi": True},
                 }, "incompatible")
+                client.version = str(told.get("userAgent") or "").partition("/")[2].partition(" ")[0]
                 await client.send("initialized", {}, request=False)
                 yield client, folder
             finally:
@@ -424,9 +431,10 @@ def _draft(text, schema):
 
 async def stream(tool: str, model: str, effort: str, *, identity: str, instructions: str,
                  messages: list, tools: list, before_send: Callable[[], Awaitable[None]],
-                 draft: bool = False, timeout: float = 60.0, plan: str = "") -> AsyncIterator[Text | Draft | Tool | Usage]:
-    """One admitted turn (identity and plan: the choice it was admitted under). The application alone executes a tool and
-    appends its result."""
+                 draft: bool = False, timeout: float = 60.0, plan: str = "",
+                 tier: str = "") -> AsyncIterator[Text | Draft | Tool | Usage]:
+    """One admitted turn (identity and plan: the choice it was admitted under; tier: the faster one you chose, or "").
+    The application alone executes a tool and appends its result."""
     _require(isinstance(identity, str) and identity, "account_changed")
     kept = {"identity": identity, "plan": plan}
     usage = request = None
@@ -446,7 +454,7 @@ async def stream(tool: str, model: str, effort: str, *, identity: str, instructi
         await client.account(kept)
         await before_send()
         reply = await client.call("turn/start", {"threadId": client.thread, "input": [], "model": model,
-                                                  "effort": effort, "environments": [],
+                                                  "effort": effort, "environments": [], **({"serviceTier": tier} if tier else {}),
                                                   **({"outputSchema": schema} if draft else {})})
         turn = reply["turn"]["id"]
         _require(isinstance(turn, str) and turn and (not client.turn or turn == client.turn))

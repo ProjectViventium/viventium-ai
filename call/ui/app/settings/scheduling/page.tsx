@@ -155,13 +155,13 @@ function Ran({
       </td>
       <td title={counted(run.tokens)}>
         {named && <>{run.what} · </>}
-        <b>{words ?? (night ? run.how : 'Woke Viventium with it')}</b>
+        <b>{words ?? (night ? run.how : 'Woke Viventium AI with it')}</b>
         {!beat &&
           !night &&
           (run.how === 'missed' ? ' · found too late to be worth telling' : ` · ${late(run)}`)}
         {run.late && (beat || night ? ` · late: ${run.late}` : ` (${run.late})`)}
         {where && ` · on ${where}`}
-        {run.by === 'light' && ' · Viventium kept the time itself'}
+        {run.by === 'light' && ' · Viventium AI kept the time itself'}
         {run.why && run.how !== 'work' && <span className="vsx-said">{run.why}</span>}
         {beat && run.said && <span className="vsx-said">“{run.said}”</span>}
         {beat && run.note && NOTE[run.note] && <span className="vsx-said">{NOTE[run.note]}</span>}
@@ -520,7 +520,7 @@ export default function SchedulingPage() {
   return (
     <Sheet
       title="Scheduling"
-      lede="What Viventium does at a set time. Yours on top. What it does by itself, to stay aware and to remember, below."
+      lede="What Viventium AI does at a set time. Yours on top. What it does by itself, to stay aware and to remember, below."
       notice={notice}
       saved={saved}
     >
@@ -555,7 +555,7 @@ export default function SchedulingPage() {
             )}
             {state.clock === 'light' && (
               <p className="vsx-yet vsx-backup" role="note">
-                xPerfect’s clock is not reachable. Viventium is keeping the time itself.
+                xPerfect’s clock is not reachable. Viventium AI is keeping the time itself.
               </p>
             )}
           </Pane>

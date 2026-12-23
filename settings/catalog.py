@@ -183,8 +183,8 @@ SMALL_PROFILES = [
 # How she behaves on a call (main Viventium's three call modes).
 CALL_MODES = [
     {"id": "talk", "name": "Talk", "hint": "A normal conversation."},
-    {"id": "wing", "name": "Wing", "hint": "Quiet beside you. Speaks when spoken to."},
-    {"id": "listen", "name": "Listen only", "hint": "Hears and remembers. Never speaks."},
+    {"id": "wing", "name": "Quiet", "hint": "Beside you. Speaks when spoken to."},
+    {"id": "listen", "name": "Listen", "hint": "Hears and remembers. Never speaks."},
 ]
 
 SAMPLE_LINE = "Hi, it's me. This is how I sound when we talk."

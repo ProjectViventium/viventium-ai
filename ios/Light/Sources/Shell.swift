@@ -258,8 +258,9 @@ struct Shell: UIViewRepresentable {
         let web = context.coordinator.made(setup)
         paired.page = context.coordinator
         // (the scanned link once: the page pairs itself; a Mac that does not answer is said within 12 s, never a blank page)
-        let first = URLRequest(url: paired.request(on: origin), cachePolicy: nearby == nil ? .useProtocolCachePolicy : .reloadIgnoringLocalCacheData,
-                               timeoutInterval: paired.away == nil ? 12 : 6)
+        // (the Mac says of each page itself that it is asked for afresh, and of a page's files that they stay: with a load that
+        // ignores what is kept, this iPhone fetched all of them again at every opening)
+        let first = URLRequest(url: paired.request(on: origin), cachePolicy: .useProtocolCachePolicy, timeoutInterval: paired.away == nil ? 12 : 6)
         let round = paired.round, waiting = paired
         let both = paired.cookieHosts
         Task { @MainActor [weak web] in
@@ -268,6 +269,8 @@ struct Shell: UIViewRepresentable {
             web?.load(first)
         }
         paired.recheck = { [weak shell = context.coordinator] in shell?.checkConnection() }
+        // (her words stand on the call's own bar until the page says it is in the room again)
+        nearby?.pageCut { [weak call] in Task { @MainActor in if let call, [.joining, .on].contains(call.phase) { call.words.page(away: true) } } }
         Nearby.shared.ask()  // (paired before, from a cold start: whether Local Network was refused is known)
         Task { [weak web] in  // (no answer at all, as when iPhone holds the load for its Local Network question)
             try? await Task.sleep(for: .seconds(14))
@@ -343,6 +346,7 @@ struct Shell: UIViewRepresentable {
     func updateUIView(_ web: WKWebView, context: Context) {
         context.coordinator.applyAppearance(appearance)
         context.coordinator.showFace(scene == .active && (call.phase == .on || call.phase == .joining))
+        nearby?.inFront(scene != .background)
     }
 
     /// The page's pairing cookie, copied from whichever of the Mac's names has it to the others, so one pairing holds at
@@ -723,6 +727,23 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         }
     }
 
+    /// The page takes the tap itself. One from an earlier Mac does not know it: its own button is pressed as soon as it can be.
+    private static let handTap = """
+    const tap = window.vivTapped = { mode, left }, until = Date.now() + left;
+    window.dispatchEvent(new Event('vivTapped'));
+    const gone = () => { if (document.hidden && window.vivTapped === tap) delete window.vivTapped; };
+    document.addEventListener('visibilitychange', gone, { once: true });
+    const press = () => {
+      if (window.vivTapped !== tap || Date.now() > until || document.hidden || window.vivCallActive
+          || document.querySelector('.vx-phone-modes [aria-busy="true"]')) return;
+      const button = [...document.querySelectorAll('.vx-phone-modes button')].find((b) => b.textContent.trim() === word && !b.disabled);
+      if (!button) return void setTimeout(press, 100);
+      delete window.vivTapped;
+      button.click();
+    };
+    setTimeout(press, 1500);
+    """
+
     private func missed(_ error: Error) {
         guard current else { return }
         let failure = error as NSError
@@ -930,6 +951,11 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 guard let path = message.body as? String, path == page.path || (path == "/" && page.path.isEmpty)
                 else { return }
                 paired.reached()
+                if path == "/", let tap = paired.takeTap() {  // (tapped while this page was still on its way)
+                    let word = CallSession.modes.first { $0.id == tap.mode }?.name ?? ""
+                    main?.callAsyncJavaScript(Self.handTap, arguments: ["mode": tap.mode, "left": tap.left, "word": word],
+                                              in: nil, in: .page, completionHandler: nil)
+                }
             } else if (page.path == "/" || page.path.isEmpty),
                       let body = message.body as? [String: Any],
                       let y = body["threadTop"] as? CGFloat, let height = body["travel"] as? CGFloat,
@@ -969,6 +995,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                     if event == "chatReady" && paired.pendingScan { paired.joined() }
                     if let choice = paired.appearance { applyAppearance(choice) }
                 }
+                if event.hasPrefix("tap:") { paired.pageKeeps(event.dropFirst(4)) }
                 if event == "apart" { call.words.page(away: true) }
                 if event == "joined" {
                     call.words.page(away: false)
@@ -987,6 +1014,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         if case let .success(handOff) = HandOff.accept(message.body, from: origin.url,
                                                        mainFrame: message.frameInfo.isMainFrame, paired: mac) {
             guard !paired.calling else { return }
+            paired.dropTap()  // (this is its call)
             let inline = (message.body as? [String: Any])?["inline"] as? Bool == true
             let choice = inline ? handOff.mode : nil
             guard !inline || CallSession.modes.contains(where: { $0.id == choice }) else {

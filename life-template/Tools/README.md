@@ -1,6 +1,6 @@
 # Tools
 
-Human-readable inventory of tool capabilities available to Viventium and its agent hosts.
+Human-readable inventory of tool capabilities available to Viventium AI and its agent hosts.
 
 Each entry should state:
 

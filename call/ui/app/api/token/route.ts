@@ -3,7 +3,7 @@ import {
   AccessToken,
   type AccessTokenOptions,
   RoomConfiguration,
-  RoomServiceClient,
+  TokenVerifier,
   TrackSource,
   type VideoGrant,
 } from 'livekit-server-sdk';
@@ -11,7 +11,7 @@ import { type InlineMode, NATIVE_AUDIO } from '@/lib/native-call';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
 import { mindDown } from './mind';
 import { paired, phoneTag, renewed, roundMark } from './pairing';
-import { claim, full, hearing, ready } from './ready';
+import { claim, hearing, hers, ready, rooms, taken } from './ready';
 import { currentReplies } from './replies';
 
 type ConnectionDetails = {
@@ -53,6 +53,34 @@ function phoneDoor(req: Request): string | null {
   return lk ? `https://${new URL(lk).host}/` : null;
 }
 
+const PASS = 'x-viv-pass'; // (a page's last pass, when it comes back: components/app/app.tsx)
+
+// How long her room stays, with her in it, after a page dropped off without closing (a phone locked in a pocket, a line
+// lost): LiveKit's own departure time. A return in that time is the same room, and an answer that came meanwhile is
+// there. A page that is closed ends its conversation at once, as before (call/agent.py His.closes).
+const KEPT = 30 * 60;
+
+// The room a page was in, if she still waits for it there: the page shows its last pass (made only here), and it is the
+// same page's (this Mac's, or the same paired phone's). Null: a new room, as before.
+async function back(req: Request, who: 'mac' | 'phone', pass: unknown) {
+  if (typeof pass !== 'string' || !pass || pass.length > 4096) return null;
+  try {
+    const was = await new TokenVerifier(API_KEY!, API_SECRET!).verify(pass, '7d'); // (the pairing is what expires)
+    const { sub: identity, attributes, video } = was;
+    if (
+      !identity?.startsWith(`voice_assistant_user_${who}_`) ||
+      !video?.room ||
+      attributes?.[LEG_OF]
+    )
+      return null;
+    if (who === 'phone' && phoneTag(req, 'page', identity) !== attributes?.['viv.phone_page'])
+      return null;
+    return (await hers(video.room)) ? { identity, room: video.room } : null;
+  } catch {
+    return null;
+  }
+}
+
 // Whether she can take a call right now, and who is asking: the call page asks before it offers "Start call". "mac" is
 // the page on this computer, "phone" a paired phone; a phone at the phone address that is not paired yet is told so
 // (its page then opens the pairing page, /pair) and learns nothing else. Anyone else: refused, as before. A paired
@@ -72,12 +100,13 @@ export async function GET(req: Request) {
   }
   const fresh = who === 'phone' ? renewed(req) : null;
   const up = await ready();
+  const kept = up && !!(await back(req, who, req.headers.get(PASS)));
   return NextResponse.json(
     {
       ready: up,
       here: who,
       hearing: await hearing(),
-      ...(up && (await full()) ? { full: true } : {}), // (every conversation she takes at once is open: ready.ts)
+      ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open; or every one is taken)
       ...((await mindDown()) ? { mind: 'down' } : {}),
       ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
       ...(who === 'phone' && onBackup(req) ? { backup: true } : {}), // (the home address, with calling from away on)
@@ -93,11 +122,13 @@ export async function PUT(req: Request) {
   if (!caller(req, true)) return refused();
   const claimed = await claim(45);
   if (claimed === 'full')
-    return new NextResponse('Viventium has every conversation she takes at once open.', {
+    return new NextResponse('Viventium AI has every conversation she takes at once open.', {
       status: 429,
     });
   if (claimed) return new NextResponse(null, { status: 204 });
-  return new NextResponse('Viventium is still starting. Try again in a moment.', { status: 503 });
+  return new NextResponse('Viventium AI is still starting. Try again in a moment.', {
+    status: 503,
+  });
 }
 
 export async function POST(req: Request) {
@@ -146,8 +177,12 @@ export async function POST(req: Request) {
     // One kind of room for every conversation (the requirement: no chat/call path separation): typing and talking
     // happen in the same room, and her agent follows the microphone (call/agent.py set_voice). Unique per page visit:
     // memory summaries and telemetry group a conversation by its room name.
-    const participantIdentity = `voice_assistant_user_${voice ? 'voice' : who}_${crypto.randomUUID()}`;
-    const roomName = `conversation_${crypto.randomUUID()}`;
+    // Back from an absence, it is the same page in the same room, if she still waits there (back, KEPT).
+    const same = voice ? null : await back(req, who, req.headers.get(PASS));
+    const participantIdentity =
+      same?.identity ?? `voice_assistant_user_${voice ? 'voice' : who}_${crypto.randomUUID()}`;
+    const roomName = same?.room ?? `conversation_${crypto.randomUUID()}`;
+    if (!voice) roomConfig.departureTimeout = KEPT;
 
     const owner = who === 'phone' ? phoneTag(req, 'page', participantIdentity) : null;
     if (who === 'phone' && !owner) return refused();
@@ -212,10 +247,7 @@ async function leg(req: Request, who: 'mac' | 'phone', asked: unknown, serverUrl
     return new NextResponse('That is not a conversation of yours.', { status: 400 });
   let page;
   try {
-    page = await new RoomServiceClient(LIVEKIT_URL!, API_KEY, API_SECRET, {
-      failover: false,
-      requestTimeout: 5,
-    }).getParticipant(room, identity);
+    page = await rooms().getParticipant(room, identity);
   } catch {
     return new NextResponse('That conversation is not open here.', { status: 404 });
   }
@@ -234,10 +266,7 @@ async function macLeg(room: string, identity: unknown, serverUrl: string) {
   if (identity !== undefined) return refused(); // (it never names whose leg it is: the route finds the page)
   let people;
   try {
-    people = await new RoomServiceClient(LIVEKIT_URL!, API_KEY, API_SECRET, {
-      failover: false,
-      requestTimeout: 5,
-    }).listParticipants(room);
+    people = await rooms().listParticipants(room);
   } catch {
     return new NextResponse('That conversation is not open here.', { status: 404 });
   }
@@ -278,7 +307,7 @@ async function legToken(
     roomJoin: true,
     canPublish: process.env.STT !== 'off',
     canPublishSources: [TrackSource.MICROPHONE], // (a call leg is a voice: never a camera or a screen)
-    canPublishData: true, // (Talk, Wing or Listen only: the page's own viv.mode message)
+    canPublishData: true, // (Talk, Quiet or Listen: the page's own viv.mode message)
     canSubscribe: true,
     canUpdateOwnMetadata: false,
   });

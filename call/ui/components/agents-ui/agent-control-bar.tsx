@@ -25,7 +25,7 @@ import {
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
 import { useConversationDraft } from '@/components/app/conversation-draft';
-import { useHearing } from '@/components/app/mind-line';
+import { NO_HEARING, useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import {
@@ -37,14 +37,24 @@ import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { DeliveryUnconfirmed, chatReceipt } from '@/lib/chat-receipt';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
-import { type InlineDial, handOff, inlineCalls, nativeCall } from '@/lib/native-call';
+import {
+  type InlineDial,
+  KEPT_MS,
+  TOO_LATE,
+  handOff,
+  inlineCalls,
+  nativeCall,
+  noVoice,
+  whenHere,
+} from '@/lib/native-call';
+import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
 import { StartProblem } from '@/lib/start-call';
 
 // Their phone's own bar (a narrow row): the same three modes, the third one short.
 const PHONE_MODES = [
   ['talk', 'Talk'],
-  ['wing', 'Wing'],
+  ['wing', 'Quiet'],
   ['listen', 'Listen'],
 ] as const;
 
@@ -420,7 +430,9 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   onIsChatOpenChange?: (open: boolean) => void;
   /** The callback for when a device error occurs. */
   onDeviceError?: (error: { source: Track.Source; error: Error }) => void;
-  /** How she is on the call now (Talk, Wing, Listen only): handed to their phone's app with the call. */
+  /** Voice was asked for: what an earlier try could not do is over. */
+  onAsked?: () => void;
+  /** How she is on the call now (Talk, Quiet, Listen): handed to their phone's app with the call. */
   callMode?: string;
   /** Her voice modes as her settings name them (their hints). */
   modes?: ReadonlyArray<{ id: string; hint: string }>;
@@ -464,6 +476,7 @@ export function AgentControlBar({
   saveUserChoices = true,
   onDisconnect,
   onDeviceError,
+  onAsked,
   onIsChatOpenChange,
   callMode = 'talk',
   modes,
@@ -511,26 +524,115 @@ export function AgentControlBar({
       inline.reset();
     };
   }, [inline]);
+  const startInline = useCallback(
+    async (mode: InlineDial['mode'], left?: number) => {
+      onAsked?.();
+      const why = await inline?.select(mode, left);
+      if (why) onDeviceError?.({ source: Track.Source.Microphone, error: new StartProblem(why) });
+    },
+    [inline, onDeviceError, onAsked]
+  );
   useEffect(() => {
-    if (waiting) inline?.cancel();
-  }, [inline, waiting]);
+    if (!inline) return;
+    // (tapped on the app's own bar while this page was still on its way: ios/Light/Sources/Shell.swift)
+    const tapped = () => {
+      const tap = window.vivTapped;
+      const mode = PHONE_MODES.find(([id]) => id === tap?.mode)?.[0];
+      delete window.vivTapped;
+      if (mode) void startInline(mode, tap?.left);
+    };
+    tapped();
+    window.addEventListener('vivTapped', tapped);
+    return () => window.removeEventListener('vivTapped', tapped);
+  }, [inline, startInline]);
   const [dialing, setDialing] = useState(false);
+  // A tap while the page still joins, or her ears still load, is kept and starts by itself (lib/native-call.ts whenHere);
+  // until then no microphone is open, and a tap on the lit mode takes it back. Read at that moment, never at the tap.
+  const now = useRef({ here: false, hearing, mode: callMode });
+  useEffect(() => {
+    now.current = { here: !waiting && !hearing, hearing: waiting ? '' : hearing, mode: callMode };
+  }, [waiting, hearing, callMode]);
+  const kept = useRef<AbortController | null>(null);
+  const until = useRef(0); // (20 s from the last tap on the bar)
+  const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
+  useEffect(() => {
+    const drop = () => {
+      kept.current?.abort();
+      kept.current = null;
+      setComing(false);
+    };
+    const hidden = () => {
+      if (document.hidden && kept.current) drop();
+    };
+    if (bridge) document.addEventListener('visibilitychange', hidden);
+    return () => {
+      document.removeEventListener('visibilitychange', hidden);
+      kept.current?.abort();
+    };
+  }, [bridge]);
+  const deaf = hearing === NO_HEARING;
+  const away = useAway();
+  useEffect(() => {
+    // (she cannot hear here, and the status line says so; or his window is closed: the tap is over)
+    if ((!deaf && !away) || !kept.current) return;
+    kept.current.abort();
+    kept.current = null;
+    setComing(false);
+  }, [deaf, away]);
   const toggleMicrophone = useCallback(
     async (on: boolean) => {
-      if (on && hearing) return;
+      if (on && deaf) return;
       wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
-      if (!on || !bridge) return microphoneToggle.toggle(on);
+      const waited = kept.current;
+      waited?.abort();
+      kept.current = null;
+      if (!on) {
+        setComing(false);
+        return waited ? undefined : microphoneToggle.toggle(false);
+      }
+      setComing(true);
+      onAsked?.();
+      if (!now.current.here) {
+        const mine = (kept.current = new AbortController());
+        until.current = Date.now() + KEPT_MS;
+        const came = await whenHere(
+          () => now.current.here,
+          mine.signal,
+          () => until.current
+        );
+        if (kept.current !== mine) return;
+        // (tapped before she was in the room: she hears the mode before the microphone opens)
+        const voice = came && !noVoice(room);
+        if (voice)
+          await room.localParticipant
+            .sendText(now.current.mode, { topic: 'viv.mode' })
+            .catch(() => undefined);
+        if (kept.current !== mine) return; // (taken back)
+        kept.current = null;
+        if (!voice) {
+          setComing(false);
+          // (still loading her hearing: the status line says so already)
+          if (!came && !now.current.hearing)
+            onDeviceError?.({
+              source: Track.Source.Microphone,
+              error: new StartProblem(TOO_LATE),
+            });
+          return;
+        }
+      }
+      if (!bridge) return microphoneToggle.toggle(true).finally(() => setComing(false));
+      setComing(false);
       const page = { room: room.name, identity: room.localParticipant.identity };
       if (window.vivCallActive) return;
       setDialing(true);
       try {
-        const why = await handOff(bridge, page, callMode);
+        const why = await handOff(bridge, page, now.current.mode);
         if (why) onDeviceError?.({ source: Track.Source.Microphone, error: new StartProblem(why) });
       } finally {
         setDialing(false);
       }
     },
-    [bridge, microphoneToggle, room, callMode, onDeviceError, hearing]
+    [bridge, microphoneToggle, room, onDeviceError, onAsked, deaf]
   );
 
   // Words and files go as one chat message: LiveKit's own attachments (each file a byte stream the message names),
@@ -567,7 +669,7 @@ export function AgentControlBar({
 
   const actions = (
     <div className="vx-call-controls flex items-center gap-1">
-      {/* Mode: Talk, Wing, Listen only, as in the menu bar. A tap turns her voice on in it, another changes it, the lit one
+      {/* Mode: Talk, Quiet, Listen, as in the menu bar. A tap turns her voice on in it, another changes it, the lit one
           turns it off (lib/mode-tap.ts). Their phone's app has its own buttons below. */}
       {visibleControls.microphone && !bridge && onMode && (
         <div className="vx-mode" role="group" aria-label="Mode">
@@ -577,18 +679,23 @@ export function AgentControlBar({
               <button
                 key={id}
                 type="button"
-                aria-pressed={microphoneToggle.enabled && id === callMode}
+                aria-pressed={(microphoneToggle.enabled || coming) && id === callMode}
+                aria-busy={coming && id === callMode}
                 title={modes?.find((m) => m.id === id)?.hint}
-                disabled={
-                  microphoneToggle.pending || ((waiting || !!hearing) && !microphoneToggle.enabled)
-                }
+                disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled)}
                 onClick={() =>
-                  void tapMode(microphoneToggle.enabled, callMode, id, {
-                    choose: onMode,
+                  void tapMode(microphoneToggle.enabled || coming, callMode, id, {
+                    choose: (mode) => {
+                      until.current = Date.now() + KEPT_MS;
+                      onMode(mode);
+                    },
                     microphone: toggleMicrophone,
                   })
                 }
               >
+                {coming && id === callMode && (
+                  <Loader aria-hidden className="motion-safe:animate-spin" />
+                )}
                 {label}
               </button>
             ))}
@@ -608,7 +715,7 @@ export function AgentControlBar({
                     pending ? (dial.posted ? `Connecting ${label}` : `Cancel ${label}`) : label
                   }
                   aria-busy={pending}
-                  disabled={waiting || dial?.posted}
+                  disabled={dial?.posted}
                   onPointerDown={(event) => {
                     // Keep the typing caret and software keyboard when voice starts.
                     if (document.activeElement instanceof HTMLTextAreaElement)
@@ -618,14 +725,7 @@ export function AgentControlBar({
                     if (document.activeElement instanceof HTMLTextAreaElement)
                       event.preventDefault();
                   }}
-                  onClick={async () => {
-                    const why = await inline.select(mode);
-                    if (why)
-                      onDeviceError?.({
-                        source: Track.Source.Microphone,
-                        error: new StartProblem(why),
-                      });
-                  }}
+                  onClick={() => void startInline(mode)}
                 >
                   {pending && <Loader aria-hidden className="motion-safe:animate-spin" />}
                   {label}
@@ -637,13 +737,13 @@ export function AgentControlBar({
         {visibleControls.microphone && bridge && !inline && (
           <button
             type="button"
-            aria-label={dialing ? 'Connecting…' : 'Voice call'}
+            aria-label={dialing ? 'Connecting…' : coming ? 'Cancel voice call' : 'Voice call'}
             className="vx-phone-start"
-            disabled={waiting || dialing || !!hearing}
-            onClick={() => void toggleMicrophone(true)}
+            disabled={dialing || deaf}
+            onClick={() => void toggleMicrophone(!coming)}
           >
             <Phone aria-hidden size={17} strokeWidth={2} />
-            <span>{dialing ? 'Connecting…' : 'Voice call'}</span>
+            <span>{dialing || coming ? 'Connecting…' : 'Voice call'}</span>
           </button>
         )}
         {/* Toggle Microphone */}
@@ -653,10 +753,9 @@ export function AgentControlBar({
             kind="audioinput"
             aria-label="Toggle microphone"
             source={Track.Source.Microphone}
-            pressed={microphoneToggle.enabled}
-            disabled={
-              microphoneToggle.pending || ((waiting || !!hearing) && !microphoneToggle.enabled)
-            }
+            pressed={microphoneToggle.enabled || coming}
+            pending={coming && !microphoneToggle.enabled}
+            disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled)}
             audioTrack={microphoneTrack}
             onPressedChange={toggleMicrophone}
             onActiveDeviceChange={handleAudioDeviceChange}
@@ -730,11 +829,11 @@ export function AgentControlBar({
         <Toggle
           variant={variant === 'outline' ? 'outline' : 'default'}
           pressed={!speakerOff}
-          aria-label={speakerOff ? "Turn Viventium's sound on" : "Turn Viventium's sound off"}
+          aria-label={speakerOff ? "Turn Viventium AI's sound on" : "Turn Viventium AI's sound off"}
           title={
             speakerOff
-              ? "Viventium's sound is off here. Its words are in the transcript."
-              : "Viventium's sound"
+              ? "Viventium AI's sound is off here. Its words are in the transcript."
+              : "Viventium AI's sound"
           }
           onPressedChange={(on) => {
             setSpeakerOff(!on);

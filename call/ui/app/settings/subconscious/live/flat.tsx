@@ -72,7 +72,7 @@ export default function Flat({
       data-still={still}
       viewBox={`0 0 ${W} ${H}`}
       role="img"
-      aria-label="Viventium's brain, region by region"
+      aria-label="Viventium AI's brain, region by region"
     >
       {fabric.map((d, i) => (
         <path

@@ -2072,8 +2072,8 @@ def _withheld_mark(withheld: frozenset) -> str:
 def _days_talk(since: float, withheld: frozenset) -> tuple[str, bool]:
     """Their conversation since `since`, as My days ahead is written from it: newest first, as it stands now
     (summary_input: current_rows, and a forget or correction carried from a summary's line), each message with when, where and whose it is: their own words, a result of background work (in
-    plain words, never as theirs) and Viventium's replies (for what it promised them alone, each cut to DAYS_HER_ROW). Words only heard (Wing,
-    Listen only) may be someone else's: left out, and so is a stretch whose summary they edited or deleted, or that
+    plain words, never as theirs) and Viventium's replies (for what it promised them alone, each cut to DAYS_HER_ROW). Words only heard (Quiet,
+    Listen) may be someone else's: left out, and so is a stretch whose summary they edited or deleted, or that
     cannot be read (core/memory.withheld_rows). Within DAYS_TALK_ROOM, with whether any of it was cut (said in it).
     Raises Unreadable."""
     from core import memory
@@ -4423,7 +4423,7 @@ def _summary_file(call_id: str, stretch: list[dict], turns: list[dict], parts: l
 
 
 def _who(turn: dict) -> str:
-    """Who said a line, as the summary's model is told: words only heard (Wing, Listen only) may be someone else's."""
+    """Who said a line, as the summary's model is told: words only heard (Quiet, Listen) may be someone else's."""
     if turn.get("heard"):
         return "heard nearby (maybe not said to Viventium, maybe someone else)"
     return turn["role"]

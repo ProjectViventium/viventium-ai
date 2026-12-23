@@ -24,7 +24,7 @@ import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
-import { offeredOnce } from '@/lib/offered-once';
+import { offeredOnce, shownInHistory } from '@/lib/offered-once';
 import { phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
 import { cn } from '@/lib/shadcn/utils';
@@ -120,7 +120,7 @@ export interface AgentSessionView_01Props {
    */
   supportsScreenShare?: boolean;
   /**
-   * The microphone is on: the conversation is a call (her voice, Talk / Wing / Listen only). Off, the user types. Either
+   * The microphone is on: the conversation is a call (her voice, Talk / Quiet / Listen). Off, the user types. Either
    * way it is one conversation in one room: the transcript and the text box are always there, and so is she.
    *
    * @default false
@@ -128,7 +128,7 @@ export interface AgentSessionView_01Props {
   talking?: boolean;
   /** Their phone's app has the call: its microphone is the app's, so `talking` stays off here. */
   onCall?: boolean;
-  /** How she handles a voice call (Talk, Wing, Listen only). */
+  /** How she handles a voice call (Talk, Quiet, Listen). */
   mode?: string;
   /** Her voice modes as her settings name them (their hints), and a tap on one in the top bar (lib/mode-tap.ts). */
   modes?: ReadonlyArray<{ id: string; hint: string }>;
@@ -226,9 +226,15 @@ export function AgentSessionView_01({
       .catch(() => {});
   }, [room, identity]);
   // (each file she offers shown once, where her words carry it: lib/offered-once.ts)
+  // (what the page had received when the history came: read then, not again with every new line)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const held = useMemo(() => shownInHistory(earlier ?? [], messages), [earlier]);
   const shown = useMemo(
-    () => offeredOnce(earlier?.length ? [...earlier, ...messages] : messages),
-    [earlier, messages]
+    () =>
+      offeredOnce(
+        earlier?.length ? [...earlier, ...messages.filter((line) => !held.has(line.id))] : messages
+      ),
+    [earlier, held, messages]
   );
   // The face and thread share vertical space. Resizing never tears down the transcript or
   // changes the stream. Only Auto lets a new turn bring the words back into focus.
@@ -270,6 +276,7 @@ export function AgentSessionView_01({
     },
     []
   );
+  const forget = React.useCallback(() => setMicProblem(''), []);
   useEffect(() => {
     if (talking) setMicProblem('');
     if (!paired) return;
@@ -351,7 +358,10 @@ export function AgentSessionView_01({
       </div>
       <div className="vx-compose-wrap">
         {!ready && (
-          <div className="vx-connect">
+          <div
+            className="vx-connect"
+            data-problem={(!!problem && problem !== SAY.waiting) || undefined}
+          >
             <p role="status">{waitingForRoom}</p>
             {problem && onRetry && (
               <button type="button" onClick={onRetry}>
@@ -395,6 +405,7 @@ export function AgentSessionView_01({
             modes={modes}
             onMode={onMode}
             onDeviceError={onDeviceError}
+            onAsked={forget}
             onDisconnect={session.end}
           />
         </div>

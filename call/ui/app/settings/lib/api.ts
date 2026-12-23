@@ -24,6 +24,10 @@ export type Option = {
   alone?: boolean;
   pick?: boolean;
   instead?: string; // (a Worker) another model of that row's program: chosen in its place, never beside it
+  more?: boolean; // (a model its program offers beside the one it puts first: under More choices until it is chosen)
+  unlisted?: boolean; // (a Worker program's own row whose model it has replaced or dropped: for its cards, not the list)
+  fast?: { name: string; on: boolean; price?: string }; // (a plan's model with faster replies, by its program's own word)
+  said?: string; // (the one thing to say of it where it is chosen)
   decides?: boolean; // (a mind) it decides itself when work goes to a Worker; false: a quick check beside it does
   tried: boolean;
   needs: string; // "" | "key:NAME" | "signin:NAME" | "model"
@@ -163,7 +167,8 @@ export type Settings = {
   choices: { listen: One; talk: One; mind: One; manager: One; hands: Many };
   parts: Record<PartId, Part>;
   ask: string;
-  backup: string; // the mind's declared backup, as named ("" for none)
+  backup: string; // what answers when the chosen mind cannot, in order, as named ("" for nothing)
+  backup_answers?: string; // the first of them that can answer now
   backup_now: string; // the backup answers for the mind right now, and why ("key", "limited", "sign_in", "refused", "down"); "" when not
   backup_of?: string; // the mind choice backup_now is about (never another, painted before the answer comes)
   backup_seen?: number; // when its account was last found so (epoch seconds)
@@ -211,7 +216,6 @@ export type Settings = {
       moved: boolean;
       elsewhere?: boolean;
       fingerprint?: string;
-      still?: boolean; // (off, yet something answers where its doors were)
       renewed?: boolean; // (Viventium's root made new: a paired phone needs it, once)
       home?: string; // (the address on this Wi-Fi: the home backup once calling from away is ready)
       // calling from away, through Tailscale (components/away.tsx): on or off, the one step left as Tailscale says it
@@ -258,7 +262,12 @@ export type Settings = {
     size: string;
     days: number;
   };
-  applying: { state: 'idle' | 'waiting' | 'restarting' | 'failed'; for?: string; why?: string };
+  applying: {
+    state: 'idle' | 'waiting' | 'restarting' | 'failed';
+    for?: string;
+    now?: boolean;
+    why?: string;
+  };
   installing: boolean; // something is being installed: the page keeps looking
 };
 
@@ -281,6 +290,7 @@ export type Change = Partial<{
   mind: One;
   manager: One;
   hands: Many;
+  fast: { part: 'mind' | 'hands'; id: string; on: boolean }; // faster replies on that model's plan, where it has them
   media: { kind: MediaKind; id: string };
   telegram: boolean;
   telegram_voice: boolean;

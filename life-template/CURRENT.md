@@ -33,6 +33,6 @@
 
 ## Open questions
 
-- What should Viventium understand first?
+- What should Viventium AI understand first?
 - Which source would provide the most useful evidence with the least permission?
 

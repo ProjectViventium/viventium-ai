@@ -46,6 +46,8 @@ const topics = {
 } as const;
 
 type Topic = keyof typeof topics;
+// The product's name is said whole; its key stays the short one (the style sheet's data-topic).
+const shown = (topic: Topic) => (topic === 'Viventium' ? 'Viventium AI' : topic);
 
 const hint = {
   Viventium: 'Face, voice and mind',
@@ -212,7 +214,7 @@ function Destinations({ report }: { report: Report }) {
   return (
     <nav
       className="vx-orbit"
-      aria-label="Explore Viventium"
+      aria-label="Explore Viventium AI"
       onKeyDown={(event) => {
         if (open && event.key === 'Escape') {
           event.stopPropagation();
@@ -225,7 +227,7 @@ function Destinations({ report }: { report: Report }) {
           type="button"
           className="vx-soul-touch"
           aria-label={
-            detail ? 'Return one level' : open ? 'Close shortcuts' : 'Open Viventium shortcuts'
+            detail ? 'Return one level' : open ? 'Close shortcuts' : 'Open Viventium AI shortcuts'
           }
           title="Hold to go home"
           aria-expanded={!!open}
@@ -255,7 +257,7 @@ function Destinations({ report }: { report: Report }) {
           }}
         >
           <i aria-hidden />
-          {topic}
+          {shown(topic)}
           <span className="vx-dot-hint" id={panel + topic} aria-hidden>
             {hint[topic]}
           </span>
@@ -263,10 +265,15 @@ function Destinations({ report }: { report: Report }) {
         </button>
       ))}
       {open && (
-        <div className="vx-topics" key={open} id={panel} role="group" aria-label={open}>
+        <div className="vx-topics" key={open} id={panel} role="group" aria-label={shown(open)}>
           {detail ? (
             <div className="vx-topic-detail">
-              <button type="button" ref={backButton} aria-label={'Back to ' + open} onClick={back}>
+              <button
+                type="button"
+                ref={backButton}
+                aria-label={'Back to ' + shown(open)}
+                onClick={back}
+              >
                 <ChevronLeft size={17} />
               </button>
               <div tabIndex={0}>
@@ -363,7 +370,7 @@ export function ConversationOrbit({
     <label className="vx-thread-size" title="Choose a size to keep while chatting">
       <Scaling aria-hidden size={15} />
       <select
-        aria-label={toolbar || report ? 'Soulface size' : 'Viventium size'}
+        aria-label={toolbar || report ? 'Soulface size' : 'Viventium AI size'}
         value={size}
         onChange={(e) => onSize(faceSize(e.currentTarget.value))}
       >

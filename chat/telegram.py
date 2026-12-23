@@ -49,6 +49,7 @@ from core import attachments, clock, helpers, jobs, life, relationship, schedule
 from core.state import STATE_ROOT, call_live, closed_file, log_file, setting  # noqa: E402
 from speech import delivery, sounds  # noqa: E402
 from speech import live as live_voice  # noqa: E402
+from brain import live_mind  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
 
 CHANNEL = "telegram"
@@ -744,6 +745,7 @@ class Telegram:
             self.pending, self.last_message = list(unanswered), time.monotonic()
             self.gathering = asyncio.create_task(self._gather())
         watching_voice = asyncio.create_task(live_voice.follow(self._sync_voice_tool))
+        watching_mind = asyncio.create_task(live_mind.follow(self.queen, self.session, note))
         try:
             async for update in self.bot.updates():
                 try:
@@ -753,7 +755,8 @@ class Telegram:
         finally:
             clock_task.cancel()
             watching_voice.cancel()
-            await asyncio.gather(watching_voice, clock_task, return_exceptions=True)
+            watching_mind.cancel()
+            await asyncio.gather(watching_voice, watching_mind, clock_task, return_exceptions=True)
 
     async def _message(self, msg: dict) -> None:
         chat, user = msg.get("chat", {}), msg.get("from", {})
@@ -1590,7 +1593,7 @@ class Telegram:
             note("not_received", what=what, name=name, size=size, tries=tries, why=why)
             return {"name": name, "what": what, "error": why, "final": final}  # (final: sending it again cannot help)
         limit = (f"Telegram lets a bot download at most {DOWNLOAD_LIMIT // 1_000_000} MB; it can come another way, such "
-                 "as Viventium's chat on the Mac")
+                 "as Viventium AI's chat on the Mac")
         if size > DOWNLOAD_LIMIT:
             return missed(f"it is {size / 1e6:.0f} MB, and {limit}", 0, final=True)
         try:
@@ -1929,7 +1932,7 @@ class Telegram:
                     log.exception("adopting released jobs")
 
 
-RESTING = ("Viventium is resting: it was quit on your Mac. What you write here waits, and is answered when you open it "
+RESTING = ("Viventium AI is resting: it was quit on your Mac. What you write here waits, and is answered when you open it "
            "again.")
 
 

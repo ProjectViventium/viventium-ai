@@ -399,11 +399,26 @@
 .vx-mode-choices button:hover:not(:disabled) {
   color: var(--chat-ink);
 }
+/* (over the choice's own margin: a start never moves a word or the bar) */
+.vx-mode-choices button {
+  position: relative;
+}
+.vx-mode-choices button svg {
+  position: absolute;
+  top: calc(50% - 3.5px);
+  left: 2px;
+  width: 7px;
+  height: 7px;
+}
 .vx-mode-choices button[aria-pressed='true'] {
   color: var(--chat-ink);
   background: var(--chat-glass);
   box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
   font-weight: 600;
+}
+/* (as the look's own switch in this bar: on dark, glass was darker than the tray, so the lit mode read as a hole) */
+.dark .vx-mode-choices button[aria-pressed='true'] {
+  background: #43454b;
 }
 .vx-call-controls button[data-state] {
   color: var(--chat-soft);
@@ -588,17 +603,15 @@
   min-height: 44px;
   margin-bottom: 7px;
 }
-/* On the phone the composer stays anchored. Give a real wait a soft
-   entrance without flashing a warning for a sub-second transport blip. */
-@media (prefers-reduced-motion: no-preference) {
-  html[data-viv-phone] .vx-connect {
-    animation: vx-link-in 180ms ease-out 350ms backwards;
-  }
-  @keyframes vx-link-in {
-    from {
-      opacity: 0;
-      transform: translateY(3px);
-    }
+/* An ordinary join says nothing: every control works meanwhile (lib/native-call.ts whenHere). Only a wait that has become one
+   is said, softly, and in time (within 3 s); a problem, at once. */
+.vx-connect:not([data-problem]) {
+  animation: vx-link-in 180ms ease-out 1.5s backwards;
+}
+@keyframes vx-link-in {
+  from {
+    visibility: hidden;
+    opacity: 0;
   }
 }
 html[data-viv-phone] .vx-connect p::before {

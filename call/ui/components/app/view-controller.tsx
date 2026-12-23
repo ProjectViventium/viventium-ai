@@ -107,7 +107,7 @@ export function ViewController({
   const { resolvedTheme } = useTheme();
   const { mode, setMode, modes, mind, hasSettings } = useCallMode();
   const chooseMode = useChooseMode(setMode); // (the top bar's Mode: lib/mode-tap.ts)
-  useLive(setMode); // (the menu bar's ears, Wing and Listen only, and eyes, through her agent: live.ts)
+  useLive(setMode); // (the menu bar's ears, Quiet and Listen, and eyes, through her agent: live.ts)
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
   useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
   // One conversation: typing works at once; the microphone, or a tap on a mode in the top bar, makes it a call in the
@@ -119,13 +119,13 @@ export function ViewController({
   }, [onTalkingChange, isMicrophoneEnabled]);
   useEffect(() => () => onTalkingChange?.(false), [onTalkingChange]);
   useEffect(() => listenForMute(window, localParticipant), [localParticipant]);
-  // (the newest piece of speech-to-text: a new one brings the mode's toast while Wing or Listen only is on)
+  // (the newest piece of speech-to-text: a new one brings the mode's toast while Quiet or Listen is on)
   const heard = messages.filter((m) => m.type === 'userTranscript').at(-1)?.id;
   const toast = useModeToast(mode, setMode, talking, agent.state === 'speaking', heard);
   const waiting: Record<string, string> = {
-    talk: 'Viventium is listening. Say hello.',
-    wing: 'Viventium is beside you, quiet until spoken to.',
-    listen: 'Viventium is here with you, just listening.',
+    talk: 'Viventium AI is listening. Say hello.',
+    wing: 'Viventium AI is beside you, quiet until spoken to.',
+    listen: 'Viventium AI is here with you, just listening.',
   };
 
   return (
@@ -146,14 +146,14 @@ export function ViewController({
         messages={messages}
         preConnectMessage={
           !isConnected || !agent.isConnected
-            ? 'Viventium is joining...'
+            ? 'Viventium AI is joining...'
             : talking
               ? waiting[mode]
               : voiceAvailable
                 ? nativePair()
                   ? 'Type a message or start a voice call.'
                   : 'Type, or press the microphone to talk.'
-                : 'Type to Viventium.'
+                : 'Type to Viventium AI.'
         }
         supportsAudioInput={voiceAvailable}
         supportsVideoInput={isVideoInputSupported}

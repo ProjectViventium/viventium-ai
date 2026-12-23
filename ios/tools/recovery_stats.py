@@ -157,6 +157,19 @@ LOCAL_CREATE = """constraints: LKRTCMediaConstraints, bridged: Bool) -> LKRTCPee
         return peerConnectionFactory.peerConnection(with: configuration,"""
 
 
+# What was said before the call opened is sent once, with the microphone's first publishing. A full rejoin publishes the
+# same track again with its first options; still marked as holding such words, her side waits 3 seconds for them, deaf.
+REPUBLISH = "try await _publish(track: mediaTrack, options: mediaTrack.publishOptions)"
+REPUBLISH_PLAIN = """let first = mediaTrack.publishOptions
+                try await _publish(track: mediaTrack, options: (first as? AudioPublishOptions)?.withPreconnect(false) ?? first)"""
+
+
+def republish(source: str) -> str:
+    if source.count(REPUBLISH) != 1:
+        raise SystemExit('Review how the pinned LiveKit publishes again after a full rejoin before adapting it')
+    return source.replace(REPUBLISH, REPUBLISH_PLAIN)
+
+
 def route_transport(transport: str, rtc: str) -> tuple[str, str]:
     if (transport.count(TRANSPORT_CALL) != 1 or rtc.count(CREATE) != 1
             or rtc.count('@RTC extension RTC {') != 1 or rtc.count('.peerConnection(with:') != 1):
@@ -176,27 +189,31 @@ def prepare(source: Path, target: Path):
     original = (checkout / signal).read_bytes()
     transport = signal.with_name('Transport.swift')
     rtc = signal.with_name('RTC.swift')
+    speaker = Path('Sources/LiveKit/Participant/LocalParticipant.swift')
     initial = (checkout / transport).read_bytes()
     factory = (checkout / rtc).read_bytes()
+    local = (checkout / speaker).read_bytes()
     if (subprocess.check_output(['git', '-C', checkout, 'rev-parse', 'HEAD']).decode().strip() != pinned
             or hashlib.sha256(initial).hexdigest() != 'cdc8a486e149f47cc7686486ed7bc7f508ac8ac26c922ae9ada3ab1ca2fd4ccf'
             or hashlib.sha256(factory).hexdigest() != '5e3f4172d5a14ee79496f08628faa779292ed995d082271e5f7b16d4858b91b0'
+            or hashlib.sha256(local).hexdigest() != 'd7f38bc6c0b1355a457855106be94ebc718d0c0de4daa70f7294aef921972d50'
             or hashlib.sha256(old).hexdigest() != '3bb006fe223c779e85465a9114dc741a9e69a9ce10f57155b7697cc57ab5999e'
             or hashlib.sha256(original).hexdigest() != '84f91c43b46ae4a28de8cbb7a6d7502c0fd612a2684a2d71c7231092f26fe4be'
             or subprocess.check_output(['git', '-C', checkout, 'status', '--porcelain'])):
         raise SystemExit('Review the LiveKit pin before preparing the receiver adapter')
     patched = route_signal(original.decode())
+    rejoined = republish(local.decode())
     scoped, creation = route_transport(initial.decode(), factory.decode())
     subprocess.run(['cp', '-cR', source, target], check=True)
     copy = target / 'checkouts/client-sdk-swift'
-    for item in (file, signal, transport, rtc):
+    for item in (file, signal, transport, rtc, speaker):
         if not (copy / item).resolve().is_relative_to(target) or (copy / item).samefile(checkout / item):
             raise SystemExit('The build cache must be independent')
     with (copy / file.parent / 'ReceiverSnapshot.swift').open('x') as swift:
         swift.write(EXTRA)
     with (copy / signal.parent / 'CompanionMedia.swift').open('x') as swift:
         swift.write(COMPANION)
-    for item, contents in ((signal, patched), (transport, scoped), (rtc, creation)):
+    for item, contents in ((signal, patched), (transport, scoped), (rtc, creation), (speaker, rejoined)):
         (copy / item).chmod(0o600)
         (copy / item).write_text(contents)
 

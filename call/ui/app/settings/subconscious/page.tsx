@@ -89,7 +89,7 @@ export default function SubconsciousPage() {
     <Sheet
       wide
       title="Subconscious"
-      lede="What Viventium thinks about on its own, beside your conversation. It never delays an answer, and it never touches the work you asked for."
+      lede="What Viventium AI thinks about on its own, beside your conversation. It never delays an answer, and it never touches the work you asked for."
       note={
         state
           ? state.status +

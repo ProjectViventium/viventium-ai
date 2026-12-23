@@ -2,7 +2,7 @@ import { NextResponse } from 'next/server';
 import type { Saved, Settings } from '../../../settings/lib/api';
 import { allowed, fromPhone, headers, settings } from '../../settings/carry';
 import { paired, phoneTag } from '../pairing';
-import { access, ask, decide, requests } from './access';
+import { access, phones, remove } from './access';
 import { companion, permitted } from './view';
 
 export const dynamic = 'force-dynamic';
@@ -18,7 +18,7 @@ function approved(req: Request, tag: string) {
 export async function GET(req: Request) {
   try {
     const status = new URL(req.url).searchParams.has('access');
-    if (status && allowed(req, false)) return reply({ requests: requests() });
+    if (status && allowed(req, false)) return reply({ phones: phones() });
     const tag = phone(req, false);
     if (!tag) return refuse();
     if (status) return reply(access(tag));
@@ -40,16 +40,11 @@ export async function POST(req: Request) {
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== 'object' || Object.keys(body).length !== 1) return refuse(400);
     if (mac) {
-      const code = body.approve ?? body.revoke;
-      if (typeof code !== 'string' || !code) return refuse(400);
-      await decide(code, body.approve === code);
-      return reply({ requests: requests() });
+      if (typeof body.remove !== 'string' || !body.remove) return refuse(400);
+      await remove(body.remove);
+      return reply({ phones: phones() });
     }
     if (!tag || phone(req, true) !== tag) return refuse();
-    if (body.request === true) {
-      await ask(tag);
-      return reply(access(tag));
-    }
     if (!approved(req, tag)) return refuse();
     if (!permitted(body.change)) return refuse(400);
     const out = (await settings(['apply'], JSON.stringify(body.change))) as Saved;

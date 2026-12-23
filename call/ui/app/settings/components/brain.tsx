@@ -15,7 +15,17 @@ import {
 import { type Many, type One, type Option, type Settings, type Where, program } from '../lib/api';
 import './brain.css';
 import { Bench, Missing, type Save, refusedKey } from './choices';
-import { Check, Disc, Expand, GroupHead, Pane, Segmented, Words, useChoiceKeys } from './glass';
+import {
+  Check,
+  Disc,
+  Expand,
+  GroupHead,
+  Pane,
+  Segmented,
+  Switch,
+  Words,
+  useChoiceKeys,
+} from './glass';
 
 // Show the current model for Chat, Worker manager and Workers. Each row opens in
 // place, one at a time, to the AIs ready to use, one per model (your plan first, then pay per use, then this Mac), with
@@ -44,6 +54,12 @@ const ready = (option: Option, settings: Settings) =>
   !option.needs && !refusedKey(option, settings);
 // (one per model by its name: GPT-6.1 Sol is the ChatGPT plan's and OpenAI's key's)
 const sameModel = (a: Option, b: Option) => a.model === b.model;
+// (a model your plan has too is never offered first at a price per use, also where the plan's own is under More choices)
+const onPlan = (role: Role, option: Option, settings: Settings) =>
+  option.where === 'key' &&
+  settings.parts[role].options.some(
+    (o) => o.where === 'plan' && !o.unlisted && sameModel(o, option) && ready(o, settings)
+  );
 const chosenIds = (role: Role, settings: Settings) =>
   role === 'hands' ? settings.choices.hands.use : [settings.choices[role].id];
 
@@ -58,7 +74,8 @@ function readyList(role: Role, settings: Settings): Option[] {
     if (ids.includes(option.id)) {
       if (at >= 0 && !ids.includes(out[at].id)) out[at] = option;
       else out.push(option);
-    } else if (at < 0 && ready(option, settings)) out.push(option);
+    } else if (at < 0 && !option.more && ready(option, settings) && !onPlan(role, option, settings))
+      out.push(option);
   }
   return out;
 }
@@ -113,6 +130,35 @@ function Thinking({
     </span>
   );
 }
+
+// Faster replies, beside the thinking of the AI that has them: a switch for that AI alone.
+function Fast({ role, option, save }: { role: 'mind' | 'hands'; option: Option; save: Save }) {
+  if (!option.fast) return null;
+  const { name, on, price } = option.fast;
+  const set = (next: boolean) =>
+    save({ fast: { part: role, id: option.id, on: next } }, (s) => ({
+      ...s,
+      parts: {
+        ...s.parts,
+        [role]: {
+          ...s.parts[role],
+          options: s.parts[role].options.map((o) =>
+            o.fast && o.id === option.id ? { ...o, fast: { ...o.fast, on: next } } : o
+          ),
+        },
+      },
+    }));
+  return (
+    <span className="vs-thinking">
+      <span className="vs-thinking-name">{name}</span>
+      <Switch label={`${name} replies for ${option.model}`} on={on} onChange={set} />
+      {price && <span className="vs-hint">{price}</span>}
+    </span>
+  );
+}
+
+const Said = ({ option }: { option?: Option }) =>
+  option?.said ? <p className="vs-hint vs-ai-said">{option.said}</p> : null;
 
 // One AI in a line's list: its mark, its name, where it runs, and its tick (round where one is chosen, square where
 // several may be). The whole row chooses it; one that cannot run yet says what it needs and points at Accounts.
@@ -205,7 +251,7 @@ function Choice({
             />
           </span>
         </div>
-        <Expand open={on && !!option.efforts?.length}>
+        <Expand open={on && !!(option.efforts?.length || option.fast || option.said)}>
           <div className="vs-pick-thinking">
             <Thinking
               option={option}
@@ -216,6 +262,8 @@ function Choice({
                 set({ ...hands, effort: { ...hands.effort, [option.id]: level } })
               }
             />
+            <Fast role="hands" option={option} save={save} />
+            <Said option={option} />
           </div>
         </Expand>
       </div>
@@ -291,7 +339,7 @@ function Line({
   const list = readyList(role, settings);
   const rest = STEPS.map((where) => ({
     where,
-    options: part.options.filter((o) => o.where === where && !list.includes(o)),
+    options: part.options.filter((o) => o.where === where && !o.unlisted && !list.includes(o)),
     why: part.absent?.[where],
   })).filter((g) => g.options.length || g.why);
   const one = role !== 'hands';
@@ -347,7 +395,7 @@ function Line({
           >
             {list.map(choice)}
           </div>
-          {(one && lead?.efforts?.length) || rest.length ? (
+          {(one && (lead?.efforts?.length || lead?.fast)) || rest.length ? (
             <div className="vs-ai-foot">
               {one && lead && effortOf && (
                 <Thinking
@@ -369,6 +417,7 @@ function Line({
                   }}
                 />
               )}
+              {role === 'mind' && lead && <Fast role="mind" option={lead} save={save} />}
               {rest.length > 0 && (
                 <button
                   type="button"
@@ -383,6 +432,7 @@ function Line({
               )}
             </div>
           ) : null}
+          {one && <Said option={lead} />}
           <Expand open={more}>
             <div
               className="vs-ai-rest"
@@ -462,7 +512,7 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
       // (its online mind set aside, as LiveKit's fallback recorded it: the backup answers now, with a quick check; said
       // only of the choice the finding is about, never of one just chosen and not yet asked)
       <p className="vs-hint vs-backup" role="status" data-now="true">
-        Backup selected: {settings.backup}. {mindName(settings)}{' '}
+        Backup selected: {settings.backup_answers ?? settings.backup}. {mindName(settings)}{' '}
         {(mindWhere(settings) === 'plan' ? AWAY_PLAN : AWAY)[settings.backup_now] ?? AWAY.down}
         {settings.backup_seen
           ? ` (last found at ${new Date(settings.backup_seen * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`
@@ -507,11 +557,7 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
     >
       {/* One step further in, each a page of its own: what it thinks about unasked, what it does at a set time, what
           it remembers, and every text it is given */}
-      {settings.companion ? (
-        <p className="vs-hint">
-          On your Mac, open Brain for Live view, Subconscious, Scheduling, Memory and Prompts.
-        </p>
-      ) : (
+      {!settings.companion && (
         <div className="vsx-doors">
           <Link href="/settings/subconscious" className="vsx-door">
             <span className="vsx-sign" aria-hidden="true">

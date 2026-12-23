@@ -10,6 +10,7 @@ declare global {
   interface Window {
     vivCallActive?: boolean;
     vivInlineVoice?: boolean;
+    vivTapped?: { mode: string; left?: number };
     vivDraft?: boolean;
     vivWake?: () => void;
     vivChatMuted?: boolean;
@@ -32,6 +33,7 @@ type PairBridge = Bridge<
   | 'apart'
   | 'muteChat'
   | 'unmuteChat'
+  | `tap:${string}`
   | ThreadPosition
   | { glass: string }
 >;
@@ -71,8 +73,9 @@ export class PairedReconnectPolicy implements ReconnectPolicy {
 // A sleeping page can keep retrying an expired room, even without a call.
 // Only retire a room still reconnecting after one grace period. The same
 // page rejoins via its normal disconnected handler with text and files intact.
+const SEAT_MS = 25_000;
 export function watchCallReturn(
-  room: Pick<Room, 'state' | 'disconnect' | 'options'>,
+  room: Pick<Room, 'state' | 'disconnect' | 'options'> & Partial<Pick<Room, 'localParticipant'>>,
   pending: () => boolean
 ) {
   let timer: number | undefined;
@@ -80,6 +83,16 @@ export function watchCallReturn(
   let recovering = false;
   let retiring = false;
   let wasHidden = document.hidden;
+  // Stopped by iOS longer than LiveKit keeps a page's seat (about 20 s): its line cannot be resumed, whatever it still
+  // says of itself. It is opened again at once, and her room is still there (app/api/token KEPT).
+  let ran = Date.now();
+  let slept = false;
+  const runs = () => {
+    const now = Date.now();
+    if (now - ran > SEAT_MS) slept = true;
+    ran = now;
+  };
+  const pulse = window.setInterval(runs, 1000);
   const policy = room.options?.reconnectPolicy;
   const clock: { firstLoss?: number } = policy instanceof PairedReconnectPolicy ? policy : {};
   const grace = 5000;
@@ -94,10 +107,27 @@ export function watchCallReturn(
     clear();
     armed = window.vivCallActive === true;
   };
+  const leave = () => {
+    clear();
+    slept = false;
+    retiring = true;
+    void room.disconnect().catch(() => {}); // Leave further recovery to the SDK.
+  };
+  // A line lost for longer than its seat: LiveKit joins the room again by itself, then always waits two seconds more
+  // (RTCEngine minReconnectWait), and its agent hook holds her for gone until a fresh join. That fresh join is made as
+  // soon as the server has answered (its answer gives this page a new sid; the list of who is there is no sign).
+  let sid = room.localParticipant?.sid;
+  const answered = window.setInterval(() => {
+    if (room.state !== 'reconnecting') sid = room.localParticipant?.sid;
+    if (room.localParticipant?.sid === sid || retiring) return;
+    if (!document.hidden && !window.vivCallActive && !pending()) leave();
+  }, 50);
   const check = () => {
     if (window.vivCallActive) armed = true;
     if (stale()) clock.firstLoss ??= performance.now();
     if (document.hidden || window.vivCallActive) return clear();
+    runs();
+    if (slept && !retiring && room.state !== 'disconnected' && !pending()) return leave();
     if (!armed || timer !== undefined || retiring) return;
     // WebKit may deliver the connection event just after the visibility event.
     // Fresh disconnects still get the full SDK recovery interval.
@@ -112,10 +142,7 @@ export function watchCallReturn(
     timer = window.setTimeout(() => {
       cancel();
       if (document.hidden || window.vivCallActive || pending()) return;
-      if (stale()) {
-        retiring = true;
-        void room.disconnect().catch(() => {}); // Leave further recovery to the SDK.
-      }
+      if (stale()) leave();
     }, delay);
   };
   // Swift can resume the scene without a WebKit visibility transition.
@@ -144,6 +171,8 @@ export function watchCallReturn(
     },
     dispose() {
       clock.firstLoss = undefined;
+      window.clearInterval(pulse);
+      window.clearInterval(answered);
       cancel();
       window.removeEventListener('vivCallActive', check);
       window.removeEventListener('viv:wake', foreground);
@@ -153,7 +182,7 @@ export function watchCallReturn(
 }
 
 // Hand the call over: a leg token for this page's own room, from the paired Mac, to the app with the current call mode
-// (Talk, Wing, Listen only). '' when handed over, else why not in one plain sentence (nothing is handed over then).
+// (Talk, Quiet, Listen). '' when handed over, else why not in one plain sentence (nothing is handed over then).
 export async function handOff(
   bridge: CallBridge,
   page: { room: string; identity: string },
@@ -168,7 +197,7 @@ export async function handOff(
     if (!pairing) return 'Could not reach your Mac. Check your connection and try again.';
     if (window.vivDraft) return 'Could not reach your Mac. Your draft is still here.';
     pairing.postMessage('lost');
-    return 'Could not reach your Mac. Viventium is reconnecting.';
+    return 'Could not reach your Mac. Viventium AI is reconnecting.';
   };
   let said: { serverUrl?: unknown; participantToken?: unknown } | null = null;
   try {
@@ -189,7 +218,7 @@ export async function handOff(
   }
   if (cancel?.aborted) return '';
   if (typeof said?.serverUrl !== 'string' || typeof said?.participantToken !== 'string')
-    return 'The call could not start. Try again in a moment.';
+    return TOO_LATE;
   bridge.postMessage({ serverUrl: said.serverUrl, token: said.participantToken, mode });
   return '';
 }
@@ -197,8 +226,35 @@ export async function handOff(
 export type InlineMode = 'talk' | 'wing' | 'listen';
 export type InlineDial = { mode: InlineMode; posted: boolean };
 
+// Nothing the person does waits for the page's own plumbing. A tap on Talk, Quiet or Listen while the page is still
+// joining her (just opened, back from another app, after a restart) counts at once, here and in a browser: it is kept,
+// shown on its button, and starts by itself the moment she is here. Never later than this: a microphone opening long
+// after the tap is not what was asked for. No microphone opens before a tap.
+export const KEPT_MS = 20_000; // (from the finger, by the clock on the wall: a Mac that slept meanwhile starts nothing)
+export const TOO_LATE = 'The call could not start. Try again in a moment.';
+
+// (a Mac without a voice is known as one only once this page is in its room: a tap made before then ends there, unsaid)
+export const noVoice = (room: Partial<Pick<Room, 'localParticipant'>>) =>
+  room.localParticipant?.permissions?.canPublish === false;
+
+/** Waits until she is here, for a tap already made: false when it was taken back or it took too long. */
+export async function whenHere(
+  here: () => boolean,
+  stop: AbortSignal,
+  until: () => number
+): Promise<boolean> {
+  while (!stop.aborted) {
+    if (Date.now() >= until()) return false;
+    if (here()) return true;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  return false;
+}
+
 // A tap can replace a pending leg request. Once posted, only the native
 // accept/reject event can release it. It is too late to cancel in the page.
+// A tap while the page still joins, or joins again, is kept until the page is in its room (whenHere); a room lost while the
+// leg is asked for is asked again in the room that comes back.
 export function inlineCalls(
   bridge: CallBridge,
   room: Pick<Room, 'state' | 'name' | 'localParticipant'>,
@@ -206,8 +262,10 @@ export function inlineCalls(
   ask: typeof fetch = fetch
 ) {
   let current: (InlineDial & { controller: AbortController }) | undefined;
+  const here = () => room.state === 'connected';
   const reset = () => {
     if (!current) return;
+    if (!current.posted) nativePair()?.postMessage('tap:');
     current.controller.abort();
     current = undefined;
     show(null);
@@ -217,40 +275,67 @@ export function inlineCalls(
     cancel() {
       if (!current?.posted) reset();
     },
-    async select(mode: InlineMode) {
+    async select(mode: InlineMode, left: number = KEPT_MS) {
       if (current?.posted || window.vivCallActive) return '';
       const same = current?.mode === mode;
       reset();
-      if (same || document.hidden || room.state !== 'connected') return '';
-      const page = { room: room.name, identity: room.localParticipant.identity };
-      const dial = { mode, posted: false, controller: new AbortController() };
+      if (same || document.hidden) return '';
+      const dial: NonNullable<typeof current> = {
+        mode,
+        posted: false,
+        controller: new AbortController(),
+      };
       current = dial;
       show({ mode, posted: false });
-      const target: CallBridge = {
-        postMessage(message) {
-          if (
-            current !== dial ||
-            document.hidden ||
-            window.vivCallActive ||
-            room.state !== 'connected' ||
-            room.name !== page.room ||
-            room.localParticipant.identity !== page.identity
-          )
-            return;
-          dial.posted = true;
-          show({ mode, posted: true });
-          bridge.postMessage({ ...message, inline: true });
-        },
-      };
+      // (the app keeps it too, in case this page is lost before the call: ios/Light/Sources/Paired.swift held)
+      nativePair()?.postMessage(`tap:${mode}:${Math.round(left)}`);
+      const until = Date.now() + left;
       let why;
-      try {
-        why = await handOff(target, page, mode, ask, dial.controller.signal, true);
-      } catch {
+      for (;;) {
+        if (!here() && !(await whenHere(here, dial.controller.signal, () => until))) {
+          if (current !== dial) return '';
+          reset();
+          return TOO_LATE;
+        }
         if (current !== dial) return '';
-        reset();
-        return 'The call could not start. Try again in a moment.';
+        if (noVoice(room)) {
+          reset();
+          return '';
+        }
+        const page = { room: room.name, identity: room.localParticipant.identity };
+        const target: CallBridge = {
+          postMessage(message) {
+            if (
+              current !== dial ||
+              Date.now() >= until ||
+              document.hidden ||
+              window.vivCallActive ||
+              room.state !== 'connected' ||
+              room.name !== page.room ||
+              room.localParticipant.identity !== page.identity
+            )
+              return;
+            dial.posted = true;
+            show({ mode, posted: true });
+            bridge.postMessage({ ...message, inline: true });
+          },
+        };
+        try {
+          why = await handOff(target, page, mode, ask, dial.controller.signal, true);
+        } catch {
+          if (current !== dial) return '';
+          reset();
+          return TOO_LATE;
+        }
+        if (current !== dial || dial.posted) return '';
+        if (Date.now() >= until) {
+          reset();
+          return TOO_LATE;
+        }
+        // (a room lost meanwhile: asked again in the one that comes back)
+        const still = room.name === page.room && room.localParticipant.identity === page.identity;
+        if (here() && still) break;
       }
-      if (current !== dial || dial.posted) return '';
       reset();
       return why;
     },

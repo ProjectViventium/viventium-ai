@@ -41,8 +41,6 @@ NAME = "Viventium AI"
 ITEM = "viventium-light/chatgpt_sign_in"
 NEEDS = "chatgpt_mind"
 MODEL = "gpt-6.1-sol"
-CODEX_PRIVACY = ("ChatGPT runs through Codex on this Mac. OpenAI receives your conversation and relevant context. "
-                 "Disconnect here to stop using it for chat. Codex stays signed in.")
 ISSUER = "https://auth.openai.com"
 API = "https://api.openai.com/v1"
 AUTHORIZE = ISSUER + "/api/accounts/authorize"
@@ -74,13 +72,13 @@ STOP_WORDS = {
     "grant_changed": "The ChatGPT grant changed.",
     "consent_changed": "The ChatGPT consent choice changed.",
     "account_changed": "The ChatGPT account changed.",
-    "authorization_required": "Viventium could not authorize this ChatGPT request.",
+    "authorization_required": "Viventium AI could not authorize this ChatGPT request.",
     "signed_out": "Sign in to ChatGPT in Settings.",
     "scope_missing": "This ChatGPT connection is missing plan access.",
     "off": "ChatGPT plan use is off in Settings.",
     "revoking": "The ChatGPT connection is disconnecting.",
     "revoked": "The ChatGPT connection was revoked.",
-    "revocation_unconfirmed": "Viventium cleared the ChatGPT connection. OpenAI did not confirm revocation.",
+    "revocation_unconfirmed": "Viventium AI cleared the ChatGPT connection. OpenAI did not confirm revocation.",
     "stream_ended": "The ChatGPT reply ended before it completed.",
     "model_unavailable": "This model is unavailable on the selected ChatGPT account.",
 }
@@ -259,7 +257,7 @@ class Keychain:
                                                          ct.byref(count), ct.byref(data), ct.byref(item))
         try:
             if status not in (0, -25300):  # errSecItemNotFound
-                raise Unavailable("Viventium could not read its ChatGPT item in Keychain")
+                raise Unavailable("Viventium AI could not read its ChatGPT item in Keychain")
             yield security, item, ct.string_at(data, count.value) if data else None
         finally:
             if data:
@@ -281,7 +279,7 @@ class Keychain:
                 status = security.SecKeychainAddGenericPassword(None, len(service), service, len(name), name,
                                                                 len(content), content, None)
             if status:
-                raise Unavailable("Viventium could not update its ChatGPT item in Keychain")
+                raise Unavailable("Viventium AI could not update its ChatGPT item in Keychain")
 
 
 def _credentials(reply, before=None):
@@ -332,7 +330,7 @@ class Connection:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= until:
-                        raise Unavailable("Viventium's ChatGPT connection is busy") from None
+                        raise Unavailable("Viventium AI's ChatGPT connection is busy") from None
                     time.sleep(0.03)
             data = self._read()
             before = json.dumps(data, sort_keys=True)
@@ -590,6 +588,12 @@ class Connection:
         self.reading = threading.Thread(target=read, name="codex-again", daemon=True)
         self.reading.start()
 
+    @staticmethod
+    def _codex_models():
+        """What the program offers on this plan, by its own list (core/offered), with the model this sign-in was tried with."""
+        from core import offered
+        return list(dict.fromkeys([MODEL, *(m["id"] for m in (offered.programs().get("codex-cli") or {}).get("models") or ())]))
+
     def status(self):
         data = self._read()
         if not data.get("active") and (selected := data.get("codex")):
@@ -597,7 +601,7 @@ class Connection:
             state = "off" if self._codex_disabled() else selected.get("state", "connected")
             return dict(transport="codex", plan=selected.get("plan", ""), state=state,
                         reset=selected.get("reset", 0),
-                        account=None, email=None, name=None, models=[MODEL], usage=USAGE,
+                        account=None, email=None, name=None, models=self._codex_models(), usage=USAGE,
                         last=data.get("last"), pending=self.pending(data))
         account, kept = self._choice(data)
         state = kept.get("state", "signed_out")
@@ -631,7 +635,7 @@ class Connection:
         """Get account metadata without submitting an inference request."""
         if self.codex():
             self.check()
-            return [MODEL]
+            return self._codex_models()
         import httpx
         grant = self.authorization()
         try:
