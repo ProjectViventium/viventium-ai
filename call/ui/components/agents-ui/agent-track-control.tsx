@@ -36,7 +36,6 @@ const selectVariants = cva(
           'border-none',
           'peer-data-[state=off]/track:bg-destructive/10',
           'peer-data-[state=off]/track:hover:bg-destructive/15',
-          'peer-data-[state=off]/track:[&_svg]:text-destructive!',
 
           'dark:peer-data-[state=on]/track:bg-accent',
           'dark:peer-data-[state=on]/track:hover:bg-foreground/10',
@@ -48,7 +47,6 @@ const selectVariants = cva(
           'peer-data-[state=off]/track:border-destructive/20',
           'peer-data-[state=off]/track:bg-destructive/10',
           'peer-data-[state=off]/track:hover:bg-destructive/15',
-          'peer-data-[state=off]/track:[&_svg]:text-destructive!',
           'peer-data-[state=on]/track:hover:border-foreground/12',
 
           'dark:peer-data-[state=off]/track:bg-destructive/10',
@@ -292,7 +290,7 @@ export function AgentTrackControl({
         onPressedChange={onPressedChange}
         className="peer/track group/track focus:z-10 has-[.audiovisualizer]:w-auto has-[.audiovisualizer]:px-3 has-[~_button]:rounded-r-none has-[~_button]:border-r-0 has-[~_button]:pr-2 has-[~_button]:pl-3"
       >
-        {audioTrack && (
+        {audioTrack && pressed && (
           <AgentAudioVisualizerBar
             size="icon"
             barCount={3}

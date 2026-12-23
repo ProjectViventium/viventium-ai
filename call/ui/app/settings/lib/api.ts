@@ -191,6 +191,7 @@ export type Settings = {
   presence: {
     chosen: 'dots' | 'soulface';
     shown: 'dots' | 'soulface';
+    face: string; // one for the Mac and its phones; '': not chosen yet
     soulface: { here: boolean; can?: boolean; install?: Install | null; entry?: string | null };
   };
   channels: {
@@ -307,6 +308,7 @@ export type Change = Partial<{
   reset_feelings: boolean;
   call_mode: string;
   presence: 'dots' | 'soulface';
+  face: string;
   workers_note: string;
   login: boolean;
   menubar: boolean;

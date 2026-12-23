@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Saved, Settings } from '../../../settings/lib/api';
 import { allowed, fromPhone, headers, settings } from '../../settings/carry';
 import { paired, phoneTag } from '../pairing';
+import { STATE } from '../private';
 import { access, phones, remove } from './access';
-import { companion, permitted } from './view';
+import { companion, permitted, soul } from './view';
 
 export const dynamic = 'force-dynamic';
 const reply = (value: unknown, status = 200) => NextResponse.json(value, { status, headers });
@@ -15,14 +18,25 @@ function phone(req: Request, writing: boolean) {
 function approved(req: Request, tag: string) {
   return phone(req, req.method === 'POST') === tag && access(tag).status === 'approved';
 }
+// How she is shown, read as it was saved: a phone's conversation asks each time it opens, and needs nothing else.
+function shown() {
+  try {
+    return soul(JSON.parse(readFileSync(path.join(STATE, 'settings.json'), 'utf8')));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return soul({}); // (nothing chosen yet)
+    throw error;
+  }
+}
 export async function GET(req: Request) {
   try {
-    const status = new URL(req.url).searchParams.has('access');
+    const asked = new URL(req.url).searchParams;
+    const status = asked.has('access');
     if (status && allowed(req, false)) return reply({ phones: phones() });
     const tag = phone(req, false);
     if (!tag) return refuse();
     if (status) return reply(access(tag));
     if (!approved(req, tag)) return refuse();
+    if (asked.has('presence')) return reply(shown());
     const out = (await settings(['show'])) as Settings;
     return approved(req, tag) ? reply(companion(out)) : refuse();
   } catch {

@@ -42,7 +42,7 @@ from urllib.parse import quote
 
 import httpx
 
-from brain import xperfect
+from brain import manager, xperfect
 from core import accounts, jobs
 from core.state import STATE_ROOT
 
@@ -65,6 +65,11 @@ OUT_LOOK = 15.0  # s between looks for an account back while every one is out
 
 def handle(conversation: str, goal: str) -> str:
     return f"{conversation}{SEP}{goal}"
+
+
+def brief() -> str:
+    """Which brief is hers now (brain/manager.md), as her record names it."""
+    return hashlib.sha256(manager.BRIEF.read_bytes()).hexdigest()[:16]
 
 
 def message_id(goal: str) -> str:
@@ -272,7 +277,7 @@ class One:
             with jobs._locked(FILE) as record:
                 kept = record.get("conversation_id")
                 if not kept:
-                    record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[])
+                    record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[], brief=brief())
                     if route:
                         record["routes"] = {**(record.get("routes") or {}), made: route}
             if kept:
@@ -301,7 +306,7 @@ class One:
         with jobs._locked(FILE) as record:
             now = record.get("conversation_id", "")
             if now in (old, ""):
-                record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[],
+                record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[], brief=brief(),
                               before=[*record.get("before", []), *([old] if old else [])][-20:],
                               routes={**(record.get("routes") or {}), made: route})
         if now not in (old, ""):
@@ -476,6 +481,16 @@ class One:
         return ("Their work open now, from her record:\n" + "\n".join(lines)) if lines else ""
 
     @staticmethod
+    def new_brief(conversation: str) -> str:
+        """Her brief, for the one conversation she goes on in when it was made with another: xPerfect keeps a
+        conversation's instructions as made, and would open a new native session for changed ones, so they come once,
+        with the next message (put)."""
+        record = saved()
+        if record.get("conversation_id") != conversation or record.get("brief") == brief():
+            return ""
+        return "Your brief as it is now, in place of the one you began with:\n\n" + manager.BRIEF.read_text().strip()
+
+    @staticmethod
     def message(goal: str, words: str, offered: str = "", about: str = "") -> str:
         """What the coordinator is told of one message: the goal it is, their words exactly, which work it names
         (about: a later message of a job), and the Workers prepared for it. Nothing else: the long background is given
@@ -497,8 +512,13 @@ class One:
         try:
             await asyncio.sleep(0)  # (messages handed off at the same moment are all waiting before the first goes)
             async with _one_at_a_time():
-                return await self._put(goal, words, offered=offered, about=about, open_jobs=open_jobs,
-                                       conversation=conversation)
+                got = await self._put(goal, words, offered=offered, about=about, open_jobs=open_jobs,
+                                      conversation=conversation)
+                due = self.new_brief(got["conversation"])
+                if due and not got.get("accounts_out") and kept_message(goal).get("text", "").startswith(due):
+                    with jobs._locked(FILE) as record:  # (it arrived: told once)
+                        record["brief"] = brief()
+                return got
         finally:
             waiting.pop(goal, None)
 
@@ -586,7 +606,7 @@ class One:
         receipt = {"conversation": conversation, "goal": goal, "message_id": mid, "handle": handle(conversation, goal)}
         turns = snap.get("turns") or []
         first = not turns
-        told = self.background(list(open_jobs)) if first else ""
+        told = self.background(list(open_jobs)) if first else self.new_brief(conversation)
         text = kept["text"] if kept.get("conversation") == conversation else (f"{told}\n\n" if told else "") + (
             given or self.message(goal, words, offered, about))
         # (its parts beside it: put again elsewhere after a refusal of her coordinator's account, it is the same)

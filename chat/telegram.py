@@ -273,11 +273,30 @@ class Bot:
 
 
 
-async def ffmpeg(data: bytes, *args: str) -> bytes:
+async def ffmpeg(pieces, *args: str) -> bytes:
+    """What ffmpeg makes of the pieces as they come: it works on each while the next is still being made. When it ends
+    with an error, what it left is no whole file, and that is raised."""
     proc = await asyncio.create_subprocess_exec("ffmpeg", "-v", "error", *args, stdin=asyncio.subprocess.PIPE,
                                                 stdout=asyncio.subprocess.PIPE)
-    out, _ = await proc.communicate(data)
-    return out
+    taking = asyncio.ensure_future(proc.stdout.read())  # (read meanwhile: a full pipe would hold both)
+    try:
+        async for piece in pieces:
+            try:
+                proc.stdin.write(piece)
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):  # (it ended early: its own end says why)
+                break
+        proc.stdin.close()
+        made = await taking
+        if code := await proc.wait():
+            raise OSError(f"ffmpeg ended with {code}")
+        return made
+    finally:
+        taking.cancel()
+        if proc.returncode is None:  # (its sound failed midway, or nobody waits for it any more)
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+        await proc.wait()
 
 
 _http: aiohttp.ClientSession | None = None
@@ -328,15 +347,21 @@ def voice_note_text_description() -> str:
 
 
 async def speak(text: str) -> bytes:
-    """Her reply as OGG/Opus, with qualified native tags in the same request as their words."""
+    """Her reply as OGG/Opus, with qualified native tags in the same request as their words. Packed while it is made: once
+    her voice has said the last word there is little left to do."""
     live_voice.now()  # (the voice the settings page gives now: a choice never waits for a restart)
     voice = tts(http_session=http())
-    pcm, rate = [], voice.sample_rate
-    for _, value in sounds.pieces(await spoken(text)):
-        async for chunk in voice.synthesize(value):
-            rate = chunk.frame.sample_rate
-            pcm.append(bytes(chunk.frame.data))
-    return await ffmpeg(b"".join(pcm), "-f", "s16le", "-ar", str(rate), "-ac", "1",
+    said = await spoken(text)
+
+    frames = (chunk.frame for _, value in sounds.pieces(said) async for chunk in voice.synthesize(value))
+    first = await anext(frames, None)
+
+    async def sound():
+        if first is not None:
+            yield bytes(first.data)
+        async for frame in frames:
+            yield bytes(frame.data)
+    return await ffmpeg(sound(), "-f", "s16le", "-ar", str(first.sample_rate if first is not None else voice.sample_rate), "-ac", "1",
                         "-i", "pipe:0", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1")
 
 
@@ -1206,6 +1231,8 @@ class Telegram:
         return True
 
     def _speech(self, ev) -> None:
+        if self.queen.making_ahead:  # (written while its check runs, given to nobody yet: Queen.tell_ahead says it again then)
+            return
         speech = ev.speech_handle
         if self.reply_attempt and self.reply_attempt[0] is None and ev.source == "generate_reply":
             self.reply_attempt = (speech.id, self.reply_attempt[1])
@@ -1304,6 +1331,7 @@ class Telegram:
                             **({"attempt": attempt} if attempt else {}), **({"notice": True} if notice else {}),
                             "kind": kind, "text": words, **({"voiced": voiced} if voiced and kind == "voice" else {}),
                             **({"direction": direction} if direction and kind == "voice" else {}),
+                            **({"follows_voice": True} if n and parts[0][0] == "voice" else {}),
                             **({"buttons": buttons} if buttons and kind == "plain" and n == len(parts) - 1 else {}),
                             "kept": (kept or unbroken(text)) if n == 0 else "",
                             "chat": self.chat_id, "state": "pending", "first": now, "next": now})
@@ -1324,7 +1352,8 @@ class Telegram:
 
     async def _deliver_outgoing(self, entry):
         """Drain through the durable receipt; pending messages stay on current data."""
-        if entry["part"]:  # ("typing…" before the next message: only a courtesy, an outage page's answer too)
+        if entry["part"] and not entry.get("follows_voice"):  # ("typing…" before the next message: only a courtesy, an
+            # outage page's answer too; the words of a voice message are written already)
             with contextlib.suppress(httpx.HTTPError, RuntimeError, ValueError):
                 await self.bot.call("sendChatAction", chat_id=entry["chat"], action="typing")
             await asyncio.sleep(min(2.5, 0.5 + len(entry["text"]) / 120))
@@ -1382,9 +1411,10 @@ class Telegram:
                 if not voice_on():  # the switch may change while synthesis is in flight
                     self._as_text(entry, "voice replies switched off")
                     return "replaced", None, ""
+                made = time.time() - started
                 sent = await self.bot.call("sendVoice", files={"voice": ("reply.ogg", ogg, "audio/ogg")}, chat_id=entry["chat"],
                                            **({"caption": caption} if fits else {}))
-                note("sent", voice=True, seconds=round(time.time() - started, 2), text=entry.get("voiced") or entry["text"])
+                note("sent", voice=True, seconds=round(time.time() - started, 2), made=round(made, 2), text=entry.get("voiced") or entry["text"])
             elif entry["kind"] == "plain":  # (the channel's own words, exactly as written, with its buttons if any)
                 how = {"buttons": "sent"} if entry.get("buttons") else {}
                 try:
@@ -1435,6 +1465,9 @@ class Telegram:
             mine = next((e for e in out if e["key"] == entry["key"]), None)
             if mine is None:
                 return
+            for e in out:  # (the words that were to follow it are these)
+                if e["item"] == mine["item"] and e.get("follows_voice") and e["state"] == "pending":
+                    e.update(state="replaced", why=why)
             if not texts:  # (only a sound, with voice replies off: there is nothing to send, and nothing waits for it)
                 mine.update(state="nothing", why=why)
             else:

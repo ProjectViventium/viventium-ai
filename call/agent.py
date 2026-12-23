@@ -51,6 +51,7 @@ from core.downloads import voice_notice  # noqa: E402
 from core.offloop import OrderedIO  # noqa: E402
 from call.no_network import reach_this_mac  # noqa: E402
 from call.voice_key import VoiceKey  # noqa: E402
+from call import soul  # noqa: E402
 from speech import live as live_voice  # noqa: E402
 from brain import live_mind  # noqa: E402
 from speech import sounds  # noqa: E402
@@ -482,6 +483,12 @@ def mac_participant(identity: str) -> bool:
     return identity.startswith("voice_assistant_user_mac_")
 
 
+def his_page(person) -> bool:
+    """A page of theirs that shows her face: on this Mac, or the iPhone's (typed by the token route); never a call leg."""
+    return mac_participant(person.identity) or (person.identity.startswith("voice_assistant_user_phone_")
+                                                and not (getattr(person, "attributes", None) or {}).get(LEG_OF))
+
+
 def whose(identity: str | None) -> str | None:
     """Whose microphone this person's is, typed by the token route (call/ui/app/api/token/route.ts), never a name: "page",
     his page on this Mac; "voice", her voice in the menu bar (call/mac_voice.py); "phone", the route's only other caller.
@@ -677,16 +684,18 @@ async def show_worker_approval(participant, note, text: str, history: str, *, re
     note("shown", text=history)
 
 
-def _levels() -> tuple[str, list[float]]:
-    """One snapshot. A turn can move several bands, all with the same commit time."""
+def _levels() -> tuple[str, dict[float, list[dict]]]:
+    """One snapshot: her levels, and what each message of theirs moved (one commit time for all the bands it moved)."""
     now = feelings.state()
     bands = now.get("bands", {}) if now.get("enabled") is True else {}
     levels = {key: round(value) for key in feelings.kernel.BAND_IDS
               if (band := bands.get(key)) and band.get("enabled") is True
               and type(value := band.get("current")) in (int, float) and 0 <= value <= 100}
-    surprises = {datetime.fromisoformat(entry["timestamp"]).timestamp() for entry in now.get("trail", [])
-                 if entry["sourceType"] == "user_turn" and entry["cause"] == "surprise" and entry["band"] in levels}
-    return json.dumps(levels), sorted(surprises)
+    moved: dict[float, list[dict]] = {}
+    for entry in now.get("trail", []):
+        if entry["sourceType"] == "user_turn" and entry["band"] in levels:
+            moved.setdefault(datetime.fromisoformat(entry["timestamp"]).timestamp(), []).append(entry)
+    return json.dumps(levels), moved
 
 
 class RoomActivity:
@@ -700,14 +709,29 @@ class RoomActivity:
         self.count = self.sent = 0
         self.pending: asyncio.Task | None = None
         self.cues: set[asyncio.Task] = set()
+        self.record = lambda kind, **fields: None
+        self.voiced = ("", 0.0)  # the last reaction her voice showed, and when
 
     def enable(self, on: bool) -> None:
         if on and not self.enabled:
             self.felt_at = time.time()  # never replay an earlier reaction on opening or switching on
-        self.enabled = on
-        if not on:
+        was, self.enabled = self.enabled, on
+        if on:
+            self.cue("feelings")  # (her levels, for a page that is already here)
+        elif was:
             self.samples.clear()
             self._count()  # remove the last visible count, including on another open page
+            self._later(self._send(levels=""))
+
+    def feel(self, kind: str, size: int, by: str) -> None:
+        """One reaction of hers, now, on every page of theirs (call/soul.py says which). by: "voice", a mark of hers just
+        played, or "felt", her Feelings: what her voice has just shown is not shown again by them."""
+        now = time.time()
+        if self.enabled and not (by == "felt" and self.voiced[0] == kind and now - self.voiced[1] < 6):
+            if by == "voice":
+                self.voiced = (kind, now)
+            self.cue(f"feel:{kind}:{size}")
+            self.record("face", shows=kind, size=size, by=by)
 
     @contextlib.contextmanager
     def watch(self):
@@ -775,37 +799,45 @@ class RoomActivity:
 
     def cue(self, name: str) -> None:
         if self.enabled or name in self.WORK:
-            with contextlib.suppress(RuntimeError):  # a late signal cannot delay a turn or a room that is closing
-                loop = asyncio.get_running_loop()
-                task = loop.create_task(self._send(cue=name if self.enabled else "work_changed"))
-                self.cues.add(task)
-                task.add_done_callback(self.cues.discard)
+            self._later(self._send(cue=name if self.enabled else "work_changed"))
 
-    async def _send(self, *, count=None, cue=None) -> None:
+    def _later(self, work) -> None:
+        try:  # a late signal cannot delay a turn or a room that is closing
+            task = asyncio.get_running_loop().create_task(work)
+        except RuntimeError:
+            return work.close()
+        self.cues.add(task)
+        task.add_done_callback(self.cues.discard)
+
+    async def _send(self, *, count=None, cue=None, levels=None) -> None:
         with contextlib.suppress(Exception):
             if self.room.isconnected():
                 async with asyncio.timeout(2):
                     peer = self.room.local_participant
                     if count is not None:
                         await peer.set_attributes({"viv.workers": count})
+                    elif levels is not None:
+                        await peer.set_attributes({"viv.felt": levels})
+                    elif cue == "feelings" and self.enabled:
+                        started = time.time()
+                        levels, moved = await asyncio.to_thread(_levels)
+                        if not self.enabled or started < self.felt_at:
+                            return
+                        for at, moves in sorted(moved.items()):
+                            if at > self.felt_at and 0 <= started - at <= 6 and (shows := soul.felt(moves)):
+                                self.feel(*shows, "felt")  # the time and trail stay here
+                        self.felt_at = max(self.felt_at, started)
+                        # (kept on her, so a page that comes later, or comes back, reads them: the iPhone's too. Whoever
+                        # is in the room can read them, and that is only the person's own: every way in is this Mac's)
+                        await peer.set_attributes({"viv.felt": levels})
                     elif self.enabled or cue in self.WORK:
-                        pages = [p.identity for p in self.room.remote_participants.values() if mac_participant(p.identity)]
+                        # (what only refreshes a list is for this Mac's page: the iPhone's has none)
+                        pages = [p.identity for p in self.room.remote_participants.values()
+                                 if (mac_participant(p.identity) if cue in ("work_changed", "cancelled") else his_page(p))]
                         if pages:
-                            payload = cue
-                            if cue == "feelings":
-                                started = time.time()
-                                payload, surprises = await asyncio.to_thread(_levels)
-                                if not self.enabled or started < self.felt_at:
-                                    return
-                                now = time.time()
-                                for at in surprises:
-                                    if at > self.felt_at and 0 <= now - at <= 1:
-                                        self.cue("surprise")  # the time and trail stay here
-                                        self.felt_at = at
-                                self.felt_at = max(self.felt_at, started)
-                            await peer.publish_data(payload if self.enabled else "work_changed",
-                                                    topic="viv.soul", destination_identities=pages,
-                                                    reliable=cue == "feelings" or cue in self.WORK)
+                            await peer.publish_data(cue if self.enabled else "work_changed", topic="viv.soul",
+                                                    destination_identities=pages,
+                                                    reliable=cue in self.WORK or cue.startswith("feel:"))
 
 
 @server.rtc_session(on_request=her_request)
@@ -815,6 +847,7 @@ async def call(ctx: JobContext) -> None:
     def note(kind: str, **fields) -> None:
         record(kind, room=ctx.room.name, **fields)
         activity.note(kind, fields)
+    activity.record = note
 
     async def said(text):  # what she actually speaks, logged per reply (telemetry)
         spoken = []
@@ -1056,6 +1089,8 @@ async def call(ctx: JobContext) -> None:
 
     @session.on("speech_created")
     def _on_speech(ev) -> None:  # every reply, with its source; the analyzer links turns to it
+        if queen.making_ahead:  # (written while its check runs, given to nobody yet: Queen.tell_ahead says it again then)
+            return
         speech = ev.speech_handle
         alive()
         note("speech", id=speech.id, source=ev.source, user_initiated=ev.user_initiated)
@@ -1343,6 +1378,14 @@ async def call(ctx: JobContext) -> None:
         alive()                                                       # same per-turn notes as speech (LiveKit's own default, plus prepare)
         they_began()
         page_listening.set()
+        text = attachments.said(words)  # (the runtime acts on his own words only, never on what a file says)
+        # A press on a card is an answer to her Worker, never words to her: her reply in progress goes on (it was cut
+        # off here, and the result she was just telling had to be begun again).
+        if press := workers.approval_choice(text):
+            reply = await workers.approval_reply(text, local_page=ctx.room.name if mac_participant(sender) else "")
+            await ctx.room.local_participant.send_text(reply, topic="lk.chat", attributes={"viv.approval.code": press[1]})
+            note("shown", text=reply)
+            return
         if phone_output is not None:
             phone_output.cancel_pending()
         async with sess._claim_user_turn():
@@ -1357,15 +1400,6 @@ async def call(ctx: JobContext) -> None:
                     await asyncio.wait_for(speech._wait_for_generation(), 10)
             await sess.interrupt()
             turn_ctx = queen.chat_ctx.copy()
-            # (the runtime acts on his own words only, never on what a file says)
-            text = attachments.said(words)
-            approval_page = ctx.room.name if mac_participant(sender) else ""
-            if reply := await workers.approval_reply(text, local_page=approval_page):
-                _, code = workers.approval_choice(text)
-                await ctx.room.local_participant.send_text(reply, topic="lk.chat",
-                                                           attributes={"viv.approval.code": code})
-                note("shown", text=reply)
-                return
             await queen.prepare(turn_ctx, text, words.created_at, attended=True, turn_id=words.id)
             Queen.reply_to_turn(queen, sess, user_input=words, chat_ctx=turn_ctx)  # (one that fails to start ends its turn)
 
@@ -1850,8 +1884,8 @@ async def call(ctx: JobContext) -> None:
     ctx.room.on("participant_connected", his_back)
     words = PhoneWords() if ctx.job.room.metadata == "viv.native-audio.v1" else None
     options = room_options()
-    if words is not None:
-        options.text_output = room_io.TextOutputOptions(next_in_chain=words)
+    queen.played = soul.Played(lambda kind, size: activity.feel(kind, size, "voice"), next_in_chain=words)
+    options.text_output = room_io.TextOutputOptions(next_in_chain=queen.played)
 
     def no_network(*_) -> None:  # (Wi-Fi off, before or in a conversation: the room on this Mac is still reached)
         if reach_this_mac():

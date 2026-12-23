@@ -38,8 +38,10 @@ separate Viventium AI account.
    messages to reveal a temporary divider. Tap to expand or restore the
    conversation, or drag to choose its height. The transcript floats over the
    face without resizing it. On iOS 26 and later the sheet under the raised
-   transcript is native Liquid Glass, and the face glows through. On earlier
-   iOS versions WebKit blurs what is behind the text.
+   transcript is native Liquid Glass, and the face glows through. The three
+   modes at the top stand on it too, in the same bar while you type and while
+   you talk. On earlier iOS versions WebKit blurs what is behind the text and
+   the bar keeps its own look.
    Open **Settings** once. The Mac's settings come first: scanning its code
    opens them too. **This iPhone** stands at the end of the same sheet with
    appearance, Soulface size (**Auto**, **Small**, **Large**) and permissions. A

@@ -28,5 +28,5 @@ An online Worker can receive the task and the context or files it needs. A conne
 
 Signed release builds can update in the background. Preparation keeps the current version running. The runtime
 waits for calls and work to finish, keeps a checked backup and checks its parts and mind after the switch. A failed
-update returns to the previous version. Settings → System shows the version and a reason when an update must wait.
+update returns to the previous version. Settings → This Mac shows the version and a reason when an update must wait.
 The release's short change notes are in `brain/whats-new.md`.

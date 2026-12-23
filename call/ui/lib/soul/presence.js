@@ -3,9 +3,9 @@ import * as THREE from 'three';
 import { colours } from './bodies/common.js';
 import { createHeartLayer, createSwarm, loadBody } from './bodies/index.js';
 import { createCorona } from './corona.js';
-import { createExpression, durationOf, voicePreview } from './expression.js';
+import { createExpression, durationOf, levelsOf, voicePreview } from './expression.js';
 import { createHand } from './forces.js';
-import { ACTIVITIES, BANDS, FEELINGS, PARTICIPATION, createState } from './state.js';
+import { ACTIVITIES, BANDS, PARTICIPATION, createState } from './state.js';
 import { createWorld } from './world.js';
 
 const activities = new Set(ACTIVITIES.map((a) => a.id));
@@ -40,7 +40,7 @@ export async function mount(element, initial = {}) {
     disposed = false,
     visible = false,
     raf = 0;
-  let voice;
+  let voice, unpose;
   let last = 0,
     due = 0,
     settling = 0,
@@ -72,6 +72,7 @@ export async function mount(element, initial = {}) {
     disposed = true;
     generation++;
     cancelAnimationFrame(raf);
+    clearTimeout(unpose);
     signal.abort();
     resizeObserver?.disconnect();
     viewport?.disconnect();
@@ -291,6 +292,8 @@ export async function mount(element, initial = {}) {
     renderer.clear();
     renderer.render(world.scene, world.camera);
     canvas.drawn?.(); // (this frame can be copied only now: lib/phone-glass.ts)
+    const feels = f.expression ?? '';
+    if (canvas.dataset.feels !== feels) canvas.dataset.feels = feels;
     if (canvas.dataset.activity !== state.activity) canvas.dataset.activity = state.activity;
     if (canvas.dataset.mode !== state.participation) canvas.dataset.mode = state.participation;
     if (canvas.dataset.workers !== String(state.workload))
@@ -406,6 +409,19 @@ export async function mount(element, initial = {}) {
       renderer.clear();
       delete canvas.dataset.body;
     },
+    // One real reaction, as she has it. Under Reduce Motion it is a still pose for the same time.
+    feel(kind, size) {
+      if (disposed || !canSee() || !expr.feel(kind, size, state.body)) return false;
+      if (reduced()) {
+        clearTimeout(unpose);
+        unpose = setTimeout(() => {
+          expr.clear();
+          touch();
+        }, 3200);
+      }
+      touch();
+      return true;
+    },
     // Settings uses a private instance. No mood or reaction is sent back to the host.
     durationOf,
     rehearse(kind, body) {
@@ -416,12 +432,7 @@ export async function mount(element, initial = {}) {
       if (voice) {
         update({ bands: {} });
       } else {
-        update({
-          bands:
-            kind === 'surprise'
-              ? { ...FEELINGS.curious, play: 96, mood: 90, energy: 90 }
-              : FEELINGS[kind],
-        });
+        update({ bands: levelsOf(kind) });
         const take = expr.rehearse(kind, body, clock);
         if (take) options.onRehearsal?.(take);
       }

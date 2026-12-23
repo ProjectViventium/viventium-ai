@@ -5,17 +5,25 @@ import { Button } from '@/components/ui/button';
 
 export type ApprovalReply = (text: string, code: string) => Promise<unknown>;
 
+/** How long a request's buttons must have stood in their place before a press counts, in ms. */
+const STILL = 500;
+/** A pointer that has rested this long on a request lets the page follow again, in ms. */
+const RESTED = 5000;
+
 /** Presentation only. The agent checks the exact reply, page, request, preview and expiry. */
 export function WorkerApproval({
   message,
   structured,
   result,
   onReply,
+  onHold,
 }: {
   message: string;
   structured: boolean;
   result?: string;
   onReply?: ApprovalReply;
+  /** The pointer moves on this open request (true), or has left it or rests: the page stands still meanwhile. */
+  onHold?: (held: boolean) => void;
 }) {
   let text = message;
   let fullRequest = '';
@@ -48,6 +56,28 @@ export function WorkerApproval({
   const [now, setNow] = useState(Date.now());
   const [sending, setSending] = useState(false);
   const locked = useRef(false);
+  // A new request, answer or line moves the page, and a press meant for another line would land on 'Allow' of a
+  // request nobody read. So the page stands still while the pointer moves on an open request (onHold), and a press counts
+  // only once the buttons have stood still: they are dim until then. Keys always count: their focus moves along.
+  const row = useRef<HTMLDivElement>(null);
+  const place = useRef({ top: NaN, since: 0 });
+  const over = useRef(false);
+  const moved = useRef(0);
+  const [ready, setReady] = useState(true);
+  const look = () => {
+    const top = row.current?.getBoundingClientRect().top ?? NaN;
+    if (!(Math.abs(top - place.current.top) < 2)) place.current = { top, since: Date.now() };
+    const still = Date.now() - place.current.since >= STILL;
+    if (over.current && Date.now() - moved.current > RESTED) hold(false);
+    setReady(still || !over.current);
+    return still;
+  };
+  const hold = (on: boolean) => {
+    if (on) moved.current = Date.now();
+    if (over.current === on) return;
+    over.current = on;
+    onHold?.(on);
+  };
   const [error, setError] = useState('');
   const expires = approval?.expires_at;
   useEffect(() => {
@@ -58,6 +88,18 @@ export function WorkerApproval({
     return () => clearInterval(timer);
   }, [expires]);
   const expired = !!approval && now >= approval.expires_at * 1000;
+  const open = !!approval && !expired && !result && !!onReply;
+  useEffect(() => {
+    if (!open) return;
+    look();
+    const timer = setInterval(look, 50);
+    return () => {
+      clearInterval(timer);
+      if (over.current) onHold?.(false);
+      over.current = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- (they read refs and set state alone)
+  }, [open]);
   const settled =
     result === 'Allowed once.'
       ? 'Allowed'
@@ -68,12 +110,13 @@ export function WorkerApproval({
           ? result
           : '';
   // 'once', 'job' (this request now, and the rest of its kind for this job: the agent checks the kind), or 'deny'
-  const choose = async (reply: 'once' | 'job' | 'deny') => {
+  const choose = async (reply: 'once' | 'job' | 'deny', press?: { detail: number }) => {
     if (
       !approval ||
       !onReply ||
       locked.current ||
       result ||
+      (press?.detail && !look()) || // (0: a key, or a screen reader)
       Date.now() >= approval.expires_at * 1000
     )
       return;
@@ -91,7 +134,12 @@ export function WorkerApproval({
     }
   };
   return (
-    <div data-worker-approval>
+    <div
+      data-worker-approval
+      onPointerMove={() => open && hold(true)}
+      onPointerDown={() => open && hold(true)} // (a finger, or a hand that had rested, moves nothing first)
+      onPointerLeave={() => hold(false)}
+    >
       <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{text}</p>
       {(settled || expired || result || error || sending) && (
         <p role="status" className="mt-2">
@@ -99,14 +147,17 @@ export function WorkerApproval({
             (expired ? 'This request expired. The Worker stopped.' : result || error || 'Sending…')}
         </p>
       )}
-      {approval && !expired && !result && onReply && (
-        <div className="mt-3 flex flex-wrap gap-2">
+      {approval && open && (
+        <div
+          ref={row}
+          className={`mt-3 flex flex-wrap gap-2 transition-opacity ${ready ? '' : 'opacity-50'}`}
+        >
           {approval.choices.includes('allow_once') && (
             <Button
               type="button"
               className="min-h-11"
               disabled={sending}
-              onClick={() => void choose('once')}
+              onClick={(e) => void choose('once', e)}
             >
               Allow
             </Button>
@@ -117,7 +168,7 @@ export function WorkerApproval({
               variant="secondary"
               className="min-h-11"
               disabled={sending}
-              onClick={() => void choose('job')}
+              onClick={(e) => void choose('job', e)}
             >
               Allow {approval.job_scope} for this job
             </Button>
@@ -128,7 +179,7 @@ export function WorkerApproval({
               variant="secondary"
               className="min-h-11"
               disabled={sending}
-              onClick={() => void choose('deny')}
+              onClick={(e) => void choose('deny', e)}
             >
               Deny
             </Button>
@@ -136,7 +187,13 @@ export function WorkerApproval({
         </div>
       )}
       {fullRequest && (
-        <details className="text-muted-foreground mt-3">
+        <details
+          className="text-muted-foreground mt-3"
+          onToggle={(e) => {
+            // (the page may be standing still: what was opened to be read comes into view)
+            if (e.currentTarget.open) e.currentTarget.scrollIntoView({ block: 'nearest' });
+          }}
+        >
           <summary className="cursor-pointer text-sm">Details</summary>
           <pre className="mt-2 text-xs [overflow-wrap:anywhere] whitespace-pre-wrap">
             {fullRequest}

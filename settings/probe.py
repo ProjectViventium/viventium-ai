@@ -12,6 +12,10 @@
                                       no connection, or an answer with no word in it) and the same in plain words on the
                                       next (no gender, no path: the app shows it).
 
+    python -m settings.probe next     the same for their other subscriptions, one after the other, where her chosen one and
+                                      her backup do not answer: 0 when one gave a word; else 1, with "connected" on the
+                                      first line when their ChatGPT plan is signed in (it is asked by her words alone).
+
 What is only for now (a key or a subscription refused, a limit, a server error, no answer in time) is her declared
 backup's to answer, at a start and in ./vx ready alike; only NOT_THERE is never covered by a backup (vx mind_answers).
 Either way an answer is a word: a stream that ends with none (usage only, or nothing) is not one."""
@@ -170,6 +174,23 @@ def answer(*, attended=False) -> int:
     return 0
 
 
+def next_answers() -> int:
+    """Whether one of their other subscriptions answers, in the order her chat goes on with them."""
+    import contextlib
+    import io
+    from brain.queen import _next_subscriptions
+    connected = False
+    for name, model, effort in _next_subscriptions(os.environ.get("QUEEN", "")):
+        os.environ.update(QUEEN=name, QUEEN_MODEL=model, QUEEN_EFFORT=effort or "", QUEEN_URL="")
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = answer()
+        if code == 0:
+            return 0
+        connected = connected or code == 2
+    print("connected" if connected else "refused")
+    return 1
+
+
 def live_setup() -> bool:
     """The AppKit setup window holds open the writing end of this start's input pipe."""
     if os.environ.get("VX_SETUP_WINDOW") != "1" or not os.environ.get("VX_FROM_APP") or os.environ.get("VX_KEEPING"):
@@ -198,6 +219,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["connection"]:
         print(connection_reason())
         sys.exit(0)
+    if sys.argv[1:] == ["next"]:
+        sys.exit(next_answers())
     if sys.argv[1:] in (["answer"], ["greeting"]) or os.environ.get("QUEEN") == "chatgpt_plan":
         sys.exit(answer(attended=sys.argv[1:] == ["greeting"]))
     from core import grok_sign_in

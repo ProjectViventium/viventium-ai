@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef } from 'react';
+import { type Participant, RoomEvent } from 'livekit-client';
 import { useSessionContext } from '@livekit/components-react';
 import { useHearing } from '@/components/app/mind-line';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
@@ -19,6 +20,15 @@ export function useLive(onMode: (id: string) => void) {
   mode.current = onMode;
   useEffect(() => {
     if (!room) return;
+    const look = () => window.dispatchEvent(new Event(LOOK_AGAIN));
+    // Her agent tells what moves from the moment it is there: once for each, what moved while it was coming.
+    let known = '';
+    const there = (now: Record<string, string>, who: Participant) => {
+      if (now['lk.agent.state'] !== 'listening' || who.identity === known) return;
+      known = who.identity;
+      look();
+    };
+    room.on(RoomEvent.ParticipantAttributesChanged, there);
     room.registerTextStreamHandler('viv.live', async (reader) => {
       try {
         liveAsk(JSON.parse(await reader.readAll()) as Live, {
@@ -38,12 +48,15 @@ export function useLive(onMode: (id: string) => void) {
           mode: (id, at) => {
             if (pageModes.shows(at)) mode.current(id); // (never one older than this page's own last choice)
           },
-          look: () => window.dispatchEvent(new Event(LOOK_AGAIN)),
+          look,
         });
       } catch {
         // (a message that is not one of these is left alone)
       }
     });
-    return () => room.unregisterTextStreamHandler('viv.live');
+    return () => {
+      room.off(RoomEvent.ParticipantAttributesChanged, there);
+      room.unregisterTextStreamHandler('viv.live');
+    };
   }, [room]);
 }

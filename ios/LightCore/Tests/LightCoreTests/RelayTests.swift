@@ -86,7 +86,7 @@ extension TrustPinTests {
     }
 
     /// Ending a call sends one last message and closes at once. The Mac must hear it: without it the old call stays in the
-    /// room for its whole grace time, and the next Talk, Wing or Listen is refused.
+    /// room for its whole grace time, and the next Talk, Quiet or Listen is refused.
     func testTheLastWordsReachTheMacWhenTheCallEnds() async throws {
         let his = try root("goodbye")
         let door = try Door(folder: work.appendingPathComponent("goodbye"))

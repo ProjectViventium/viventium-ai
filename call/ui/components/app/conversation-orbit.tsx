@@ -15,6 +15,7 @@ import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { ChevronDown, ChevronLeft, ChevronRight, Orbit, Scaling } from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
+import { save } from '@/app/settings/lib/api';
 import { Filaments } from '@/components/app/filaments';
 import { watchWork } from '@/hooks/use-soul-work';
 import { PHONE_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
@@ -335,7 +336,11 @@ function PhoneBody() {
       <select
         aria-label="Soulface"
         value={body}
-        onChange={(e) => choose(e.currentTarget.value as SoulBody)}
+        onChange={(e) => {
+          const face = e.currentTarget.value as SoulBody;
+          choose(face);
+          void save({ face }, true);
+        }}
       >
         {PHONE_BODIES.map((id) => (
           <option key={id} value={id}>

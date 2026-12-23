@@ -173,11 +173,10 @@ UI_PORT=3400
 OLLAMA_VERSION=0.40.15
 OLLAMA_BIN="$HOME/.cache/viventium-light/ollama-$OLLAMA_VERSION/ollama"
 
-online_models() {  # her online Workers' exact models, on your own sign-ins, named once: a new xPerfect state is set up
-  # with them and every start moves an existing one to them (WORKER_MODEL_<HARNESS> in a profile overrides one; the
-  # Workers on this Mac keep this Mac's model). Each is in xPerfect's model catalog. Codex stays on GPT-6.1 Sol until a
-  # bench of ordinary Worker jobs shows GPT-6.2 Sol (brain/patches/xperfect-0020) at least as good and as fast.
-  echo '{"codex-cli": "gpt-6.1-sol", "claude-code": "claude-opus-5-5"}'
+online_models() {  # her online Workers' exact models, on your own sign-ins, as Settings has them (settings/models.py
+  # workers()): a new xPerfect state is set up with them and every start moves an existing one to them
+  # (WORKER_MODEL_<HARNESS> in a profile overrides one; the Workers on this Mac keep this Mac's model).
+  "$ROOT/.venv/bin/python" -c 'import json, sys; sys.path.insert(0, sys.argv[1]); from settings import models; print(json.dumps(models.workers()))' "$ROOT"
 }
 
 xp_ports() {  # xp_ports STATE [api|ui|mcp]: an xPerfect state's own ports, so two can run side by side
@@ -329,6 +328,12 @@ have_key() {  # have_key NAME: Light has this key to use (environment or Keychai
   [ -n "${!1:-}" ] || security find-generic-password -s "$(key_item "$1")" >/dev/null 2>&1
 }
 
+next_plan() {  # the subscription her chat runs on is not signed in, and another of yours is, and on: her chat goes on with
+  # that one, in your order, and comes back to your choice by itself (brain/queen; one rule: settings/service.goes_on)
+  case "${QUEEN:-}" in *_plan) ;; *) return 1 ;; esac
+  (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings goes-on) >/dev/null 2>&1
+}
+
 stand_in() {  # on a profile whose online parts may start on their declared backup (MISSING_KEY=backup: Hybrid, so one
   # subscription is enough), a mind whose key this Mac lacks (or that you turned off) runs as Local runs it, on
   # this Mac, warm on its own server (QUEEN_FALLBACK=local: the local profile's mind, as you set it there). Her voice's
@@ -337,6 +342,7 @@ stand_in() {  # on a profile whose online parts may start on their declared back
   [ "${MISSING_KEY:-}" = backup ] && [ "${QUEEN_FALLBACK:-}" = local ] || return 0
   local key mind; key=$(mind_key) || return 0
   have_key "$key" && return 0
+  if next_plan; then return 0; fi  # (another subscription of yours answers before this Mac's model)
   mind=$(set -a; for f in "$ROOT/profiles/local.env" "$(data_path "profiles/machine.local.env")" "$(data_path "profiles/local.local.env")"; do
            if [ -f "$f" ]; then . "$f"; fi; done
          printf 'QUEEN=%q QUEEN_MODEL=%q QUEEN_URL=%q QUEEN_EFFORT=%q' "$QUEEN" "$QUEEN_MODEL" "${QUEEN_URL:-}" "${QUEEN_EFFORT:-}")
@@ -354,7 +360,7 @@ ask_keys() {  # each cloud key this profile uses and this Mac lacks: asked for o
   case "$QUEEN" in openai) keys="$keys OPENAI_API_KEY" ;; anthropic) keys="$keys ANTHROPIC_API_KEY" ;; esac
   # Her mind on your Grok subscription: Light's own sign-in, made once in your browser (no key to paste). On a profile
   # that lets its backup stand in (stand_in), nothing is asked: her backup answers until you sign in (Settings, System).
-  if [ -z "${SMALL_MAC_TIER:-}" ] && [ "$QUEEN" = xai_plan ] && [[ " ${KEYS_OFF:-} " != *" grok_mind "* ]] && [ ! -e "$LOGS/grok_mind.off" ] && ! have_key grok_mind; then
+  if [ -z "${SMALL_MAC_TIER:-}" ] && [ "$QUEEN" = xai_plan ] && [[ " ${KEYS_OFF:-} " != *" grok_mind "* ]] && [ ! -e "$LOGS/grok_mind.off" ] && ! have_key grok_mind && ! next_plan; then
     if [ ! -t 0 ]; then
       if [ -n "${VX_FROM_APP:-}" ]; then echo "$(place_name) needs your Grok sign-in. Sign in in Settings, or choose Local or Hybrid."; blocked signin
       else echo "The $PROFILE profile uses your Grok subscription. Run ./vx up $PROFILE in a terminal once to sign in."; fi
@@ -1508,6 +1514,17 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
         what="${what:-OpenAI could not be asked}"
       fi
     fi
+    # Neither her chosen subscription nor a backup on this Mac: another subscription of yours answers her chat then, in your
+    # order (brain/queen), so it is asked last here. (Last: with a backup that answers, nothing of your plans is used for this.)
+    # Not online, none of them can: that is said below.
+    if [ -n "$first" ] && [ "$first" != connected ] && { ! [[ "$first" =~ ^(silent|failed) ]] || online; }; then case "$QUEEN" in *_plan)
+      if said=$( (load_keys; cd "$ROOT" && VX_MIND_WAIT="${VX_MIND_WAIT:-25}" "$ROOT/.venv/bin/python" -m settings.probe next) 2>/dev/null); then
+        first="" second=""
+      elif [ "$(sed -n 1p <<<"$said")" = connected ]; then
+        [ -z "$looking" ] || return 0
+        first=connected second=""
+      fi ;; esac
+    fi
   fi
   if [ -n "$looking" ] && { [ "$first" = silent ] || [ "$first" = absent ]; }; then return 0; fi
   if [ "$first" = connected ]; then
@@ -1682,8 +1699,9 @@ env["WPR_NATIVE_MODELS_FILE"], env["WPR_NATIVE_MODELS_ASK"] = os.environ["NATIVE
 names = {"claude-code": ("CLAUDE_CODE", "WPR_CLAUDE_CODE_EFFORT"), "codex-cli": ("CODEX_CLI", "WPR_CODEX_CLI_REASONING_EFFORT"),
          "grok-build": ("GROK_BUILD", "WPR_GROK_REASONING_EFFORT")}
 models = dict(c["models"])
+online = json.loads(os.environ["ONLINE_MODELS"])
 if workers != "local":
-    models.update(json.loads(os.environ["ONLINE_MODELS"]))
+    models.update({harness: model for harness, model in online.items() if harness != "grok-build"})  # (Grok's: below)
 managed_auth = os.path.join(root, "tools", "grok-worker-auth")
 env["WPR_GROK_MANAGED_AUTH_PROVIDER"] = managed_auth
 env["WPR_GROK_AUTH_OFF_PATH"] = os.path.join(logs, "grok_mind.off")
@@ -1695,7 +1713,7 @@ if workers == "signed-in" and os.environ.get("WORKER_GROK_SIGN_IN") == "1":
     with open(os.path.join(root, "tools", "grok-build-pin.json")) as pin:
         env["WPR_GROK_MANAGED_BINARY_SHA256"] = json.load(pin)["sha256"][platform.machine()]
     env["WPR_GROK_MANAGED_BINARY"] = env["WPR_GROK_BIN"] = binary
-    models.setdefault("grok-build", "grok-4.7")  # xPerfect's existing Grok Build route
+    models["grok-build"] = online["grok-build"]
 elif os.environ.get("WORKER_GROK_SIGN_IN") == "0":  # the install or verification failed on this start
     env.pop("WPR_GROK_MANAGED_BINARY", None)
     env.pop("WPR_GROK_MANAGED_BINARY_SHA256", None)
@@ -1724,7 +1742,7 @@ if workers != "local":
     except (OSError, ValueError, KeyError, TypeError):
         offered = False
     if not offered and os.path.exists(known) and f'"{model}"' not in open(known, encoding="utf-8").read():
-        model = f"{manager}:{json.loads(os.environ['ONLINE_MODELS']).get(manager, models[manager])}"
+        model = f"{manager}:{online.get(manager, models[manager])}"
 effort = (workers != "local" and os.environ.get("MANAGER_EFFORT")) or (env[names[manager][1]] if manager in names else "high")
 # An attended Grok job reports through its own Worker. A second Grok run could ask outside its approval path.
 wake = workers != "local" and os.environ.get("WORKER_PROFILE") != "" and not (
@@ -3843,7 +3861,7 @@ if kind == "local":  # Workers on the local Qwen, through this project's own Cod
                      "WPR_CLAUDE_CODE_DENY": json.dumps(json.loads(c["env"]["WPR_CLAUDE_CODE_DENY"]) + ["Task", "CronCreate", "CronDelete", "CronList", "DesignSync", "EnterWorktree", "ExitWorktree", "ListAgents", "NotebookEdit", "ReportFindings", "ScheduleWakeup", "SendMessage", "Skill", "TaskStop", "WebFetch", "WebSearch", "Workflow"])})
     c["models"] = {"codex-cli": "qwen3.6:latest", "claude-code": "qwen3.6:latest"}
 else:                # Workers on your own Codex / Claude Code sign-ins (vx's online_models)
-    c["models"] = json.loads(os.environ["ONLINE_MODELS"])
+    c["models"] = {harness: model for harness, model in json.loads(os.environ["ONLINE_MODELS"]).items() if harness != "grok-build"}
 with open(path + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as h:
     json.dump(c, h, indent=2); h.write("\n")
 os.replace(path + ".tmp", path)

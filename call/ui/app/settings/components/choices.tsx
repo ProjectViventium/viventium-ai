@@ -93,8 +93,7 @@ export function restsAt(el: HTMLElement) {
     top += at.offsetTop;
   const bar = document.querySelector('.vx-toolbar')?.getBoundingClientRect().height ?? 0;
   if (el.id !== 'soulface') return Math.max(0, top - bar - 12);
-  // Centre the whole picker. Leave room to scroll into Accounts, even when
-  // a tall window can already show the last two sections together.
+  // Centre the whole picker. Leave room to scroll on, even in a tall window.
   const middle = (window.innerHeight - el.offsetHeight) / 2;
   const end = document.documentElement.scrollHeight - window.innerHeight;
   return Math.max(0, Math.min(top - Math.max(bar + 12, middle), end - bar - 12));

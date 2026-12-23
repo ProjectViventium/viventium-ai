@@ -1,4 +1,7 @@
 .vs-foot.vs-soulface {
+  margin: 0 0 26px;
+  padding-top: 0;
+  border-top: 0;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 8px;
@@ -11,7 +14,6 @@
   grid-template-columns: 34% minmax(0, 1fr);
   align-items: center;
   gap: 3%;
-  padding-right: 4%;
 }
 
 .vs-soul-stage {
@@ -161,7 +163,6 @@
 }
 @media (max-width: 1040px) {
   .vs-soul-choice {
-    padding-right: 0;
     gap: 10px;
   }
   .vs-soul-rehearsal button {

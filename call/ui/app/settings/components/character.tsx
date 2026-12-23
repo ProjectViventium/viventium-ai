@@ -16,6 +16,7 @@ import {
   Telescope,
 } from 'lucide-react';
 import { motion } from 'motion/react';
+import { followSoul } from '@/lib/soul-choice';
 import type { Band, Nature, Settings } from '../lib/api';
 import type { Save } from './choices';
 import { Expand, Pane, Segmented, Switch, Words, useChoiceKeys } from './glass';
@@ -576,6 +577,12 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
   const presetKeys = useChoiceKeys<HTMLDivElement>();
   const chipKeys = useChoiceKeys<HTMLDivElement>();
   const colors = c.bands.map((b) => b.color);
+  // The switch and the face are one choice for the Mac and its phones: this device's copy follows it.
+  const { chosen, face } = settings.presence;
+  useEffect(() => {
+    const own = followSoul({ shown: chosen, face });
+    if (own && !settings.companion) save({ face: own });
+  }, [chosen, face, save, settings.companion]);
   const one = c.bands.find((b) => b.id === picked) ?? c.bands[0];
   const own: Nature = {
     id: 'custom',
@@ -584,22 +591,26 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
     rests: c.bands.map((b) => b.rest),
   };
   return (
-    <Pane
-      title="Personality"
-      id="personality"
-      aside={
-        <span className="vs-aside">
-          <span className="vs-name">Feelings</span>
+    <Pane title="Personality" id="personality">
+      {settings.presence.soulface.can !== false && (
+        <div className="vs-foot vs-soulface" id="soulface">
+          <span className="vs-kv">
+            <span className="vs-h3">Soulface</span>
+          </span>
           <Switch
-            label="Feelings"
-            on={c.on}
-            onChange={(on) =>
-              save({ feelings: on }, (s) => ({ ...s, character: { ...s.character, on } }))
-            }
+            label="Soulface"
+            on={settings.presence.chosen === 'soulface'}
+            onChange={(on) => {
+              const id = on ? 'soulface' : 'dots';
+              save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
+            }}
           />
-        </span>
-      }
-    >
+          {settings.presence.chosen === 'soulface' && (
+            <SoulChoice settings={settings} save={save} />
+          )}
+        </div>
+      )}
+
       {!settings.companion && c.on && c.bands.length > 0 && (
         <p className="vs-inner" data-empty={!c.inner}>
           {c.inner ? (
@@ -647,12 +658,21 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
         )}
       </div>
 
+      <div className="vs-feelings-title" id="feelings">
+        <span className="vs-kv">
+          <span className="vs-h3">Feelings</span>
+          <span className="vs-hint">Drag the light for now, the dashed line for rest.</span>
+        </span>
+        <Switch
+          label="Feelings"
+          on={c.on}
+          onChange={(on) =>
+            save({ feelings: on }, (s) => ({ ...s, character: { ...s.character, on } }))
+          }
+        />
+      </div>
       {c.bands.length > 0 && (
         <>
-          <div className="vs-feelings-title" id="feelings">
-            <span className="vs-h3">Feelings</span>
-            <span className="vs-hint">Drag the light for now, the dashed line for rest.</span>
-          </div>
           <div className="vs-bands" role="group" aria-label="Feelings">
             {c.bands.map((band) => (
               <BandTube key={band.id} band={band} save={save} alive={c.on} />
@@ -720,32 +740,6 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
             </>
           )}
         </>
-      )}
-
-      {settings.presence.soulface.can !== false && (
-        <div className="vs-foot vs-soulface" id="soulface">
-          <span className="vs-kv">
-            <span className="vs-h3">{settings.companion ? 'Soulface on Mac' : 'Soulface'}</span>
-            <span className="vs-hint">
-              {settings.companion
-                ? 'Choose your iPhone face below.'
-                : settings.presence.chosen === 'soulface'
-                  ? 'Choose a face for your conversation.'
-                  : 'Show feelings and activity in motion.'}
-            </span>
-          </span>
-          <Switch
-            label={settings.companion ? 'Soulface on Mac' : 'Soulface'}
-            on={settings.presence.chosen === 'soulface'}
-            onChange={(on) => {
-              const id = on ? 'soulface' : 'dots';
-              save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
-            }}
-          />
-          {(settings.companion || settings.presence.chosen === 'soulface') && (
-            <SoulChoice settings={settings} />
-          )}
-        </div>
       )}
     </Pane>
   );

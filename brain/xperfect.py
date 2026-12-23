@@ -20,6 +20,7 @@ job that waits says why (reason)."""
 import logging
 import asyncio
 import contextlib
+import functools
 import hashlib
 import ipaddress
 import hmac
@@ -1158,6 +1159,30 @@ def current_result(source: dict, goals: list[dict]) -> bool:
                for g in goals)
 
 
+# Where her coordinator's answer names a Worker's report instead of telling it over again (brain/manager.md). It copied most
+# reports nearly word for word, and the person waited while it wrote: 1 to 5 s of each job. The Worker's own words
+# stand there now (XPerfect._placed): one text, as before. Only an element that names a goal is one: every xPerfect tool
+# calls it goal_id, so that is read too, and any quotes. Words it put inside the element are its own (inner).
+_QUOTE = "[\"'\u201c\u201d\u2018\u2019]?"
+NAMED = re.compile(rf"(?P<code>`?)<report\s+goal(?:_id)?\s*=\s*{_QUOTE}\s*(?P<name>[^\"'\u201c\u201d\u2018\u2019\s<>]+?)\s*{_QUOTE}"
+                   r"(?:\s[^<>]*?)?\s*(?:/>|>(?:(?P<inner>(?:(?!<report\s).)*?)</report\s*>)?)(?P=code)", re.I | re.S)
+# (a name her coordinator has no goal of: never another report in its place, which it may have held back)
+UNPLACED = "(One report of this work was named wrongly, so it is not given here.)"
+NO_REASON = "(One part of this work failed and gave no reason.)"
+NO_WORDS = "(One part of this work ended without a report.)"
+READ_WAIT = 60.0  # seconds a named report is asked for again while xPerfect does not give it, before a plain line stands
+
+
+def _only_names(text: str) -> bool:
+    """An answer that is nothing but named reports: no word of its own beside or inside one."""
+    return bool(NAMED.search(text)) and not NAMED.sub(lambda found: found["inner"] or "", text).strip()
+
+
+def _passing(error: BaseException) -> bool:
+    """An error a wait may end: xPerfect not reached, its own 5xx, or 429. Any other answer of its is a refusal."""
+    return isinstance(error, (httpx.TransportError, Unreachable)) or status_of(error) >= 500 or status_of(error) == 429
+
+
 def settled(snap: dict, quiet_since: float | None = None, now: float | None = None, wait: float | None = None) -> dict | None:
     """A job's outcome once its background Queen has answered every turn and none of its Workers is still
     working, else None. A Worker's result wakes the coordinator to report it (a "worker_results" turn);
@@ -1218,6 +1243,17 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     why = (not stopped and last.get("failure_user_message")) or last.get("blocker")
     return {"state": "cancelled" if stopped else "failed", "error_text": f"its background work ended: {why}",
             **({"failure_class": last["blocker"]} if last.get("blocker") in ROUTE_DOWN else {})}
+
+
+def checked_now(snap: dict) -> frozenset:
+    """The runs of a job whose coordinator is checking them now: every Worker of it completed, each run's report in a
+    notice it was given, the last one not answered yet. None of them where any of that is not so."""
+    goals, turns = snap.get("goals") or [], snap.get("turns") or []
+    if not goals or snap.get("shared_report") or not turns or turns[-1].get("origin") != "worker_results" or not _pending(turns[-1]) \
+            or any(goal.get("state") != "completed" or not goal.get("run_id") for goal in goals):
+        return frozenset()
+    runs = frozenset(goal["run_id"] for goal in goals)
+    return runs if runs == {run for turn in turns for run in (_reported([turn], answered=False) or ()) if run in runs} else frozenset()
 
 
 async def found_verified(found, account_id: str, at) -> None:
@@ -1969,7 +2005,7 @@ class XPerfect:
 
     async def settle(self, conversation: str, own_words: bool = False, goal_id: str = "", waiting=None,
                      prior_runs: list[str] = (), grok_worker: str = "", seen_approval: tuple[str, ...] = (), activity=None,
-                     held_open=None) -> dict:
+                     held_open=None, checking=None) -> dict:
         """Wait for a job's outcome (see settled): {"state", "output_text" or "error_text"}. A job whose work
         failed because its route is down ends at once with its failure class and run id, so it can
         run on the declared fallback instead of waiting on a provider. own_words: its coordinator sits out.
@@ -1979,7 +2015,10 @@ class XPerfect:
         waiting(info): told once each time its work starts waiting for room, with the reason (wait_reason), so the job
         is said to be waiting, never "underway"; the wait is logged once, never per poll. An `approval` outcome carries
         a live native request. The caller shows it and resumes settlement with its request id. held_open(ids): at each
-        look, every request xPerfect holds open for its Worker (one it no longer has is not theirs to answer)."""
+        look, every request xPerfect holds open for its Worker (one it no longer has is not theirs to answer).
+        checking(made): told as its coordinator begins to check the finished work, with what gives the outcome this job has
+        if the check changes nothing (unchecked), and None when that no longer holds (sent back, another run). An outcome
+        whose reports the check itself named carries "named"."""
         def observed(snapshot: dict) -> None:
             # An observer must never change the outcome. Report only Worker identities from this observation.
             if activity is not None:
@@ -1989,9 +2028,10 @@ class XPerfect:
                                        and g.get("run_id") and g["run_id"] not in foreground
                                        and isinstance(g.get("worker_id"), str) and g["worker_id"].strip()))
 
-        failures, quiet_since, waiting_now = 0, None, set()
+        failures, unread_since, quiet_since, waiting_now = 0, None, None, set()
         finished = set()
         closing: dict = {}  # (goals its coordinator only recorded: seen since when, asked to stop when: _close)
+        under_check: frozenset = frozenset()  # (the runs its coordinator is checking now)
         while True:
             try:
                 snap = await self.job(conversation)
@@ -2082,24 +2122,56 @@ class XPerfect:
                     outcome = {"state": "completed", "output_text": "",
                                "goals": [g for g in goals if g.get("state") == "completed" and g.get("run_id")],
                                **({"workers_failed": True} if outcome.get("workers_failed") else {})}
-                said = [await self.goal_result(conversation, goal["goal_id"])  # a Worker's own words: its question,
-                        for goal in outcome.pop("goals", [])]                   # or an unreported result
-                if outcome["state"] == "completed":
-                    runs = [goal for goal in goals if goal.get("state") == "completed" and goal.get("run_id")
-                            and goal.get("worker_id") and goal["run_id"] not in prior_runs]
-                    if runs:
-                        outcome.update(await self.publications(runs))
-                        outcome["result_version"] = result_version(whole)
-                base = whole.get("own_goal") or GOAL
-                if named := never_run(whole.get("goals") or [], (base, goal_id) if goal_id else (base,)):
-                    outcome["unstarted"] = named  # (recorded, stopped before any Worker had them: kept in its row)
-                if whole.get("unplaced"):  # (a later message of it placed with no Worker after the net: said so)
-                    outcome["unplaced"] = whole["unplaced"]
-                return await self._framed(conversation, outcome, said)
+                if outcome["state"] == "completed" and NAMED.search(outcome.get("output_text") or ""):
+                    try:
+                        placed = await self._placed(conversation, outcome["output_text"], snap, wait=(
+                            unread_since is None or time.monotonic() - unread_since < READ_WAIT))
+                    except (httpx.HTTPError, RuntimeError) as e:  # (not given for the moment: looked at again, as a job is)
+                        if unread_since is None:
+                            unread_since = time.monotonic()
+                            log.warning("job %s: a report it names is not given yet (%s)", conversation, type(e).__name__)
+                        await asyncio.sleep(1.0)
+                        continue
+                    if placed:
+                        outcome.update(output_text=placed, named=True)
+                    else:  # (nothing it named has words: as a check that failed, its Worker's own outcome stands)
+                        nothing = {**snap["turns"][-1], "response_json": "", "blocker": "nothing_said"}
+                        outcome = settled({**snap, "turns": [*snap["turns"][:-1], nothing]}, quiet_since, wait=0)
+                return await self._whole(conversation, outcome, snap, whole, goal_id, prior_runs)
+            if checking is not None:
+                now_checked = checked_now(snap) if wait_for_report and not goal_id else frozenset()
+                if now_checked != under_check:
+                    under_check = now_checked
+                    checking(functools.partial(self._unchecked, conversation, snap, whole, prior_runs) if now_checked else None)
             if not goal_id:  # (their answer's goal is read alone: the job's other goals are not its outcome)
                 await self._close(conversation, snap, closing)
             # (every Worker done and only her coordinator's report missing: looked at every 0.3 s, so it is told sooner)
             await asyncio.sleep(0.3 if quiet_since is not None else 1.5)
+
+    async def _whole(self, conversation: str, outcome: dict, snap: dict, whole: dict, goal_id: str, prior_runs) -> dict:
+        """An outcome with everything that is told with it: its Workers' own words, its files, and what never ran."""
+        goals = snap.get("goals") or []
+        said = [await self.goal_result(conversation, goal["goal_id"])  # a Worker's own words: its question,
+                for goal in outcome.pop("goals", [])]                   # or an unreported result
+        if outcome["state"] == "completed":
+            runs = [goal for goal in goals if goal.get("state") == "completed" and goal.get("run_id")
+                    and goal.get("worker_id") and goal["run_id"] not in prior_runs]
+            if runs:
+                outcome.update(await self.publications(runs))
+                outcome["result_version"] = result_version(whole)
+        base = whole.get("own_goal") or GOAL
+        if named := never_run(whole.get("goals") or [], (base, goal_id) if goal_id else (base,)):
+            outcome["unstarted"] = named  # (recorded, stopped before any Worker had them: kept in its row)
+        if whole.get("unplaced"):  # (a later message of it placed with no Worker after the net: said so)
+            outcome["unplaced"] = whole["unplaced"]
+        return await self._framed(conversation, outcome, said)
+
+    async def _unchecked(self, conversation: str, snap: dict, whole: dict, prior_runs) -> dict | None:
+        """The outcome this job has if its check only names its reports: made as that one is, never told itself. None: they
+        have no words."""
+        words = await self._placed(conversation, "\n".join(f'<report goal="{goal["goal_id"]}"/>' for goal in snap["goals"]), snap, wait=True)
+        return await self._whole(conversation, {"state": "completed", "output_text": words}, snap, whole, "", prior_runs) \
+            if words else None
 
     def close_after(self) -> float:
         """How long a goal must have been seen as only recorded before it is stopped: CLOSE_CYCLES of this place's
@@ -2202,8 +2274,64 @@ class XPerfect:
             outcome.update(output_text=f"{outcome['output_text']}\n{markup_line(marks)}", unframed=marks)
         return outcome
 
-    async def goal_result(self, conversation: str, goal: str) -> str:
-        """A Worker's own words, whole: read page by page as xPerfect gives them (it was cut at 6,000 characters)."""
+    async def _placed(self, conversation: str, text: str, snap: dict, wait: bool = False) -> str:
+        """Her coordinator's answer with each report it names in its place, the Worker's own words, whole (NAMED): each once,
+        by its goal's name or its run's, of this job, or of an earlier one in the same conversation by its goal's name. A
+        name it has no goal of puts no report there. "" only where the job's own outcome may stand instead, as nothing the
+        coordinator held back is in it: a check of one report, or of Workers none of which completed.
+        wait: a report not given for the moment is raised, so it is asked for again; else its plain line stands."""
+        goals, turns, answer = snap.get("goals") or [], snap.get("turns") or [], text.strip()
+        if _only_names(text):  # (a report an earlier check of this job named, not done over since, and no word said after
+            before = []        # it, which could take it back: the last answer often names only the one that came last)
+            for n, turn in enumerate(turns[:-1]):
+                if not turn.get("response_json"):
+                    continue
+                said = json.loads(turn["response_json"])["choices"][0]["message"].get("content") or ""
+                if not _only_names(said):
+                    before = []
+                elif turn.get("origin") == "worker_results":
+                    runs = _reported(turns[:n + 1]) or ()
+                    before += [found[0] for found in NAMED.finditer(said) for goal in goals
+                               if goal.get("run_id") in runs and found["name"].casefold() in (
+                                   str(goal["run_id"]).casefold(), str(goal["goal_id"]).casefold())]
+            text = "\n".join([*before, text])
+        named = {str(goal.get(key)).casefold(): goal for key in ("run_id", "goal_id") for goal in goals}
+        parts, at, done, silent, elsewhere = [], 0, set(), [], False
+        for found in NAMED.finditer(text):
+            parts.append(text[at:found.start()])
+            at, words = found.end(), ""
+            goal = named.get(found["name"].casefold())
+            name = goal["goal_id"] if goal else found["name"]
+            if name not in done:
+                done.add(name)
+                try:
+                    if not goal and not re.fullmatch(r"\w[\w.:-]*", name):  # (no goal is called that)
+                        raise refusal(404)
+                    words = await self.goal_result(conversation, name, strict=True)
+                    elsewhere = elsewhere or not goal
+                except (httpx.HTTPError, RuntimeError) as e:
+                    if wait and _passing(e):
+                        raise
+                    words = await self.goal_result(conversation, name) if goal else UNPLACED
+                if words.strip() == answer:  # (its own answer is this goal's result: no report of a Worker)
+                    words = ""
+                state = goal.get("state") if goal else "completed"
+                if not words.strip() and state not in ("completed", "cancelled"):
+                    words = goal.get("failure_user_message") or NO_REASON
+                words = words.strip("\n") if words.strip() else NO_WORDS
+                (silent if words in (UNPLACED, NO_REASON, NO_WORDS) else parts).append(words)
+            inner = " ".join((found["inner"] or "").split())
+            if inner and not " ".join(words.split()).startswith(inner):
+                parts.append(found["inner"])
+        parts = [part.strip("\n") for part in [*parts, text[at:]] if part.strip()]
+        if not parts and not elsewhere and turns[-1].get("origin") == "worker_results" and (
+                len(goals) == 1 or not any(goal.get("state") == "completed" for goal in goals)):
+            return ""
+        return "\n\n".join([*parts, *dict.fromkeys(silent)])
+
+    async def goal_result(self, conversation: str, goal: str, strict: bool = False) -> str:
+        """A Worker's own words, whole: read page by page as xPerfect gives them (it was cut at 6,000 characters). strict:
+        an error is raised, never a line in their place."""
         text, offset = "", 0
         try:
             while True:
@@ -2215,6 +2343,8 @@ class XPerfect:
                     return text
                 offset = after
         except (httpx.HTTPError, RuntimeError) as e:
+            if strict:
+                raise
             return (text + f"\n(the rest of its result could not be read: {str(e)[:120]})" if text
                     else f"(its result could not be read: {str(e)[:120]})")
 

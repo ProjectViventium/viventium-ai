@@ -10,19 +10,21 @@ import {
   useSessionContext,
   type useVoiceAssistant,
 } from '@livekit/components-react';
+import { save } from '@/app/settings/lib/api';
 import { usePhonePresence } from '@/hooks/use-phone-presence';
 import { useSoulWork } from '@/hooks/use-soul-work';
 import { useSpeakerOff } from '@/hooks/use-speaker';
 import { LOOK_AGAIN } from '@/lib/live';
 import { legIn, nativePair } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
-import { useSoulBody } from '@/lib/soul-choice';
+import { followSoul, soulBodyPreference, useSoulBody } from '@/lib/soul-choice';
 import {
   FEELINGS_CHANGED,
   SOUL_SAVED,
   type SoulCue,
   liveBands,
   performanceState,
+  reaction,
   type soulView,
 } from '@/lib/soul-signals';
 import { useConversationDraft } from './conversation-draft';
@@ -36,20 +38,52 @@ export function usePresence(): Choice {
   const [choice, setChoice] = useState<Choice>(NONE);
   const here = usePathname() === '/';
   useEffect(() => {
-    // Paired phones get the existing Field and live room signals. Mac settings stay local.
+    // A paired phone draws its copy at once and asks for the Mac's choice when it opens, comes back or is told that it
+    // moved, and each minute like the Mac's own page below. Its feelings come from the room alone.
     if (nativePair()) {
       const levels = (event: Event) =>
-        setChoice({ shown: 'soulface', bands: (event as CustomEvent<Choice['bands']>).detail });
-      setChoice({ shown: 'soulface', bands: {} });
-      if (here) window.addEventListener(FEELINGS_CHANGED, levels);
-      return () => window.removeEventListener(FEELINGS_CHANGED, levels);
+        setChoice((old) => ({ ...old, bands: (event as CustomEvent<Choice['bands']>).detail }));
+      const read = () => setChoice((old) => ({ ...old, shown: soulBodyPreference.shown() }));
+      let again: number | undefined;
+      let turn = 0;
+      const look = async () => {
+        const mine = ++turn;
+        window.clearTimeout(again);
+        if (document.hidden) return;
+        try {
+          const reply = await fetch('/api/token/settings?presence=1', { cache: 'no-store' });
+          const told = reply.ok ? await reply.json() : {};
+          // (a face just picked in this phone's Settings is still on its way to the Mac: asked again when it is there)
+          if (mine === turn && !soulBodyPreference.picking()) followSoul(told);
+        } catch {
+          // Away from the Mac, its last choice stays.
+        }
+        if (mine === turn)
+          again = window.setTimeout(look, soulBodyPreference.picking() ? 3000 : 60000);
+      };
+      read();
+      const leave = soulBodyPreference.subscribe(read);
+      if (here) {
+        void look();
+        window.addEventListener(FEELINGS_CHANGED, levels);
+        window.addEventListener(LOOK_AGAIN, look);
+        document.addEventListener('visibilitychange', look);
+      }
+      return () => {
+        turn++;
+        leave();
+        window.clearTimeout(again);
+        window.removeEventListener(FEELINGS_CHANGED, levels);
+        window.removeEventListener(LOOK_AGAIN, look);
+        document.removeEventListener('visibilitychange', look);
+      };
     }
     let pending: AbortController | undefined;
     let timer: number | undefined;
     let latest: Choice['bands'] | undefined;
-    function later() {
+    function later(wait = 60000) {
       window.clearTimeout(timer);
-      if (here && !document.hidden) timer = window.setTimeout(look, 60000);
+      if (here && !document.hidden) timer = window.setTimeout(look, wait);
     }
     async function look() {
       window.clearTimeout(timer);
@@ -68,12 +102,15 @@ export function usePresence(): Choice {
         // Keep a newer room observation, but always honor a switch to dots.
         if (value.shown === 'soulface' && latest && latest !== before) value.bands = latest;
         else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
+        // (the Mac keeps the face its own window had before it kept one; a phone only follows)
+        const own = soulBodyPreference.picking() ? undefined : followSoul(value);
+        if (own) void save({ face: own });
         setChoice(value);
       } catch {
         if (!request.signal.aborted && latest === before)
-          setChoice((old) => ({ shown: old.shown, bands: {} }));
+          setChoice((old) => ({ ...old, bands: {} }));
       } finally {
-        if (!request.signal.aborted) later();
+        if (!request.signal.aborted) later(soulBodyPreference.picking() ? 3000 : undefined);
       }
     }
     function levels(event: Event) {
@@ -197,7 +234,8 @@ export function Soulface({
   const speaking = useIsSpeaking(localParticipant);
   const [cue, setCue] = useState<SoulCue>();
   const receive = useCallback((name: string) => {
-    if (name === 'surprise') return handle.current?.react('surprise');
+    const felt = reaction(name);
+    if (felt) return handle.current?.feel(...felt);
     if (
       name === 'finished' ||
       name === 'success' ||

@@ -19,8 +19,9 @@ import { Media, Voice } from './components/voice';
 import { chatStatus, selectedMind } from './lib/connection';
 import { useSettings } from './lib/use-settings';
 
-// Settings. One calm column under the mark: where Viventium runs, then channels, voice, photos and videos, the
-// brain, personality and accounts. There is no Edit and no Save: a setting is its own editor, and a change keeps itself.
+// Settings. One calm column under the mark: where Viventium runs, then from the surface down: the face
+// and personality, channels, voice, photos and videos, the brain and accounts. There is no Edit and no Save: a setting
+// is its own editor, and a change keeps itself.
 
 const WAITING: Record<string, string> = {
   settling: 'Saved.',
@@ -63,7 +64,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
       const part = document.getElementById(target);
       if (!part) return;
       if (target === 'media') setMedia(true);
-      window.scrollTo({ top: target === 'channels' ? 0 : restsAt(part) });
+      window.scrollTo({ top: target === 'personality' ? 0 : restsAt(part) });
     }
     jump(true); // (opened at a part: a link from another page, a reload)
     const again = () => jump(false); // (the toolbar's search, on this page)
@@ -112,7 +113,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
       <main className={phone ? 'vs-col vs-desktop vs-companion' : 'vs-col vs-desktop'}>
         {phone && settings && (
           <nav className="vs-phone-jump" aria-label="Settings sections">
-            {['Voice', 'Brain', 'Soulface', 'Accounts'].map((name) => (
+            {['Soulface', 'Voice', 'Brain', 'Accounts'].map((name) => (
               <button
                 type="button"
                 key={name}
@@ -125,7 +126,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
             ))}
           </nav>
         )}
-        <header className="vs-top" id="channels">
+        <header className="vs-top">
           <Filaments />
           {phone ? (
             <Mark featured size={60} busy={applying?.state === 'restarting'} />
@@ -179,6 +180,7 @@ function Settings({ phone = false }: { phone?: boolean }) {
         </header>
         {settings && (
           <>
+            <Character settings={settings} save={save} />
             {!phone && <Channels settings={settings} save={save} />}
             <Voice settings={settings} save={save} />
             <div className="vs-media" id="media">
@@ -196,7 +198,6 @@ function Settings({ phone = false }: { phone?: boolean }) {
               </div>
             </div>
             <Brain settings={settings} save={save} />
-            <Character settings={settings} save={save} />
             {phone ? (
               <PhoneSystem settings={settings} />
             ) : (

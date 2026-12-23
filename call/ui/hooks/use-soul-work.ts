@@ -65,8 +65,19 @@ export function useSoulWork(enabled: boolean, cue?: (event: string) => void): nu
   useEffect(() => {
     if (!active) return;
     let expiry: number | undefined;
+    let felt: string | undefined;
+    // Her levels stay on her in the room. A page that opens later, or comes back, has them at once.
+    function levels() {
+      if (document.hidden || room.state !== ConnectionState.Connected) return;
+      for (const participant of room.remoteParticipants.values()) {
+        const now = participant.isAgent ? participant.attributes['viv.felt'] : undefined;
+        // (Soulface switched off: they are taken back, and a page that still shows her is neutral again.)
+        if (now !== undefined && now.length <= 192 && now !== felt) cue?.((felt = now) || '{}');
+      }
+    }
     function read() {
       window.clearTimeout(expiry);
+      levels();
       if (!document.hidden && room.state === ConnectionState.Connected) {
         for (const participant of room.remoteParticipants.values()) {
           if (!participant.isAgent) continue;

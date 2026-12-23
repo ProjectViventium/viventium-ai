@@ -54,9 +54,6 @@
 .vs .vs-companion .vs-routing {
   min-height: 0;
 }
-.vs .vs-companion .vs-soulface .vs-hint {
-  max-width: 32ch;
-}
 .vs .vs-companion .vs-phone-jump {
   width: 100%;
   align-self: stretch;
@@ -83,4 +80,7 @@
 }
 .vs .vs-companion :is(#voice, #brain, #soulface, #accounts) {
   scroll-margin-top: 50px;
+}
+.vs .vs-companion #soulface {
+  scroll-margin-top: 66px;
 }

@@ -12,7 +12,7 @@
  * one-off (gestures).
  */
 import { LOVE, clamp, clearOfTan, mixKeep, rotateLab, soulColour } from './palette.js';
-import { PARTICIPATION } from './state.js';
+import { FEELINGS, PARTICIPATION } from './state.js';
 
 /** name: [min, max, default, settling time in seconds] */
 export const CHANNELS = {
@@ -292,6 +292,28 @@ export const MOMENTS = {
   whirl: { duration: 2.6, cooldown: 2, peak: null },
   dream: { duration: 16, cooldown: 900, peak: null },
 };
+/** A hard feeling that lasts stays on her: the first that fits, held softly under whatever else she does. */
+const LASTING = [
+  ['angry', MOMENTS.angry.peak],
+  ['stressed', MOMENTS.stressed.peak],
+  ['sad', (b) => b.mood < 40 && b.vigilance < 80],
+  ['yawn', MOMENTS.yawn.peak],
+];
+const HELD = 0.52; // (how strongly)
+const STILL = 0.52; // (a still pose is the middle of its performance)
+/** What a real reaction adds at size 1 small, 2 clear, 3 strong: its strength and its share of the full time. */
+const SIZES = [, [0.56, 0.6], [0.82, 0.85], [1, 1]];
+/** The levels of a feeling at its height: a preview in Settings shows her with them, a reaction moves her towards them. */
+export const levelsOf = (expression) =>
+  expression === 'surprise'
+    ? { ...FEELINGS.curious, play: 96, mood: 90, energy: 90 }
+    : FEELINGS[expression];
+function towards(bands, expression, weight) {
+  const to = levelsOf(expression);
+  const mixed = {};
+  for (const id of Object.keys(to)) mixed[id] = (bands[id] ?? 50) * (1 - weight) + to[id] * weight;
+  return mixed;
+}
 /** Seconds of rest before a dream may come (it then rests for MOMENTS.dream.cooldown). */
 export const DREAM_AFTER = 90;
 const acts = Object.fromEntries(
@@ -437,11 +459,9 @@ const SPRING_CHANNELS = new Set(['attnX', 'attnY', 'lift', 'openness']);
 export function affect(bands = {}) {
   const n = (k) => clamp((bands[k] ?? 50) / 100);
   const energy = clamp(0.55 * n('energy') + 0.25 * n('drive') + 0.2 * n('play'));
-  const valence = clamp(
-    (n('mood') - 0.5) * 1.6 + (n('care') - 0.5) * 0.2 + (n('connection') - 0.5) * 0.2,
-    -1,
-    1
-  );
+  // Care and connection warm a mood that is not low. They never hide one that is.
+  const warmth = (n('care') + n('connection') - 1) * 0.2;
+  const valence = clamp((n('mood') - 0.5) * 1.6 + warmth * clamp((n('mood') - 0.3) / 0.2), -1, 1);
   const tension = clamp((n('vigilance') - 0.6) / 0.4);
   return {
     energy,
@@ -583,6 +603,7 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
   let restFor = 0;
   let spin = 0;
   const moments = [];
+  let lasting, posed;
   const takes = new Map();
   let sample;
   // Make the signature pose discoverable, then shuffle pairs. Sample the inflection
@@ -651,6 +672,7 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
     },
     setReduced(value) {
       reduced = !!value;
+      posed = undefined;
       if (reduced) {
         gestures.length = 0;
         moments.length = 0;
@@ -676,12 +698,42 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
       gestures.push({ kind, t0: now });
       return true;
     },
+    /**
+     * What she really feels, as it happens (call/soul.py). It replaces what plays, and neither work nor a rest holds it
+     * back. Under Reduce Motion: one still pose, until the host clears it.
+     */
+    feel(kind, size = 2, body) {
+      if (!MOMENTS[kind]?.expression || !SIZES[size]) return false;
+      const [strength, share] = SIZES[size];
+      if (reduced) {
+        posed = { kind, strength };
+        return true;
+      }
+      // The same one again while it still shows (her Feelings, then her own laugh): it goes on, at the greater size.
+      const on = moments[0];
+      if (on?.felt && on.kind === kind && now - on.t0 < on.duration * 0.6) {
+        on.strength = Math.max(on.strength, strength);
+        return true;
+      }
+      moments.length = 0;
+      moments.push({
+        ...take(kind, body),
+        t0: now,
+        dir: 1,
+        felt: true,
+        strength,
+        duration: MOMENTS[kind].duration * share,
+      });
+      restUntil[kind] = now + MOMENTS[kind].cooldown; // (the same one never starts by itself right after)
+      if (kind === 'surprise') gestures.push({ kind, t0: now });
+      return true;
+    },
     get active() {
       return gestures.map((g) => g.kind);
     },
     /** End every gesture and moment now (the lab and QA); their rests (cooldowns) remain unless `rests` is true (QA). */
     clear(rests = false) {
-      sample = undefined;
+      sample = posed = undefined;
       gestures.length = 0;
       moments.length = 0;
       if (rests) {
@@ -697,7 +749,24 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
     step(state, dt) {
       const d = reduced ? 0 : clamp(dt, 0, 0.1);
       now += d;
-      const T = targetsFor(state, now);
+      // What she feels colours every body: while it shows, her levels move towards that feeling's own. Nearly all the
+      // way, also when it is small or lasts: half way, a low mood with some energy left is plum, not blue. How small
+      // or how soft it is, the pose says.
+      const quiet = state.participation === 'listen' || state.activity === 'resting';
+      if (quiet && moments[0]?.felt) moments.length = gestures.length = 0;
+      const low = sample ? undefined : LASTING.find(([, holds]) => holds(state.bands ?? {}))?.[0];
+      if (lasting?.kind !== low)
+        lasting = low && { ...take(low, state.body), kind: low, strength: HELD, shown: 0 };
+      const real = posed ?? moments.find((m) => m.felt && now - m.t0 < m.duration * 0.76);
+      const shows = sample || quiet ? undefined : (real ?? lasting);
+      const felt = shows
+        ? towards(
+            state.bands ?? {},
+            MOMENTS[shows.kind].expression,
+            (4 + (shows.strength ?? 1)) / 5
+          )
+        : state.bands;
+      const T = targetsFor({ ...state, bands: felt }, now);
       // Keep activity and colour current in a still pose. Repainting the same state must not
       // advance a breath, a turn, or a queued surprise when Reduce Motion is enabled.
       if (reduced) Object.assign(base, T, { breathDepth: 0 });
@@ -828,11 +897,15 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
       for (let i = moments.length - 1; i >= 0; i--) {
         const e = now - moments[i].t0;
         if (moments[i].kind === 'whirl') whirlDir = moments[i].dir;
-        if (e > MOMENTS[moments[i].kind].duration) {
+        if (e > (moments[i].duration ?? MOMENTS[moments[i].kind].duration)) {
           moments.splice(i, 1);
           continue;
         }
-        for (const [k, v] of Object.entries(momentLevels(moments[i].kind, e))) {
+        const full =
+          e *
+          (MOMENTS[moments[i].kind].duration /
+            (moments[i].duration ?? MOMENTS[moments[i].kind].duration));
+        for (const [k, v] of Object.entries(momentLevels(moments[i].kind, full))) {
           if (k === 'burst') sum.burst += v;
           else lv[k] = Math.max(lv[k], v);
         }
@@ -876,17 +949,35 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
       frame.rhythm = style.rhythm * (reduced ? 0.5 : 1);
       frame.motion = motionId;
       frame.reduced = reduced;
-      const act = sample ?? (state.participation === 'talk' ? (still ?? moments[0]) : undefined);
+      frame.bands = felt;
+      // Hers in Talk and in Wing. Listening only sits still. Under a passing one, a hard feeling that lasts stays.
+      const playing = state.participation === 'talk' || moments[0]?.felt ? moments[0] : undefined;
+      const act =
+        sample ?? (quiet ? undefined : posed) ?? still ?? playing ?? (quiet ? undefined : lasting);
+      const held = act && act === lasting && !reduced;
+      // A reaction of the kind that lasts anyway (a sigh in a low hour) rises out of that look and falls back into it.
+      const same = !held && !reduced && act && act.kind === lasting?.kind;
+      if (same) lasting.variant = act.variant;
+      // Its performance goes round slowly, so it lives (the leaves fall, a tear runs), and it comes in softly.
+      if (lasting)
+        lasting.shown = held ? lasting.shown + d : same ? Math.min(lasting.shown + d, 1.5) : 0;
       frame.expression = act ? (MOMENTS[act.kind].expression ?? null) : null;
       frame.variant = act?.variant ?? 0;
       frame.inflection = reduced ? 1 : (act?.inflection ?? 1);
       const phase = act
         ? reduced
-          ? 0.52
-          : clamp((elapsed ?? now - act.t0) / MOMENTS[act.kind].duration)
+          ? STILL
+          : held
+            ? (act.shown / (MOMENTS[act.kind].duration * 3)) % 1
+            : clamp((elapsed ?? now - act.t0) / (act.duration ?? MOMENTS[act.kind].duration))
         : 0;
       frame.phase = phase;
-      const accent = ramp(phase, 0, 0.14) * (1 - ramp(phase, 0.76, 1));
+      const accent = held
+        ? HELD * ramp(act.shown, 0, 1.5)
+        : Math.max(
+            same ? HELD * ramp(lasting.shown, 0, 1.5) : 0,
+            ramp(phase, 0, 0.14) * (1 - ramp(phase, 0.76, 1)) * (act?.strength ?? 1)
+          );
       frame.accent = accent;
       if (frame.expression && !reduced) {
         // A short upbeat and a softer answer carry through even on abstract bodies.

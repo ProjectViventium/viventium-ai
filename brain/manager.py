@@ -19,6 +19,7 @@ def configuration(model: str, effort: str, *, wake: bool, results_effort: str = 
     she can tell the result; "": effort. xPerfect reads it as each such check starts, never stored with a
     conversation, so a change takes effect at the next check; a model without that level checks at effort. max_goals:
     one conversation holds her messages until it is full (brain/coordinator.py ROLL_AT), xPerfect's own most. A
-    conversation keeps the rest of the configuration it was made with."""
+    conversation keeps the rest of the configuration it was made with; a changed brief reaches hers with its next
+    message (brain/coordinator.py new_brief)."""
     return {"model": model, "effort": effort, **({"results_effort": results_effort} if results_effort and wake else {}),
             "wake_on_results": wake, "max_goals": MAX_GOALS, "developer_instructions": BRIEF.read_text().strip()}

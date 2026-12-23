@@ -429,6 +429,13 @@
   color: var(--chat-ink);
   background: var(--chat-hover);
 }
+/* (microphone off is the rest state here, not a fault: its picker and the line before it stay in the bar's colour) */
+.vx-call-controls button[role='combobox'] svg {
+  color: inherit;
+}
+.vx-call-controls button[role='combobox']::before {
+  background: var(--border);
+}
 .vx-call-controls button[data-state='on'][aria-label='Toggle microphone'] {
   background: var(--chat-hover);
   color: var(--chat-ink);

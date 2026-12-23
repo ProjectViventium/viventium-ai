@@ -1113,6 +1113,13 @@ def next_minds(env: dict, resting: bool = True) -> list[str]:
             and not states.get(accounts.route(account_of(o["needs"])), {}).get("state")]
 
 
+def goes_on(option: dict | None, env: dict) -> bool:
+    """Whether her chat goes on with another subscription of yours, signed in and on, while the one this mind runs on is not
+    (in your order: brain/queen). Then nothing is asked for it, and it stays your choice for when it is back."""
+    return bool(option) and option["where"] == "plan" and any(
+        not needs("mind", o, env) for o in minds.next_minds({**env, "QUEEN": option["env"]["QUEEN"]}))
+
+
 def backup(env: dict, now: dict) -> str:
     """What answers when her chosen mind cannot, in order, as the page names it ("" for nothing): your other
     subscriptions, then her declared backup."""
@@ -1560,6 +1567,15 @@ def set_presence(shown) -> str:
     return ""
 
 
+def set_face(name) -> str:
+    """Which face she has: one choice for the Mac and its phones. The page owns the list. A picture of the person's own
+    stays on the device it was added on (call/ui/lib/soul-choice.ts), so its name is not kept here."""
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", name) or name == "art":
+        return "That face does not exist."
+    store.remember(lambda s: s.__setitem__("face", name))
+    return ""
+
+
 def set_call_mode(mode, at=None) -> str:
     """Talk, Quiet or Listen: the next call's, and the open conversation's at once (core/live.py). at: when it was
     chosen, from a page that saves its choice after the fact; one older than the last choice written is not kept (a page's
@@ -1579,7 +1595,7 @@ def set_call_mode(mode, at=None) -> str:
 def presence(saved: dict) -> dict:
     """Honour the saved switch, including an explicit choice of dots on an older Mac."""
     chosen = "dots" if saved.get("presence") == "dots" else "soulface"
-    return {"chosen": chosen, "shown": chosen,
+    return {"chosen": chosen, "shown": chosen, "face": str(saved.get("face") or ""),
             "soulface": {"here": True, "can": True, "install": None, "entry": "builtin"}}
 
 
@@ -1645,13 +1661,24 @@ def chat_stays(saved: dict, target: str, profile: str, env: dict, places: list[s
     return {**saved, "last": {**saved.get("last", {}), "mind": {**last, "cloud": now}}}
 
 
+def meanwhile(part: str, choice: dict, env: dict) -> bool:
+    """Whether a start goes on without a sign-in this choice lacks, the choice and its order kept for when it is back: chat
+    on your next plan (goes_on), the Workers on the first of yours signed in, their manager with them (vx sign_in)."""
+    if part == "mind":
+        return goes_on(catalog.option("mind", choice.get("id", "")), env)
+    return part == "manager" or part == "hands" and any(
+        o["where"] == "plan" and not needs("hands", o, env) for i in choice["use"] if (o := catalog.option("hands", i)))
+
+
 def put_back(part: str, own: dict, saved: dict, env: dict) -> tuple[dict, str]:
     """The option a profile chosen by name runs this part on, and why it cannot be used now: the one last chosen for its
-    place when it can run here, else the profile's own. Chat on a plan never becomes a key you pay for by itself: then
-    the plan's stays the choice, and the reason is said."""
+    place when it can run here, or only lacks a sign-in the start goes on without (meanwhile), else the profile's own. Chat on
+    a plan never becomes a key you pay for by itself: then the plan's stays the choice, and the reason is said."""
     last = saved.get("last", {}).get(part, {}).get(place(part, own))
     if not last or not (why := check(part, last, env)):
         return last or own, ""
+    if not check(part, last, env, away=True) and meanwhile(part, last, env):
+        return last, ""
     where = [(catalog.option(part, choice.get("id", "")) or {}).get("where") for choice in (last, own)] if part == "mind" else []
     return (last, why) if where == ["plan", "key"] else (own, "")
 
@@ -1685,7 +1712,7 @@ def reach(target: str, saved: dict, defaults: dict) -> dict:
                 continue
             if need.startswith("key:") and not (stands_in(env) and backed):
                 keys.append(need[4:])
-            elif need.startswith("signin:") and not (stands_in(env) and backed):
+            elif need.startswith("signin:") and not (stands_in(env) and backed) and not (part == "mind" and goes_on(option, env)):
                 plans.append(need[7:])
             elif need == "model":
                 model = True
@@ -1801,8 +1828,9 @@ def not_deployed(asked: dict, had: dict, stays: str = "") -> str:
     return f"Nothing changed: {whose} does not have {mind['model'] if mind else 'that model'} deployed yet, so Viventium AI stays on {keeps}."
 
 
-def check(part: str, choice: dict, env: dict) -> str:
-    """"" when this choice exists and can run here, else why not in plain words (never changes anything)."""
+def check(part: str, choice: dict, env: dict, away: bool = False) -> str:
+    """"" when this choice exists and can run here, else why not in plain words (never changes anything). away: a sign-in it
+    lacks is no reason."""
     ids = choice.get("use") if part == "hands" else [choice.get("id")]
     if not ids or len(set(ids)) != len(ids):
         return "Choose at least one."
@@ -1813,7 +1841,9 @@ def check(part: str, choice: dict, env: dict) -> str:
         option = catalog.option(part, option_id)
         if option is None:
             return "That choice does not exist."
-        if not available_option(part, option, env):
+        need = needs(part, option, env)
+        signed_out = away and need.startswith("signin:")
+        if not signed_out and not available_option(part, option, env):  # (signed out, ChatGPT names no models to be found in)
             if option.get("local_model"):
                 return "This choice needs more memory."
             if part == "mind":
@@ -1822,10 +1852,9 @@ def check(part: str, choice: dict, env: dict) -> str:
         level = (choice.get("effort", {}).get(option_id) if part == "hands" else choice.get("effort")) or option.get("effort")
         if level and level not in option.get("efforts", []):
             return "That effort level does not exist for it."
-        need = needs(part, option, env)
         if need.startswith("key:"):
             return f"{option['provider']} needs your key first."
-        if need.startswith("signin:"):
+        if need.startswith("signin:") and not signed_out:
             return f"Sign in to {sign_in_name(need[7:])} first."
         if need == "model":
             return f"Install {option['model']} first."
@@ -1952,6 +1981,8 @@ def _apply(want: dict) -> dict:
             return no("Log in to its subscription first." if why.startswith("signin") else f"Install {option['provider']} {option['model']} first.")
         keep_media(kind, option)
     if "presence" in want and (why := set_presence(want["presence"])):
+        return no(why)
+    if "face" in want and (why := set_face(want["face"])):
         return no(why)
     if "call_mode" in want and (why := set_call_mode(want["call_mode"], want.get("call_mode_at"))):
         return no(why)
@@ -2111,11 +2142,15 @@ def _apply(want: dict) -> dict:
         return no("That profile does not exist.")
     plains = {p["id"]: store.values(p["id"], KEYS, blocks=False) for p in now["profiles"]}
     defaults = {p: choices(plain) for p, plain in plains.items()}
+    stands_in_for = set()
     if "profile" in want:  # a profile says where each part runs; the option is the one last chosen for that place
         # (asked for by name, a profile always puts every part back where it says, also from "your own mix")
         chosen, lately = {}, chat_stays(saved, target, profile, env, list(plains))
         for part in PARTS:
             chosen[part], why = put_back(part, defaults[target][part], lately, env)
+            kept = lately.get("last", {}).get(part, {}).get(place(part, defaults[target][part]))
+            if kept and chosen[part] != kept and not check(part, kept, env, away=True):
+                stands_in_for.add(part)  # (yours only lacks its sign-in: what runs meanwhile is not your choice)
             if why and part not in want:
                 return no(why)
     else:
@@ -2127,9 +2162,10 @@ def _apply(want: dict) -> dict:
                 return no(why)
     # Onto the ChatGPT plan: its sign-in is asked first, by a refresh and no model turn (a sign-in already revoked
     # would leave her backup answering every turn; ./vx ready lets a backup cover it). A dead one keeps
-    # what she has, and the page asks for the sign-in.
-    onto = [(catalog.option("mind", c.get("id", "")) or {}).get("needs") for c in (chosen["mind"], now["choices"]["mind"])]
-    if onto[0] == "chatgpt_mind" != onto[1] and (why := runtime.chatgpt_check()):
+    # what she has, and the page asks for the sign-in. (A profile chosen by name asks nothing while your next plan answers.)
+    onto = [catalog.option("mind", c.get("id", "")) or {} for c in (chosen["mind"], now["choices"]["mind"])]
+    if onto[0].get("needs") == "chatgpt_mind" != onto[1].get("needs") and ("mind" in want or not goes_on(onto[0], env)) \
+            and (why := runtime.chatgpt_check()):
         return no(why)
     # Work on this Mac manages itself; the Worker manager manages the online work. So the manager is this Mac's only
     # when every Worker is on this Mac, and the one you did not touch follows the other.
@@ -2272,5 +2308,5 @@ def _apply(want: dict) -> dict:
         store.remember(lambda s: keep_left(s, target, left))
     ran = chat_chosen(saved, profile, env) if {"mind", "profile"} & set(want) else {"id": "other"}  # (left now, to come back to)
     store.remember(lambda s: [remember_choice(s, "mind", ran)]
-                   + [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want])
+                   + [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want and part not in stands_in_for])
     return {"ok": True, "state": show()}

@@ -243,7 +243,33 @@ struct Shell: UIViewRepresentable {
         }
         content.addUserScript(WKUserScript(source: phoneSettings, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         content.addUserScript(WKUserScript(source: painted, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        content.addUserScript(WKUserScript(source: ownBar, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
     }
+
+    /// The app's own bar stands over the page's, whose controls stay there unseen, are pressed for him (press) and say what the
+    /// bar shows. The page keeps the bar's place free above its lines too. A page without the three modes keeps its bar.
+    private static let ownBar = """
+    (() => {
+      if (location.pathname !== '/') return;
+      const sheet = new CSSStyleSheet();
+      const under = '.vx-chat:is([data-on-call], :has(.vx-phone-modes))';
+      sheet.replaceSync(`.vx-phone-tools:has(.vx-phone-modes) { visibility: hidden; }
+        ${under} { padding-top: 58px; } ${under} .vx-conversation { padding-top: 0; }`);
+      document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+      let said;
+      const look = () => {
+        const modes = [...document.querySelectorAll('.vx-phone-tools .vx-phone-modes button')];
+        const now = !modes.length ? 'noBar' : 'bar:' + modes.findIndex((b) => b.getAttribute('aria-busy') === 'true')
+          + (modes.every((b) => b.disabled) ? ':off' : '');
+        if (now === said) return;
+        said = now;
+        window.webkit.messageHandlers.vivPair.postMessage(now);
+      };
+      new MutationObserver(look).observe(document.body,
+        { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-busy', 'disabled'] });
+      look();
+    })();
+    """
 
     func makeUIView(context: Context) -> WKWebView {
         let setup = WKWebViewConfiguration()
@@ -454,6 +480,21 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         }
         """
         web.callAsyncJavaScript(script, arguments: ["size": choice.rawValue], in: nil, in: .page, completionHandler: nil)
+    }
+
+    enum Control { case mode(String), settings, sound }
+
+    /// A control of the bar over the page, while nobody talks: the page's own is pressed, found by its place, never by its words.
+    func press(_ control: Control) {
+        guard current, let web = main, web.url?.path == "/" || web.url?.path == "" else { return }
+        let find = switch control {
+        case .mode(let id):
+            ".vx-phone-modes button:nth-of-type(\((CallSession.modes.firstIndex { $0.id == id } ?? -1) + 1))"
+        case .settings: ".vx-phone-settings"
+        case .sound: ".vx-call-controls > button:not(.vx-phone-settings)"
+        }
+        web.callAsyncJavaScript("const button = document.querySelector(find); if (button && !button.disabled) button.click();",
+                                arguments: ["find": find], in: nil, in: .page, completionHandler: nil)
     }
 
     private var sendingHeight = false
@@ -716,6 +757,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         if current, web === main {
             applied = nil
             checkNumber += 1
+            paired.bar = nil
             paired.heard()
         }
     }
@@ -736,8 +778,8 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     const press = () => {
       if (window.vivTapped !== tap || Date.now() > until || document.hidden || window.vivCallActive
           || document.querySelector('.vx-phone-modes [aria-busy="true"]')) return;
-      const button = [...document.querySelectorAll('.vx-phone-modes button')].find((b) => b.textContent.trim() === word && !b.disabled);
-      if (!button) return void setTimeout(press, 100);
+      const button = document.querySelectorAll('.vx-phone-modes button')[place];  // (by its place: every page keeps the order, not the words)
+      if (!button || button.disabled) return void setTimeout(press, 100);
       delete window.vivTapped;
       button.click();
     };
@@ -952,8 +994,8 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 else { return }
                 paired.reached()
                 if path == "/", let tap = paired.takeTap() {  // (tapped while this page was still on its way)
-                    let word = CallSession.modes.first { $0.id == tap.mode }?.name ?? ""
-                    main?.callAsyncJavaScript(Self.handTap, arguments: ["mode": tap.mode, "left": tap.left, "word": word],
+                    let place = CallSession.modes.firstIndex { $0.id == tap.mode } ?? -1
+                    main?.callAsyncJavaScript(Self.handTap, arguments: ["mode": tap.mode, "left": tap.left, "place": place],
                                               in: nil, in: .page, completionHandler: nil)
                 }
             } else if (page.path == "/" || page.path.isEmpty),
@@ -987,6 +1029,12 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 if event == "muteChat" || event == "unmuteChat" {
                     paired.chatMuted = event == "muteChat"
                     Shell.prepareConversation(controller, paired: paired)
+                }
+                if event == "noBar" { paired.bar = nil }
+                if event.hasPrefix("bar:") {  // (Shell.ownBar: the place of the waiting mode or -1, then "off")
+                    let part = event.dropFirst(4).split(separator: ":"), place = part.first.flatMap { Int($0) } ?? -1
+                    paired.bar = .init(waits: CallSession.modes.indices.contains(place) ? CallSession.modes[place].id : nil,
+                                       pressable: part.count < 2)
                 }
                 if event == "chatReady" || event == "chatWaiting" {
                     paired.chatReady = event == "chatReady"

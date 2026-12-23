@@ -191,11 +191,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+  gap: 16px;
   padding: 18px 0;
   margin-bottom: 6px;
   box-shadow: 0 -1px var(--line);
+}
+.vs-feelings-title .vs-hint {
+  text-wrap: balance;
 }
 .vs-desktop .vs-presets {
   margin-bottom: 23px;
@@ -302,10 +304,10 @@
   .vs-desktop .vs-tube {
     height: clamp(149px, 20vh, 204px);
   }
-  .vs-desktop #channel-options {
+  .vs-desktop #channels {
     padding: 24px 30px;
   }
-  .vs-desktop #channel-options .vs-head {
+  .vs-desktop #channels .vs-head {
     margin-bottom: 17px;
   }
 }

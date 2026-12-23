@@ -1,6 +1,14 @@
 'use client';
 
-import { type ComponentProps, useLayoutEffect, useMemo, useRef } from 'react';
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { Streamdown, defaultRemarkPlugins } from 'streamdown';
 import { type AgentState, type ReceivedMessage } from '@livekit/components-react';
 import { AgentChatIndicator } from '@/components/agents-ui/agent-chat-indicator';
@@ -239,9 +247,22 @@ export function AgentChatTranscript({
       .filter((m) => !m.from?.isLocal && m.attributes?.['viv.approval.code'])
       .map((m) => [m.attributes!['viv.approval.code'], m.message])
   );
+  // While the pointer is on an open request the page stands still, so nothing slides under it. It follows again
+  // shortly after the pointer has left or the request is answered, and at once when a message is sent.
+  const [held, setHeld] = useState<{ send?: string }>();
+  const letGo = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const hold = useCallback(
+    (on: boolean) => {
+      clearTimeout(letGo.current);
+      if (on) setHeld({ send: localSendId });
+      else letGo.current = setTimeout(() => setHeld(undefined), 1000);
+    },
+    [localSendId]
+  );
+  useEffect(() => () => clearTimeout(letGo.current), []);
   return (
     <MessageScrollerProvider
-      autoScroll={autoScroll}
+      autoScroll={autoScroll && !(held && held.send === localSendId)}
       scrollMargin={scrollMargin}
       defaultScrollPosition={defaultScrollPosition}
       scrollEdgeThreshold={scrollEdgeThreshold}
@@ -314,6 +335,7 @@ export function AgentChatTranscript({
                                 message={message}
                                 structured={approvalFormat !== '1'}
                                 onReply={onApprovalReply}
+                                onHold={hold}
                                 result={results.get(approvalCode(receivedMessage))}
                               />
                             ) : isUser ? (

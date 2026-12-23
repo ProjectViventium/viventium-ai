@@ -2,6 +2,41 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 155 · 22 December 2026
+
+Still 0.5.3. Now Soulface shows feelings, and results reach you sooner.
+
+- Soulface now laughs, sighs and looks sad or surprised along with the conversation, on your Mac and on the iPhone.
+- A Claude or Codex Worker is done? You hear it sooner: an online AI writes the answer while the last check runs.
+- Grok as your only account? "On it" now gets the job going. Before, it could stay at those words.
+- Pressing Allow for a Worker no longer cuts off what Viventium AI is telling you.
+- Pick a face on your Mac or on the iPhone, or switch Soulface off, and both follow. Settings now opens with it.
+
+### Also in this release
+
+- Voice messages on Telegram arrive sooner, and the text of a long one follows right away.
+- Signed out of the plan you chat on? Viventium AI now also starts on another plan of yours that is signed in. Your own
+  choice stays saved and is back once you sign in again.
+- A job that could not start is now remembered even when Viventium AI's next reply fails.
+- The last check of a job no longer copies out the Worker's whole report, so you wait less.
+- When a Worker asks for a yes, the page holds still while your pointer moves over the request, and a press counts only
+  once the buttons stand still.
+- The Feelings switch now sits with the feelings, and Settings goes on with Channels, Voice, Brain and Accounts.
+- After a call, the microphone's button is as calm as before the call: nothing stays red.
+- In the iPhone app, the bar at the top now stays the same while you type and while you talk. Go from Dark to System, and
+  Settings follows your iPhone again at once. Install the iPhone app again to get these changes.
+- Known limits:
+  - Using Grok for chat? A change you ask for in the middle of a job can get missed, even when Viventium AI says it
+    passed it on. Check the result, or ask again.
+  - Grok as your only account? A feeling can reach the face late, on a 16 GB Mac up to a minute and a half.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - Several jobs at once? You may hear one result twice.
+  - The page may say "Ask again" while Viventium AI tells you a result by itself. Just let it finish.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - A Grok Worker may ask your permission a few times for one question, even just to look something up.
+
 ## 0.5.3 · release 154 · 22 December 2026
 
 Still 0.5.3, now quicker to talk to. And when a plan hits its limit, your next plan picks up the chat.

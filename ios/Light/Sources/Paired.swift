@@ -83,6 +83,12 @@ final class Paired {
     private(set) var reaching = false
     // Composer readiness drives feedback only. Room admission still owns pairing.
     var chatReady = false
+    /// The three modes of the page shown, as its own buttons say it now (Shell.ownBar): the one it waits with, and whether they
+    /// can be pressed. Nil while the page has none.
+    struct PageBar: Equatable { var waits: String?; var pressable: Bool }
+    var bar: PageBar?
+    /// The app's own bar stands over the page's.
+    var barStands: Bool { bar != nil && !reaching && problem == nil }
     /// Tries that found no Mac since the last time the page loaded (the reaching screen then says what to do).
     private(set) var missed = 0
     /// The Mac has responded during this attempt, even if the page is still rendering.
@@ -114,9 +120,16 @@ final class Paired {
         address == kept.url(forKey: "address") && scanned == kept.data(forKey: "scanned")
     }
     // Two verified addresses for one Mac have separate WebKit local storage.
-    // Carry only the built-in appearance choices between them. A replacement Mac
+    // Carry only the appearance choices between them. A replacement Mac
     // must join successfully before it can replace the previous preference.
-    enum Face: String { case field, filament, dot, face, tree, brain, brie }
+    /// The name of a face her page offers. The page owns the list; a picture of the person's own stays where it was added.
+    struct Face: RawRepresentable, Equatable {
+        let rawValue: String
+        init?(rawValue: String) {
+            guard rawValue != "art", rawValue.wholeMatch(of: #/[a-z][a-z0-9-]{0,31}/#) != nil else { return nil }
+            self.rawValue = rawValue
+        }
+    }
     enum Scale: String, CaseIterable { case auto, small, large }
     var face: Face? { samePair ? kept.string(forKey: "soulBody").flatMap(Face.init) : nil }
     var scale: Scale? {
@@ -174,13 +187,16 @@ final class Paired {
 
     var chatMuted: Bool {
         get {
+            access(keyPath: \.chatMuted)
             if let pendingMute { return pendingMute }
             if pendingScan && !samePair { return true }
             return kept.object(forKey: "chatMuted") as? Bool ?? true
         }
         set {
-            if pendingScan { pendingMute = newValue }
-            else { kept.set(newValue, forKey: "chatMuted") }
+            withMutation(keyPath: \.chatMuted) {
+                if pendingScan { pendingMute = newValue }
+                else { kept.set(newValue, forKey: "chatMuted") }
+            }
         }
     }
 
@@ -325,6 +341,7 @@ final class Paired {
         problem = nil
         reaching = true
         chatReady = false
+        bar = nil
         answered = false
         missed = 0
         viaAway = false  // (the code's link is home's)
@@ -466,6 +483,7 @@ final class Paired {
         problem = nil
         reaching = true
         chatReady = false
+        bar = nil
         answered = false
         round += 1
     }
@@ -483,6 +501,7 @@ final class Paired {
         scanned = nil
         problem = nil
         reaching = false
+        bar = nil
         missed = 0
         pendingScan = true
         pendingMute = nil

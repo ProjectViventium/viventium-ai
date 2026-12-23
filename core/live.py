@@ -385,11 +385,11 @@ def claim(room: str, opened: float) -> dict | None:
 def asks(saved: dict) -> dict:
     """What every open room follows of her settings: the call mode, and how she is shown."""
     return {"call_mode": saved.get("call_mode", "talk"), "mode_at": saved.get("call_mode_at", 0),
-            "presence": "dots" if saved.get("presence") == "dots" else "soulface"}
+            "presence": "dots" if saved.get("presence") == "dots" else "soulface", "face": str(saved.get("face") or "")}
 
 
 def changes(before: dict, now: dict) -> dict:
-    """What to tell the page when her settings move ({"mode", "presence"}, only what changed): a room opens the way the
+    """What to tell the page when her settings move ({"mode", "presence", "face"}, only what changed): a room opens the way the
     page and Settings already say, so nothing is told at its first look."""
     told: dict = {}
     if now["call_mode"] != before["call_mode"] or now["mode_at"] != before["mode_at"]:  # (chosen again counts: a call
@@ -397,6 +397,8 @@ def changes(before: dict, now: dict) -> dict:
         told["mode_at"] = now["mode_at"]  # (when it was chosen: a page never shows one older than its own last choice)
     if now["presence"] != before["presence"]:
         told["presence"] = now["presence"]
+    if now["face"] != before["face"]:
+        told["face"] = now["face"]
     return told
 
 
@@ -420,6 +422,7 @@ async def follow(tell, room: str, opened: float, every: float = 1.0, presence=No
     if presence:
         presence(watching)
     last, felt = await asyncio.to_thread(stamps)
+    fades = time.monotonic() + 60  # (her levels come back to rest by themselves, with no write: told each minute too)
     while True:
         if ask := await asyncio.to_thread(claim, room, opened):
             await tell({"ears": bool(ask["on"])})
@@ -435,8 +438,9 @@ async def follow(tell, room: str, opened: float, every: float = 1.0, presence=No
                 presence(watching)
         if watching and "presence" in told:
             current = await asyncio.to_thread(_stamp, "feelings/feelings.json")
-        elif watching and current != felt:
+        elif watching and (current != felt or time.monotonic() >= fades):
             told["feelings"] = True
+            fades = time.monotonic() + 60
         felt = current
         if told:
             await tell(told)

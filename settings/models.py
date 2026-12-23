@@ -245,6 +245,30 @@ MINDS = tuple(dict.fromkeys(row["env"]["QUEEN"] for row in WHOLE["mind"] if row[
 FAST = tuple(dict.fromkeys(fast_line(part, row) for part in WHOLE for row in WHOLE[part] if row["where"] == "plan"))
 
 
+def workers() -> dict:
+    """{harness: the model Workers on your sign-in run where no other is chosen (WORKER_MODEL_<HARNESS> unset)}, for vx and
+    the bench: catalog.py's own row. Its row for Grok names none: what Grok puts first for the person signed in, and before
+    it has said so the model her chat's first row has there (xPerfect knows that one by itself)."""
+    out = {}
+    for row in WHOLE["hands"]:
+        if row["where"] == "plan":
+            kept = offered.programs().get(row["harness"]) or {}
+            chat = next((r for r in WHOLE["mind"] if r["where"] == "plan" and _program("mind", r) == row["harness"]), None)
+            out[row["harness"]] = exact("hands", row) or (_first(kept) if kept.get("signed_in") else "") or (exact("mind", chat) if chat else "")
+    return out
+
+
+def first_mind(provider: str) -> str:
+    """The model of her chat's first row on this subscription: what a quick helper asks there when none is named."""
+    return next((exact("mind", r) for r in WHOLE["mind"] if r["where"] == "plan" and r["env"]["QUEEN"] == provider), "")
+
+
+def mind_levels(provider: str, model_id: str) -> tuple:
+    """The thinking levels her chat has for this model of a provider; () when no row has it."""
+    return tuple(next((r.get("efforts") or () for r in catalog.PARTS["mind"]["options"]
+                       if r["env"]["QUEEN"] == provider and exact("mind", r) == model_id), ()))
+
+
 def chosen_mind(provider: str, env) -> dict | None:
     """The row chat goes on with on this subscription: the model you chose last there, else its first row."""
     rows = [o for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan" and o["env"]["QUEEN"] == provider]

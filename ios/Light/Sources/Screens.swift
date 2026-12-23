@@ -91,10 +91,12 @@ enum PhoneAppearance: String, CaseIterable {
 /// Device choices stay on the phone. Reading system permissions never asks for access.
 struct PhoneSettings: View {
     let paired: Paired
+    let behind: ColorScheme  // (what the app behind this sheet shows: with System chosen, the iPhone's own)
     @Environment(\.dismiss) private var close
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var scheme
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
+    @State private var given = false  // (this opening of the sheet showed Light or Dark)
     @State private var microphone = access(.audio)
     @State private var camera = access(.video)
 
@@ -115,7 +117,9 @@ struct PhoneSettings: View {
                 .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { close() } } }
                 .tint(scheme == .dark ? Look.on : Look.ink)
         }
-        .preferredColorScheme(appearance.scheme)
+        // (an open sheet never lets go of a scheme it was given: only then is System said to it as what the iPhone shows)
+        .preferredColorScheme(appearance.scheme ?? (given ? behind : nil))
+        .onChange(of: appearance, initial: true) { _, value in if value != .system { given = true } }
         .onChange(of: phase) { _, value in
             if value == .active {
                 microphone = Self.access(.audio)
@@ -259,7 +263,7 @@ private struct SoundPlace: View {
 // and type (conversation.css .vx-phone-tools). Nothing moves: the capsule leaves the microphone's place free on both bars, and
 // one more on its left, where this bar shows where her voice plays. Her words stand once, in the conversation under it. Only
 // words the page missed while it was cut off stand here (LightCore/WordsOnce).
-/// Talk, Wing and Listen, as the page's bar shows them, in the page's own place: on the opening screen, while the page is
+/// Talk, Quiet and Listen, as the page's bar shows them, in the page's own place: on the opening screen, while the page is
 /// still on its way, and during a call. The chosen one is lit at the tap, with the small turning mark until it is on.
 struct ModeCapsule: View {
     let selection: String?
@@ -277,7 +281,7 @@ struct ModeCapsule: View {
                 Button { tap(item.id) } label: {
                     HStack(spacing: 4) {
                         if current && !ready { Waiting() }
-                        Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.75)
+                        Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.5)
                     }
                     .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(current ? Look.chatGround : Look.chatInk)
@@ -300,7 +304,7 @@ struct ModeCapsule: View {
             }
         }
         .padding(2)
-        .background { PageGlass() }
+        .modifier(BarGlass())
         .frame(maxWidth: 252)
         .frame(maxWidth: .infinity)
         .animation(reduceMotion ? nil : Look.spring, value: selection)
@@ -310,8 +314,17 @@ struct ModeCapsule: View {
 
 struct CallBar: View {
     let call: CallSession
+    let paired: Paired
     @Binding var settings: Bool
     @Environment(\.scenePhase) private var scene
+
+    /// Nobody talks: each control presses the page's own (Shell.press) and shows what the page says of it.
+    private var rests: Bool {
+        switch call.phase {
+        case .idle, .failed: true
+        default: false
+        }
+    }
 
     private var status: String {
         if let issue = call.modeIssue { return issue }
@@ -320,40 +333,54 @@ struct CallBar: View {
         return ""
     }
 
+    private var silent: Bool { rests ? paired.chatMuted : call.soundOff }
+
     private var modes: some View {
-        ModeCapsule(selection: call.selection, ready: call.mediaReady && !call.mode.isEmpty && !call.changingMode,
-                    settled: call.mediaReady, tap: call.tap) { current in
-            call.phase == .ending || (!current && (call.phase != .on || call.changingMode))
+        ModeCapsule(selection: rests ? paired.bar?.waits : call.selection,
+                    ready: call.mediaReady && !call.mode.isEmpty && !call.changingMode, settled: call.mediaReady,
+                    tap: { mode in if rests { paired.page?.press(.mode(mode)) } else { call.tap(mode) } }) { current in
+            rests ? !current && paired.bar?.pressable == false
+                : call.phase == .ending || (!current && (call.phase != .on || call.changingMode))
         }
     }
 
     var body: some View {
         VStack(spacing: 3) {
-            if case .failed = call.phase {
-                // The original mode controls are already available for another attempt.
+            if rests && !paired.barStands {
+                // The screen below has controls of its own here.
                 Color.clear.frame(height: 58).allowsHitTesting(false)
             } else {
                 HStack(spacing: 4) {
-                    Button { settings = true } label: { PageIcon.settings.shown }
+                    Button { if rests { paired.page?.press(.settings) } else { settings = true } } label: { PageIcon.settings.shown }
                         .accessibilityLabel("Settings")
-                    SoundPlace(call: call)  // (as wide as the microphone, so the capsule stays in the middle)
-                        .disabled(call.phase != .on)
-                    modes
-                    Button(action: call.toggleMic) {
-                        (call.micMuted ? PageIcon.microphoneOff : .microphone).shown
-                            .background(Look.chatInk.opacity(call.heSpeaks && !call.micMuted ? 0.12 : 0), in: Circle())
+                    if rests {
+                        Color.clear.frame(width: 44, height: 44)
+                    } else {
+                        SoundPlace(call: call)  // (as wide as the microphone, so the capsule stays in the middle)
+                            .disabled(call.phase != .on)
                     }
-                    .foregroundStyle(call.micMuted ? Look.chatSoft : Look.chatInk)
-                    .disabled(call.phase != .on)
-                    .accessibilityIdentifier("Mute")
-                    .accessibilityAddTraits(call.micMuted ? [.isSelected] : [])
-                    .accessibilityLabel(call.micMuted ? "Unmute microphone" : "Mute microphone")
-                    Button(action: call.toggleSound) { (call.soundOff ? PageIcon.speakerOff : .speaker).shown }
-                        .foregroundStyle(Look.chatSoft)
-                        .disabled(call.phase == .ending || TestVoice.quiet || CallSession.simulator)
-                        .accessibilityIdentifier("Sound off")
-                        .accessibilityAddTraits(call.soundOff ? [.isSelected] : [])
-                        .accessibilityLabel(call.soundOff ? "Unmute speaker" : "Mute speaker")
+                    modes
+                    if rests {
+                        Color.clear.frame(width: 44, height: 44)
+                    } else {
+                        Button(action: call.toggleMic) {
+                            (call.micMuted ? PageIcon.microphoneOff : .microphone).shown
+                                .background(Look.chatInk.opacity(call.heSpeaks && !call.micMuted ? 0.12 : 0), in: Circle())
+                        }
+                        .foregroundStyle(call.micMuted ? Look.chatSoft : Look.chatInk)
+                        .disabled(call.phase != .on)
+                        .accessibilityIdentifier("Mute")
+                        .accessibilityAddTraits(call.micMuted ? [.isSelected] : [])
+                        .accessibilityLabel(call.micMuted ? "Unmute microphone" : "Mute microphone")
+                    }
+                    Button { if rests { paired.page?.press(.sound) } else { call.toggleSound() } } label: {
+                        (silent ? PageIcon.speakerOff : .speaker).shown
+                    }
+                    .foregroundStyle(Look.chatSoft)
+                    .disabled(!rests && (call.phase == .ending || TestVoice.quiet || CallSession.simulator))
+                    .accessibilityIdentifier("Sound off")
+                    .accessibilityAddTraits(silent ? [.isSelected] : [])
+                    .accessibilityLabel(silent ? "Unmute speaker" : "Mute speaker")
                 }
                 .buttonStyle(PagePress())
                 .foregroundStyle(Look.chatInk)
@@ -394,6 +421,18 @@ struct CallBar: View {
     }
 }
 
+
+/// What the bar's controls stand on: Apple's own glass from iOS 26 on, which takes its light from what lies under it and
+/// gives way under a finger; before it, the page's own capsule.
+private struct BarGlass: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: .capsule)
+        } else {
+            content.background { PageGlass() }
+        }
+    }
+}
 
 /// The capsule of the page's bar: its glass, its hairline and the shadow that shows only outside it.
 private struct PageGlass: View {

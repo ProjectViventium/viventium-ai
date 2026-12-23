@@ -20,6 +20,8 @@ export function permitted(change: unknown): boolean {
       return x === 'talk' || x === 'wing' || x === 'listen';
     case 'presence':
       return x === 'dots' || x === 'soulface';
+    case 'face':
+      return id(x);
     case 'listen':
     case 'talk':
     case 'mind':
@@ -100,6 +102,12 @@ const one = (o: One) => pick(o, 'id', 'effort');
 const state = (r?: { on?: boolean; use?: boolean; state?: string }) =>
   r && pick(r, 'on', 'use', 'state');
 
+// The two choices a phone's conversation follows (settings/service.py presence).
+export const soul = (saved: { presence?: unknown; face?: unknown }) => ({
+  shown: saved.presence === 'dots' ? 'dots' : 'soulface',
+  face: typeof saved.face === 'string' ? saved.face : '',
+});
+
 // Project both reads and save replies here. Desktop-only identities, setup links,
 // memories, custom text, file paths, runtime notices and watch lists stay on Mac.
 export function companion(s: Settings) {
@@ -163,7 +171,7 @@ export function companion(s: Settings) {
       })),
     },
     presence: {
-      ...pick(s.presence, 'shown', 'chosen'),
+      ...pick(s.presence, 'shown', 'chosen', 'face'),
       soulface: pick(s.presence.soulface, 'can', 'here'),
     },
     channels: {

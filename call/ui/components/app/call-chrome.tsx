@@ -31,7 +31,7 @@ const Conversation = dynamic(() => import('./app').then((m) => m.App), {
     </div>
   ),
 });
-const chapters = ['Channels', 'Voice', 'Brain', 'Personality', 'Accounts'];
+const chapters = ['Personality', 'Channels', 'Voice', 'Brain', 'Accounts'];
 const views: Record<string, string> = {
   '/': 'Conversation',
   '/settings': 'Settings',
@@ -67,6 +67,9 @@ const themes = [
 ] as const;
 type Result = [string, string, string];
 const index: Result[] = [
+  ['Soulface', '/settings#soulface', 'face presence dots'],
+  ['Personality', '/settings#personality', 'character clown zen curious warm'],
+  ['Feelings', '/settings#feelings', 'emotion levels energy mood baseline'],
   ['Channels', '/settings#channels', 'web mobile phone pairing telegram qr'],
   [
     'Voice',
@@ -85,9 +88,6 @@ const index: Result[] = [
   ['Scheduling', '/settings/scheduling', 'reminders sleep dream routines clock'],
   ['Memory', '/settings/memory', 'saved notes sources chats history forget'],
   ['Prompts', '/settings/prompts', 'edit reset overrides'],
-  ['Personality', '/settings#personality', 'character clown zen curious warm'],
-  ['Feelings', '/settings#feelings', 'emotion levels energy mood baseline'],
-  ['Soulface', '/settings#soulface', 'face presence dots'],
   [
     'Accounts',
     '/settings#accounts',

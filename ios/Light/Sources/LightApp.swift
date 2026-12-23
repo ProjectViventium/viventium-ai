@@ -42,6 +42,7 @@ private struct PhonePage: View {
     let controls: CGFloat
     @Binding var settings: Bool
     @Environment(\.scenePhase) private var phase
+    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         Group {
@@ -63,7 +64,7 @@ private struct PhonePage: View {
                         paired.page?.liftThread(lift.fraction)
                     }
                     .sheet(isPresented: $settings) {
-                        PhoneSettings(paired: paired).presentationDetents([.large])
+                        PhoneSettings(paired: paired, behind: scheme).presentationDetents([.large])
                             .overlay { PrivacyCover() }
                     }
                     .onChange(of: paired.reaching || paired.problem != nil) { _, busy in
@@ -144,12 +145,14 @@ struct Root: View {
             }
             if paired.canReturn && !paired.calling {
                 Button("Return to paired Mac", action: paired.returnToSaved)
-                    .buttonStyle(Pill(main: false)).padding(.top, 8)
+                    .buttonStyle(Pill(main: false)).padding(.top, paired.barStands ? controls + 8 : 8)
             }
-            if call.phase != .idle {
-                CallBar(call: call, settings: $settings)
+            if call.phase != .idle || paired.barStands {
+                CallBar(call: call, paired: paired, settings: $settings)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controls = $0 }
                     .onDisappear { controls = 58 }
+                    // (it stands at once where the opening screen's modes fade away under it)
+                    .transition(.asymmetric(insertion: .identity, removal: .opacity))
             }
         }
         .preferredColorScheme(appearance.scheme)

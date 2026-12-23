@@ -24,6 +24,7 @@ import { soulView } from '@/lib/soul-signals';
 import { isSheet } from '@/lib/soul/art-format.js';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
 import type { Settings } from '../lib/api';
+import type { Save } from './choices';
 import './soul-choice.css';
 
 type Preview = Awaited<ReturnType<typeof import('@/lib/soul/presence').mount>>;
@@ -111,7 +112,7 @@ function Shape({ body }: { body: SoulBody }) {
   );
 }
 
-export function SoulChoice({ settings }: { settings: Settings }) {
+export function SoulChoice({ settings, save }: { settings: Settings; save: Save }) {
   const [body, choose, art] = useSoulBody();
   const picker = useRef<HTMLInputElement>(null);
   const [error, setError] = useState('');
@@ -165,7 +166,7 @@ export function SoulChoice({ settings }: { settings: Settings }) {
       setView(undefined);
       setFailed(true);
     };
-    // Settings is a long page. Visiting Accounts or Voice should never load a face.
+    // The face loads once it is in view, after the settings are drawn: a visit straight to Voice or Accounts needs none.
     const observer = new IntersectionObserver((entries) => {
       if (!entries[entries.length - 1].isIntersecting) return;
       observer.disconnect();
@@ -257,6 +258,11 @@ export function SoulChoice({ settings }: { settings: Settings }) {
                     onChange={() => {
                       setError('');
                       choose(id);
+                      if (id !== 'art')
+                        save({ face: id }, (s) => ({
+                          ...s,
+                          presence: { ...s.presence, face: id },
+                        }));
                       setFailed(false);
                     }}
                   />

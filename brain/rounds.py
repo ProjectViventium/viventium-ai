@@ -1395,6 +1395,7 @@ class Subconscious:
         self._waiting: deque[tuple[Turn, Context]] = deque()
         self._early: dict[int, asyncio.Task] = {}  # (Deep memory begun with their words, by turn: early)
         self._judging: set[int] = set()  # (early looks whose searches are written: they finish, new words or not)
+        self._felt: deque[int] = deque(maxlen=16)  # (turns her Feelings reacted to as their words came: _feel_early)
         self._joined: dict[int, int] = {}  # (an early look started again over newer words: the look that took it)
         self._next = None  # (new words while two looks judge: started when one of them is done)
         self._parts: list[dict] = []  # (each part of a round being asked now, and its run once dispatched: steering)
@@ -1566,6 +1567,7 @@ class Subconscious:
         found finishes and hands back, and the new words start their own beside it: never more than two at once (a
         third waits for one of them), so someone who talks quickly still gets a memory back."""
         self._keep(self._steer_said(number, make))  # (and into every part running now: steering)
+        self._keep(self._feel_early(number))
         for had in list(self._early):
             if had < number - 8 and self._early[had].done():
                 self._early.pop(had, None)
@@ -1579,6 +1581,21 @@ class Subconscious:
             self._next = (number, make)  # (two already judging: this one starts when one of them is done)
             return
         self._early[number] = asyncio.ensure_future(self._early_run(number, make))
+
+    @plan_auth.unattended
+    async def _feel_early(self, number: int) -> None:
+        """Her Feelings react to their words now, beside her answer, as a person's face does; only when their card runs at
+        every message and online. On this Mac's own model they wait for her answer, as before (round). Feelings keep
+        each message's words once and give them out once, so a message moves her once whichever comes first."""
+        await asyncio.sleep(0.05)  # (her mind is asked first: starting the reactor holds this program some 5 ms)
+        with contextlib.suppress(Exception):  # (never in her way: the round after her answer does it)
+            state = await asyncio.to_thread(page.show)
+            for cortex in state["cortices"] if state["coordinator"]["on"] else ():
+                if cortex["hands_back"] == "feelings" and cortex["on"] and page.in_round(cortex) \
+                        and not cortex["when"].strip() and (where := cortex_place(cortex)).kind == "helpers" \
+                        and not gives_way(where) and number not in self._felt:
+                    await self.think(cortex, state, Turn(words="", reply="", talk=[], number=number))
+                    self._felt.append(number)
 
     @plan_auth.unattended
     async def _early_run(self, number: int, make) -> None:
@@ -1655,6 +1672,8 @@ class Subconscious:
         always = [c for c in cortices if not c["when"].strip()]
         if self._began_early(turn):  # (it began with their words: one search per message, never a second)
             always = [c for c in always if c.get("searches") != "memory"]
+        if set((turn.number, *turn.covers)) <= set(self._felt):  # (her Feelings had these words when they came)
+            always = [c for c in always if c["hands_back"] != "feelings"]
         asked = [c for c in cortices if c["when"].strip()]
         began = time.monotonic()
         self.record("subconscious", event="round", turn=turn.number, always=[c["id"] for c in always],

@@ -349,8 +349,15 @@ def owe(words: str, why: str = "") -> None:
         owed_now[:] = keep + [{"words": words, "why": why, "at": time.time()}]
 
 
+def had(words: list[str]) -> None:
+    """These owed asks reached him in a reply, or it acted on them: they are owed no more."""
+    if words:
+        with _locked(Path(FILE).with_name(OWED), list) as owed_now:
+            owed_now[:] = [o for o in owed_now if o["words"] not in words]
+
+
 def owed(take: bool = False) -> list[str]:
-    """His asks still owed, oldest first; take: his next turn sees them now, and they go."""
+    """His asks still owed, oldest first; take: all of them go now."""
     with _locked(Path(FILE).with_name(OWED), list) as owed_now:
         words = [o["words"] for o in owed_now if time.time() - float(o.get("at", 0)) < OWED_FOR]
         if take:

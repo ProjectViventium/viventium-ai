@@ -397,7 +397,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
   useEffect(() => {
     if (window.location.hash !== '#phone') return;
     choose('phone', false);
-    const part = document.getElementById('channel-options');
+    const part = document.getElementById('channels');
     if (part) window.scrollTo({ top: restsAt(part), behavior: 'instant' });
   }, []); // eslint-disable-line react-hooks/exhaustive-deps -- once, as the page is first drawn
 
@@ -427,7 +427,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
   ].filter((m) => !!m);
 
   return (
-    <Pane title="Channels" id="channel-options">
+    <Pane title="Channels" id="channels">
       <div className="vs-channels">
         {tile(
           'telegram',

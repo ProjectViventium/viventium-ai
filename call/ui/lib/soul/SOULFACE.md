@@ -106,6 +106,18 @@ pulse: {
    Include the reviewed module in the source index or build manifest used for export.
    Run `python3 tests/readiness_test.py` and verify the exported module matches your source.
 
+### How a feeling reaches the face
+
+[call/soul.py](../../../soul.py) names the reaction and its size, 1 to 3. It has two feeds: the marks she writes for her
+voice, at the moment that word is played, and what her Feelings committed about your words. The room sends one short
+word, `feel:<kind>:<size>`, to every page of yours. Her levels stand on her in the room (`viv.felt`), so a page that opens
+later reads them. No text, no cause and no model is involved, and her answer never waits for it.
+
+The page plays it with `feel(kind, size)` in [the expression layer](expression.js). While it plays, her levels move
+towards that feeling's own, so a body without a pose for it still shows it in colour and posture. A body has nothing to
+wire: draw `expression`, `accent` and `phase` well and it works live. A hard feeling that lasts comes back to the same
+`expression` at half strength, its `phase` going round slowly: check that the end of a performance meets its beginning.
+
 ### Keep the character alive and the app quiet
 
 - Use the host's Three instance, clock and signals. One scene, one render loop, one preview.
@@ -127,7 +139,8 @@ pulse: {
 
 ### Check it
 
-From the development root run `node --test tests/soul_choice.mjs tests/soul_signals.mjs` and
+From the development root run `node --test tests/soul_choice.mjs tests/soul_signals.mjs`,
+`python3 tests/soul_page_test.py` (a conversation with stand-ins, both pages) and
 `python3 tests/settings_page_test.py` with the UI and test dependencies installed.
 Check all eight reactions twice, Stop, speech, silence, pointer, keyboard selection, both themes,
 Reduce Motion, reload, rapid switching and a second tab. Check a broken input, recovery, and

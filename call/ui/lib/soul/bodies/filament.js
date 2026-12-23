@@ -248,8 +248,9 @@ export function create(THREE) {
       // Incoming sound gathers the strands. Only the reply sends a crest out.
       const hearing = activity === 'listening' ? frame.hear : 0;
       const audio = activity === 'listening' ? hearing : frame.speak;
-      if (!env.reduced) field.step(env.dt, { pointer, audio, disposition: state.bands });
-      else field.settle(state.bands, audio);
+      if (!env.reduced)
+        field.step(env.dt, { pointer, audio, disposition: frame.bands ?? state.bands });
+      else field.settle(frame.bands ?? state.bands, audio);
 
       // the hand's momentum: a moving hand carries the motes along its path and parts them in proportion to its speed
       // (softened at the centre, so strands bend in smooth curves instead of kinking); held still, they gather to it

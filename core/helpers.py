@@ -72,7 +72,6 @@ _said_fast = False  # (HELPERS_FAST set somewhere: said once in the log that it 
 # A helper is passed over only for a real failure: unreachable, a 5xx, a limit, a sign-in or deployment missing, or a
 # timeout at its own full time (FULL). A timeout inside any shorter time a caller gave is that caller's, never the helper's.
 FULL = 20.0
-OPENAI_SOL = "gpt-6.1-sol"
 # Thinking effort, low to high, and the levels each helper takes (a card may ask for one its model has not: it gets the
 # nearest, as a Worker does, brain/rounds._effort_on)
 LEVELS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
@@ -82,7 +81,8 @@ EFFORTS = {"claude": ("low", "medium", "high", "xhigh", "max"), "openai": ("none
 
 def nearest(kind: str, effort: str, *, model: str = "") -> str:
     """The level of `effort` this helper takes, or the nearest it has (the lower one on a tie)."""
-    have = ("low", "medium", "high") if kind in ("openai", "chatgpt_plan") and model == OPENAI_SOL else EFFORTS.get(kind) or LEVELS
+    from settings import models
+    have = kind in ("openai", "chatgpt_plan") and models.mind_levels(kind, model) or EFFORTS.get(kind) or LEVELS
     if effort in have or effort not in LEVELS:
         return effort
     at = LEVELS.index(effort)
@@ -129,9 +129,11 @@ def routes(fast: bool = False) -> list[tuple[str, str]]:
         _said_fast = True
         log.info("HELPERS_FAST is not read: a quick check follows HELPERS, his order")
     from core import chatgpt_authorization as auth
+    from settings import models
 
     approval = auth.current.get()
     attended = approval is not None and approval.purpose == auth.Purpose.TURN and not approval.denied
+    plan = models.first_mind("chatgpt_plan")
     spec = os.environ.get("HELPERS") or "mac"
     out = []
     for part in (p.strip() for p in spec.split(",")):
@@ -141,10 +143,10 @@ def routes(fast: bool = False) -> list[tuple[str, str]]:
         kind = kind.strip()
         if kind == "chatgpt_plan" and not attended:
             continue
-        default = os.environ.get("MEMORY_MODEL", "qwen3.6:latest") if kind == "mac" else OPENAI_SOL if kind == "chatgpt_plan" else ""
+        default = os.environ.get("MEMORY_MODEL", "qwen3.6:latest") if kind == "mac" else plan if kind == "chatgpt_plan" else ""
         out.append((kind, model.strip() or default))
     if attended and os.environ.get("QUEEN") == "chatgpt_plan" and all(kind != "chatgpt_plan" for kind, _ in out):
-        out.insert(0, ("chatgpt_plan", OPENAI_SOL))
+        out.insert(0, ("chatgpt_plan", plan))
     return out
 
 

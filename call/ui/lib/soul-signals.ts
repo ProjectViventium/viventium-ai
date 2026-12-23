@@ -5,7 +5,7 @@ export type SoulCue = 'remembering' | 'observing' | 'reflecting' | 'searching';
 
 type Band = { id: string; on?: boolean; now?: number };
 type View = {
-  presence?: { shown?: string };
+  presence?: { shown?: string; face?: string };
   character?: { on?: boolean; bands?: Band[] };
   recent_pending?: boolean;
 };
@@ -37,6 +37,14 @@ export function liveBands(packet: string): Record<string, number> | undefined {
   }
 }
 
+// One reaction of hers, as call/soul.py says it. A later kind this page does not know does nothing.
+const REACTIONS = ['surprise', 'angry', 'sad', 'stressed', 'laugh', 'heart', 'spark'];
+export function reaction(packet: string): [kind: string, size: number] | undefined {
+  const [word, kind, size, ...more] = packet.split(':');
+  if (word === 'feel' && REACTIONS.includes(kind) && /^[123]$/.test(size) && !more.length)
+    return [kind, Number(size)];
+}
+
 export function soulView(settings: View) {
   const bands: Record<string, number> = {};
   if (settings.character?.on === true && Array.isArray(settings.character?.bands)) {
@@ -53,6 +61,7 @@ export function soulView(settings: View) {
   }
   return {
     shown: settings.presence?.shown === 'soulface' ? ('soulface' as const) : ('dots' as const),
+    ...(settings.presence?.face ? { face: settings.presence.face } : {}),
     bands,
     ...(settings.recent_pending === true ? { recentPending: true } : {}),
   };
