@@ -7,14 +7,20 @@
 type Page = {
   free: () => boolean; // nothing chosen or half written on this page yet, the microphone off, the page in view
   hearing: () => string; // why she cannot hear yet, '' once she can
+  loads: () => boolean; // that is her hearing on its way here, and the page's line says so
   front: () => Promise<boolean>;
   on: () => Promise<boolean>;
 };
 
-/** Turns Talk on for the answer to her first hello, or leaves everything as it is. Whether it is on. */
-export async function answerAloud(page: Page, wait = 15_000): Promise<'on' | 'off'> {
-  const until = Date.now() + wait;
-  while (page.free() && page.hearing() && Date.now() < until)
+/** Turns Talk on for the answer to her first hello, or leaves everything as it is. Whether it is on. On a new Mac her hearing
+ * may still be on its way: waited for as long as an early press of Talk is (lib/native-call.ts EARS_MS). */
+export async function answerAloud(
+  page: Page,
+  wait = 15_000,
+  loads = 90_000
+): Promise<'on' | 'off'> {
+  const asked = Date.now();
+  while (page.free() && page.hearing() && Date.now() - asked < (page.loads() ? loads : wait))
     await new Promise((resolve) => setTimeout(resolve, 40));
   if (!page.free() || page.hearing() || !(await page.front()) || !page.free()) return 'off';
   try {

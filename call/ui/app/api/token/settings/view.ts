@@ -25,8 +25,15 @@ export function permitted(change: unknown): boolean {
       return id(x);
     case 'art':
       return x === '' || (typeof x === 'string' && !!savedArt(x));
-    case 'listen':
     case 'talk':
+      return (
+        object(x) &&
+        keys(x, 'id', 'effort', 'voice') &&
+        id(x.id) &&
+        (!('effort' in x) || id(x.effort)) &&
+        (!('voice' in x) || id(x.voice))
+      );
+    case 'listen':
     case 'mind':
     case 'manager':
       return object(x) && keys(x, 'id', 'effort') && id(x.id) && (!('effort' in x) || id(x.effort));
@@ -103,6 +110,10 @@ const option = (o: Option) => ({
     'connection',
     'account'
   ),
+  ...(o.voices && {
+    voice: o.voice,
+    voices: o.voices.map((v) => pick(v, 'id', 'name', 'says', 'more')),
+  }),
   companion: true,
 });
 const one = (o: One) => pick(o, 'id', 'effort');

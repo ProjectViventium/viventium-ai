@@ -31,6 +31,7 @@ import re
 import socket
 import stat
 import subprocess
+import textwrap
 import time
 import unicodedata
 import weakref
@@ -582,11 +583,11 @@ _ODD_SPACE = re.compile("[\u00a0\u1680\u2000-\u200a\u202f\u205f\u3000]")
 def approval_reading(details: str, complete: bool, request: str, own_folder: str = "") -> list[list[str]]:
     """What stands under Details of a request, for a person: [its name, its text] of all it would do (a sentence is a
     name without a text), from its exact preview. Left out is only what changes nothing here: the tool's own name and
-    kind, what the program calls the request (its title, its description) and its answers, how long it waits, and the
-    folder made for this job (own_folder), also where a file in it is named by its whole path. What the eye cannot tell
-    of a command, an address or a name stands there once more in codes; of a file's text its odd spaces are told, and the
-    page writes out what hides or turns it and a letter of another alphabet in a Latin word. One that cannot be shown
-    says why, and stands below as it came."""
+    kind, what the program calls the request (its title; its description stands in the question, approval_ask) and its
+    answers, how long it waits, and the folder made for this job (own_folder), also where a file in it is named by its
+    whole path. What the eye cannot tell of a command, an address or a name stands there once more in codes; of a file's
+    text its odd spaces are told, and the page writes out what hides or turns it and a letter of another alphabet in a
+    Latin word. One that cannot be shown says why, and stands below as it came."""
     if not complete:
         return [[details, ""], *([["", request]] if request else [])]
     header, *parts = _parse_approval(details)
@@ -630,9 +631,48 @@ def approval_sentence(call: dict, complete: bool) -> str:
 
 
 def approval_ask(call: dict, complete: bool) -> str:
-    """The same as the person reads it, on this Mac or on a phone: she asks, for they asked her and have never met a Worker."""
+    """The same as the person reads it, on this Mac or on a phone: she asks, for they asked her and have never met a Worker.
+    A command names nothing a person knows, so what its Worker said it is for stands behind it."""
     wish = _approval_wish(call, complete)
-    return f"I'd like to {_ASKED.get(wish, wish)}."
+    why = _command_reason(call) if complete else ""
+    return f"I'd like to {_ASKED.get(wish, wish)}{f': {why}' if why else ''}{'' if why.endswith(('.', '!', '?', '…')) else '.'}"
+
+
+_TO_SAVE: dict[str, dict[str, str]] = {}  # Worker -> {a file a card asked to save whole: the SHA-256 of its text}
+
+
+def _asked_to_save(worker: str, call: dict) -> None:
+    """Keep what a request that can be allowed saves: its file, and the bytes it is to hold (the last 100 Workers)."""
+    meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
+    args = {**(call.get("rawInput") or {}), **(meta.get("input") or {})}
+    path, text = args.get("file_path") or args.get("path"), args.get("content")
+    if (meta.get("name") or call.get("name") or call.get("kind")) in ("write", "edit") and isinstance(text, str):
+        _TO_SAVE.setdefault(worker, {})[path] = hashlib.sha256(text.encode()).hexdigest()
+        while len(_TO_SAVE) > 100:
+            _TO_SAVE.pop(next(iter(_TO_SAVE)))
+
+
+def _with_places(worker: str, names: list[str]) -> list[str]:
+    """Files xPerfect did not take, by name: a file a card asked to save, and that stands there now byte for byte, by its
+    whole path, so she can say where it is. Nothing is copied or offered."""
+    places: dict[str, list[str]] = {}
+    for path, digest in list(_TO_SAVE.get(worker, {}).items()):
+        if path.isprintable() and Path(path).name in names:
+            with contextlib.suppress(OSError, ValueError):
+                attachments.worker_file({"path": path, "sha256": digest})
+                places.setdefault(Path(path).name, []).append(path)
+    return [told for name in names for told in places.get(name) or [name]]
+
+
+def _command_reason(call: dict) -> str:
+    """What a command is for, as its Worker wrote it into the request: one line, never a whole text; "" for none, and for
+    one with signs that hide or turn it. It is the Worker's word: what the command does stands exactly under Details."""
+    meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
+    if (meta.get("name") or call.get("name") or call.get("kind")) not in ("execute", "run_terminal_command"):
+        return ""
+    said = {**(call.get("rawInput") or {}), **(meta.get("input") or {})}.get("description")
+    said = " ".join(said.split()) if isinstance(said, str) else ""
+    return textwrap.shorten(said, 140, placeholder=" …") if said.isprintable() and any(map(str.isalnum, said)) else ""
 
 
 _ASKED = {"run a command on this Mac": "run a command on your Mac", "use a tool whose effect cannot be shown":
@@ -1523,11 +1563,13 @@ class XPerfect:
                         item["status"] = str(checked.get("status") or item["status"])
                         if item["status"].lower() == "ready":  # (its own check, begun then, found it signed in)
                             await found_verified(found, account_id, began)
-            except (httpx.HTTPError, RuntimeError):
+            except (httpx.HTTPError, RuntimeError) as e:
                 # A read that failed or ran out of time says nothing about the accounts: the ones last read keep their
-                # place in the user's order (never a job moved off them for it), and the next call asks again.
+                # place in the user's order (never a job moved off them for it), and the next call asks again. With none
+                # read yet, only a read that costs time rests: a closed door answers at once, and may open at any moment
+                # (rested too, an added account would count as not there for 30 s after her Workers come back).
                 known = self._accounts[1] if self._accounts else None
-                self._accounts = (now - 31, known) if known is not None else (now, None)
+                self._accounts = (now if known is None and not isinstance(e, httpx.ConnectError) else now - 31, known)
             else:
                 ready = [a for a in items if str(a.get("status") or "").lower() == "ready"]
                 self._accounts = (now, sorted(ready, key=lambda a: str(a.get("created_at") or "")))
@@ -1990,7 +2032,7 @@ class XPerfect:
     async def deliverables(self, goal: dict, refused: list[str] | None = None) -> list[dict] | None:
         """File identities from the run's publication record, as xPerfect lists them for the run's attempt
         (GET /v1/workers/{worker}/runs/{run}/output-files). None means the lookup failed. The names of files its answer
-        named and xPerfect could not take go into `refused`."""
+        named and xPerfect could not take go into `refused`, with their place where it is sure (_with_places)."""
         worker, run = goal.get("worker_id") or "", goal.get("run_id") or ""
         if not all(re.fullmatch(r"[A-Za-z0-9_-]{1,160}", identifier) for identifier in (worker, run)):
             return []
@@ -2005,7 +2047,8 @@ class XPerfect:
                 if refused is not None and isinstance(published, dict):
                     came = {Path(file["relative"]).name for file in files}
                     names = [item.get("name") for item in published.get("rejected") or [] if isinstance(item, dict)]
-                    refused.extend(n for n in names if isinstance(n, str) and n.isprintable() and n not in came)
+                    names = [n for n in names if isinstance(n, str) and n.isprintable() and n not in came]
+                    refused.extend(await asyncio.to_thread(_with_places, worker, names))
                 return files
         except FileNotFoundError:
             return []
@@ -2174,6 +2217,8 @@ class XPerfect:
             summary, details, can_allow, full_request = _approval_request(item, workspace)
             if not can_allow:
                 choices.pop("allow_once", None)
+            if can_allow:
+                _asked_to_save(worker, native["toolCall"])
             digest = hashlib.sha256(full_request.encode("ascii")).hexdigest() if full_request else None
             address = _asked_address(native["toolCall"]) if can_allow else ""
             return {"state": "needs_input", "output_text": summary, "approval_details": details,
@@ -2217,7 +2262,7 @@ class XPerfect:
                                        and isinstance(g.get("worker_id"), str) and g["worker_id"].strip()))
 
         failures, unread_since, quiet_since, waiting_now = 0, None, None, set()
-        finished = set()
+        finished, moved = set(), set()  # (moved: what was seen of its runs between two looks, _until_look)
         closing: dict = {}  # (goals its coordinator only recorded: seen since when, asked to stop when: _close)
         under_check: frozenset = frozenset()  # (the runs its coordinator is checking now)
         while True:
@@ -2335,7 +2380,26 @@ class XPerfect:
             if not goal_id:  # (their answer's goal is read alone: the job's other goals are not its outcome)
                 await self._close(conversation, snap, closing)
             # (every Worker done and only her coordinator's report missing: looked at every 0.3 s, so it is told sooner)
-            await asyncio.sleep(0.3 if quiet_since is not None else 1.5)
+            await (asyncio.sleep(0.3) if quiet_since is not None else self._until_look(goals, moved))
+
+    async def _until_look(self, goals: list[dict], moved: set[tuple[str, str]]) -> None:
+        """The wait to the next look at a job at work: 1.5 s, or less once a run of its Workers has ended, or asks something,
+        so that is taken up as it comes. A look reads her coordinator's whole conversation; in between only each run's own
+        record is read. moved: each (run, state) that ended a wait: it ends one, whatever its goal says after it."""
+        until = time.monotonic() + 1.5
+        runs = {g["run_id"]: g["state"] for g in goals if g.get("state") in ("running", "settling") and g.get("run_id")}
+        for _ in range(5):
+            await asyncio.sleep(0.3)
+            try:
+                for run, state in runs.items():
+                    now = (await asyncio.wait_for(self._call("GET", f"/v1/runs/{run}"), 1.0)).get("state")
+                    if now and now != state and (run, now) not in moved:
+                        moved.add((run, now))
+                        return
+            except (httpx.HTTPError, RuntimeError, TimeoutError, ValueError):  # (not given now: the next look says it)
+                runs = {}
+            if time.monotonic() >= until:  # (reading them took the time)
+                return
 
     async def _whole(self, conversation: str, outcome: dict, snap: dict, whole: dict, goal_id: str, prior_runs) -> dict:
         """An outcome with everything that is told with it: its Workers' own words, its files, and what never ran."""

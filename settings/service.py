@@ -22,7 +22,7 @@ from contextlib import nullcontext, suppress
 from dataclasses import asdict
 from urllib.parse import urlparse
 
-from core import offered, resources, telegram_approvals, which_hearing
+from core import grok_voices, offered, openrouter, plans, resources, telegram_approvals, which_hearing
 from settings import art, catalog, files, install, limits, minds, models, probe, runtime, store
 from settings.catalog import PARTS
 
@@ -33,7 +33,8 @@ from settings.catalog import PARTS
 
 NATURES = [p["id"] for p in catalog.PERSONALITIES]
 ON_MAC = next(o["id"] for o in PARTS["hands"]["options"] if o["where"] == "mac")  # the Worker on this Mac
-PRIVATE = ("QUEEN_URL", "OPENAI_API_KEY_ITEM", "ANTHROPIC_API_KEY_ITEM", "XAI_API_KEY_ITEM", "ASSEMBLYAI_API_KEY_ITEM", "STT_MODEL")
+PRIVATE = ("QUEEN_URL", "OPENAI_API_KEY_ITEM", "ANTHROPIC_API_KEY_ITEM", "XAI_API_KEY_ITEM", "ASSEMBLYAI_API_KEY_ITEM",
+           "OPENROUTER_API_KEY_ITEM", "STT_MODEL")
 HANDS_KEYS = ["WORKERS", "WORKERS_LOCAL", "WORKER_PROFILE", "WORKER_FALLBACK", "XPERFECT_STATE"] \
     + [f"WORKER_{line}_{name}" for line in ("MODEL", "EFFORT") for name in catalog.HARNESS_ENV.values()]
 MANAGER_KEYS = ["MANAGER_PROFILE", "MANAGER_EFFORT"] + [f"MANAGER_MODEL_{name}" for name in catalog.HARNESS_ENV.values()]
@@ -140,9 +141,9 @@ def read_choice(part: str, env: dict) -> dict:
         if env.get(f"MANAGER_MODEL_{catalog.HARNESS_ENV[harness]}") and level not in option.get("efforts", ()):
             level = option.get("effort", "")  # (your own choice of a model, without the Workers' level: its own, as vx sets it)
         return {"id": option["id"], **({"effort": level} if option.get("efforts") else {})}
-    match = {"listen": ("STT",), "talk": ("TTS",), "mind": ("QUEEN", "QUEEN_MODEL")}[part]
+    match = {"listen": ("STT",), "talk": ("TTS", "TTS_THROUGH"), "mind": ("QUEEN", "QUEEN_MODEL")}[part]
     for option in PARTS[part]["options"]:
-        if all(env.get(key, "") == option["env"][key] for key in match):
+        if all(env.get(key, "") == option["env"].get(key, "") for key in match):
             chosen = {"id": option["id"]}
             if option.get("efforts"):
                 chosen["effort"] = env.get(PARTS[part]["effort"]) or option["effort"]
@@ -278,6 +279,8 @@ def needs(part: str, option: dict, env: dict) -> str:
     if need in catalog.OWN_SIGN_INS:  # (Light's own sign-in, in its Keychain item; turned off as a key is, and off wins)
         return "" if runtime.own_signed_in(need) and need not in env.get("KEYS_OFF", "").split() and not runtime.own_is_off(need) else f"signin:{need}"
     if need:
+        if plan_route(part, option) and PLAN_HARNESS.get(need) in turned_off():  # (the plan's switch in Accounts is off:
+            return f"signin:{need}"  # her hearing and her voice obey it, core/codex_grant.py, so its row is not ready)
         return "" if runtime.signed_in(need) else f"signin:{need}"
     if option.get("local_model") and option["local_model"] not in runtime.local_models():
         return "model"
@@ -310,9 +313,23 @@ def describe(part: str, option: dict, env: dict) -> dict:
         out["said"] = said
     if option.get("backup"):
         out["backup_name"] = next(o for o in PARTS[part]["options"] if o["id"] == option["backup"])["provider"]
-        if part == "talk" and (option["id"] in ("eve", "eve-plan") and env.get("SMALL_MAC_TIER") in ("8", "16") or
+        if part == "talk" and (option["env"]["TTS"] in grok_voices.ROUTES and env.get("SMALL_MAC_TIER") in ("8", "16") or
                                option["backup"] == "mac-speech" and option["id"] != "phonon"):  # (speech/factory._backups)
             out.update(backup="phonon", backup_name="Marlowe")
+        if part == "listen" and cannot(catalog.option(part, "whisper"), env):  # (vx local_hearing: the hearing this Mac has)
+            out.update(backup="parakeet", backup_name="Parakeet")
+    if part == "talk" and option["env"]["TTS"] in grok_voices.ROUTES:  # (one row, whichever of Grok's voices is picked in it)
+        through, saved = option["env"].get("TTS_THROUGH", ""), store.remembered()
+        out["voice"] = grok_voices.spoken(grok_voices.picked(env, saved) or grok_voices.EVE, through)
+        if not through and grok_voices.gone(out["voice"], saved):
+            out["words"] = [f"Grok no longer has {grok_voices.name(out['voice'])}"]
+        out["voices"] = grok_voices.choices(out["voice"], through)
+    if not out["tried"] and (route := plan_route(part, option)):  # (a plan may keep this for itself: shown as working
+        said = plans.last(route, part)  # once it has answered this account here)
+        out["tried"] = said == 200
+        if said != 200:
+            out["words"] = [{402: "Nothing left right now"}.get(said, "Refused for your account")] if said \
+                else option.get("words") or []
     if why := cannot(option, env):  # (gray, and why stands where the other rows have their words)
         out = {k: v for k, v in out.items() if k not in ("speed", "timed")} | {"words": [why], "cannot": True}
     return out
@@ -323,6 +340,12 @@ def cannot(option: dict, env: dict) -> str:
     it (core/which_hearing.py tried it)."""
     tier = env.get("SMALL_MAC_TIER")
     return which_hearing.why_not(tier) if tier and option["id"] == "whisper" else ""
+
+
+def plan_route(part: str, option: dict) -> str:
+    """The connected plan this ear or voice goes through (core/plans.py), or ""."""
+    route = option.get("env", {}).get({"listen": "STT", "talk": "TTS"}.get(part, ""), "")
+    return route if route in plans.PLANS else ""
 
 
 def unmanaged(part: str, option: dict, missing: str, env: dict) -> str:
@@ -466,7 +489,7 @@ def check_chat_plan() -> None:
             if not _can_check_chat(env, chat):
                 return
             found = codex_plan.discover(install.tool_path("codex", for_chat=True), kept=sign_in.connection.codex_kept())
-            _limit_known(found)
+            found = _limit_known(found)
             if chat.get("transport") == "codex":  # (her kept plan: what its program says now is what every look says)
                 if found.get("checking") or (not found.get("on")
                                              and found.get("state") not in ("signed_out", "not_subscription")):
@@ -524,9 +547,13 @@ def accounts(env: dict) -> list[dict]:
                        "state": standing(states.get(f"key:{name}"), None, now),
                        # (what found its fault, where not a turn of her mind's: "voice", her voice's own provider; the
                        # page counts it only while that use is chosen)
-                       **({"by": by} if (by := str((states.get(f"key:{name}") or {}).get("by") or "")) else {})}}
+                       **({"by": by} if (by := str((states.get(f"key:{name}") or {}).get("by") or "")) else {}),
+                       # (one made in the browser, never pasted: the page has Connect there, and its sign-in while one waits)
+                       **({"browser": openrouter.under_way()} if name == openrouter.KEY else {}),
+                       **({"page": KEY_PAGE[name]} if name in KEY_PAGE else {})}}
         if spec := setup.get(account["id"]):
             row.update(connect=spec["connect"], background=spec["background"])
+        named_plans = []  # (as its program names them: her chat's sign-in first, then this Mac's own, then the added ones)
         if plan := account.get("plan"):
             harness = PLAN_HARNESS.get(plan, "")
             mine = [other(a, harness, off, states, reported["accounts"]) for a in added
@@ -542,13 +569,16 @@ def accounts(env: dict) -> list[dict]:
                 row["plan"]["email"] = email
             if row["plan"]["on"] and (named := plan_name(runtime.plan_of(plan))):  # (as its sign-in check said it)
                 row["plan"]["plan_name"] = named
-            if row["plan"]["on"]:  # (this Mac's own sign-in is never read, since a read could renew it under the user's own
+            if row["plan"]["on"]:  # (this Mac's own sign-in is not read for this, since a read could renew it under the user's own
                 # apps: what its own jobs last reported, with its time)
                 report = reported["this_mac"].get(harness) or {}
+                named_plans.append(None if harness in gone else report.get("plan"))
                 if (line := limits.reported_line(report, time.time())) != limits.NOT_KNOWN:
                     row["plan"]["line"] = line  # (nothing until a job has reported it)
                     if named := plan_name(report.get("plan")):  # (the last job's own plan: its sign-in may have changed since)
                         row["plan"]["job_plan_name"] = named
+            named_plans += [(reported["accounts"].get(str(a.get("account_id") or "")) or {}).get("plan") for a in added
+                            if a.get("provider") == PLAN_PROVIDER.get(plan) and a.get("status") == "ready"]
             if not row["plan"]["installed"]:  # its own tool is not on this Mac yet: one click gets it
                 row["plan"]["install"] = install.status(plan)
             if not row["plan"]["on"] and runtime.signing_in(plan):  # (its own sign-in, started here, under way)
@@ -557,12 +587,15 @@ def accounts(env: dict) -> list[dict]:
             row["mind"] = {"id": mind, "use": mind not in env.get("KEYS_OFF", "").split() and not runtime.own_is_off(mind),
                            "state": standing(states.get(found.route(mind)), None, now), **runtime.own_sign_in(mind)}
             if row["mind"].get("transport") == "codex":
+                named_plans.insert(0, row["mind"].get("plan"))
                 row["mind"]["plan"] = plan_name(row["mind"].get("plan"))
             # (a kept plan is asked even when its Workers' sign-in is gone: a sign-out there is what it must show)
             if (mind == "chatgpt_mind" and (row["plan"]["on"] or row["mind"].get("transport") == "codex")
                     and row["plan"]["use"] and not row["plan"]["removed"]
                     and _can_check_chat(env, row["mind"]) and runtime.check_existing_plan()):
                 row["mind"]["checking"] = True
+        if plan == "codex" and (credit := api_credit(named_plans)):
+            row["credit"] = credit
         if plan and harness in found.ALONE:  # (its program cannot say whether it is signed in: core/harness_status)
             row["plan"]["needed"] = own_sign_in_needed(harness, states, env, row["mind"]["on"])
             if row["plan"]["needed"]:  # (the row says this one thing, as where a program says itself that it is signed out)
@@ -605,19 +638,31 @@ def setup_plan_issue(status: dict, option: dict) -> str:
     return ""
 
 
-def _limit_known(found: dict) -> None:
+def _limit_known(found: dict) -> dict:
     """What the plan's own program just said of its usage limit, kept where every part of hers looks: no Worker and no
     first look waits for an account that cannot answer. The mark goes only when that program named how much is used and
-    there is some left: an allowance it could not read in time looks like one that is there."""
+    there is some left: an allowance it could not read in time looks like one that is there. Returned is what a row may
+    say: such an unread one stays at the limit already known of the same person, with its reset, until that has passed,
+    never on for a moment in between."""
     from core import accounts
     route = PLAN_HARNESS["codex"]
-    kept = (accounts.states().get(accounts.route(route)) or {}).get("state") == "limited" and accounts.resting(route)
+    last = accounts.states().get(accounts.route(route)) or {}
+    kept = last.get("state") == "limited" and accounts.resting(route)
     limited = found.get("on") is True and found.get("state") == "limited"
+    whose = found.get("identity") or ""
+    same = bool(whose) and last.get("whose") == whose
     with suppress(OSError):
-        if limited and not kept:
-            accounts.down(route, "provider_rate_limited", until=found.get("reset"))
+        if limited and not (kept and same):
+            if kept and last.get("whose"):
+                accounts.up(route)  # (another person's: its reset is not this one's)
+            accounts.down(route, "provider_rate_limited", until=found.get("reset"), whose=whose)
         elif kept and not limited and found.get("allowance_read") is True:
             accounts.up(route)
+    reset = last.get("until") or 0
+    if (kept and same and found.get("on") is True and found.get("state") == "connected"
+            and found.get("allowance_read") is not True and (not reset or reset > time.time())):
+        return {**found, "state": "limited", "carriesMind": False, "reset": int(reset)}
+    return found
 
 
 def _setup_sign_in(name, env, option, *, off=None, native_row=False):
@@ -649,7 +694,7 @@ def _setup_sign_in(name, env, option, *, off=None, native_row=False):
                 and not (runtime.LOGS / ".setup-done").exists()):
             return {**status, "_preparing_tool": True}
         return status
-    _limit_known(found)
+    found = _limit_known(found)
     return {**status, "state": found["state"], "on": True, "transport": "codex", "privacy": "",
             "plan": found["plan"], "models": found["models"], "reset": found.get("reset"), "_found": found}
 
@@ -693,6 +738,8 @@ def setup_connect(name: str) -> str:
             chatgpt_sign_in.browser_login(status.get("reconnect") or None, consent=state == "scope_missing",
                                          consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") or None)
             current = chatgpt_sign_in.connection.status()
+        except chatgpt_sign_in.BrowserError as error:
+            return error.reason  # (the window has its words for each)
         except (OSError, ValueError, chatgpt_sign_in.SignInError):
             return "failed"
         if current["state"] != "connected":
@@ -1281,6 +1328,23 @@ def plan_name(plan: str) -> str:
     return PLAN_WORDS.get(plan) or re.sub(r"[_-]+", " ", plan).strip().capitalize()
 
 
+# Where a person makes the key they paste (developers.openai.com/api/docs/quickstart): the page links there from the open field
+KEY_PAGE = {"OPENAI_API_KEY": "https://platform.openai.com/api-keys"}
+
+# OpenAI's monthly API credit comes with these plans (help.openai.com/en/articles/20001626): each by
+# the name Codex reports (openai/codex 968b7400 codex-rs/tui/src/status/helpers.rs; its "business" is an Enterprise plan),
+# with OpenAI's name for it and the page where OpenAI says to claim it, once. The person claims it there; nothing here does,
+# and no program is told whether they have: the line stays.
+API_CREDIT = {**dict.fromkeys(("prolite", "pro", "promax"), ("Pro", "https://chatgpt.com/settings/billing")),
+              **dict.fromkeys(("team", "self_serve_business_prolite"),
+                              ("Business", "https://platform.openai.com/settings/organization/billing/"))}
+
+
+def api_credit(plans: list) -> dict:
+    """The first of a person's ChatGPT plans that has the credit, as {"plan", "url"}; {} when none is known to."""
+    return next(({"plan": API_CREDIT[plan][0], "url": API_CREDIT[plan][1]} for plan in plans if plan in API_CREDIT), {})
+
+
 def same(plan: str, mine: list[dict], own_removed: bool = False) -> list[dict]:
     """Each account you added that is signed in as the same account as this Mac's own sign-in (unless you removed that
     from the page), or as one you added before it, says so ("same": whose): it is no backup, since one limit stops both.
@@ -1795,6 +1859,11 @@ def show() -> dict:
     with runtime.look():
         page = _show()
     offered.refresh_soon()  # (the list as it is now is on the page; a newer one is asked for behind it, and the page follows)
+    connected = {o["account"] for o in page["parts"]["talk"]["options"] if "voices" in o and not o["needs"]}
+    if openrouter.ID in connected:  # (Grok's voices too, from whoever is connected for them)
+        openrouter.refresh_soon()
+    if connected - {openrouter.ID}:
+        grok_voices.refresh_soon()
     return page
 
 
@@ -1952,6 +2021,15 @@ def stood_in(key: str, now: dict, env: dict) -> bool:
         if option.get("needs") == key and (option.get("backup") or (part == "mind" and env.get("QUEEN_FALLBACK") == "local")):
             return True
     return False
+
+
+VOICE_KEYS = ("XAI_API_KEY", "OPENAI_API_KEY", "ASSEMBLYAI_API_KEY")  # (the keys she speaks or hears with, read at her start)
+
+
+def speaks_with(key: str, env: dict, parts: tuple = ("listen", "talk")) -> bool:
+    """Whether she speaks or hears with this key, as the profile stands now (an automatic voice takes a key as it comes)."""
+    env = store.values(env.get("PROFILE") or runtime.profile_now(), KEYS)
+    return any((catalog.option(part, read_choice(part, env)["id"]) or {}).get("needs") == key for part in parts)
 
 
 def chat_on(env: dict) -> dict:
@@ -2194,6 +2272,9 @@ def check(part: str, choice: dict, env: dict, away: bool = False) -> str:
             return f"Sign in to {sign_in_name(need[7:])} first."
         if need == "model":
             return f"Install {option['model']} first."
+        if "voice" in choice and not (part == "talk" and option["env"]["TTS"] in grok_voices.ROUTES
+                                      and grok_voices.there(choice["voice"], option["env"].get("TTS_THROUGH", ""))):
+            return "That choice does not exist."
     return ""
 
 
@@ -2204,6 +2285,9 @@ def keep_left(saved: dict, target: str, left: dict) -> None:
 
 
 def remember_choice(saved: dict, part: str, choice: dict) -> None:
+    if "voice" in choice:  # (which of Grok's: the same for the plan, a key and every place)
+        saved["grok_voice"] = choice["voice"]
+        choice = {k: v for k, v in choice.items() if k != "voice"}
     if (where := place(part, choice)) in ("mac", "cloud"):  # (what a profile puts back; never a mix of both places)
         saved.setdefault("last", {}).setdefault(part, {})[where] = models.to_keep(part, choice)
 
@@ -2265,12 +2349,16 @@ def _apply(want: dict) -> dict:
             return no("Viventium AI could not read the Telegram owner settings.")
         return {"ok": True, "telegram_approval_link": link}
     if "key" in want:  # (kept in the Keychain; nothing of it is written or returned)
+        from core import accounts
         key = str(want["key"].get("name", ""))
         why = runtime.add_key(key, str(want["key"].get("value", "")), env)
         if why:
             return no(why)
-        if (stood_in(key, now, env) or (key == "OPENAI_API_KEY" and env.get("QUEEN_FALLBACK") == "openai")
-                or (env.get("STT_AUTO") == "1" and key in ("XAI_API_KEY", "OPENAI_API_KEY"))):
+        plans.new_key(key)
+        accounts.up(key)  # (what the one before it was refused with is not said of this one)
+        # (she took her keys when she started: one her voice or her hearing can run on is hers at her next calm moment, also
+        # before its row is chosen, and also a new one in the place of one that was refused)
+        if stood_in(key, now, env) or key in VOICE_KEYS:
             runtime.apply_when_idle(profile, f"key {key}")
         return {"ok": True, "state": show()}
     if "chatgpt" in want:
@@ -2295,10 +2383,18 @@ def _apply(want: dict) -> dict:
         except (OSError, sign_in.SignInError):
             return no("ChatGPT could not apply that change.")
         return {"ok": True, "state": show()}
+    if want.get("sign_in") == openrouter.ID:  # (a key made in the browser; the row it was pressed in is chosen then)
+        row = str(want.get("sign_in_for") or "")
+        if row and not any((o := catalog.option(part, row)) and o.get("needs") == openrouter.KEY for part in ("listen", "talk")):
+            return no("That choice does not exist.")
+        why = openrouter.start(row)
+        return no(why) if why else {"ok": True, "state": show()}
     if "sign_in" in want:
         why = runtime.sign_in(str(want["sign_in"]))
         return no(why) if why else {"ok": True, "state": show()}
     if "sign_in_cancel" in want:  # (a sign-in of Light's own that waits: ended, nothing kept from it)
+        if want["sign_in_cancel"] == openrouter.ID:
+            openrouter.cancel()
         runtime.cancel_sign_in(str(want["sign_in_cancel"]))
         return {"ok": True, "state": show()}
     if "install" in want:  # something not on this Mac yet: a quiet helper gets it, and the page shows how far it is
@@ -2464,6 +2560,13 @@ def _apply(want: dict) -> dict:
                 changed_switch = runtime.own_is_off("OPENAI_API_KEY") == bool(want["account"].get("use"))
                 runtime.own_off("OPENAI_API_KEY", not want["account"].get("use"))
                 restart = bool(env.get("SMALL_MAC_TIER")) and (changed_switch or bool(toggled))
+            if want["account"].get("line") == "key":  # (a voice of hers on this key: off, nothing more goes to its company)
+                key = next((a["key"] for a in catalog.ACCOUNTS if a["id"] == want["account"].get("id")), "")
+                if key in toggled and key in VOICE_KEYS:
+                    # (on again: hers as a pasted one is, whatever an automatic voice made of its absence; off with a hearing
+                    # picked by hand on it too: she would start with nothing to hear with, so that waits)
+                    picked = env.get("STT_AUTO") != "1" and speaks_with(key, env, ("listen",))
+                    restart = restart or bool(want["account"].get("use")) or (speaks_with(key, env) and not picked)
             if want["account"].get("line") == "mind":  # (the page's own switch, as asked, whatever a profile line says:
                 # turned on, it is cleared even when KEYS_OFF never named it; no profile line undoes it)
                 name = next((a["mind"] for a in catalog.ACCOUNTS if a["id"] == want["account"].get("id") and a.get("mind")), "")
@@ -2587,9 +2690,11 @@ def _apply(want: dict) -> dict:
             own["TTS_FALLBACK"] = "mac_say"
         if part == "mind" and own.get("QUEEN_FALLBACK") == "local" != plain.get("QUEEN_FALLBACK") and tracked[target].get("SMALL_MAC_TIER"):
             own["QUEEN_FALLBACK"] = ""  # (as at setup: a small Mac cannot run the full local backup)
+        grok = part == "talk" and catalog.option(part, choice["id"])["env"]["TTS"] in grok_voices.ROUTES
         automatic_voice = part == "talk" and tracked[target].get("TTS") == "auto"
         fixed_voice = automatic_voice and ("talk" in want or "TTS" in store.block(target)
-                                         or first(part, choice) != first(part, defaults[target][part]))
+                                         or first(part, choice) != first(part, defaults[target][part])
+                                         or grok and saved.get("grok_voice", grok_voices.EVE) != grok_voices.EVE)
         # (a small Mac's hearing follows what it keeps up with, or its key, until you press one: core/which_hearing.py)
         small_ears = part == "listen" and bool(tracked[target].get("SMALL_MAC_TIER"))
         if part == "talk" and automatic_voice and not fixed_voice:
@@ -2600,6 +2705,8 @@ def _apply(want: dict) -> dict:
             # The profile's own option: its lines are the shipped profile's, so an update to them is followed; only the
             # thinking effort is yours, and a plan's name (an option chosen elsewhere carries its lines from the catalog).
             own = {k: v for k, v in own.items() if k == PARTS[part].get("effort") or part == "mind" and k in named}
+        if grok and (not automatic_voice or fixed_voice) and (voice := choice.get("voice") or grok_voices.stays(plain, store.block(target), running[target], saved)):
+            own["TTS_VOICE"] = grok_voices.spoken(voice, own.get("TTS_THROUGH", ""))  # (theirs, also on a row that is the profile's own)
         # (your own lines stay in force as they are; the ones the page keeps for you are written as they are, empty too)
         hand, found = private_lines(part, choice, target, plains, running, tracked, saved)
         wanted = {**own, **hand}
@@ -2669,6 +2776,9 @@ def _apply(want: dict) -> dict:
     changed = target != profile or any(before[f] != after[f] for f in before)
     # (what changed, by name: never a value; fast replies in chat are her mind's own, and a call takes them on as it does)
     asked = ", ".join(sorted({"mind" if name == "fast" and want["fast"].get("part") == "mind" else name for name in want}))
+    for part in {"listen", "talk"} & set(want):
+        if route := plan_route(part, catalog.option(part, chosen[part].get("id", "")) or {}):
+            plans.forget(route, part)
     if restart and not changed and set(want) <= {"talk"} and target == profile:  # (only the page's own switch moved)
         runtime.apply_when_idle(target, asked)
         return {"ok": True, "state": show()}

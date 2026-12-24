@@ -10,10 +10,12 @@ _off: dict[Path, tuple[tuple, frozenset[str]]] = {}
 
 def turned_off(name: str, *, marker: Path | None = None, timeout: float = 2) -> bool:
     """A Settings marker wins over the current profile. An unreadable profile fails closed."""
-    marker = marker or live.home() / "logs" / f"{name}.off"
-    root = marker.parent.parent
+    root = marker.parent.parent if marker else live.home()
+    # (an installed copy's mark is in her home, where Settings writes it; one beside the code, the only place looked at
+    # before, still counts: nobody finds a plan on that they switched off)
+    marks = (marker,) if marker else (live.data(f"logs/{name}.off", root), root / "logs" / f"{name}.off")
     try:
-        if marker.exists():
+        if any(mark.exists() for mark in marks):
             return True
         stamp = live.stamp(root)
         if not any(modified for _, modified in stamp[1:]):
@@ -27,6 +29,6 @@ def turned_off(name: str, *, marker: Path | None = None, timeout: float = 2) -> 
                 return True
             names = frozenset(values["KEYS_OFF"].split())
             _off[root] = stamp, names
-        return marker.exists() or name in names
+        return any(mark.exists() for mark in marks) or name in names
     except (OSError, ValueError, subprocess.SubprocessError):
         return True

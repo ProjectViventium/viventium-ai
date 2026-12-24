@@ -79,8 +79,9 @@ separate Viventium AI account.
    the waiting field to light it up. Reduce Motion disables the effect.
    A brief connection notice waits for the conversation to be usable.
    While typing in the foreground, the paired page checks whether the Mac
-   can respond. After repeated misses, Send waits for a successful check.
-   The app keeps unsent text in the open page and never sends it automatically.
+   can respond. You can press Send at any time. What you send stands in the
+   conversation and goes to the Mac by itself once it answers. Text you have
+   not sent stays in the open page and is never sent for you.
    Closing the app or losing the web process can discard unsent work.
 
 ## Calls in the background
@@ -184,7 +185,7 @@ observed a continuous reconnect while hidden or during the call, it
 counts that time toward the five seconds. It still allows at least 250 ms
 for queued events on wake. If the room is still reconnecting, the page
 releases it once and uses the usual join flow.
-An active call, pending send or join prevents the release. Text and
+An active call, a file on its way or a join prevents the release. Text and
 attachments stay in the mounted composer.
 This grace period does not bound total network or join time.
 

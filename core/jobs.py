@@ -292,10 +292,11 @@ def waits_for_them(job: dict) -> bool:
     return "result" not in job and bool(asked) and time.time() - max(*asked, job.get("answered_at") or 0) > ANSWER_SOON
 
 
-def at_work(*, strict: bool = False) -> bool:
+def at_work(*, strict: bool = False, followed: bool = False) -> bool:
     """Whether an update or a restart would break into work now. A job in line for a place, while Workers wait for an
-    answer, keeps its place in that line."""
-    owed = [job for job in open_jobs(strict=strict) if "result" not in job]
+    answer, keeps its place in that line. `followed`: counting only jobs a living process follows (their conversation is
+    open, or Telegram is there)."""
+    owed = [job for job in open_jobs(strict=strict) if "result" not in job and (not followed or _alive(job.get("owner")))]
     asking = any(map(waits_for_them, owed))
     return any(not waits_for_them(job) and not (asking and job.get("waiting")) for job in owed)
 

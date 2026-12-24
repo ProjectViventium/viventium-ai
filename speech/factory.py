@@ -10,12 +10,15 @@ from pathlib import Path
 
 import aiohttp
 import openai as openai_sdk
-from livekit.agents import APIConnectionError, APIStatusError, tokenize, utils
+from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError, tokenize, utils
 from livekit.agents import tts as lk_tts
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS
 from livekit.plugins import assemblyai, openai, xai
 
-KEY_OF = {"xai": "XAI_API_KEY"}  # (an online voice and the key it needs)
+from core import key_models
+from core.plans import KEYS, PLANS
+
+KEY_OF = {"xai": "XAI_API_KEY", "openai": "OPENAI_API_KEY"}  # (an online voice and the key it needs)
 
 
 def vocabulary() -> list[str]:
@@ -40,11 +43,29 @@ def stt(http_session=None):
         return assemblyai.STT(http_session=http_session,
                               **({"model": os.environ["STT_MODEL"]} if os.environ.get("STT_MODEL") else {}),
                               **({"keyterms_prompt": words} if words else {}))
+    # a connected plan's own sign-in, or a key where nobody picked a hearing, with this Mac's own behind it (STT_URL)
+    if provider in PLANS or provider in KEYS and os.environ.get("STT_AUTO") == "1" and os.environ.get("STT_URL"):
+        from core.plan_hearing import hearing
+        return hearing(provider, words)
     if provider == "xai":
         return xai.STT(http_session=http_session)
     if provider == "openai":
-        return openai.STT(model="gpt-4o-mini-transcribe", language=os.environ.get("STT_LANGUAGE", "en"))
+        return _KeySTT(model=key_models.now("gpt-transcribe"), language=os.environ.get("STT_LANGUAGE", "en"))
     raise ValueError(f"Unknown STT provider: {provider}")
+
+
+class _KeySTT(openai.STT):
+    """OpenAI's hearing with a key: its model, that one's follower, or the one before it (core/key_models.py)."""
+
+    async def _recognize_impl(self, buffer, **asked):
+        async def by(model, limit):
+            self.update_options(model=model)
+            try:
+                async with asyncio.timeout(limit):
+                    return await super(_KeySTT, self)._recognize_impl(buffer, **asked)
+            except TimeoutError:
+                raise APITimeoutError() from None
+        return await key_models.heard("gpt-transcribe", by, utils.audio.calculate_audio_duration(buffer))
 
 
 class _Streamed(openai.tts.ChunkedStream):
@@ -221,7 +242,7 @@ def tts(http_session=None):
         backup = "mac_say"
     if not backup or backup == first:
         return _voice(first, http_session, os.environ.get("TTS_VOICE"))
-    if (key := KEY_OF.get(first)) and not os.environ.get(key):  # (its key off or missing: not built at all, its backup
+    if not os.environ.get("TTS_THROUGH") and (key := KEY_OF.get(first)) and not os.environ.get(key):  # (its key off or missing: not built at all, its backup
         return _chain(_backups(backup, http_session))  # speaks, as her mind's: brain/queen.py)
     return _chain([_voice(first, http_session, os.environ.get("TTS_VOICE")), *_backups(backup, http_session, first)])
 
@@ -242,13 +263,21 @@ def _backups(name, http_session, first=None) -> list:
 def _voice(provider: str, http_session, name: str | None):
     if provider in ("xai_plan", "mac_say", "phonon"):
         return _LightSpeech(provider, name, http_session)
-    if provider == "openai":
-        return _AlloyTTS(model="gpt-4o-mini-tts", voice=name or "alloy", response_format="wav")
+    if provider in PLANS:  # another connected plan's voice (core/realtime_voice.py says which it speaks for)
+        from core.realtime_voice import Voice
+        return Voice(provider, name, http_session)
+    if provider == "openai":  # OpenAI's voice with a key, and the one before it behind it (core/key_models.py)
+        from core.realtime_voice import MODELS, Voice
+        return Voice(provider, name, http_session, before=lambda: _AlloyTTS(
+            model=key_models.BEFORE[MODELS[provider]], voice=name or "alloy", response_format="wav"))
     if provider == "mlx_local":  # mlx-audio's OpenAI-compatible server (speech/tts): Ming, Chatterbox, …
         voice = _StreamedTTS if os.environ.get("TTS_STREAM") == "1" else _LocalTTS
         return voice(base_url=os.environ.get("TTS_URL", "http://127.0.0.1:8940/v1"), api_key="local",
                      model=os.environ.get("TTS_MODEL", "mlx-community/chatterbox-turbo-8bit"),
                      voice=name or "default", response_format="wav")
+    if provider == "xai" and os.environ.get("TTS_THROUGH") == "openrouter":  # (the same voice, by their credit there)
+        from core.openrouter_voice import Voice
+        return Voice(name, http_session)
     if provider == "xai":  # XAI_API_KEY. Its default word tokenizer drops the spaces between words, so they can
         # run together; main Viventium keeps them (retain_format), as here. TTS_OPTIMIZE_LATENCY: xAI's own streaming
         # latency level (LiveKit's optimize_streaming_latency), left to xAI unless a measured run sets it.

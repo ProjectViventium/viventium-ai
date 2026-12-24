@@ -4,6 +4,7 @@ import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react'
 import { Mark } from '@/components/app/mark';
 import type { Settings } from '../lib/api';
 import { healthy } from '../lib/connection';
+import { keepHere } from '../lib/last';
 import { Disc, Pane, Row } from './glass';
 import './phone-access.css';
 
@@ -16,6 +17,7 @@ function useAccess(mac: boolean) {
   const [result, set] = useState<Approval>();
   const [saving, busy] = useState(false);
   const [offline, failed] = useState(false);
+  const missed = useRef(0);
   const inFlight = useRef<AbortController | null>(null);
   const refresh = useCallback(
     async (action?: Action) => {
@@ -38,6 +40,7 @@ function useAccess(mac: boolean) {
             : {}),
         });
         if (!mac && r.status === 403 && inFlight.current === next) {
+          missed.current = 0;
           set({ status: 'pair' });
           failed(false);
           return;
@@ -45,11 +48,14 @@ function useAccess(mac: boolean) {
         if (!r.ok) throw new Error();
         const value = await r.json();
         if (inFlight.current !== next) return;
+        missed.current = 0;
         set(value);
         failed(false);
       } catch {
         if (inFlight.current !== next) return;
-        failed(true);
+        missed.current += 1;
+        // (one lost answer on a phone's way is nothing; one waited for in vain, or two in a row, are told)
+        if (mac || next.signal.aborted || missed.current > 1) failed(true);
         if (!mac) set(undefined);
       } finally {
         clearTimeout(timer);
@@ -63,7 +69,10 @@ function useAccess(mac: boolean) {
   );
   useEffect(() => {
     const check = () => {
-      if (!document.hidden) void refresh();
+      if (!document.hidden) return void refresh();
+      if (mac) return;
+      inFlight.current?.abort(); // (a phone asleep in between is not a Mac that stays silent)
+      inFlight.current = null;
     };
     check();
     const timer = setInterval(check, mac ? 4000 : 2000);
@@ -78,28 +87,21 @@ function useAccess(mac: boolean) {
   return { result, saving, offline, refresh };
 }
 
-export function PhoneAccess({ children }: { children: ReactNode }) {
-  const { result, offline, refresh } = useAccess(false);
-  if (result?.status === 'approved') return children;
+// The settings stand at once: the Mac itself refuses every reading and every change of a phone it has not approved
+// (app/api/token/settings), so nothing waits here for that answer. Only a phone that is told to pair again leaves them;
+// a Mac that does not answer is told above them.
+export function PhoneAccess({ children }: { children: (offline: boolean) => ReactNode }) {
+  const { result, offline } = useAccess(false);
+  const again = result?.status === 'pair';
+  useEffect(() => {
+    if (again) keepHere(null);
+  }, [again]);
+  if (!again) return children(offline);
   return (
     <main className="vs-col vs-access" aria-live="polite">
       <Mark featured size={38} />
-      {offline ? (
-        <>
-          <h2>Mac unavailable</h2>
-          <p>Check the connection to your paired Mac.</p>
-          <button type="button" onClick={() => refresh()}>
-            Try again
-          </button>
-        </>
-      ) : (
-        result && (
-          <>
-            <h2>Pair with your Mac again</h2>
-            <p>In Viventium AI on your Mac, open Settings, then Phone, and scan the code.</p>
-          </>
-        )
-      )}
+      <h2>Pair with your Mac again</h2>
+      <p>In Viventium AI on your Mac, open Settings, then Phone, and scan the code.</p>
     </main>
   );
 }

@@ -98,7 +98,7 @@ In the top bar, **Mode** holds **Talk**, **Quiet** (it answers only when you spe
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-fits-dark.png">
-    <img src="docs/images/how-it-fits-light.png" alt="You reach one Conscious Mind through the Mac app, the iPhone app or Telegram, by typing or by voice. On a Mac that runs voice, transcription stays there: private, free and unlimited. Memory and context, and a personality with feelings and emotional reactions, shape every reply. Two xPerfect coordinators share Workers that run in parallel: one does what you ask, the other wakes the background agents that can help. Results are saved until delivered and told once. At night, sleep and dreaming get the context ready for the next conversation." width="880">
+    <img src="docs/images/how-it-fits-light.png" alt="You reach one Conscious Mind through the Mac app, the iPhone app or Telegram, by typing or by voice. On a Mac that runs voice, transcription can stay there: private, free and unlimited. Memory and context, and a personality with feelings and emotional reactions, shape every reply. Two xPerfect coordinators share Workers that run in parallel: one does what you ask, the other wakes the background agents that can help. Results are saved until delivered and told once. At night, sleep and dreaming get the context ready for the next conversation." width="880">
   </picture>
 </p>
 
@@ -165,7 +165,7 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 | 8 GB | Talking, typing and word search | About 14 GB |
 | 16 GB | Adds meaning search and a small local model for Deep Memory | About 14 GB |
 | 24 GB | Adds a local voice that can laugh and sigh, for one call at a time | About 15 GB |
-| 32 GB and up | Everything, online or fully on this Mac | About 35 GB |
+| 32 GB and up | All of this, with chat online or fully on this Mac | About 35 GB |
 
 <a name="what-stays-on-your-mac"></a>
 
@@ -183,10 +183,14 @@ When a part is set to an online service, that
 service receives what the request needs, through your own account: your words for an online mind (with the time, and
 the time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
 Mac and on the account you connected; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
-calendar), the text to speak for an online voice, the task and its files for an online Worker. On Telegram, your
+calendar), the sound of your voice for online hearing, the text to speak for an online voice, the task and its files
+for an online Worker. On Telegram, your
 messages and its replies go through Telegram, as any chat there does; calling from a browser away from home,
 once you turn it on, reaches this Mac through your own Tailscale network, encrypted between your devices. Settings shows which parts are online,
 and each can be moved to this Mac where it has the memory for it.
+On a Mac with 8 GB of memory where you never chose how it hears you, a Grok or OpenAI key you connect does the hearing,
+and your voice goes there while the microphone is on. To keep hearing on your Mac, then choose Parakeet in Settings,
+under Voice.
 
 The iPhone app reaches your Mac directly on your Wi-Fi. Once any phone is paired, in the app or in its browser, your Mac
 also keeps a connection open to Viventium AI's relay, so the iPhone app reaches it away from home too. What you say and see passes

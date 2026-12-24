@@ -1,29 +1,59 @@
+import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../../../../lib/paths';
+import { ROOT, allowed } from '../../settings/carry';
 
-export async function GET(_request: Request, context: { params: Promise<{ file: string }> }) {
+// One recording of each voice, to hear it before it is chosen. One of Grok's others (grok-<voice>.wav) is made the first time
+// this Mac's own Settings plays it, said by that voice itself (core/grok_voices.py), and kept.
+const making = new Map<string, Promise<unknown>>();
+function made(voice: string, by: string): Promise<unknown> {
+  const run =
+    making.get(voice) ??
+    new Promise((done) =>
+      execFile(
+        path.join(ROOT, '.venv', 'bin', 'python'),
+        ['-m', 'core.grok_voices', 'record', voice, by],
+        { cwd: ROOT, timeout: 45_000 },
+        done
+      )
+    ).finally(() => making.delete(voice));
+  making.set(voice, run);
+  return run;
+}
+
+export async function GET(request: Request, context: { params: Promise<{ file: string }> }) {
   const { file } = await context.params;
   if (!/^[a-zA-Z0-9_-]+\.wav$/.test(file)) return new Response('Not found', { status: 404 });
   const root = process.env.VX_ROOT ?? path.resolve(process.cwd(), '../..');
   const folders = [
     process.env.VX_HOME && dataPath('speech/tts/samples', root),
     path.join(root, 'call/ui/public/samples'),
+    dataPath('state/voices', root),
   ];
-  for (const folder of folders) {
-    if (!folder) continue;
-    try {
-      const bytes = new Uint8Array(await fs.readFile(path.join(folder, file)));
-      return new Response(bytes, {
-        headers: {
-          'Content-Type': 'audio/wav',
-          'Content-Length': String(bytes.byteLength),
-          'Cache-Control': 'no-store',
-        },
-      });
-    } catch {
-      /* try the shipped sample */
+  const found = async () => {
+    for (const folder of folders) {
+      if (!folder) continue;
+      try {
+        return new Uint8Array(await fs.readFile(path.join(folder, file)));
+      } catch {
+        /* try the shipped sample */
+      }
     }
+  };
+  let bytes = await found();
+  const voice = /^grok-(.+)\.wav$/.exec(file)?.[1];
+  const by = new URL(request.url).searchParams.get('by') ?? '';
+  if (!bytes && voice && /^[a-z-]+$/.test(by) && allowed(request, false)) {
+    await made(voice, by);
+    bytes = await found();
   }
-  return new Response('Not found', { status: 404 });
+  if (!bytes) return new Response('Not found', { status: 404 });
+  return new Response(bytes, {
+    headers: {
+      'Content-Type': 'audio/wav',
+      'Content-Length': String(bytes.byteLength),
+      'Cache-Control': 'no-store',
+    },
+  });
 }

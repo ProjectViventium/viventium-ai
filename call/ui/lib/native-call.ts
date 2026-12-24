@@ -4,6 +4,7 @@
 // the browser's name. The page keeps the typed chat, files, Stop and sound; while its leg is in, it plays nothing of
 // hers (the app does), so her voice is never heard twice on one phone.
 import type { ReconnectContext, ReconnectPolicy, Room } from 'livekit-client';
+import type { Unsent } from './outbox';
 import type { ThreadPosition } from './phone-thread';
 
 declare global {
@@ -15,9 +16,22 @@ declare global {
     vivWake?: () => void;
     vivChatMuted?: boolean;
     vivSheet?: boolean;
+    vivLast?: Said[]; // the last lines of the conversation, from the app (components/app/earlier.ts)
+    vivUnsent?: Omit<Unsent, 'files'>[]; // what they sent and she does not have yet (lib/outbox.ts)
+    vivStays?: boolean; // the app keeps this page while the Mac is away: it says so itself and goes on trying
     vivPhoneSettings?: () => void;
   }
 }
+
+// (files: what the record keeps of a file the user sent, never its path or what was read from it)
+export type Said = {
+  t: number;
+  role: 'user' | 'assistant';
+  turn?: string;
+  text: string;
+  interrupted?: boolean;
+  files?: { name: string; type: string; bytes: number }[];
+};
 
 // Audio routing hint for the local paired page. Never an authority to join a room.
 export const NATIVE_AUDIO = 'viv.native-audio.v1';
@@ -37,6 +51,8 @@ type PairBridge = Bridge<
   | ThreadPosition
   | { glass: string }
   | { box: number[] }
+  | { said: string }
+  | { unsent: string }
 >;
 type Holder = { webkit?: { messageHandlers?: { vivCall?: Bridge; vivPair?: PairBridge } } };
 
@@ -50,6 +66,19 @@ export function nativeCall(where: unknown = globalThis): CallBridge | null {
 export function nativePair(where: unknown = globalThis): PairBridge | null {
   const bridge = (where as Holder | undefined)?.webkit?.messageHandlers?.vivPair;
   return nativeCall(where) && bridge && typeof bridge.postMessage === 'function' ? bridge : null;
+}
+
+// An app that can keeps the words that wait to be sent (its protected storage), so they still stand there, and still go,
+// after it was closed. A file waits in the open page only.
+export function unsentBefore(): Unsent[] {
+  const kept = nativePair() && window.vivUnsent;
+  return Array.isArray(kept) ? kept.map((line) => ({ ...line, files: [] })) : [];
+}
+export function keepUnsent(lines: Unsent[]) {
+  const words = lines.filter((line) => !line.files.length);
+  nativePair()?.postMessage({
+    unsent: JSON.stringify(words.map(({ key, text, at }) => ({ key, text, at }))),
+  });
 }
 
 // LiveKit asks for a retry delay when it detects a loss. WebKit may suspend
@@ -197,7 +226,7 @@ export async function handOff(
     const pairing = nativePair();
     if (!pairing) return 'Could not reach your Mac. Check your connection and try again.';
     if (window.vivDraft) return 'Could not reach your Mac. Your draft is still here.';
-    pairing.postMessage('lost');
+    if (!window.vivStays) pairing.postMessage('lost');
     return 'Could not reach your Mac. Viventium AI is reconnecting.';
   };
   let said: { serverUrl?: unknown; participantToken?: unknown } | null = null;
@@ -233,7 +262,8 @@ export type InlineDial = { mode: InlineMode; posted: boolean };
 // after the tap is not what was asked for. No microphone opens before a tap.
 export const KEPT_MS = 20_000; // (from the finger, by the clock on the wall: a Mac that slept meanwhile starts nothing)
 // While her ears on this Mac are still on their way, the tap and what is said meanwhile wait longer: as long as she waits
-// for one sentence herself (call/ears.py GIVEN). Past that nothing is kept, and the page says when talking works.
+// for one sentence herself (call/ears.py GIVEN). So they do while this page keeps what is said (its microphone is open since
+// the tap): a small Mac may need half a minute to start her. Past that nothing is kept, and the page says when talking works.
 export const EARS_MS = 90_000;
 export const YOU_CAN_TALK = 'You can talk now.';
 export const TOO_LATE = 'The call could not start. Try again in a moment.';

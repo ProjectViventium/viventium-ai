@@ -365,11 +365,11 @@ ask_keys() {  # each cloud key this profile uses and this Mac lacks: asked for o
   if [ "$STT" = xai ]; then keys="$keys XAI_API_KEY"; fi
   if [ "$STT" = openai ] || [ "$TTS" = openai ]; then keys="$keys OPENAI_API_KEY"; fi
   # (a voice with a declared backup on this Mac, on a profile that lets it stand in: that backup speaks, nothing is asked)
-  if [ "$TTS" = xai ] && { [ "${MISSING_KEY:-}" != backup ] || [ "${TTS_FALLBACK:-}" != mlx_local ]; }; then keys="$keys XAI_API_KEY"; fi
+  if [ "$TTS" = xai ] && [ -z "${TTS_THROUGH:-}" ] && { [ "${MISSING_KEY:-}" != backup ] || [ "${TTS_FALLBACK:-}" != mlx_local ]; }; then keys="$keys XAI_API_KEY"; fi
   if [ "$QUEEN" = xai ]; then keys="$keys XAI_API_KEY"; fi
   case "$QUEEN" in openai) keys="$keys OPENAI_API_KEY" ;; anthropic) keys="$keys ANTHROPIC_API_KEY" ;; esac
   # Her mind on your Grok subscription: Light's own sign-in, made once in your browser (no key to paste). On a profile
-  # that lets its backup stand in (stand_in), nothing is asked: her backup answers until you sign in (Settings, System).
+  # that lets its backup stand in (stand_in), nothing is asked: her backup answers until you sign in (Settings, Accounts).
   if [ -z "${SMALL_MAC_TIER:-}" ] && [ "$QUEEN" = xai_plan ] && [[ " ${KEYS_OFF:-} " != *" grok_mind "* ]] && [ ! -e "$LOGS/grok_mind.off" ] && ! have_key grok_mind && ! next_plan; then
     if [ ! -t 0 ]; then
       if [ -n "${VX_FROM_APP:-}" ]; then echo "$(place_name) needs your Grok sign-in. Sign in in Settings, or choose Local or Hybrid."; blocked signin
@@ -586,10 +586,28 @@ hears() {  # what a small Mac hears with (core/which_hearing.py resolve answers 
   if [ "$STT" = mac_local ]; then STT_URL=${STT_URL:-http://127.0.0.1:8930/v1}; fi
 }
 
-small_voice() {
+local_hearing() {  # local_hearing [whisper_local|mac_local]: whether this Mac's own hearing runs (or just that one), in use or
+  # behind a connected plan's, or behind a key that hears where nobody chose: there the one this Mac hears with by itself
+  local STT=${STT:-} STT_AUTO=${STT_AUTO:-} STT_URL=${STT_URL:-}
+  if [ -n "$STT_URL" ] && { [[ "$STT" = *_plan ]] || { [ "$STT_AUTO" = 1 ] && [[ " xai openai " = *" $STT "* ]]; }; }; then
+    STT=whisper_local; if [ "${SMALL_MAC_TIER:-}" = 8 ]; then STT=mac_local; fi
+    hears
+  fi
+  [[ "$STT" = *_local ]] && [ "${1:-$STT}" = "$STT" ]
+}
+
+small_voice() {  # nobody chose a hearing here: ONE order, the twin of core/which_hearing.py PLANS and KEYS. A key they
+  # connected hears first, with this Mac's own behind it (STT_URL stays); else this Mac. A plan hears only where its row was picked.
   [ "${STT_AUTO:-}" = 1 ] && [ "$STT" = mac_local ] || return 0
   if have_key XAI_API_KEY; then export STT=xai TURN=stt
-  elif have_key OPENAI_API_KEY; then export STT=openai TURN=""; fi
+  elif have_key OPENAI_API_KEY; then export STT=openai TURN=""
+  elif [ "${TURN:-}" = stt ]; then export TURN=""; fi  # (a plan's or key's own end of a turn, from a pick before this one)
+}
+
+own_ears() {  # whether this Mac will hear with the hearing that needs no graphics chip, as far as that is known before Whisper is
+  # tried: macOS names no chip, or nothing else is left to hear with
+  if local_hearing whisper_local; then [ -n "${SMALL_MAC_TIER:-}" ] && ! which_hearing can
+  else (small_voice; local_hearing mac_local); fi
 }
 
 preflight() {  # preflight [up]: before anything starts or downloads, can this Mac hold her local models?
@@ -608,7 +626,7 @@ preflight() {  # preflight [up]: before anything starts or downloads, can this M
     if [ "$have" -gt 0 ] && [ "$have" -lt $((memory * 1073741824)) ]; then
       echo "This profile needs $memory GB of memory."
       if [ "${PROFILE:-local}" = small-8 ]; then echo "Use a Mac with Apple silicon and at least $memory GB of memory."
-      else echo "Run ./vx up to use this Mac's supported profile. Sign in or add a key in Settings, System if asked."; fi
+      else echo "Run ./vx up to use this Mac's supported profile. Sign in or add a key in Settings, Accounts if asked."; fi
       blocked memory "$memory"; exit 1
     fi ;;
   esac
@@ -636,7 +654,7 @@ preflight() {  # preflight [up]: before anything starts or downloads, can this M
   if [ "$need" = 0 ]; then rm -f "${marks[@]}"; return 0; fi
   for mark in "${marks[@]}"; do
     [ -f "$mark" ] || continue
-    [ "$mode" != up ] || touch "$space"  # (its own too: an older version, put back after an update, knows only that one)
+    [ "$mode" != up ] || touch "$space" 2>/dev/null || true  # (its own too: an older version, put back after an update, knows only that one)
     return 0
   done
   free=$(free_gb)
@@ -775,9 +793,9 @@ fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attem
 }
 
 download_failed() {
-  local advice=""
+  local advice="" kind=failed
   case "${2:-}" in
-    65) advice="A setup file did not verify. Try again on a different network." ;;
+    65) kind=unverified; advice="A setup file did not verify. Try again on a different network." ;;
     69) advice="A setup file is unavailable. Try again later or get the latest version." ;;
     74)
       if [ "$(free_gb)" -lt 2 ]; then unfinished "$1"; fi
@@ -792,7 +810,7 @@ download_failed() {
       else echo "The service asked us to wait. Try again later: $(again)."; fi
       exit 1 ;;
     76) advice="The download service asked for a long pause. Try again later." ;;
-    77) advice="The download service refused the request. Check your network or try a different one." ;;
+    77) kind=refused; advice="The download service refused the request. Check your network or try a different one." ;;
     78) advice="$1 could not start. Get the latest version of Viventium AI and try again." ;;
     79)
       if [ -n "${VX_FROM_APP:-}" ]; then
@@ -805,7 +823,9 @@ download_failed() {
   esac
   if [ -n "$advice" ]; then
     echo "$advice"
-    blocked failed "$advice"
+    # (this Mac's own hearing: her page has a sentence for each, by this first word: ready.ts heldUp)
+    [ "${preparing_whisper:-}" = 1 ] || kind=failed
+    blocked "$kind" "$advice"
     exit 1
   fi
   if [ "${2:-}" = 28 ]; then  # core/downloads.py keeps 10 GB free while saving a file.
@@ -813,7 +833,17 @@ download_failed() {
     blocked disk 11
     exit 1
   fi
-  if [ -n "${VX_FROM_APP:-}" ] && [ "$(free_gb)" -ge 2 ]; then
+  if [ "${preparing_whisper:-}" = 1 ] && [ "$(free_gb)" -ge 2 ] && online; then
+    if curl -s -o /dev/null --max-time 6 -I https://huggingface.co 2>/dev/null; then
+      echo "The download service does not answer as it should. It is tried again."
+      blocked failed
+    else
+      echo "The download service cannot be reached on this network. It is tried again."
+      blocked refused
+    fi
+    exit 1
+  fi
+  if [ -n "${VX_FROM_APP:-}" ] && [ "$(free_gb)" -ge 2 ] && online; then  # (offline: unfinished says so, and waits)
     echo "Retrying the download automatically."
     blocked download
     exit 1
@@ -1304,7 +1334,7 @@ serve_embed() {  # Light's own small server for the embedding model (memory by m
   [ "$(holder 11437)" = ours ] || return 1
   if ! model_present "$model" verify && ! pull_retry 11437 "$model"; then
     if [ "${1:-}" = background ]; then return 1; fi
-    download_failed "Her memory's model"
+    download_failed "The memory model"
   fi
 }
 
@@ -1501,7 +1531,7 @@ serve_model() {  # serve_model NAME PORT MODEL [KEEP] [SLOTS]: a private Ollama 
     rm -f "$LOGS/blocked-deep-memory"
   fi
   # An interrupted download can leave its manifest behind without the weights.
-  model_present "$3" verify || pull_retry "$2" "$3" || download_failed "Her model ($3)"
+  model_present "$3" verify || pull_retry "$2" "$3" || download_failed "This Mac's model ($3)"
   # Its first load, now and never on a first word, given three minutes (VX_LOAD_WAIT; a load that hangs never holds the
   # start). What it said is kept for this run as WARMED_PORT="MODEL WHAT", for "Ready" (answered).
   local heard; heard=$(answer "http://127.0.0.1:$2/v1" "$3" "${VX_LOAD_WAIT:-180}")
@@ -1590,7 +1620,7 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
   # What is only for now (a key or a subscription refused, a limit: settings/probe.py FOR_NOW) is its backup's to answer
   # here as at a start, so a restart goes on. Only a setup that can never work (its provider has no such model there:
   # the probe's NOT_THERE, 3) refuses the check whatever its backup could do, and returns 3 with one plain line.
-  local looking="${1:-}" wait="${VX_MIND_WAIT:-60}" first="" second="" what="" why="" own="" what_failed backed="" key said here probe=answer there=0
+  local looking="${1:-}" wait="${VX_MIND_WAIT:-60}" first="" second="" what="" why="" own="" what_failed backed="" key said here probe=answer there=0 other=""
   [ -z "$looking" ] || wait="${VX_MIND_WAIT:-10}"
   if [ "$QUEEN" = ollama ]; then  # (a mind on this Mac declares no backup)
     first=$(answered "${QUEEN_URL:-http://127.0.0.1:11435/v1}" "$QUEEN_MODEL" "$wait")
@@ -1676,7 +1706,7 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
         [ -z "$looking" ] || return 0
         # (while the app's first setup is open the refusal stands: its window says why, with Try again, and setup takes
         # that other plan first; afterwards that plan's own first answer is what readiness waits for)
-        if [ -z "${VX_FROM_APP:-}" ] || setup_over; then first=connected second=""; fi
+        if [ -z "${VX_FROM_APP:-}" ] || setup_over; then first=connected second=""; else other=yes; fi
       elif [ -n "$why" ] && [ -n "$(sed -n 2p <<<"$said")" ]; then why=$(sed -n 2p <<<"$said")  # (each plan that refused, by name)
       fi ;; esac
     fi
@@ -1725,7 +1755,17 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
   what_failed="$first"; if [[ "$first" == refused* ]] && [ -n "$second" ]; then what_failed="$first backup $second"; fi
   [[ "$first" == refused* ]] || why=""
   verdict "$first" "$why"; blocked mind $what_failed
-  if [ -n "${VX_FROM_APP:-}" ]; then echo "$what."  # (the app's window: its title, this line and its one way forward)
+  if [ -n "${VX_FROM_APP:-}" ]; then  # (the app's window: its title, this line and its one way forward)
+    # (a plan at its limit: the whole sentence, with the time its provider gave. Not beside another plan that is connected:
+    # Try again moves setup to that one at once, so there is nothing to wait for)
+    if [[ "$first" == "refused 402" || "$first" == "refused 429" ]] && [ -n "$why" ] && [ -z "$second$other" ] && [ "$backed" != openai ]; then
+      what=${why%.}
+      if ! setup_over; then  # (its accounts and Try again are in this very window, and there is no Settings yet)
+        what=${what/ in Settings, Accounts/}; what=${what/: open Settings, Accounts/}; what=${what/: ask again/: try again}
+      fi
+      [[ "$backed" != local || "${WARMED_11436:-}" != *" beside" ]] || what="$what. This Mac's own model is still being downloaded"
+    fi
+    echo "$what."
   elif [ "$first" = silent ]; then echo "Viventium AI's mind did not answer: $what. ./vx up asks it again."
   elif [ -n "$why" ]; then echo "$why http://localhost:$UI_PORT/settings#accounts"
   else echo "Viventium AI's mind did not answer: $what. Choose another mind in Settings, under Brain: http://localhost:$UI_PORT/settings#brain"; fi
@@ -1967,9 +2007,14 @@ named_meanwhile() {  # the app's first setup, right before she starts: a program
   # named its model by now, and an account connected since setup chose joins her Workers. Her first line, being written by
   # another model, is written anew.
   app_first_start || return 0
-  local model="${QUEEN_MODEL:-}"
+  local model="${QUEEN_MODEL:-}" hears_with="${STT:-}"
   (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models late) || return 0
-  load_profile "$PROFILE"; ask_keys; sign_in
+  load_profile "$PROFILE"; small_voice; ask_keys; sign_in  # (small_voice: the profile alone names no hearing on 8 GB)
+  if [ "${STT:-}" != "$hears_with" ]; then  # (a plan or a key since that pick: the mark says who hears now, as up wrote it)
+    if [[ "$STT" = *_local ]]; then : > "$LOGS/.local-hearing"
+    elif local_hearing; then echo behind > "$LOGS/.local-hearing"
+    else rm -f "$LOGS/.local-hearing"; fi
+  fi
   if [ "${WORKER_GROK_SIGN_IN:-}" = 1 ]; then grok_at_start; fi
   if [ "$model" = "${QUEEN_MODEL:-}" ] || [ -z "${1:-}" ] || [ "$QUEEN" = chatgpt_plan ]; then return 0; fi
   stop first-greeting
@@ -2055,13 +2100,13 @@ start_agent() {  # start_agent [VAR=value ...]: the voice agent (cloud keys go t
 }
 
 first_voice() {  # the voice every Mac has (core/speaking.py; 65 MB), fetched beside everything else from the first moment there
-  # is a Python: her first hello is spoken with it. Without a connection (1, 79, 80) it asks again each minute, and nobody
-  # waits for those; what a server asks us to wait for is the keeper's, anything else the next start's. Here already, it is
+  # is a Python: her first hello is spoken with it. Without a connection (1, 79, 80) or room (28) it asks again each minute, and
+  # nobody waits for those; what a server asks us to wait for is the keeper's, anything else the next start's. Here already, it is
   # checked and that is all.
   if [ "${TTS:-}" != off ] && download_wait first-voice && ! running first-voice; then
     # (with her own Python, which is there before the tool set's python3: see start)
     start first-voice - sh -c 'again=; until "$1" -IBS "$2" first-voice --prepare $again; do
-      case $? in 1|79|80) again=--again; sleep 60 ;; *) exit ;; esac; done' sh "$ROOT/.venv/bin/python" "$ROOT/core/downloads.py" || true
+      case $? in 1|28|79|80) again=--again; sleep 60 ;; *) exit ;; esac; done' sh "$ROOT/.venv/bin/python" "$ROOT/core/downloads.py" || true
   fi
 }
 
@@ -2143,7 +2188,7 @@ settle() {  # before a restart on the loaded profile: stop her agent and Telegra
   stop chat; stop clock; stop agent; stop doorbell 8869; stop hearing-setup; stop whisper-try
   stop setup-deep-memory
   [ -n "${VX_LAN_ORIGIN:-}" ] || stop_doors  # (calling from the phone turned off: its doors close, by their ports too)
-  case "$STT" in *_local) ;; *) stop stt 8930 ;; esac
+  local_hearing || stop stt 8930
   local_voice || stop tts 8940
   [ "$QUEEN" = ollama ] || stop model 11435
   if [ "${WORKERS:-}" != local ] && [ -z "${WORKERS_LOCAL:-}" ] && [[ "${FEELINGS_URL:-}${MEMORY_URL:-}" != *:11436* ]]; then stop worker-model 11436; fi
@@ -2297,8 +2342,13 @@ recover_restore() {  # before a profile is read or any part starts: never run on
 }
 
 whisper_files() {
+    local model=https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin
+    # (why the last try stopped stays on her page until its first byte can come again)
+    if [ -e "$LOGS/blocked-whisper" ] && [ "$(free_gb)" -ge 2 ] && curl -qfsSL -r 0-0 --max-time 20 -o /dev/null "$model" 2>/dev/null; then
+      rm -f "$LOGS/blocked-whisper"
+    fi
     # SHA-256 values from the two upstream Hugging Face LFS entries.
-    fetch "$WHISPER" https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3-turbo.bin hearing \
+    fetch "$WHISPER" "$model" hearing \
       1fc70f774d38eb169993ac391eea357ef47c88757ef72ee5943879b7e8e2bc69
     fetch "$HOME/.cache/whisper/ggml-silero-v5.1.2.bin" https://huggingface.co/ggml-org/whisper-vad/resolve/9ffd54a1e1ee413ddf265af9913beaf518d1639b/ggml-silero-v5.1.2.bin hearing \
       29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf
@@ -2317,12 +2367,19 @@ whisper_on() {  # whisper_on PORT COMMAND...: Whisper's server on that port, run
 
 which_hearing() { (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.which_hearing "$@"); }
 
+first_hearing() {  # the files of what this Mac will hear with, as far as that is known on a first day; nothing is started
+    local preparing_whisper=1  # (her own Python: the tool set's may still be on its way)
+    if own_ears; then "$ROOT/.venv/bin/python" "$ROOT/core/downloads.py" ears --prepare
+    elif local_hearing whisper_local; then whisper_files; fi
+}
+
 prepare_hearing() {
     # This child can finish after chat opens. Keep its progress and retries out of the foreground setup.
     local preparing_whisper=1 had="" whisper=""
-    if [ "$STT" = whisper_local ] && { [ -z "${SMALL_MAC_TIER:-}" ] || which_hearing can; }; then
+    if local_hearing whisper_local && { [ -z "${SMALL_MAC_TIER:-}" ] || which_hearing can; }; then
       tool_ready whisper-server || brewed  # (chosen after a setup that did without it)
-      [ ! -f "$WHISPER" ] || had=had  # (in use before: moved to the other hearing, its person is told so in one line)
+      # (its file here and a hearing of hers started before: in use. Moved to the other one, its person is told so in one line)
+      if [ -f "$WHISPER" ] && [ -e "$LOGS/stt.how" ]; then had=had; fi
       whisper_files
       whisper=1
       [ -z "${SMALL_MAC_TIER:-}" ] || whisper_keeps_up $had || whisper=""
@@ -2413,6 +2470,13 @@ up() {
   preflight up
   if needs_setup; then first_part; fi
   first_voice
+  # On a first day what this Mac hears with comes as early: fetched only once setup is over, it would keep the first sentence
+  # waiting. Behind what setup needs before her page opens: in macOS's background mode it takes only what the line has
+  # left, and it begins only with room to spare (setup leaves 10 GB free and uses about 3). setup-hearing goes on from there.
+  if ! setup_over && local_hearing && [ "$(free_gb)" -ge 16 ] && download_wait whisper &&
+      ! running first-hearing && ! running hearing-setup; then
+    start first-hearing - /usr/sbin/taskpolicy -b "$ROOT/vx" first-hearing "$PROFILE" || true
+  fi
   if [ -n "${SMALL_MAC_TIER:-}" ]; then
     if needs_setup; then brewed; fi
     preflight up
@@ -2473,10 +2537,11 @@ up() {
   if [ -n "$was" ] && [ "$was" != "$PROFILE" ] && running agent; then
     echo "Switching from $was to $PROFILE"; settle
   elif [ -n "${VX_FROM_APP:-}" ] && [ -z "${1:-}" ] && [ ! -e "$LOGS/.first-ready" ] &&
-       [ -s "$LOGS/.first-plan" ] && { [ "$previous_mind" != "$QUEEN" ] || [ "$LOGS/.first-plan" -nt "$LOGS/agent.pid" ] ||
-                                       [ "$LOGS/.first-key" -nt "$LOGS/agent.pid" ]; } &&
+       { [ "$LOGS/.first-key" -nt "$LOGS/agent.pid" ] || { [ -s "$LOGS/.first-plan" ] &&
+         { [ "$previous_mind" != "$QUEEN" ] || [ "$LOGS/.first-plan" -nt "$LOGS/agent.pid" ]; }; }; } &&
        running agent; then
-    # Its first answer failed. The profile stayed the same but a new plan must reach the running agent.
+    # Its first answer failed. The profile stayed the same but a new plan must reach the running agent; so must a key typed
+    # on the accounts step since she started, also where her chat stays as it is.
     if call_on; then blocked held; echo "A call is in progress. Try again when it ends."; return 75; fi
     settle
   fi
@@ -2488,17 +2553,23 @@ up() {
   echo "stage: starting"
   echo "Starting Viventium AI ($PROFILE)"
   # Start only the local pieces this profile uses; their models download the first time.
-  # The page and the Mac voice share the active hearing requirement, including during a download.
-  if [ "$STT" = whisper_local ] || [ "$STT" = mac_local ]; then
-    [ -f "$LOGS/.local-hearing" ] || touch "$LOGS/.local-hearing"
-    if download_wait whisper; then
-      start hearing-setup - env VX_START_ADMITTED=1 "$ROOT/vx" setup-hearing "$PROFILE"
-    fi
+  # The page and the Mac voice share the active hearing requirement, including during a download. Where nobody chose
+  # and a plan or a key was picked by itself (small_voice), this Mac's own stands behind it, fetched and kept running as
+  # before the pick: keep and status read this mark (they never ask the Keychain). It says "behind" then, and nobody waits
+  # for it: the plan or the key hears them already.
+  if [ "$STT" = whisper_local ] || [ "$STT" = mac_local ]; then : > "$LOGS/.local-hearing"
+  elif [ "${STT_AUTO:-}" = 1 ] && local_hearing; then echo behind > "$LOGS/.local-hearing"
   else
     rm -f "$LOGS/.local-hearing"
-    # (A key hears since: this Mac's own hearing, on its way or here, gives its memory back.)
-    if running hearing-setup; then stop hearing-setup; stop whisper-try; fi
-    if running stt; then stop stt 8930; fi
+    # (An online hearing they picked hears since: this Mac's own, on its way or here, gives its memory back.)
+    if ! local_hearing; then
+      if running hearing-setup; then stop hearing-setup; stop whisper-try; fi
+      if running first-hearing; then stop first-hearing; fi
+      if running stt; then stop stt 8930; fi
+    fi
+  fi
+  if local_hearing && download_wait whisper; then
+    start hearing-setup - env VX_START_ADMITTED=1 "$ROOT/vx" setup-hearing "$PROFILE"
   fi
   export VX_SHARED_HF_CACHE="${VX_SHARED_HF_CACHE:-${HF_HUB_CACHE:-}}"
   export HF_HUB_CACHE="$(data_path state)/downloads/hub"
@@ -2891,11 +2962,23 @@ xp_on_port() {  # xp_on_port NAME STATE, for keep: that xPerfect's API is up (it
   if nc -z 127.0.0.1 "$port" 2>/dev/null; then found=held; fi
   if [ "$found" = held ]; then held="$held $1"; else gone="$gone $1"; fi
 }
+xp_left() {  # xp_left STATE: a service of that xPerfect still holds one of its ports though the supervisor that started it is gone, each
+  # by its own record. xPerfect starts on none of its ports then, and ends nothing itself
+  local name=${1##*/} record pid
+  for record in "$LOGS"/launched/*; do
+    if [ -f "$record" ] && launch_holds "${record##*/}" "xp:$name"; then return 1; fi  # (it runs, and may only be slow to answer)
+  done
+  for pid in $(own_listening | awk -v ports=" $(xp_ports "$1") " 'index(ports, " " $1 " ") {print $2}'); do
+    if launch_holds "$pid" "xp-service:$name"; then return 0; fi
+  done
+  return 1
+}
 xp_up() {  # xp_up STATE LOG: start that xPerfect. One whose database a power cut damaged never starts again: it is set aside, never
   # deleted, the last sound copy in its place, and the start tried again; once more on a new one if that copy does not
   # start either (core/worker_store.py). Any other reason to fail is left as it is, and tried once
   local before source try
   before=$(xp_supervisor "$1" || true); source=$(source_identity)
+  if [ -z "$before" ] && xp_left "$1"; then xp_stop "$1"; fi  # (or this start fails on their port, and the next is ten minutes away)
   for try in "" --without-copy last; do
     if "$ROOT/brain/xperfect/xperfect" start --state-dir "$1" --unlock-password-stdin < "$1/unlock-password" >"$2" 2>&1; then
       rm -f "${1%/*}/damaged/${1##*/}.from-copy"
@@ -3025,7 +3108,7 @@ down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, t
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
   stop hearing-setup; stop setup-later; stop media-check; stop first-load; stop first-workers; stop call-look
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
-  stop hearing-files; stop first-voice; stop whisper-try; stop setup-deep-memory; stop first-look
+  stop hearing-files; stop first-voice; stop first-hearing; stop whisper-try; stop setup-deep-memory; stop first-look
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
   for state in "$(data_path brain)"/state-*; do
     if [ -f "$state/config.json" ]; then xp_stop "$state"; fi
@@ -3040,7 +3123,7 @@ runs_here() {  # runs_here PART: whether this setup starts that part on this Mac
     model) [ "$QUEEN" = ollama ] ;;
     worker-model) [ "${WORKERS:-}" = local ] || [ -n "${WORKERS_LOCAL:-}" ] || [[ "${FEELINGS_URL:-}${MEMORY_URL:-}" == *:11436* ]] ;;
     embed-model) [ -n "${LIFE:-}" ] && [ "${MEMORY_EMBED:-}" != off ] ;;
-    stt) [ "$STT" = whisper_local ] || { [ "$STT" = mac_local ] && { [ "${STT_AUTO:-}" != 1 ] || [ -e "$LOGS/.local-hearing" ]; }; } ;;
+    stt) local_hearing && { [ "$STT" != mac_local ] || [ "${STT_AUTO:-}" != 1 ] || [ -e "$LOGS/.local-hearing" ]; } ;;
     tts) local_voice ;;
   esac
 }
@@ -3294,6 +3377,13 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
   if [ "${1:-}" = look ]; then echo "$gone$memory$deep${held:+ held:$held}"; return 0; fi
   # (a part whose port another program holds cannot start until it is quit: said once a run, never started over it)
   if [ -n "$held" ]; then echo "$(date '+%F %T') held by another program, so not started:$held"; fi
+  # What this Mac hears with has a job of its own: with nothing else to start (her Workers may be resting), only that runs
+  # again. (A whole start for it would come back every two minutes, and ask the person's plan each time.)
+  if [ "$gone" != "${gone/ stt/}" ] && [ -z "$(workers_rest "${gone/ stt/}")" ]; then
+    echo "$(date '+%F %T') nothing to hear with yet: that alone is tried again"
+    start hearing-setup - env VX_START_ADMITTED=1 "$ROOT/vx" setup-hearing "$PROFILE"
+    gone=""
+  fi
   gone=$(workers_rest "$gone")
   if [ -z "$gone" ]; then
     if [ -n "$deep" ] && ! running setup-deep-memory && download_wait deep-memory; then
@@ -3542,11 +3632,18 @@ open_at_login() {  # the app opens at login by itself, set at the end of its fir
   # switched that off (logs/autostart.off; or logs/keep.log: launchd ran her here once, and an older release took its file
   # away). Only the file is written: macOS reads it at the next login, so no second copy of the open app starts now. Until
   # then the open app itself runs ./vx keep (tools/menubar/main.swift keepsMeanwhile).
-  local plist="$HOME/Library/LaunchAgents/$KEEPER.plist"
+  local plist="$HOME/Library/LaunchAgents/$KEEPER.plist" named
   [ -n "${RELEASE:-}" ] && [ -z "${VX_APP:-}" ] && [ -x "$APP/Contents/MacOS/Viventium" ] || return 0
-  if kept || [ -e "$LOGS/autostart.off" ] || [ -e "$LOGS/keep.log" ]; then return 0; fi
+  if [ -e "$LOGS/autostart.off" ]; then return 0; fi
+  # (a file that names a program gone since, a copy opened from its disk image or macOS's temporary one, is written again,
+  # whether or not launchd ran her once; keep.log with no file at all is an off chosen in an older release, and stays)
+  named="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist" 2>/dev/null)" || named="$plist"
+  if kept; then
+    if [ -e "$named" ]; then return 0; fi
+  elif [ -e "$LOGS/keep.log" ]; then return 0
+  fi
   { mkdir -p "$HOME/Library/LaunchAgents" && autostart plist >"$plist.new" && mv -f "$plist.new" "$plist"; } 2>/dev/null ||
-    echo "  Opening at login could not be set (Settings, System sets it)."
+    echo "  Opening at login could not be set (Settings, This Mac sets it)."
 }
 
 preferred_tools() {  # Each app action starts a new shell. Reuse only verified replacements and never probe a shared CLI here.
@@ -3758,7 +3855,7 @@ missing_tools() {  # the system tools this Mac lacks, by the names Homebrew know
   local need="" pair
   for pair in uv:uv pnpm:pnpm npm:node python3:python livekit-server:livekit whisper-server:whisper.cpp \
       ffmpeg:ffmpeg rg:ripgrep git:git; do
-    if [ "${STT:-}" != whisper_local ] && [ "$pair" = whisper-server:whisper.cpp ]; then continue; fi
+    if [ "$pair" = whisper-server:whisper.cpp ] && ! local_hearing whisper_local; then continue; fi
     # Node supplies both programs. A leftover npm command alone cannot run the page.
     if ! tool_ready "${pair%%:*}" || { [ "$pair" = npm:node ] && ! tool_ready node; }; then
       need="$need ${pair##*:}"
@@ -4049,7 +4146,7 @@ voice_files() {
     echo "This voice has no verified download yet. Choose Chatterbox in Settings."
     exit 1
   fi
-  python3 "$ROOT/core/downloads.py" voice 2>>"$LOGS/setup.log" || download_failed "Her voice" "$?"
+  python3 "$ROOT/core/downloads.py" voice 2>>"$LOGS/setup.log" || download_failed "The voice" "$?"
 }
 
 codex_later() {  # The second Worker program serves no first reply (ChatGPT's own sign-in needs none of it): it comes after
@@ -4419,6 +4516,7 @@ case "${1:-}" in
     for project in "$ROOT" "$ROOT/speech/tts"; do
       [ "$project" = "$ROOT" ] && envname=main || envname=voice
       if [ "$envname" = voice ] && [ -n "${SMALL_MAC_TIER:-}" ] && ! local_voice; then continue; fi
+      [ -x "$VX_UPDATE_ENVS/$envname/bin/python" ] || rm -rf "$VX_UPDATE_ENVS/$envname"  # (one a power cut left half made: uv refuses it every time)
       UV_PROJECT_ENVIRONMENT="$VX_UPDATE_ENVS/$envname" uv sync --link-mode clone --project "$project" --locked --no-editable --compile-bytecode --quiet
       rm -rf "$project/.venv"; ln -s "$VX_UPDATE_ENVS/$envname" "$project/.venv"
     done
@@ -4447,7 +4545,7 @@ case "${1:-}" in
     if [ "$STT" != off ] || [ "${STT_AUTO:-}" = 1 ]; then python3 "$ROOT/core/downloads.py" hearing || echo "  hearing: not here yet, fetched at the start"; fi
     small_voice
     # (She hears at once after the switch. Too little space for it never holds an update back: her start fetches it.)
-    if [ "$STT" = mac_local ]; then python3 "$ROOT/core/downloads.py" ears || true; fi
+    if local_hearing mac_local; then python3 "$ROOT/core/downloads.py" ears || true; fi
     first_load ;;  # (last, with every file there: the version in use goes on meanwhile)
   update-health)  # After a switch whose start stopped at the person's own step (a sign-in, a key): the release's own
     # parts and page, judged from their final folder, with no mind asked. Exit 0 only when each loads and the page answers.
@@ -4477,7 +4575,10 @@ case "${1:-}" in
     esac ;;
   first-look) load_profile "${2:?}" assess; first_look ;;
   setup-catalog) PYTHONDONTWRITEBYTECODE=1 "$ROOT/.venv/bin/python" -c 'import json; from settings import setup_catalog; print(json.dumps(setup_catalog()))' ;;
-  setup-hearing) load_profile "${2:?}" check running; prepare_hearing ;;
+  first-hearing) load_profile "${2:?}" check running; first_hearing ;;
+  setup-hearing) load_profile "${2:?}" check running
+    stop first-hearing  # (somebody may speak from now on: what is still to come, comes at full speed)
+    prepare_hearing ;;
   setup-later) load_profile "${2:?}" check running; setup_later ;;
   first-load) load_profile "${2:?}" assess; first_load ;;
   first-workers) load_profile "${2:?}" assess

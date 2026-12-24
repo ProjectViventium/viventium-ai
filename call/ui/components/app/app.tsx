@@ -26,7 +26,8 @@ import { useSpeakerOff } from '@/hooks/use-speaker';
 import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
 import { EARLY, ONE_CHANNEL, endsAsSheListens } from '@/lib/first-words';
-import { holdMicrophoneWish } from '@/lib/microphone-wish';
+import { MICROPHONE_FAILED } from '@/lib/live';
+import { holdMicrophoneWish, opensAnew, sayMicrophoneGone } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
 import { SAY, claimResult, open, ready } from '@/lib/start-call';
@@ -193,6 +194,16 @@ export function App({
       ]),
     [ownRoom]
   ); // (an off tap wins: lib/microphone-wish.ts)
+  useEffect(() => opensAnew(ownRoom.localParticipant), [ownRoom]);
+  useEffect(
+    () =>
+      sayMicrophoneGone(ownRoom.localParticipant, () =>
+        window.dispatchEvent(
+          new CustomEvent(MICROPHONE_FAILED, { detail: new DOMException('', 'NotFoundError') })
+        )
+      ),
+    [ownRoom]
+  );
   const forget = useCallback(() => {
     pass.current = '';
     keepPass('');
@@ -313,12 +324,12 @@ export function App({
     if (bridge && (onCall || window.vivCallActive)) return;
     if (away || joining.current || retryTimer.current !== undefined) return;
     if (failures.current >= MOST_FAILURES) {
-      if (bridge && !window.vivDraft) {
+      if (bridge && !window.vivDraft && !window.vivStays) {
         bridge.postMessage('lost');
         return;
       }
       if (bridge) {
-        setProblem('Reconnecting. Your draft is still here.');
+        setProblem(window.vivDraft ? 'Reconnecting. Your draft is still here.' : SAY.failed);
         failures.current = 0;
         retryTimer.current = window.setTimeout(() => {
           retryTimer.current = undefined;
@@ -367,6 +378,7 @@ export function App({
             deadline = window.setTimeout(() => request.abort(), 60_000);
           }
           if (look?.here === 'unpaired') {
+            bridge?.postMessage({ said: '[]' }); // (a Mac that no longer knows this phone: nothing said there stays on it)
             if (bridge && window.vivDraft) {
               needsPairing = true;
               return 'refused';
@@ -397,6 +409,7 @@ export function App({
         if (
           bridge &&
           !window.vivDraft &&
+          !window.vivStays &&
           !window.vivCallActive &&
           (signal.aborted || said === SAY.failed)
         ) {
@@ -404,7 +417,9 @@ export function App({
           return;
         }
         setProblem(needsPairing ? SAY.unpaired : said);
-        later(bridge && said === SAY.failed && window.vivDraft ? 900 : AGAIN_MS);
+        later(
+          bridge && said === SAY.failed && (window.vivDraft || window.vivStays) ? 900 : AGAIN_MS
+        );
         return;
       }
       setProblem('');

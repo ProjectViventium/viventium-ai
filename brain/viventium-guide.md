@@ -6,7 +6,7 @@ Viventium AI is a personal AI that lives on your Mac, an extension of you. Its L
 
 ## Settings
 
-Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In System, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings.
+Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In Accounts, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings.
 
 ## Controls
 
@@ -35,6 +35,6 @@ An online Worker can receive the task and the context or files it needs. A conne
 ## What is new
 
 Signed release builds can update in the background. Preparation keeps the current version running. The runtime
-waits for calls and work to finish, keeps a checked backup and checks its parts and mind after the switch. A failed
+waits for calls and work to finish, and checks its parts and mind after the switch. A failed
 update returns to the previous version. Settings → This Mac shows the version and a reason when an update must wait.
 The release's short change notes are in `brain/whats-new.md`.

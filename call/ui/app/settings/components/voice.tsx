@@ -34,10 +34,20 @@ export function Voice({ settings, save }: { settings: Settings; save: Save }) {
     hint: settings.parts[part].hint,
     options: settings.parts[part].options,
     chosen: settings.choices[part].id,
-    choose: (option: { id: string }) =>
-      save({ [part]: { id: option.id } }, (s) => ({
+    // (voice: one of Grok's, picked in its row. It is the same on each row of Grok's.)
+    choose: (option: { id: string }, voice?: string) =>
+      save({ [part]: { id: option.id, ...(voice && { voice }) } }, (s) => ({
         ...s,
         choices: { ...s.choices, [part]: { id: option.id } },
+        parts: !voice
+          ? s.parts
+          : {
+              ...s.parts,
+              [part]: {
+                ...s.parts[part],
+                options: s.parts[part].options.map((o) => (o.voices ? { ...o, voice } : o)),
+              },
+            },
       })),
   });
   return (

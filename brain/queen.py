@@ -1397,6 +1397,9 @@ class _GrokPlan(_OnlineMind):
         stream = _counted(super().chat(**kwargs) if self._backed else openai.responses.LLM.chat(self, **kwargs))
         ask = stream._run_impl
         budget = stream._conn_options.timeout
+        # (how long it may be silent once taken is said here and by the step: LiveKit's own clock on silence is the ask's
+        # time, 10 s, and broke a mind that thinks without a sign off long before QUEEN_ALONE_WAIT)
+        stream._idle_timeout = lambda: max(budget, QUEEN_IDLE_WAIT)
         background = accounts.BACKGROUND_WRITE.get()
 
         async def fresh() -> None:
@@ -2718,7 +2721,7 @@ def _conversation_text(lines: list[tuple[str, float | None]], unreadable: str, r
 # sends the file itself (before, a PDF arrived as a 127.0.0.1 link the phone could not open).
 LOCAL_LINK = re.compile(r"\[([^\]]*)\]\(https?://(?:127\.0\.0\.1|localhost)[:/][^)]*\)|https?://(?:127\.0\.0\.1|localhost)[:/]\S*")
 
-CONNECT_WORKER = "Connect Claude or Codex in Settings under System, then ask again."
+CONNECT_WORKER = "Connect Claude or ChatGPT in Settings, Accounts, then ask again."
 WORKER_SIGN_IN_NOTICE = f"No background work started. {CONNECT_WORKER}"
 
 
@@ -2985,7 +2988,8 @@ async def one_word(llm, system: str, words: str, wait: float | None = None) -> s
 
 # The last words of a hand-off's result: the job is recorded before the Worker is admitted. Its last sentence is the Worker's
 # own rule (brain/worker.md), so her first words do not promise a send that waits for their yes.
-JUST_STARTED = (" In your own words, state only that you have taken on the request as background work. "
+TAKEN_ON = " In your own words, state only that you have taken on the request as background work."
+JUST_STARTED = (f"{TAKEN_ON} "
                 "Acknowledge it briefly and plainly in fresh words. Save any joke for the result unless they ask for one now. "
                 "It is your own background work, accepted just now: nothing is opened, made, found or done yet. "
                 "Wait for a separate status or result before saying the Worker has begun or finished. "
@@ -2996,6 +3000,9 @@ JUST_STARTED = (" In your own words, state only that you have taken on the reque
 # How long after their words the check may still start their work, when her own words came first (Queen._late), and how long
 # the check itself may take: it never holds her reply, so it can wait for a cold or busy server.
 LATE = 10.0
+# How long her own mind may take for one word when a check is asked of it behind her reply (Queen._own_word): nobody waits for
+# this answer, so it may take longer than LATE.
+AGAIN = 25.0
 # How long her first words may wait for the check, from when it was asked, where her mind does not decide its own tools:
 # main's measured 0.7 s (HANDS_WAIT before). Without it, on this Mac's model the check's "act" came after her first
 # words, which had refused, so nothing started (her hand-off started on far fewer asks than on main). Never more: a verdict later than this goes to the late path, and her own hand-off never waits.
@@ -3011,6 +3018,8 @@ CHANGE_CHECK = ("Change check (hands=change, tool_calls=0): your last reply chan
                 "Call the appropriate tool now if a change was requested, or correct any claim that you changed it. "
                 "Do not repeat an acknowledgement or claim a change without its tool. "
                 "If you already asked a needed question or gave an honest status answer, call no_reply.")
+# Her own tools that only look: a reply that called no other has begun nothing and changed nothing (Queen._behind_looks).
+LOOKS = ("recall", "read_file", "read_viventium_guide", "list_workers", "list_schedules")
 CHANGES = ("update_worker", "cancel_job", "list_workers", "no_reply")  # what can answer it, where a call is asked for
 CHANGE_CALL_WAIT = 20.0  # s for that call; then, or after CHANGE_CALL_TEXT characters of anything else, she is asked freely
 CHANGE_CALL_TEXT = 400
@@ -3619,7 +3628,9 @@ class Workers(Toolset):
             # when it simply started: a queue, Workers being started again, or a job saved before, is still hers to say.
             spoke = await _answered(ctx, f'Job {job} for "{shown}" is accepted (you were cut off telling them).')
             promised = fresh and not queued and job in getattr(queen, "promised_for_her", ())
-            return ToolResult(f"{status} its result will reach you as a note. A new job needs its own hand_off_to.{JUST_STARTED}",
+            # (Workers being started again: more than that is to be said, COMING_BACK)
+            last = JUST_STARTED.removeprefix(TAKEN_ON) if away else JUST_STARTED
+            return ToolResult(f"{status} its result will reach you as a note. A new job needs its own hand_off_to.{last}",
                               reply_required=away or not spoke and not promised)
 
         async def hand_off_to(ctx: RunContext) -> ToolResult:
@@ -6046,6 +6057,16 @@ class Queen(Agent):
             await utils.aio.cancel_and_wait(reading, running)
             delivery.instructions.reset(token)
 
+    def _can_use(self, tools) -> list:
+        """Her tools without those that can do nothing now: the Workers' sign-in where none is needed, and sending a file
+        again while none was sent. (A call to a tool that can do nothing now costs a second round before her first word.) The
+        same for a request and what is read ahead of it, so that reading is of use."""
+        out = set() if getattr(self, "_worker_sign_in_required", False) else {"worker_sign_in_told"}
+        ids = {getattr(tool, "id", "") for tool in tools or ()}
+        if "resend_file" in ids and not attachments.recent_offers():
+            out.add("resend_file")
+        return [tool for tool in tools or () if getattr(tool, "id", "") not in out]
+
     def _read_ahead(self) -> None:
         """Have her local model read the conversation so far, right after a reply, so her next answer only has
         to read your new words. Her model server (Ollama 0.40 on this model) can reuse what it has read only up
@@ -6072,9 +6093,7 @@ class Queen(Agent):
                 # Her full tools, as an answer to your words gets them (a greeting is sent with fewer, and what
                 # the server read with other tools is of no use to the next answer).
                 activity = getattr(self, "_activity", None)
-                tools = lk_llm.ToolContext(activity.tools).flatten() if activity is not None else self._tools_sent
-                if not self._worker_sign_in_required:
-                    tools = [tool for tool in tools or () if tool.id != "worker_sign_in_told"]
+                tools = self._can_use(lk_llm.ToolContext(activity.tools).flatten() if activity is not None else self._tools_sent)
                 if not own and self._near is None:
                     self._near = _mind_backup("local")
                 async with (self.session.llm if own else self._near).chat(chat_ctx=chat, tools=tools, extra_kwargs={"max_tokens": 1}) as stream:
@@ -6093,14 +6112,14 @@ class Queen(Agent):
             saved = getattr(self, "_plan_speeches", {})
             if speech in saved:
                 approval = saved[speech]
-            elif self.mode == "call":
+            else:  # (a spoken turn of theirs has its own yes; their microphone may be off again by now)
                 user = next((item for item in reversed(chat_ctx.items)
                              if item.type == "message" and item.role == "user"), None)
                 admissions = getattr(self, "_plan_turns", {})
                 approval = admissions.pop(getattr(user, "created_at", None), None)
-                if approval is None and self._preemptive(speech):
+                if approval is None and self.mode == "call" and self._preemptive(speech):
                     approval = plan_auth.capture(plan_auth.Purpose.TURN, attended=True)
-                if speech is not None:
+                if speech is not None and (approval is not None or self.mode == "call"):
                     saved[speech] = approval
         # (nobody waits in silence: a reply its caller marked, reply_nobody_waits, or a reply to the person's own words
         # typed or on Telegram, which gets the fresh ask, FRESH_GRACE; a spoken call and anything else keep their timing)
@@ -6166,8 +6185,7 @@ class Queen(Agent):
         first_greeting = self.first_speech is not None and speech is self.first_speech
         if speech in self._direct_replies:
             tools = [tool for tool in tools if tool.id != "no_reply"]
-        if not getattr(self, "_worker_sign_in_required", False):
-            tools = [tool for tool in tools if getattr(tool, "id", "") != "worker_sign_in_told"]
+        tools = Queen._can_use(self, tools)
         if self.turn_words(speech) or getattr(self, "_woken_for", None):  # (her own work at a moment of her own only:
             tools = [tool for tool in tools if getattr(tool, "id", "") != "look_into"]  # their words raise the flag)
         drafted = self._drafts.get(getattr(speech, "id", None) or "")
@@ -6477,13 +6495,13 @@ class Queen(Agent):
                 return
             offered = [t for t in tools if getattr(t, "id", "") != "hand_off_to"] if choice in ("answer", "change") else tools
             self.record("hands", choice=choice, when="before her reply")
-            called = False
+            called = False  # (an answer is looked at again behind a call too: it may have been a look alone, _behind_looks)
             async with contextlib.aclosing(bounded(Agent.default.llm_node(self, chat_ctx, offered, model_settings))) as stream:
                 async for chunk in self._unbracketed(stream):
                     called |= bool(getattr(getattr(chunk, "delta", None), "tool_calls", None))
                     yield chunk
-            if choice in ("change", "answer") and not called:  # (an answer: her words still never claim work unstarted)
-                self._verdict_late(gate, question, {"handed": False}, when="after her step")
+            if choice == "answer" or choice == "change" and not called:  # (an answer: her words still never claim work unstarted)
+                self._verdict_late(gate, question, {"handed": False, "called": called}, when="after her step")
             return
         draft = bounded(Agent.default.llm_node(self, chat_ctx, tools, model_settings))
         first = asyncio.ensure_future(draft.__anext__())
@@ -6576,7 +6594,8 @@ class Queen(Agent):
         tool call, correct what the user heard. The promise itself gives no authority to start a job. An "answer"
         whose reply still says the work is under way, with no call: corrected the same way, and their ask kept owed
         (unstarted_note in their next turn's notes, and the next check), so her words never stand as work started;
-        unless work of theirs was running at the turn (the check saw it): her words may be about that work."""
+        unless work of theirs was running at the turn (the check saw it): her words may be about that work.
+        A reply with a call is judged by the words behind it, and only where every call was a look of her own (_behind_looks)."""
         speech = self._words.get("speech") if self._words.get("turn") == gate["turn"] else None
         left = gate["at"] + LATE - time.monotonic()
         if speech is not None and left > 0:
@@ -6623,7 +6642,9 @@ class Queen(Agent):
             if choice == "act":
                 self._owe(gate["words"], "dropped")
             return
-        if choice in ("", "answer") and (calls or not hers):
+        if choice in ("", "answer") and calls:
+            return await self._behind_looks(gate, choice, speech, calls)
+        if choice in ("", "answer") and not hers:
             return
         if choice == "answer":  # (once a turn: each step of her reply without a call ends here)
             if self._words.get("answer_checked"):
@@ -6670,11 +6691,48 @@ class Queen(Agent):
                 # silence; while work of theirs runs, her words may have been about that)
                 await self.session.say("I didn't start the background job.")
             return
+        self._start_late(gate)
+
+    def _start_late(self, gate: dict) -> None:
         reply = self._reply()  # (it answers the same turn: turn_words gives their words to its hand-off)
         self._late_hand, self._late_why, self._late_for = gate["words"], "late", reply.id
         self._words["late"] = reply
         reply.add_done_callback(lambda done: self._late_unrun(done, gate["words"]))
         self.record("hands", late="started")
+
+    async def _behind_looks(self, gate: dict, choice: str, speech, calls: list) -> None:
+        """A reply that only looked something up itself and then ended in a promise ("I'll look through your notes."): nothing
+        follows such words by itself, and they wait. Only what she said behind her last look is judged, never the words it began
+        with. A promise there: her own mind is asked the check once more, and only its "act", from their words, starts the
+        work; otherwise their ask stays owed, and only words that say work is under way are corrected aloud ("I'll remember that"
+        is a promise too, and a true one). Whatever they say meanwhile comes first."""
+        last = max(call.created_at for call in calls)  # (by time: words said with a call are added behind it, once spoken)
+        hers = " ".join((i.text_content or "").strip() for i in speech.chat_items
+                        if i.type == "message" and i.role == "assistant" and i.created_at > last and (i.text_content or "").strip())
+        if not hers or any(call.name not in LOOKS for call in calls) or self._words.get("answer_checked"):
+            return
+        self._words["answer_checked"] = True
+        still = [job for job in jobs.open_jobs() if "result" not in job]
+        about = _still_running(still) if still else ""
+        word = await self._said_started(gate["words"], hers, retry=not choice, what=PROMISED, about=about)
+        if not word and choice:
+            word = await self._said_started(gate["words"], hers, retry=True, what=PROMISED, about=about)  # (no answer: once more)
+        if word != "yes" or speech.interrupted or self.turn != gate["turn"]:
+            return
+        again = await self._hands_again(gate)
+        if speech.interrupted or self.turn != gate["turn"]:
+            if again == "act":
+                self._owe(gate["words"], "he spoke again meanwhile")
+        elif again == "act":
+            self._start_late(gate)
+        elif gate.get("running"):
+            self.record("hands", late="kept", why="their work was running: her words may speak of it")
+        else:
+            self._owe(gate["words"], "her words behind her looks promised it; the check said " + (again or "nothing"))
+            word = await self._said_started(gate["words"], hers, retry=not choice, what=UNDER_WAY, about=about)
+            if word == "yes" and not speech.interrupted and self.turn == gate["turn"]:
+                self.record("hands", late="corrected", why="her words behind her looks said it started")
+                await self.session.say("I didn't start the background job.")
 
     async def _said_started(self, words: str, reply: str, *, retry: bool, what: str = "", about: str = "") -> str:
         system, talk = said_question(what or STARTED, f'They asked: "{words}"' + (f"\n\n{about}" if about else ""), reply)
@@ -6691,9 +6749,10 @@ class Queen(Agent):
         chat.add_message(role="system", content=system)
         chat.add_message(role="user", content=talk)
         try:
-            async with asyncio.timeout(LATE), mind.chat(chat_ctx=chat, tools=[],
-                    conn_options=APIConnectOptions(timeout=LATE, max_retry=0)) as stream:
-                answer = "".join([chunk.delta.content or "" async for chunk in stream if chunk.delta])
+            with nobody_waiting(AGAIN, later=False):  # (the mind that answers them, alone: a miss sets nothing aside)
+                async with asyncio.timeout(AGAIN), mind.chat(chat_ctx=chat, tools=[],
+                        conn_options=APIConnectOptions(timeout=AGAIN, max_retry=0)) as stream:
+                    answer = "".join([chunk.delta.content or "" async for chunk in stream if chunk.delta])
             return answer.strip().strip("\"'.,").lower()
         except Exception as error:  # noqa: BLE001 (an unavailable mind leaves the usual judge available)
             log.debug("a quick question to her own mind had no answer: %s", type(error).__name__)
@@ -8589,7 +8648,8 @@ class Queen(Agent):
                 await _tell_quiet(self, "wing", text, new_message.id)
                 raise StopResponse()
             before = {item.id for item in turn_ctx.items}
-            await self.prepare(turn_ctx, text, new_message.created_at, attended=self.mode == "call", turn_id=new_message.id)
+            await self.prepare(turn_ctx, text, new_message.created_at, turn_id=new_message.id,
+                               attended=self.mode == "call" or self.call_mode == "talk")  # (said to her, the microphone off since)
             self._adopt(turn_ctx, before, new_message)
         finally:
             feelings._end_speech(self.call_id)
@@ -9440,15 +9500,19 @@ PLAN_NO = {"limited": "limited", "refused": "refused", "unauthorized": "sign_in"
            "revoked": "sign_in", "scope_missing": "sign_in"}
 
 
-def plan_resting_words(failed=0, now=None) -> str:
+def plan_resting_words(failed=0, now=None, asked=True) -> str:
     """Why there is no reply when her mind runs on his plan, that plan is found resting (core/accounts, typed: at its
     limit, needing its sign-in, refused) and no backup can answer for it (none declared, or none this Mac can run):
     no paid key takes its place unless he chose it, so she says so plainly, in the start's own sentence (accounts.plans_out),
     each of their next subscriptions found so named too. "" otherwise. failed: how often in a row
     there was no answer, the start's own finding counted: from the second on, a declared backup cannot answer either.
-    now: what a plan's provider said of it just now ({"chatgpt_plan": "limited"}), known before it is kept."""
+    now: what a plan's provider said of it just now ({"chatgpt_plan": "limited"}), known before it is kept.
+    asked: whether anybody waits for this reply (mind_silent_words)."""
     provider = os.environ.get("QUEEN", "")
-    if provider not in accounts.PLAN_NAMES or _mind_backup_available(provider) and failed + accounts.mind_down() < 2:
+    if provider not in accounts.PLAN_NAMES:
+        return ""
+    silent = failed + accounts.mind_down()
+    if _mind_backup_available(provider) and silent < 2:
         return ""
     now, found, known = now or {}, {}, accounts.states()
     for name in dict.fromkeys((provider, *NEXT)):
@@ -9458,11 +9522,21 @@ def plan_resting_words(failed=0, now=None) -> str:
         elif need and accounts.resting(need):
             last = known.get(accounts.route(need), {})
             found[name] = "out" if last.get("out") else str(last.get("state", ""))
-    # (that a plan is at its limit until then, only when none of theirs is left that may answer at the next try: beside one
-    # that only failed just now, a person was told to wait for hours)
-    if provider not in found or "limited" in found.values() and not found.keys() >= {provider, *NEXT}:
+    # (that a plan is at its limit until then, or has nothing left, only when none of theirs is left that may answer at the
+    # next try: beside one that only failed just now, nobody is told to wait for hours, nor to connect another account
+    # while the line is cut. Failed again, and this Mac online: both are named)
+    if provider not in found:
         return ""
-    return accounts.plans_out(found, first_reset(found))
+    # (a Claude nobody is signed in to is none of theirs: its program alone came with Viventium AI. A limit is somebody's)
+    nobodys = provider != fastmind.PROVIDER and fastmind.nobodys()
+    if nobodys and found.get(fastmind.PROVIDER) == "sign_in":
+        del found[fastmind.PROVIDER]
+    if {"limited", "out"} & set(found.values()) and (failing := [name for name in NEXT if name not in found and not _turned_off(KEY_OF[name])
+                                                                 and not (name == fastmind.PROVIDER and (nobodys or fastmind.signed_out()))]):
+        if silent < 2 or mac_offline():
+            return ""
+        found.update(dict.fromkeys(failing, "down"))
+    return accounts.plans_out(found, first_reset(found), asked=asked)
 
 
 def mac_offline() -> bool:
@@ -9519,7 +9593,7 @@ def mind_silent_words(streak: int, *, speech=None, asked: bool = True) -> str:
     # (an online mind with this Mac offline: before, she only said to ask again, and never what was missing. With a backup
     # on this Mac, which needs no connection, that is not why there is no reply)
     mind = os.environ.get("QUEEN", "ollama")
-    if typed := plan_resting_words(failed=streak):  # (her backup did not answer again either)
+    if typed := plan_resting_words(failed=streak, asked=asked):  # (her backup did not answer again either)
         return typed if asked or streak < 3 else ""  # (said once)
     if mind != "ollama" and _mind_backup_available(mind) != "local" and mac_offline():
         return ("This Mac is not online, and Viventium AI's mind needs a connection, so there is no reply. It answers again "
@@ -10134,7 +10208,7 @@ def own_setup(*, worker_sign_in_required: bool = False) -> str:
 
         def named(part: str, **match: str) -> dict | None:
             return next((o for o in parts[part]["options"]
-                         if all(o.get("env", {}).get(k) == v for k, v in match.items())), None)
+                         if all(o.get("env", {}).get(k, "") == v for k, v in match.items())), None)
 
         def where(option: dict) -> str:
             return "on this Mac" if option["where"] == "mac" else f"from {option['provider']}, online"
@@ -10152,14 +10226,15 @@ def own_setup(*, worker_sign_in_required: bool = False) -> str:
                 others.append(f"{backup['model']} on this Mac")
             if others and mind["where"] != "mac":
                 said.append(f"When it does not answer, {', then '.join(others)} answers for you.")
-        if ears := named("listen", STT=env.get("STT", "")):
+        from core.which_hearing import resolve as hears  # (where Whisper was too slow, another one hears by now)
+        if ears := named("listen", STT=hears({"STT": "", **env})["STT"]):
             said.append(f"Your ears: {ears.get('title') or ears['model']} ({where(ears)}).")
-        if voice := named("talk", TTS=env.get("TTS", "")):
+        if voice := named("talk", TTS=env.get("TTS", ""), TTS_THROUGH=env.get("TTS_THROUGH", "")):
             one = env.get("TTS_VOICE", "").title() if sounds.xai_selected() else ""  # (Grok has more voices than Eve)
             said.append(f"Your voice: {one or voice.get('title') or voice['model']} ({where(voice)}).")
         if worker_sign_in_required:
             said.append("No Worker can run background jobs or create files on this Mac yet. To enable Workers, "
-                        "the user can connect Claude or Codex in Settings under System. "
+                        "the user can connect Claude or ChatGPT in Settings, Accounts. "
                         "The app shows the sign-in steps when it refuses a hand-off. If your reply already gives those steps, "
                         "use worker_sign_in_told in the same step as those words.")
     except Exception:  # noqa: BLE001

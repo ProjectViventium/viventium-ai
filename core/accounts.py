@@ -247,7 +247,7 @@ def status_meant(status: int, error) -> int:
 PLAN_NAMES = {"chatgpt_plan": "ChatGPT plan", "claude_plan": "Claude plan", "xai_plan": "Grok plan"}
 CONNECT = "connect another account in Settings, Accounts."
 PLANS_SAID = (("out", "has nothing left right now", "have nothing left right now"), ("limited", "is at its limit", "are at their limits"), ("refused", "refused this", "refused this"),
-              ("sign_in", "needs you to sign in again", "need you to sign in again"))
+              ("sign_in", "needs you to sign in again", "need you to sign in again"), ("down", "is not answering", "are not answering"))
 
 
 def out_or(failure_class: str) -> str:
@@ -265,16 +265,22 @@ def when(end, dated=False) -> str:
     return time.strftime("%b %-d at %-I:%M %p" if day else "at %-I:%M %p", time.localtime(end))
 
 
-def plans_out(found: dict, end: float = 0, dated=False) -> str:
+def plans_out(found: dict, end: float = 0, dated=False, asked=True) -> str:
     """found: each plan that cannot answer ("xai_plan") and why (out_or()), in their order; end: the first reset among
     them, where each provider gave one (dated: when()). "" when it names none. A limit resets by itself, so nobody is sent
-    to connect or buy anything for it; a sign-in beside it helps at once."""
+    to connect or buy anything for it; a sign-in beside it helps at once, and so may one that only failed just now
+    ("down"): no time is said then, and alone it is no reason (""). asked: whether they asked for this reply, so that asking
+    again is theirs to do."""
+    if set(found.values()) <= {"", "down"}:
+        return ""
     parts = []
     for state, one, more in PLANS_SAID:
         names = [f"your {PLAN_NAMES[plan]}" for plan, why in found.items() if why == state and plan in PLAN_NAMES]
         if names:
             parts.append(" and ".join(filter(None, (", ".join(names[:-1]), names[-1]))) + f" {more if names[1:] else one}")
     said = " and ".join(parts)
+    if said and "down" in found.values():
+        return f"{said[0].upper()}{said[1:]}: {'ask again, or ' if asked else ''}{CONNECT}"
     if said and "limited" in found.values() and "sign_in" not in found.values():
         who, whose = ("It", "its") if len(found) == 1 else ("Viventium AI", "a")
         return f"{said[0].upper()}{said[1:]}. {who} answers again {when(end, dated) or f'once {whose} limit resets'}."
@@ -336,7 +342,7 @@ def mind_down() -> bool:
     her agent's start (logs/agent.pid, written as it starts) and newer than her last answer on any channel. Its
     structure only, never its words."""
     from speech import live
-    logs = live.home() / "logs"
+    logs = live.data("logs", live.home())  # (an installed copy's are in the home beside its code)
     try:
         said = (logs / "mind-answer").read_text().splitlines()
         written = (logs / "mind-answer").stat().st_mtime
@@ -375,7 +381,7 @@ def _epoch(value) -> float | None:
 
 
 def down(name: str, failure_class: str = "", seen: float | None = None, by: str = "", until=None,
-         alone: bool = False) -> None:
+         alone: bool = False, whose: str = "") -> None:
     """This account was found not answering (a Worker's route down, the mind set aside), as of now. seen (a sign-in Light
     makes itself, OWN, whose finding is kept behind the answer): when it was found; a finding older than its last answer
     is dropped, never written over it. by: what found it, where not a turn of her mind's ("voice": her voice's own
@@ -383,7 +389,8 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
     until: when its provider said it answers again (a limit's reset, as xPerfect kept it: resting). Found again in the
     same state, it keeps what it had: the reset already known (a finding without a time never erases a later one) and
     whether it was told (tell_once); another state starts afresh. A program's own trouble (PROGRAM) is kept for the
-    program, never against an account of it. alone: found by a run nobody asked for (ALONE)."""
+    program, never against an account of it. alone: found by a run nobody asked for (ALONE). whose: the person and
+    workspace it was found for, where the program named them (a hash, codex_plan)."""
     if failure_class in PROGRAM:
         with _locked() as known:
             known["program:" + name.partition("@")[0]] = {"state": "down", "seen": time.time()}
@@ -409,6 +416,7 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
                       **({"out": True} if failure_class == OUT else {}),
                       **({"by": by} if by else {}), **({"of": harness} if harness in PLANS else {}),
                       **({"until": max(ends)} if ends else {}),
+                      **({"whose": whose or last["whose"]} if whose or same and last.get("whose") else {}),
                       **({"told": last["told"]} if same and last.get("told") else {}),
                       **({"probed": last["probed"]} if same and last.get("probed") else {})}
 

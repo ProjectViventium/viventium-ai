@@ -1,0 +1,139 @@
+/* Grok's voices, inside the one row they belong to (voices.tsx): its name opens them in place. */
+.vs-opt[data-voices='true'] {
+  flex-wrap: wrap;
+  row-gap: 0;
+}
+.vs-voice-open {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 8px;
+}
+.vs-voice-open::after {
+  /* a finger-sized target around a short name */
+  content: '';
+  position: absolute;
+  inset: -9px -10px;
+}
+.vs-voice-open svg {
+  width: 15px;
+  height: 15px;
+  color: var(--soft);
+  transition: rotate var(--reveal) var(--ease);
+}
+.vs-voice-open:hover svg {
+  color: var(--text);
+}
+.vs-voice-open[aria-expanded='true'] svg {
+  rotate: 180deg;
+}
+.vs-voice-open:focus-visible,
+.vs-voice:has(> .vs-voice-pick:focus-visible) {
+  outline: 2px solid var(--select);
+  outline-offset: 2px;
+}
+.vs-voices {
+  flex: 1 0 100%;
+  min-width: 0;
+  cursor: default;
+}
+.vs-voices-in {
+  padding: 12px 0 2px;
+}
+.vs-voices-few {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(176px, 1fr));
+  gap: 4px;
+}
+.vs-voice {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 6px 8px 6px 6px;
+  border-radius: 12px;
+  transition: background var(--respond) ease;
+}
+.vs-voice:hover {
+  background: var(--inner-2);
+}
+.vs-voice .vs-play {
+  width: 30px;
+  height: 30px;
+}
+.vs-play[data-waiting='true'] svg {
+  animation: vs-voice-wait 0.9s ease-in-out infinite alternate;
+}
+@keyframes vs-voice-wait {
+  to {
+    opacity: 0.25;
+  }
+}
+.vs-voice-pick {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 34px;
+  text-align: left;
+  outline: none;
+}
+.vs-voice-pick > span {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.vs-voice-pick .vs-name {
+  font-size: 14px;
+}
+.vs-voice-pick small {
+  font-size: 12.5px;
+  line-height: 1.25;
+  color: var(--soft);
+}
+.vs-voice-pick svg {
+  flex: none;
+  width: 15px;
+  height: 15px;
+}
+.vs-voices-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+  padding: 0 4px 0 6px;
+}
+.vs-voices-foot > .vs-co-link {
+  margin-left: auto;
+}
+.vs-opt-side > .vs-missing {
+  align-self: center; /* (on one line with the play button beside it) */
+}
+/* On a phone's width what a row asks for stands under its words, in line with them, instead of squeezing them. */
+@media (max-width: 520px) {
+  .vs-opt:has(> .vs-opt-side > :is(.vs-act, .vs-co-acts, a.vs-missing, .vs-missing[data-long])) {
+    flex-wrap: wrap;
+  }
+  .vs-opt:has(> .vs-opt-side > :is(.vs-act, .vs-co-acts, a.vs-missing, .vs-missing[data-long]))
+    > .vs-opt-side {
+    flex-basis: 100%;
+    margin-top: 8px;
+    padding-left: 53px;
+  }
+  .vs-opt > .vs-opt-side > .vs-co-acts {
+    margin-left: 0;
+  }
+  .vs-opt > .vs-opt-side > [role='radio'] {
+    margin-left: auto; /* (its tick where every other row has it) */
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vs-play[data-waiting='true'] svg {
+    animation: none;
+    opacity: 0.4;
+  }
+}

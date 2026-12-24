@@ -417,6 +417,19 @@
   width: 7px;
   height: 7px;
 }
+/* (the mode is simply on at the tap; that she is still on her way is shown only once it has taken two seconds) */
+.vx-mode-choices button svg,
+.vx-phone-modes button[aria-busy='true'] svg {
+  animation:
+    vx-wait-in 180ms ease-out 2s backwards,
+    spin 1s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vx-mode-choices button svg,
+  .vx-phone-modes button[aria-busy='true'] svg {
+    animation: vx-wait-in 180ms ease-out 2s backwards;
+  }
+}
 .vx-mode-choices button[aria-pressed='true'] {
   color: var(--chat-ink);
   background: var(--chat-glass);
@@ -938,8 +951,11 @@ html[data-box-glass] .vx-chat .vx-composer {
   opacity: 1;
 }
 .vx-phone-modes button[aria-busy='true'] svg {
-  width: 13px;
-  height: 13px;
+  position: absolute;
+  top: calc(50% - 3.5px);
+  left: 4px;
+  width: 7px;
+  height: 7px;
 }
 html[data-viv-phone] .vx-conversation:has(textarea:focus) {
   grid-template-rows: min(88px, 22%) minmax(0, 1fr) auto;
@@ -974,4 +990,13 @@ html[data-viv-phone] .vx-chat[data-on-call] :is(.vx-call-controls, .vx-starter) 
 html[data-viv-phone] .vx-chat[data-on-call] .vx-phone-tools,
 html[data-viv-call] .vx-phone-tools {
   display: none;
+}
+/* Sent, and not hers yet after a moment: a little paler until it is. */
+[data-unsent] {
+  animation: vx-unsent 0.2s 1.5s forwards;
+}
+@keyframes vx-unsent {
+  to {
+    opacity: 0.65;
+  }
 }

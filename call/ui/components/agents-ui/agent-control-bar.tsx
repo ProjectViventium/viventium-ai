@@ -16,7 +16,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { type MotionProps, motion } from 'motion/react';
-import { useChat, useRoomContext } from '@livekit/components-react';
+import { useRoomContext } from '@livekit/components-react';
 import { AgentDisconnectButton } from '@/components/agents-ui/agent-disconnect-button';
 import { AgentTrackControl } from '@/components/agents-ui/agent-track-control';
 import {
@@ -25,7 +25,7 @@ import {
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
 import { useConversationDraft } from '@/components/app/conversation-draft';
-import { HEARING_COMES, NO_HEARING, useHearing } from '@/components/app/mind-line';
+import { HEARING_COMES, cannotHear, useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import {
@@ -34,7 +34,6 @@ import {
   usePublishPermissions,
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
-import { DeliveryUnconfirmed, chatReceipt } from '@/lib/chat-receipt';
 import { type FirstWords, firstWords } from '@/lib/first-words';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
@@ -107,17 +106,14 @@ const MOTION_PROPS: MotionProps = {
 
 interface AgentChatInputProps {
   chatOpen: boolean;
-  /** Viventium has not joined yet (a typed chat): nothing can be sent to nobody, and the box says it waits. */
+  /** Viventium has not joined yet (a typed chat): what is sent stands in the conversation and goes to her when she is. */
   waiting?: boolean;
+  /** This page can no longer reach their Mac by itself (its pairing was removed): nothing is sent from it. */
+  closed?: boolean;
   /** She is thinking or answering: with nothing typed, the send button is Stop. */
   busy?: boolean;
   /** Stop her turn now. */
   onStop?: () => void;
-  onSend?: (
-    message: string,
-    files: File[],
-    onProgress: (part: number) => void
-  ) => Promise<void> | void;
   /** Files were dropped while the chat was closed: open it. */
   onWantOpen?: () => void;
   className?: string;
@@ -126,36 +122,21 @@ interface AgentChatInputProps {
 function AgentChatInput({
   chatOpen,
   waiting = false,
+  closed = false,
   busy = false,
   onStop,
-  onSend = async () => {},
   onWantOpen,
   className,
 }: AgentChatInputProps) {
   // The room stays mounted behind Settings. Only the visible conversation may take focus or files.
   const here = usePathname() === '/';
   const pickerRef = useRef<HTMLInputElement>(null);
-  const {
-    message,
-    setMessage,
-    files,
-    setFiles,
-    notice,
-    setNotice,
-    isSending,
-    setIsSending,
-    sent,
-    setSent,
-    setAccepted,
-    caret,
-    inputRef,
-  } = useConversationDraft();
-  const isDisabled = waiting || isSending || (message.trim().length === 0 && files.length === 0);
+  const { message, setMessage, files, setFiles, notice, setNotice, outbox, caret, inputRef } =
+    useConversationDraft();
+  const isDisabled = closed || (message.trim().length === 0 && files.length === 0);
   // While she thinks or answers and nothing is typed, the same button stops her (words typed meanwhile still send:
   // a new message takes her turn as before).
-  const stops =
-    busy && !!onStop && !waiting && !isSending && message.trim().length === 0 && files.length === 0;
-  // A draft is local. Waiting to join gates sending, never typing or choosing files.
+  const stops = busy && !!onStop && !waiting && message.trim().length === 0 && files.length === 0;
   // Only a deliberate tap may bring up the phone keyboard.
   useEffect(() => {
     if (!here) return;
@@ -193,7 +174,7 @@ function AgentChatInput({
     const drop = (event: DragEvent) => {
       if (!carriesFiles(event)) return;
       event.preventDefault();
-      if (isSending || !event.dataTransfer?.files.length) return;
+      if (!event.dataTransfer?.files.length) return;
       add(event.dataTransfer.files);
       onWantOpen?.();
       if (!touchScreen()) inputRef.current?.focus();
@@ -204,40 +185,22 @@ function AgentChatInput({
       window.removeEventListener('dragover', over);
       window.removeEventListener('drop', drop);
     };
-  }, [add, here, isSending, onWantOpen, inputRef]);
+  }, [add, here, onWantOpen, inputRef]);
 
-  const handleSend = async () => {
-    if (isDisabled) {
-      return;
-    }
-
-    try {
-      setIsSending(true);
-      setNotice('');
-      setSent(0);
-      await onSend(message.trim(), files, setSent);
-      setAccepted((count) => count + 1);
-      setMessage('');
-      setFiles([]);
-      caret.current = null;
-    } catch (error) {
-      // The page draft keeps its text, files and caret through Settings and reconnects.
-      setNotice(error instanceof DeliveryUnconfirmed ? error.message : 'Not sent. Try again.');
-    } finally {
-      setIsSending(false);
-    }
+  const handleSend = () => {
+    if (isDisabled) return;
+    setNotice('');
+    outbox.add(message.trim(), files);
+    setMessage('');
+    setFiles([]);
+    caret.current = null;
   };
 
-  const handleKeyDown = async (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
-  };
-
-  const handleButtonClick = async () => {
-    if (isDisabled) return;
-    await handleSend();
   };
 
   useEffect(() => {
@@ -251,10 +214,8 @@ function AgentChatInput({
     <div className={cn('vx-draft flex min-w-0 grow flex-col gap-2 text-sm', className)}>
       <AttachedFiles
         files={files}
-        onRemove={
-          isSending ? undefined : (index) => setFiles((now) => now.filter((_, n) => n !== index))
-        }
-        onClear={isSending ? undefined : () => setFiles([])}
+        onRemove={(index) => setFiles((now) => now.filter((_, n) => n !== index))}
+        onClear={() => setFiles([])}
       />
       {notice && (
         <p role="status" className="text-muted-foreground px-1 text-xs">
@@ -278,7 +239,7 @@ function AgentChatInput({
           size="icon"
           type="button"
           variant="ghost"
-          disabled={!chatOpen || isSending}
+          disabled={!chatOpen}
           aria-label="Attach files"
           title="Attach files (or drop them anywhere)"
           onClick={() => pickerRef.current?.click()}
@@ -290,7 +251,7 @@ function AgentChatInput({
           ref={inputRef}
           aria-label="What’s on your mind?"
           value={message}
-          disabled={!chatOpen || isSending}
+          disabled={!chatOpen}
           placeholder="What’s on your mind?"
           onKeyDown={handleKeyDown}
           onSelect={(e) => {
@@ -323,18 +284,12 @@ function AgentChatInput({
             type="button"
             disabled={isDisabled}
             variant={isDisabled ? 'secondary' : 'default'}
-            title={
-              isSending
-                ? files.length
-                  ? `Sending… ${Math.round(sent * 100)}%`
-                  : 'Sending...'
-                : 'Send'
-            }
+            title="Send"
             aria-label="Send"
-            onClick={handleButtonClick}
+            onClick={handleSend}
             className="self-end disabled:cursor-not-allowed"
           >
-            {isSending ? <Loader className="animate-spin" /> : <ArrowUp />}
+            <ArrowUp />
           </Button>
         )}
       </div>
@@ -419,6 +374,8 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   toolbar?: HTMLElement | null;
   /** Viventium has not joined the chat yet: the text box waits (a typed chat). */
   waiting?: boolean;
+  /** This page can no longer reach their Mac by itself: nothing is sent from it. */
+  closed?: boolean;
   /** She is thinking or answering: the chat's send button is Stop while nothing is typed. */
   busy?: boolean;
   /**
@@ -474,6 +431,7 @@ export function AgentControlBar({
   isChatOpen = false,
   isConnected = false,
   waiting = false,
+  closed = false,
   busy = false,
   leaveLabel = 'End call',
   saveUserChoices = true,
@@ -487,7 +445,6 @@ export function AgentControlBar({
   className,
   ...props
 }: AgentControlBarProps & ComponentProps<'div'>) {
-  const { send } = useChat();
   const room = useRoomContext();
   // Stop: her turn ends now (her agent's "viv.stop": LiveKit's own interrupt of what she is thinking or saying).
   const stop = useCallback(() => {
@@ -557,7 +514,7 @@ export function AgentControlBar({
     now.current = { here: !waiting && !hearing, hearing: waiting ? '' : hearing, mode: callMode };
   }, [waiting, hearing, callMode]);
   const kept = useRef<AbortController | null>(null);
-  const until = useRef(0); // (20 s from the last tap on the bar, longer while her ears are on their way)
+  const until = useRef(0); // (20 s from the last tap on the bar; longer while her ears are on their way, or what they say is kept)
   const early = useRef(false); // (a tap ended before her ears were there)
   const told = useRef(0); // (the line that says they are there now goes by itself)
   const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
@@ -565,6 +522,17 @@ export function AgentControlBar({
   // once the tap is over, nothing is kept. (In their phone's app the microphone is the app's own.)
   const words = useRef<FirstWords | null>(null);
   const keeps = coming && !bridge && callMode !== 'wing';
+  // (another microphone picked meanwhile begins the take anew with that one: LiveKit moves only a microphone it has
+  // published. Only their own pick does: LiveKit also chooses anew by itself whenever this Mac's list of devices moves, as
+  // when headphones open their microphone, and what was said until then stays)
+  const [picks, setPicks] = useState(0);
+  const handleMicrophonePicked = useCallback(
+    (id: string) => {
+      handleAudioDeviceChange(id);
+      setPicks((n) => n + 1);
+    },
+    [handleAudioDeviceChange]
+  );
   useEffect(() => {
     if (!keeps || now.current.here || !kept.current) return;
     const mine = (words.current = firstWords(room.localParticipant));
@@ -573,7 +541,7 @@ export function AgentControlBar({
       words.current = null;
       mine.drop();
     };
-  }, [keeps, room]);
+  }, [keeps, room, picks]);
   useEffect(() => {
     const drop = () => {
       kept.current?.abort();
@@ -589,7 +557,7 @@ export function AgentControlBar({
       kept.current?.abort();
     };
   }, [bridge]);
-  const deaf = hearing === NO_HEARING;
+  const deaf = cannotHear(hearing);
   const away = useAway();
   useEffect(() => {
     // (she cannot hear here, and the status line says so; or his window is closed: the tap is over)
@@ -631,7 +599,7 @@ export function AgentControlBar({
           () => now.current.here,
           mine.signal,
           () => {
-            if (now.current.hearing === HEARING_COMES)
+            if (words.current?.open() || now.current.hearing === HEARING_COMES)
               until.current = Math.max(until.current, tapped + EARS_MS);
             return until.current;
           }
@@ -676,18 +644,6 @@ export function AgentControlBar({
     [bridge, microphoneToggle, room, onDeviceError, onAsked, deaf]
   );
 
-  // Words and files go as one chat message: LiveKit's own attachments (each file a byte stream the message names),
-  // which her agent keeps whole and reads (core/attachments.py).
-  const handleSendMessage = async (
-    message: string,
-    files: File[],
-    onProgress: (part: number) => void
-  ) => {
-    await chatReceipt(room).send(message, files, (key) => {
-      const attachments = files.length ? { attachments: files, onProgress } : undefined;
-      return send(message, key ? { ...attachments, attributes: { 'viv.turn': key } } : attachments);
-    });
-  };
   const openChat = useCallback(() => {
     if (!onIsChatOpenChange) setIsChatOpenUncontrolled(true);
     else onIsChatOpenChange(true);
@@ -799,7 +755,7 @@ export function AgentControlBar({
             disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled)}
             audioTrack={microphoneTrack}
             onPressedChange={toggleMicrophone}
-            onActiveDeviceChange={handleAudioDeviceChange}
+            onActiveDeviceChange={handleMicrophonePicked}
             onMediaDeviceError={handleMicrophoneDeviceSelectError}
             className={cn(
               variant === 'livekit' && [
@@ -940,9 +896,9 @@ export function AgentControlBar({
         <AgentChatInput
           chatOpen={isChatOpen || isChatOpenUncontrolled}
           waiting={waiting}
+          closed={closed}
           busy={busy}
           onStop={stop}
-          onSend={handleSendMessage}
           onWantOpen={openChat}
           className={cn(variant === 'livekit' && '[&_button]:rounded-full')}
         />

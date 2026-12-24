@@ -312,7 +312,7 @@ const FACT_ICON: Record<string, React.ComponentType> = {
   Online: Cloud,
   'Not private': Eye,
   'Billed per use': CreditCard,
-  'Already paid for': BadgeCheck,
+  'Uses your plan': BadgeCheck,
 };
 export function Facts({ where, facts, said }: { where: Where; facts: string[]; said?: boolean }) {
   // said: already said beside it (the other column of a pair): its icons only, the words when you point at one
@@ -425,10 +425,22 @@ export function Check({
   );
 }
 
-// One short recording per voice, played from the page itself (settings/samples.py made them).
+// One short recording per voice, played from the page itself (settings/samples.py made them). One of Grok's others is made
+// the first time it is played, through the row it is in (by); onSilent(true): it could not be.
 let playing: HTMLAudioElement | null = null;
-export function Play({ sample, name }: { sample: string; name: string }) {
+export function Play({
+  sample,
+  name,
+  by,
+  onSilent,
+}: {
+  sample: string;
+  name: string;
+  by?: string;
+  onSilent?: (silent: boolean) => void;
+}) {
   const [on, setOn] = useState(false);
+  const [waiting, setWaiting] = useState(false);
   const audio = useRef<HTMLAudioElement | null>(null);
   useEffect(() => () => audio.current?.pause(), []);
   const toggle = (e: React.MouseEvent) => {
@@ -438,12 +450,22 @@ export function Play({ sample, name }: { sample: string; name: string }) {
       return;
     }
     playing?.pause();
-    const a = (audio.current ??= new Audio(`/samples/${sample}.wav`));
+    const a = (audio.current ??= new Audio(`/samples/${sample}.wav${by ? `?by=${by}` : ''}`));
     a.currentTime = 0;
     a.onended = a.onpause = () => setOn(false);
     a.onplay = () => setOn(true);
+    a.onplaying = () => setWaiting(false);
+    a.onerror = () => {
+      audio.current = null; // (asked for again at the next press)
+      onSilent?.(true);
+    };
     playing = a;
-    a.play().catch(() => setOn(false));
+    setWaiting(true);
+    onSilent?.(false);
+    a.play().catch(() => {
+      setOn(false);
+      setWaiting(false);
+    });
   };
   return (
     <motion.span
@@ -451,6 +473,7 @@ export function Play({ sample, name }: { sample: string; name: string }) {
       tabIndex={0}
       className="vs-play"
       data-playing={on}
+      data-waiting={waiting || undefined}
       aria-label={on ? `Stop ${name}` : `Hear ${name}`}
       onClick={toggle}
       onKeyDown={(e) =>

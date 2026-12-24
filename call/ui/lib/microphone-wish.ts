@@ -1,7 +1,13 @@
 // "Tap any or tap to turn off": the person's last microphone choice on this page wins. A start still in flight (LiveKit
 // does not order an enable and a disable made close together) can unmute or publish the microphone after an off tap;
 // while the last choice is off, that is turned off again. With no choice made on the page, nothing is touched. Typed
-// state only; no imports, so it runs as it is in Node too (tests/microphone_wish.mjs).
+// state only; nothing but types is imported, so it runs as it is in Node too (tests/microphone_wish.mjs).
+import type {
+  LocalParticipant,
+  LocalTrackPublication,
+  Track,
+  TrackPublication,
+} from 'livekit-client';
 
 type Owner<E> = {
   isMicrophoneEnabled: boolean;
@@ -33,7 +39,46 @@ export function holdMicrophoneWish<E>(owner: Owner<E>, events: readonly E[]): ()
   return () => events.forEach((event) => owner.off(event, hold));
 }
 
+/** On again is a new microphone, whoever turns it on: what is said in that same moment is kept for her then, as at the first
+ * Talk (lib/first-words.ts EARLY). Only un-muted, as LiveKit does it, those words fell before her ears were open. Until
+ * then the muted one stays in the room: off is no hang-up (call/agent.py in_the_call). */
+export function opensAnew(owner: LocalParticipant): () => void {
+  const turn = owner.setMicrophoneEnabled;
+  owner.setMicrophoneEnabled = (on, ...more) => {
+    const off = on && owner.getTrackPublication('microphone' as Track.Source);
+    // (gone from the room's list at once; what LiveKit still does about it is not waited for)
+    if (off && off.isMuted && off.track)
+      void owner.unpublishTrack(off.track, true).catch(() => undefined);
+    return turn.call(owner, on, ...more);
+  };
+  return () => {
+    owner.setMicrophoneEnabled = turn;
+  };
+}
+
+/** The microphone went away while they talk (unplugged, headphones gone). LiveKit goes on with this computer's own one;
+ * where there is no other it turns the microphone off without a word, so that is said. An off of theirs never is. */
+export function sayMicrophoneGone(owner: LocalParticipant, say: () => void): () => void {
+  let gone: MediaStreamTrack | undefined;
+  const published = ({ audioTrack: mic }: LocalTrackPublication) => {
+    mic?.on('ended', () => {
+      gone = mic.mediaStreamTrack;
+    });
+  };
+  const muted = ({ audioTrack: mic }: TrackPublication) => {
+    if (gone && mic?.mediaStreamTrack === gone) say(); // (one that took its place would be on it by now)
+    gone = undefined;
+  };
+  owner.on('localTrackPublished', published);
+  owner.on('trackMuted', muted);
+  return () => {
+    owner.off('localTrackPublished', published);
+    owner.off('trackMuted', muted);
+  };
+}
+
 type Inputs = {
+  options?: { audioCaptureDefaults?: { deviceId?: ConstrainDOMString } };
   getActiveDevice: (kind: 'audioinput') => string | undefined;
   switchActiveDevice: (kind: 'audioinput', id: string, exact?: boolean) => Promise<unknown>;
   localParticipant: { setMicrophoneEnabled: (on: boolean) => Promise<unknown> };
@@ -41,14 +86,17 @@ type Inputs = {
 
 /** The microphone could not be turned on. When the one picked is not there any more (the browser's own word for it),
  * LiveKit's own switch goes back to this computer's default and her voice starts with that; the pick stays saved, so it
- * counts again once it is plugged in. Any other error, or the default one failing too: said. */
+ * counts again once it is plugged in. The default one may run already while the room still asks for the picked one
+ * (lib/first-words.ts): that is the same case. Any other error, or the default one failing too: said. */
 export async function defaultInputInstead(
   room: Inputs,
   error: Error,
   say: (why: Error) => void
 ): Promise<void> {
-  const asked = room.getActiveDevice('audioinput');
-  if (error.name !== 'OverconstrainedError' || asked === 'default') return say(error);
+  const wants = room.options?.audioCaptureDefaults?.deviceId;
+  const picked = typeof wants === 'object' && 'exact' in wants && wants.exact !== 'default';
+  const onDefault = room.getActiveDevice('audioinput') === 'default';
+  if (error.name !== 'OverconstrainedError' || (onDefault && !picked)) return say(error);
   try {
     await room.switchActiveDevice('audioinput', 'default', false);
     await room.localParticipant.setMicrophoneEnabled(true);

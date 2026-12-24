@@ -5,8 +5,10 @@ import { ArrowRight, ChevronRight, GripVertical, Plus, X } from 'lucide-react';
 import { Reorder, useDragControls } from 'motion/react';
 import type { Account, Added, Settings } from '../lib/api';
 import { type Connection, type Uses, connectionUses } from '../lib/connection';
+import { refused as keyRefused } from '../lib/needed';
 import './accounts.css';
 import { OPEN_ACCOUNT, type Save } from './choices';
+import { AddCredit, Connect, outOfCredit } from './connect';
 import { Disc, Expand, Pane, Switch } from './glass';
 import { Install } from './install';
 
@@ -108,7 +110,9 @@ type VoiceParts = { talk: string; listen: string };
 // Whether what found a key's fault uses the key now: her voice's own provider (by "voice") while she
 // speaks through it; else a turn of her mind's (chat, its backup), while anything but her voice uses it. Before, a chat
 // turn's refusal asked to replace a key only her voice used, and it spoke all day.
+// (One made in the browser serves her voice and her hearing alike: whichever found it.)
 function keyFaultUsed(a: Account, roles: Uses, parts: VoiceParts) {
+  if (a.key.browser) return roles.key.length > 0;
   return a.key.by === 'voice'
     ? roles.key.includes(parts.talk)
     : roles.key.some((use) => use !== parts.talk && use !== parts.listen);
@@ -120,7 +124,7 @@ function keyFaultUsed(a: Account, roles: Uses, parts: VoiceParts) {
 // one of its sign-ins that is on works (once Claude's first sign-in was refused, its second signed in, and the row said
 // Refused): what is wrong with another is said on its own line inside; only when none works is the worst said here.
 function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false): Closed {
-  if (waiting || a.mind?.setup?.url || a.mind?.pending || a.plan?.signing_in)
+  if (waiting || a.mind?.setup?.url || a.mind?.pending || a.plan?.signing_in || a.key.browser?.url)
     return { word: 'Signing in' };
   if (a.mind?.id === 'chatgpt_mind' && a.mind.checking) return { word: 'Checking' };
   const used = (line: Connection) => roles[line].length > 0;
@@ -141,7 +145,7 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
     live.includes('limited') ||
     (a.mind?.transport === 'codex' && a.mind.use && a.mind.state === 'limited')
   )
-    return { word: 'Limit reached', warn: true };
+    return { word: a.key.browser ? 'Out of credit' : 'Limit reached', warn: true };
   if (live.includes('refused')) return { word: 'Refused', warn: true };
   if (live.some((state) => NOT_ANSWERING.has(state))) return { word: 'Not answering', warn: true };
   const added = a.plan?.accounts.filter((x) => x.status === 'ready') ?? [];
@@ -414,6 +418,7 @@ function Company({
   account,
   roles,
   parts,
+  speaks,
   open,
   onOpen,
   save,
@@ -421,6 +426,7 @@ function Company({
   account: Account;
   roles: Uses;
   parts: VoiceParts;
+  speaks: boolean; // (her voice or hearing waits for the Workers' sign-in here too)
   open: boolean;
   onOpen: (open: boolean) => void;
   save: Save;
@@ -564,7 +570,7 @@ function Company({
         ? next === 'mind'
           ? 'Sign in for chat, then for Workers'
           : 'Sign in for Workers, then for chat'
-        : `Sign in for ${WHICH[next]}${subOn ? ' too' : ''}`
+        : `Sign in for ${speaks && next === 'plan' ? 'voice and ' : ''}${WHICH[next]}${subOn ? ' too' : ''}`
       : subOn
         ? 'Sign in again'
         : '');
@@ -628,11 +634,16 @@ function Company({
       )}
     </>
   );
-  const refused = key.on && key.state === 'refused';
+  const browser = key.browser; // (made in the browser: nothing to paste)
+  const refused = key.on && keyRefused(key);
   const keyWord = refused
-    ? 'Pay per use · Last attempt refused'
+    ? browser
+      ? 'No longer connected'
+      : 'Pay per use · Last attempt refused'
     : key.on && key.state
-      ? (FOUND[key.state] ?? 'Not answering')
+      ? outOfCredit(account)
+        ? 'Used up'
+        : (FOUND[key.state] ?? 'Not answering')
       : key.on && !key.use && roles.key.length
         ? `Off, still chosen for ${roles.key.join(', ')}`
         : 'Pay per use';
@@ -845,7 +856,11 @@ function Company({
           </span>
           <ChevronRight className="vs-co-arrow" aria-hidden="true" />
         </button>
-        {!open && closed.act === 'plan' && plan && !plan.installed ? (
+        {!open && closed.act && browser ? (
+          <span className="vs-co-go">
+            <Connect account={account} />
+          </span>
+        ) : !open && closed.act === 'plan' && plan && !plan.installed ? (
           <span className="vs-co-go">
             <Install item={plan.install} quiet={false} />
           </span>
@@ -914,15 +929,51 @@ function Company({
               })}
             </Reorder.Group>
           )}
+          {account.credit && (
+            <div className="vs-co-line" data-route="credit">
+              <span className="vs-co-what">
+                <span className="vs-name">Monthly API credit</span>
+                <small className="vs-hint">
+                  Comes with your {account.credit.plan} plan · claimed once at OpenAI
+                </small>
+              </span>
+              <span className="vs-co-acts">
+                <a
+                  className="vs-co-link"
+                  aria-label={`Claim your monthly API credit at ${account.name}`}
+                  href={account.credit.url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Claim
+                </a>
+              </span>
+            </div>
+          )}
           <div className="vs-co-line" data-route="key">
             <span className="vs-co-what">
-              <span className="vs-name">API key</span>
+              <span className="vs-name">
+                {browser ? `Your credit at ${account.name}` : 'API key'}
+              </span>
               <small className={refused || (key.on && key.state) ? 'vs-warn' : 'vs-hint'}>
                 {keyWord}
               </small>
             </span>
             <span className="vs-co-acts">
-              {!keyOpen && (
+              {browser && (!key.on || refused) && <Connect account={account} />}
+              {outOfCredit(account) && <AddCredit />}
+              {keyOpen && key.page && (
+                <a
+                  className="vs-co-link"
+                  aria-label={`Get an API key at ${account.name}`}
+                  href={key.page}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  Get a key
+                </a>
+              )}
+              {!browser && !keyOpen && (
                 <button
                   type="button"
                   className={key.on ? 'vs-co-link' : 'vs-act'}
@@ -1098,6 +1149,9 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
             account={account}
             roles={roles}
             parts={parts}
+            speaks={[...settings.parts.talk.options, ...settings.parts.listen.options].some(
+              (o) => o.needs === `signin:${account.plan?.id}`
+            )}
             open={open === account.id}
             onOpen={(now) => openOne(account.id, now)}
             save={save}

@@ -4,7 +4,7 @@ import { useEffect, useRef } from 'react';
 import { type Participant, RoomEvent } from 'livekit-client';
 import { useSessionContext } from '@livekit/components-react';
 import { useConversationDraft } from '@/components/app/conversation-draft';
-import { useHearing } from '@/components/app/mind-line';
+import { HEARING_COMES, useHearing } from '@/components/app/mind-line';
 import { answerAloud, inFront } from '@/lib/first-hello';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
 import { choseMicrophone, defaultInputInstead, wishMicrophone } from '@/lib/microphone-wish';
@@ -71,6 +71,7 @@ export function useLive(onMode: (id: string) => void) {
           !nativePair() &&
           !window.vivSheet,
         hearing: () => blocked.current,
+        loads: () => blocked.current === HEARING_COMES,
         front: () => inFront(window),
         on: async () => {
           wishMicrophone(me, true);

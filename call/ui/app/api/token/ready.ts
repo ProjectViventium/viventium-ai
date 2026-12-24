@@ -24,7 +24,9 @@ const HEALTH = `http://127.0.0.1:${process.env.AGENT_PORT ?? '8870'}/`;
 // accept a previous launch's ready record while its replacement is loading.
 export async function hearing(): Promise<'preparing' | 'ready' | 'failed' | undefined> {
   try {
-    await fs.access(path.join(LOGS, '.local-hearing'));
+    // (this Mac's own only stands behind a connected plan's, which hears them already: nobody waits for it, vx up)
+    const mark = await fs.readFile(path.join(LOGS, '.local-hearing'), 'utf8');
+    if (mark.trim() === 'behind') return undefined;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'ENOENT' ? undefined : 'preparing';
   }
@@ -49,6 +51,12 @@ export async function hearing(): Promise<'preparing' | 'ready' | 'failed' | unde
   } catch {
     return 'preparing';
   }
+}
+
+/** Why her ears' files could not come at the last try, in vx's one word (download_failed); '' while they are on their way. */
+export async function heldUp(): Promise<string> {
+  const said = await fs.readFile(path.join(LOGS, 'blocked-whisper'), 'utf8').catch(() => '');
+  return said.trim().split(' ')[0];
 }
 
 async function restarting(): Promise<boolean> {

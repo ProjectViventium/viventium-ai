@@ -1,9 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
 import { type Change, type Settings, look, save as post, show } from './api';
-import { recall, remember } from './last';
+import { keepHere, recall, recallHere, remember, sending } from './last';
 
 const BUSY = 2000; // ms between looks while something is under way (a change applied, an install, a sign-in)
 const CALM = 8000; // ms between the server's cheap answers otherwise, only while this tab is seen
@@ -13,14 +13,17 @@ const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a
 // shows at once (what you chose), is saved by itself, and is put back with a plain reason if this Mac cannot run it.
 // While something is under way the page looks afresh every two seconds; otherwise it asks the server's cheap answer
 // every eight, and not at all while its tab is hidden (seen again, it looks afresh at once). Opened again in this
-// window, it shows what it last showed at once, before any answer (lib/last.ts).
-export function useSettings(phone = false) {
+// window, or on a paired phone at any time, it shows what it last showed at once, before any answer (lib/last.ts). On the
+// phone that can be days old: it is for the eye until the Mac has answered (current), so that no tap on it undoes a newer
+// choice. offline: the phone's Mac does not answer (components/phone-access.tsx).
+export function useSettings(phone = false, offline = false) {
   const [settings, setSettings] = useState<Settings | null>(() =>
     phone ? null : recall<Settings>('settings')
   );
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(0);
   const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
+  const [current, setCurrent] = useState(!phone);
   const [seen, setSeen] = useState(true); // (a tab opened in the background: corrected on mount, below)
   const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
@@ -28,8 +31,12 @@ export function useSettings(phone = false) {
   const painted = useRef(0);
   const read = useRef(false); // (a good answer since this page opened)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useLayoutEffect(() => {
+    if (phone) setSettings((had) => had ?? recallHere<Settings>()); // (before the first picture is drawn)
+  }, [phone]);
   useEffect(() => {
     if (!phone) remember('settings', settings);
+    else if (settings) keepHere(settings);
   }, [phone, settings]);
 
   const say = useCallback((text: string) => {
@@ -48,40 +55,56 @@ export function useSettings(phone = false) {
         if (!pending.current && mine > painted.current) {
           painted.current = mine;
           setSettings(answer.settings);
+          if (!answer.changed) setCurrent(true);
         }
         if (!fresh && answer.changed) {
           void refresh(true); // (something changed since that look: the newer one at once, quietly)
           return undefined;
         }
         return answer.age;
-      } catch {
+      } catch (error) {
+        // (a phone that was removed on its Mac: nothing of its settings stays here; its page says what to do)
+        if (phone && (error as Error).cause === true) {
+          painted.current = asked.current; // (no answer still on its way is painted after this one)
+          keepHere(null);
+          return setSettings(null);
+        }
         // (what it last showed stays, but never as if current: nothing read since this page opened says so)
         if (pending.current || mine <= painted.current) return;
         painted.current = mine;
-        if (phone) setSettings(null);
-        if (phone || !read.current) say('The settings could not be read. Is Viventium AI running?');
+        // (a phone's Mac that does not answer at all is told by its page: offline)
+        if (phone ? !(error instanceof TypeError) : !read.current)
+          say('The settings could not be read. Is Viventium AI running?');
       }
     },
     [phone, say]
   );
 
-  useEffect(() => {
-    (async () => {
-      const age = await refresh(false); // (what the server last saw, at once)
-      if (age !== undefined && age > OLD) refresh(true); // (then a fresh look, replacing it silently)
-    })();
+  const open = useCallback(async () => {
+    const age = await refresh(false); // (what the server last saw, at once)
+    if (age !== undefined && age > OLD) refresh(true); // (then a fresh look, replacing it silently)
   }, [refresh]);
+  useEffect(() => {
+    void open();
+  }, [open]);
 
   useEffect(() => {
     const look = () => {
       const now = document.visibilityState !== 'hidden';
       setSeen(now);
-      if (now) refresh(true); // (seen again: whatever changed meanwhile, a sign-in in the browser too)
+      if (phone) {
+        painted.current = asked.current; // (the app keeps this page for hours: as at its first opening)
+        setCurrent(false);
+        if (now) void open();
+      } else if (now) {
+        void refresh(false); // (seen again: a choice made on the phone, at once, before a press here is built on the old one)
+        void refresh(true); // (and whatever else changed meanwhile, a sign-in in the browser too)
+      }
     };
     setSeen(document.visibilityState !== 'hidden'); // (opened in the background: no looks until it is seen)
     document.addEventListener('visibilitychange', look);
     return () => document.removeEventListener('visibilitychange', look);
-  }, [refresh]);
+  }, [phone, open, refresh]);
 
   const busy = settings
     ? (settings.applying.state !== 'idle' && settings.applying.state !== 'failed') ||
@@ -90,6 +113,7 @@ export function useSettings(phone = false) {
         (a) =>
           a.plan?.accounts?.some((added) => added.status === 'connecting') ||
           a.plan?.signing_in ||
+          !!a.key.browser?.url ||
           !!a.mind?.setup ||
           a.mind?.pending ||
           a.mind?.checking
@@ -103,10 +127,16 @@ export function useSettings(phone = false) {
     return () => window.removeEventListener('vs-look', now);
   }, [refresh]);
   useEffect(() => {
-    if (!seen) return;
+    if (!seen || offline) return;
     const timer = setInterval(() => refresh(busy), busy ? BUSY : CALM);
     return () => clearInterval(timer);
-  }, [busy, seen, refresh]);
+  }, [busy, seen, offline, refresh]);
+  const away = useRef(false);
+  useEffect(() => {
+    if (offline) setCurrent(false);
+    else if (away.current) void open(); // (the Mac is back)
+    away.current = offline;
+  }, [offline, open]);
 
   // One change at a time, in the order you made them. `now` paints your choice before the answer comes.
   const save = useCallback(
@@ -119,8 +149,9 @@ export function useSettings(phone = false) {
           before = had;
           return had ? now(had) : had;
         });
+      const sent = sending();
       const run = queue.current.then(async () => {
-        const saved = await post(change, phone);
+        const saved = await post(change, phone).finally(sent);
         pending.current -= 1;
         setSaving((n) => n - 1);
         painted.current = asked.current; // (a look asked before this answer is older than it)
@@ -128,7 +159,11 @@ export function useSettings(phone = false) {
           // A successful off and on can both happen while the conversation is hidden.
           // Deliver both in save order so the hidden renderer releases resources and can retry.
           window.dispatchEvent(new CustomEvent(SOUL_SAVED, { detail: soulView(saved.state) }));
-          if (!pending.current) setSettings(saved.state);
+          if (!pending.current) {
+            setSettings(saved.state);
+            setCurrent(true);
+            if (!phone) remember('settings', saved.state); // (this page may have been left meanwhile)
+          }
           setSaved((n) => n + 1);
           return true;
         }
@@ -137,6 +172,7 @@ export function useSettings(phone = false) {
           if (before) setSettings(before); // (put back as it was at once; the fresh look follows)
           try {
             setSettings(await show(true, phone));
+            setCurrent(true);
           } catch {
             /* the next look will bring it */
           }
@@ -149,5 +185,5 @@ export function useSettings(phone = false) {
     [phone, say]
   );
 
-  return { settings, save, notice, say, saving: saving > 0, saved, refresh };
+  return { settings, current, save, notice, say, saving: saving > 0, saved, refresh };
 }

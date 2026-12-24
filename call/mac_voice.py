@@ -85,6 +85,8 @@ LOOK = 0.25  # s: how often it looks whether another conversation started talkin
 LOOK_JOINING = 0.05  # s: the same look until her ears are on this microphone (his tap waits for that)
 OFF_WAIT = 4.0  # s: given to the page asked to turn its own microphone off; still on then, this does not start
 AGENT_WAIT = 25.0  # s: her agent joining a room of its own (LiveKit gives a new room her agent at once)
+FLOWS = 7.0  # s: the longest wait for its microphone's first sound on the line (what was kept has 10 s: call/agent.py WORDS_ARRIVE)
+HERS = 3.0  # s behind it, and never past FLOWS: the longest wait for her word that her end is made
 QUIET = 1.5  # s: files only: she has listened this long (her greeting said) before IN is played as the user's voice
 LEG_OF = "viv.leg_of"  # (call/agent.py LEG_OF; app/api/token/route.ts)
 LOCK = state.STATE_ROOT / "core" / "mac-voice.lock"
@@ -92,20 +94,24 @@ LOCK = state.STATE_ROOT / "core" / "mac-voice.lock"
 EXIT_OFF, EXIT_BACK = 3, 4  # (its exit status: stays off, or back by itself once Viventium is up; 0: ended as asked)
 
 TALKING = "Viventium AI is talking in another conversation. End it there first."
-PHONE = "Her voice is on your phone call."  # (the menu bar app's own line for it: tools/menubar/main.swift onPhoneLine)
-FULL = "Viventium AI has every conversation she takes at once open."
+PHONE = "The voice is on your phone call."  # (the menu bar app's own line for it: tools/menubar/main.swift onPhoneLine)
+FULL = "Viventium AI has every conversation it takes at once open."
 STARTING = "Viventium AI is still starting. Try again in a moment."
 UNREACHABLE = "Viventium AI could not be reached. Try again in a moment."
 NO_ANSWER = "Viventium AI did not answer. Try again in a moment."
-ONLY_APP = "Her voice in the menu bar starts from the menu bar."
-ALREADY = "Her voice is on already."
-ENDING = "Her voice here before this one has not ended yet."
+ONLY_APP = "The voice in the menu bar starts from the menu bar."
+ALREADY = "The voice is on already."
+ENDING = "The voice here before this one has not ended yet."
 PAGE_TOOK = "Your page took the call."
 PAGE_ON = "Your page's microphone is still on. Turn it off there, then try again."
-MOVED = "Her voice moved to another conversation."
+MOVED = "The voice moved to another conversation."
 GONE = "Viventium AI restarted."
 ENDED = "The conversation ended."
 NO_HEARING = "Local speech could not start. You can still type."  # (the page's own words for it: mind-line.tsx)
+_NETWORK = "Local speech cannot download on this network. You can still type."
+# ...and why its files cannot come, by the last try's word for it (vx download_failed)
+HEARING_HELD = {"disk": "Local speech needs more free disk space. You can still type.", "refused": _NETWORK, "trust": _NETWORK,
+                "stalled": _NETWORK, "unverified": "The local speech download arrived damaged. You can still type.", "failed": NO_HEARING}
 
 
 class Refused(Exception):
@@ -185,7 +191,7 @@ class FirstWords:
 
     def __init__(self) -> None:
         self.open = False
-        self._said, self._over, self._lag = bytearray(), threading.Event(), 0.0
+        self._said, self._over, self._lag, self._flowed = bytearray(), threading.Event(), 0.0, 0
         self._reading = threading.Thread(target=self._read, daemon=True)
         self._reading.start()
 
@@ -211,17 +217,32 @@ class FirstWords:
         self.drop()
         self._reading.join(1)
 
-    async def send(self, person, track: str, identity: str) -> None:
-        """She takes the microphone now: what was said until this moment, once."""
+    def flows(self) -> None:
+        """The call's own sound is on the line: what is kept from here on she may have by it already."""
+        self._flowed = len(self._said) + 2 * round(self._lag * self.RATE)
+
+    async def send(self, person, track: str, identity: str, hers: bool) -> None:
+        """She takes the microphone now: what was said until this moment, once. (hers: she says that her end of the way was
+        made just now; without her word only what was said before the call's own sound.)"""
         await asyncio.sleep(self._lag)  # (what the device still holds)
         self._over.set()
         await asyncio.to_thread(self._reading.join, 1)
-        said = bytes(self._said)
+        said = bytes(self._said if hers else self._said[:self._flowed])
         self._said.clear()
         to_her = await person.stream_bytes("first-words", topic=self.TOPIC, total_size=len(said), destination_identities=[identity],
                                            attributes={"trackId": track, "sampleRate": str(self.RATE), "channels": "1"})
         await to_her.write(said)
         await to_her.aclose()
+
+
+async def sound_flows(track) -> None:
+    """Until the microphone's own first packet is out. She takes it from what the room is told of it, and the way for its
+    sound is still being opened then, for up to seconds on a busy Mac: what is said meanwhile is only in what is kept. (As
+    the page does: call/ui/lib/first-words.ts. A way that cannot be asked: at once.)"""
+    most = time.monotonic() + FLOWS
+    with contextlib.suppress(Exception):
+        while time.monotonic() < most and not any(one.outbound_rtp.sent.packets_sent for one in await track.get_stats()):
+            await asyncio.sleep(0.02)
 
 
 def rooms_to_join(talks: list[dict]) -> list[str]:
@@ -358,8 +379,13 @@ def hearing() -> str:
     """The active profile decides whether opening a microphone needs this Mac's speech server: "ready", "preparing", or
     "failed" when the server of this start is down (as the page reads it: call/ui/app/api/token/ready.ts)."""
     folder = state.logs()
-    if not (folder / ".local-hearing").exists():
+    try:
+        if (folder / ".local-hearing").read_text().strip() == "behind":  # (a connected plan hears them: nobody waits for this one)
+            return "ready"
+    except FileNotFoundError:
         return "ready"
+    except OSError:
+        return "preparing"
     from core import again
 
     try:
@@ -378,13 +404,22 @@ def hearing() -> str:
         return "preparing"
 
 
+def held_up() -> str:
+    """Why this Mac's own hearing cannot come now, as the page says it; "" while it is only on its way."""
+    try:
+        said = (state.logs() / "blocked-whisper").read_text().split()
+    except (OSError, ValueError):
+        return ""
+    return HEARING_HELD.get(said[0], "") if said else ""
+
+
 async def join_after_hearing(back: bool, over: set[str] | None, saved: asyncio.Event | None = None,
                              kept: FirstWords | None = None) -> tuple[dict, bool]:
     # Keep the app's cancellation pipe active. No room claim, page handoff, or microphone while waiting.
     waiting = False
     while (now := await asyncio.to_thread(hearing)) != "ready":
-        if now == "failed":  # (their tap is told why; a come-back by itself tries again, as after any restart)
-            raise Refused(NO_HEARING, back=back)
+        if why := NO_HEARING if now == "failed" else await asyncio.to_thread(held_up):
+            raise Refused(why, back=back)  # (their tap is told why; a come-back by itself tries again, as after any restart)
         if not waiting:
             if kept:  # (a first start's download can take minutes: the panel says so, and nobody listens meanwhile)
                 kept.drop()
@@ -560,6 +595,7 @@ async def _run(kind: tuple, waits: bool = False, kept: FirstWords | None = None)
     listening = asyncio.Event()  # (files: she has been listening QUIET seconds)
     heard_state = {"state": "", "since": 0.0, "ready_sent": False}
     page_look = PageLook()
+    made: set[str] = set()  # (the microphones whose way is made at her end, as she says: viv.line)
     she_is_up: asyncio.Future = loop.create_future()  # (her agent, once her session runs: only then does she take their words)
 
     def later(coro) -> None:
@@ -603,8 +639,14 @@ async def _run(kind: tuple, waits: bool = False, kept: FirstWords | None = None)
 
     async def first_words() -> None:  # (her ears on this microphone: what was said before goes to her, ahead of the rest)
         await publication.wait_for_subscription()
+        most = time.monotonic() + FLOWS  # (both waits together: she gives up on what was kept 3 s behind it)
+        await sound_flows(track)
+        kept.flows()
+        most = min(most, time.monotonic() + HERS)  # (until she says that her end is made, as the page waits: call/ears.py)
+        while publication.sid not in made and time.monotonic() < most:
+            await asyncio.sleep(0.02)
         if active():
-            await kept.send(room.local_participant, publication.sid, she_is_up.result())
+            await kept.send(room.local_participant, publication.sid, she_is_up.result(), publication.sid in made)
 
     async def look() -> list[dict]:
         # A page or another conversation can take the call while this one connects or publishes.
@@ -623,6 +665,11 @@ async def _run(kind: tuple, waits: bool = False, kept: FirstWords | None = None)
             later(_her_voice(track, kind[2], written))
 
     follow_her(room, agent_now)
+
+    @room.on("data_received")
+    def _told(told) -> None:
+        if told.topic == "viv.line" and told.participant and _agent(told.participant):
+            made.add(told.data.decode())
 
     @room.on("participant_disconnected")
     def _left(person) -> None:

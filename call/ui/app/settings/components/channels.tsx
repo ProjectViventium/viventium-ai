@@ -45,16 +45,19 @@ function PhoneCode({
   pairing,
   why,
   renew,
+  browser,
+  onBrowser,
 }: {
   page: string;
   root: string; // (the root's fingerprint as Settings shows it: pairs of hex digits)
   pairing: Pairing | null;
   why: string;
   renew?: () => void; // (none while this Mac has no network a phone could reach: a new code could not be used)
+  browser: boolean; // (a phone without the app: the same code, for its browser)
+  onBrowser: (browser: boolean) => void;
 }) {
   const [grid, setGrid] = useState<boolean[][] | null>(null);
   const [now, setNow] = useState(() => Date.now());
-  const [browser, setBrowser] = useState(false); // (a phone without the app: the same code, for its browser)
   const named = root.replace(/[^0-9A-Fa-f]/g, '').toLowerCase();
   const link = pairing
     ? `${browser ? page : page.replace(/^https:\/\//, 'viventium://')}#code=${pairing.code}${named.length === 64 ? `&root=${named}` : ''}`
@@ -131,7 +134,7 @@ function PhoneCode({
         </span>
       )}
       {pairing && !spent && (
-        <button type="button" className="vs-qr-other vs-hint" onClick={() => setBrowser(!browser)}>
+        <button type="button" className="vs-qr-other vs-hint" onClick={() => onBrowser(!browser)}>
           {browser ? 'Pair with the app' : 'No app on this phone? Pair in the browser'}
         </button>
       )}
@@ -326,6 +329,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
   const [forgot, setForgot] = useState(false); // (every paired phone unpaired just now: at once, no restart)
   const [pairing, setPairing] = useState<Pairing | null>(null);
   const [pairWhy, setPairWhy] = useState('');
+  const [browser, setBrowser] = useState(false); // (the code is the one for a phone's browser)
   const [wanted, setWanted] = useState(false); // (Connect pressed: the code comes as soon as the phone's doors are open)
   const [moved, setMoved] = useState(false); // (their press moved calling from the phone to this Wi-Fi: said once, plainly)
   const tg = settings.channels.telegram;
@@ -368,6 +372,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
 
   const connectPhone = async () => {
     setOpen('phone');
+    setBrowser(false);
     setForgot(false);
     setWanted(true);
     if (phone.on && phone.elsewhere) setMoved(true); // (Use this Wi-Fi, or their press on the tile: said once, plainly)
@@ -382,6 +387,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
   const choose = (id: Id, pressed = true) => {
     const next = open === id ? '' : id;
     setOpen(next);
+    setBrowser(false); // (opened again, the first code is the one that opens the app)
     // (their press on the Phone tile on another Wi-Fi than the phone's doors: they move here at once, as Use this Wi-Fi
     // does, so the code shown is always one the phone can reach, never one for doors that are closed. Only their press:
     // a page opened at #phone, which any link can do, saves nothing)
@@ -549,6 +555,8 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                       : pairWhy
                 }
                 renew={phone.network ? ask : undefined}
+                browser={browser}
+                onBrowser={setBrowser}
               />
             ) : (
               <div className="vs-phone-start">
@@ -570,9 +578,11 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                 <>
                   <span className="vs-h3">Scan with your phone&rsquo;s camera</span>
                   <span className="vs-hint" role="status">
-                    {moved && !phone.elsewhere
-                      ? 'Calls from your phone are now on for this Wi-Fi.'
-                      : 'On the same Wi-Fi as this Mac. Your phone opens Viventium AI and pairs at once: calls, chat and Settings.'}
+                    {browser
+                      ? 'On the same Wi-Fi as this Mac. A phone new to this Mac warns once: choose to go on, and the page shows how to trust it.'
+                      : moved && !phone.elsewhere
+                        ? 'Calls from your phone are now on for this Wi-Fi.'
+                        : 'On the same Wi-Fi as this Mac. With the app on your phone, it pairs at once: calls, chat and Settings.'}
                   </span>
                   <Row name="Calls from your phone">
                     <Switch

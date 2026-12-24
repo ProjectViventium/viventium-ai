@@ -917,6 +917,7 @@ def _voice() -> dict:
     model = os.environ.get("TTS_MODEL", "mlx-community/chatterbox-turbo-8bit")
     provider = os.environ.get("TTS", "mlx_local")
     provider = "xai" if provider == "xai_plan" else provider
+    provider = "openai" if provider == "chatgpt_plan" else provider  # (OpenAI's voice by a plan takes a direction too)
     return providers.get(provider) or (next(
         (p for p in providers.values() if any(m.get("local") and m["id"] == model for m in p["runtime_models"])), {})
         if provider == "mlx_local" else {})

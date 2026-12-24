@@ -38,6 +38,13 @@ SAMPLE = ROOT / "call/ui/public/samples/chatterbox.wav"
 LIMIT = 3.0
 WAKING, GIVE_UP = 30, 10  # s: for the answer that also wakes the model, and for the two that are timed. Nobody is heard meanwhile
 ADDRESS = "http://127.0.0.1:8930/v1"
+# Where nobody chose a hearing (STT_AUTO: the Mac with 8 GB), ONE order: a plan of PLANS, then a key the person
+# connected for it, then this Mac's own. PLANS is empty: a plan hears only where somebody picked its row. A plan or key
+# stands here once it was heard with for real, word for word. A plan that refuses or runs out goes to this Mac's own
+# (core/plan_hearing.py, STT_URL), never by itself to a key. What somebody chose always stands. vx small_voice is this
+# list's twin.
+PLANS = ()  # (the sign-in, STT, TURN)
+KEYS = (("XAI_API_KEY", "xai", "stt"), ("OPENAI_API_KEY", "openai", ""))
 NEEDS_MEMORY, NEEDS_CHIP = "Needs 16 GB of memory", "Needs a real graphics chip"
 
 
@@ -96,6 +103,12 @@ def why_not(tier: str, root=ROOT) -> str:
     return "" if graphics() else NEEDS_CHIP
 
 
+def plan_hears(root=ROOT) -> bool:
+    """Whether a connected plan is taken by itself here: not where one was connected before an update could take it (vx up)."""
+    mark = data("state", root) / "plan-hears"
+    return mark.is_file() and mark.stat().st_size > 0
+
+
 def resolve(env: dict, root=ROOT) -> dict:
     """These settings with a small Mac's hearing named: vx's hears and small_voice, in Python (tests/which_hearing_test.py
     holds the two to one answer)."""
@@ -112,10 +125,19 @@ def resolve(env: dict, root=ROOT) -> dict:
         out["STT_URL"] = ADDRESS
     if out["STT_AUTO"] == "1":
         from settings import runtime
-        for key, hearing, turn in (("XAI_API_KEY", "xai", "stt"), ("OPENAI_API_KEY", "openai", "")):
+        off = env.get("KEYS_OFF", "").split()
+        for need, hearing, turn in PLANS if plan_hears(root) else ():
+            if need not in off and not runtime.own_is_off(need) and runtime.own_signed_in(need):
+                return {**out, "STT": hearing, "TURN": turn}
+        for key, hearing, turn in KEYS:
             if runtime.has_key(key, env):
                 return {**out, "STT": hearing, "TURN": turn}
     return out
+
+
+def follows(name: str, env: dict) -> bool:
+    """Whether her hearing moves by itself when this plan is signed in to: nobody chose one here, and it is in the order."""
+    return env.get("STT_AUTO") == "1" and any(name == need for need, _, _ in PLANS)
 
 
 def forget(root=ROOT) -> None:

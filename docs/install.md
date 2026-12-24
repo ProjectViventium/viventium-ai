@@ -137,8 +137,8 @@ Keep `viventium-ai-main`. It holds your history and settings. Run `./vx up` ther
 ## Pair an iPhone
 
 **In the phone's browser,** on the same Wi-Fi as your Mac, with no app to install: on the Mac, open **Settings →
-Channels → Phone** and choose **No app on this phone? Pair in the browser**. Scan the code and follow the page. It
-has the phone trust your Mac's certificate once.
+Channels → Phone** and choose **No app on this phone? Pair in the browser**. Scan the code. A phone new to
+your Mac warns once: choose to go on, and the page shows how to trust your Mac's certificate.
 
 **With the iPhone app,** also away from home. It is not in the App Store yet, so you build it with Xcode 26 or
 later. Use the iPhone source from the same release as your Mac app.

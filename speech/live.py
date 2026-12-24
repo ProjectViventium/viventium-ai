@@ -10,7 +10,7 @@ from pathlib import Path
 from core.paths import data
 
 ROOT = Path(__file__).resolve().parents[1]
-KEYS = ("TTS", "TTS_VOICE", "TTS_FALLBACK", "TTS_FALLBACK_VOICE", "TTS_MODEL", "TTS_URL", "TTS_STREAM",
+KEYS = ("TTS", "TTS_VOICE", "TTS_THROUGH", "TTS_FALLBACK", "TTS_FALLBACK_VOICE", "TTS_MODEL", "TTS_URL", "TTS_STREAM",
         "TTS_STREAM_SECONDS", "TTS_TAGS")
 
 

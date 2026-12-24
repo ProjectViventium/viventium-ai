@@ -156,7 +156,7 @@ could run inside it with what the person allowed. Run
 `tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.3-164 0.5.3 164 \
+tools/package/release.sh --dry-run v0.5.3-165 0.5.3 165 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 

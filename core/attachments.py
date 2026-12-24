@@ -817,6 +817,21 @@ def settle(chat_ctx, keep_turns: int = KEEP_TURNS, keep_messages: int = KEEP_MES
         chat_ctx.items[i] = item.model_copy(update={"content": kept or [""]})
 
 
+def line_id(info) -> str:
+    """The item id of a typed line its page gave a number (`viv.turn`), "" for one without: her record keeps it with the
+    line's row (core/relationship.append), so the same line is known again in any later conversation."""
+    key = (getattr(info, "attributes", None) or {}).get("viv.turn", "")
+    return f"item_{key}" if re.fullmatch("[0-9a-f]{32}", key) else ""
+
+
+def line_key(item: str) -> str:
+    """The page's number of a line, by its item id; "" for a line no page numbered."""
+    return item[5:] if re.fullmatch("item_[0-9a-f]{32}", item or "") else ""
+
+
+BROKEN = ("it did not arrive whole", "it did not arrive")  # (a file cut off on its way, not one that is refused)
+
+
 class Inbox:
     """The call page's chat, owned here: LiveKit's own chat topic, its messages (text streams) and their attachments
     (byte streams the message names).
@@ -826,14 +841,21 @@ class Inbox:
       - Who: only the person in this chat (`owner`: the identity linked to her session, when known), never an agent.
       - Files: held in memory as they arrive and kept on this Mac (keep) only when their message claims them, in the
         order attached, once each; one no message claims within 10 minutes, or never finished, is dropped and was never
-        written. An upload still unfinished when its message gives up is stopped and closed."""
+        written. An upload still unfinished when its message gives up is stopped and closed.
+      - Once: a page sends a line it numbered (line_id) again until it is told that the line is hers: after a lost
+        connection, a page made anew, a restart of hers. It is taken once: one on its way here is not taken twice, and one
+        that `recorded` finds in her record is only told so again (saved)."""
 
-    def __init__(self, room, channel: str = "typed", owner=None, wait: float = 120.0, on_message=None) -> None:
+    def __init__(self, room, channel: str = "typed", owner=None, wait: float = 120.0, on_message=None, recorded=None) -> None:
         self.room, self.channel, self.owner, self.wait = room, channel, owner or (lambda: None), wait
         self.files: dict[str, tuple[float, asyncio.Future]] = {}
         self.receiving: dict[str, tuple[asyncio.Task, object]] = {}
         self.tasks: set[asyncio.Task] = set()
         self.on_message = on_message
+        self.recorded = recorded or (lambda item: False)
+        self.lines: dict[str, list] = {}  # (the numbered lines taken here: who sent each, whether it is hers, its later copies,
+                                          # the files it waits for)
+        self.broken_wait = 20.0  # (for a file that broke to come once more: a page finds its way back in a few seconds)
         self.order = asyncio.Lock()  # (FIFO: for a caller that takes files itself)
         self._places, self._next, self._turn = 0, 0, asyncio.Condition()
         room.register_byte_stream_handler(TOPIC, self._opened)
@@ -890,7 +912,7 @@ class Inbox:
                     raise ValueError(f"it is larger than the {MAX_BYTES // 1_000_000} MB chat limit")
                 chunks.append(chunk)
             if info.size and size != info.size:
-                raise ValueError("it did not arrive whole")
+                raise ValueError(BROKEN[0])
             result.update(data=b"".join(chunks), mime=info.mime_type)
         except asyncio.CancelledError:
             await self._close(reader)
@@ -898,7 +920,7 @@ class Inbox:
         except ValueError as e:
             result["error"] = str(e)
         except Exception:  # noqa: BLE001 (cut off on the way: said so, never half a file)
-            result["error"] = "it did not arrive whole"
+            result["error"] = BROKEN[0]
         if "error" in result:
             await self._close(reader)
         if not slot.done():
@@ -913,7 +935,7 @@ class Inbox:
             try:
                 got = await asyncio.wait_for(asyncio.shield(slot), max(0.1, until - time.monotonic()))
             except asyncio.TimeoutError:
-                got = {"name": "", "error": "it did not arrive"}
+                got = {"name": "", "error": BROKEN[1]}
                 if receiving := self.receiving.pop(stream_id, None):  # (stopped and closed: nothing is ever kept of it)
                     receiving[0].cancel()
             self.files.pop(stream_id, None)
@@ -939,24 +961,80 @@ class Inbox:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
+    def saved(self, item: str) -> None:
+        """This line is hers now, in her record (a press on a card and an empty line go to none): its page is told, and
+        lets it go."""
+        if line := self.lines.get(item):
+            line[1] = True
+            self._tell(item, line[0])
+
+    def _tell(self, item: str, identity: str) -> None:
+        async def tell() -> None:
+            with contextlib.suppress(Exception):  # (not heard: the page sends the line again, and is told then)
+                await self.room.local_participant.publish_data(line_key(item), reliable=True, destination_identities=[identity],
+                                                               topic="viv.chat.saved")
+        task = asyncio.get_running_loop().create_task(tell())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _again(self, item: str, identity: str, reader) -> bool:
+        """Whether this line was taken before, here or in a conversation her record has. Its page asks because it was not
+        told, so it is told again. A page sends the same line anew only once the copy before is over: what still waits for
+        a file of that one ends now, and this copy counts (_message)."""
+        if line := self.lines.get(item):
+            line[0] = identity
+            if line[1]:
+                self._tell(item, identity)
+            else:
+                with contextlib.suppress(Exception):  # (this copy broke too: the page sends it again)
+                    line[2].put_nowait((await reader.read_all(), list(getattr(reader.info, "attachments", None) or []), identity))
+                    for stream_id in line[3]:
+                        if not (slot := self._slot(stream_id)).done():
+                            slot.set_result({"name": "", "error": BROKEN[0]})
+                            if receiving := self.receiving.pop(stream_id, None):
+                                receiving[0].cancel()
+            return True
+        self.lines[item] = [identity, False, asyncio.Queue(), list(getattr(reader.info, "attachments", None) or [])]
+        if await asyncio.to_thread(self.recorded, item):
+            self.saved(item)
+            return True
+        return False
+
     async def _message(self, reader, identity: str, place: int, began: float) -> None:
-        words = None
+        words, item = None, line_id(reader.info)
         try:
-            if self._allowed(identity):
+            if self._allowed(identity) and not (item and await self._again(item, identity, reader)):
                 text = await reader.read_all()
                 files = await self.take(list(getattr(reader.info, "attachments", None) or []), identity)
+                # A file that broke on the way comes once more with its line, as soon as the page has a line to her again
+                # (call/ui/lib/outbox.ts), and that one counts. None in time: she says which file is missing.
+                while item and any(f.get("error") in BROKEN for f in files):
+                    try:
+                        text, ids, whose = await asyncio.wait_for(self.lines[item][2].get(), self.broken_wait)
+                    except asyncio.TimeoutError:
+                        break
+                    self.lines[item][3] = ids
+                    files = await self.take(ids, whose)
                 words = await message([text, *files])
                 words.created_at = began
                 words.extra["stream"] = reader.info.stream_id
+                if item:
+                    words.id = item
             else:
                 await self._close(reader)
         except Exception:  # noqa: BLE001 (a message that broke on the way is skipped; the next keeps its place)
             words = None
+            self.lines.pop(item, None)  # (its page sends it again)
         async with self._turn:
             await self._turn.wait_for(lambda: self._next == place)
         try:
             if words is not None and (words.text_content or "").strip():
-                await self.on_message(words, identity)
+                await self.on_message(words, identity)  # (which calls saved once the line is in her record)
+            elif words is not None:
+                self.saved(item)
+        except BaseException:
+            self.lines.pop(item, None)  # (her turn could not take it: the page's next try is taken)
+            raise
         finally:
             async with self._turn:
                 self._next += 1

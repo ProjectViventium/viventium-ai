@@ -28,7 +28,7 @@ LOCAL_VOICE = {"TTS_URL": "http://127.0.0.1:8940/v1", "TTS_MODEL": "mlx-communit
 WHERE = {
     "mac": {"name": "On this Mac", "facts": ["Offline", "Private", "Free"]},
     "key": {"name": "Pay as you go", "facts": ["Online", "Not private", "Billed per use"], "hint": "With your own API key"},
-    "plan": {"name": "Your subscription", "facts": ["Online", "Not private", "Already paid for"], "hint": "The plan you already pay for"},
+    "plan": {"name": "Your subscription", "facts": ["Online", "Not private", "Uses your plan"], "hint": "The plan you already pay for"},
 }
 
 SPEED = {"fast": "Fast", "ok": "Quick enough", "slow": "Slow"}
@@ -52,8 +52,17 @@ PARTS = {
              "env": {"STT": "assemblyai", "STT_URL": "", "TURN": "stt"}},
             {"id": "grok-listen", "provider": "SpaceXSI", "model": "Speech to Text", "mark": "xai", "where": "key",
              "needs": "XAI_API_KEY", "tried": False, "env": {"STT": "xai", "STT_URL": "", "TURN": "stt"}},
+            {"id": "grok-listen-plan", "provider": "SpaceXSI", "model": "Speech to Text", "title": "SpaceXSI", "detail": "Speech to Text", "mark": "xai",
+             "where": "plan", "needs": "grok_mind", "backup": "whisper", "tried": False,
+             "env": {"STT": "xai_plan", "STT_URL": "http://127.0.0.1:8930/v1", "TURN": "stt"}},
             {"id": "openai-listen", "provider": "OpenAI", "model": "Transcribe", "mark": "openai", "where": "key",
              "needs": "OPENAI_API_KEY", "tried": False, "env": {"STT": "openai", "STT_URL": "", "TURN": ""}},
+            {"id": "chatgpt-listen-plan", "provider": "ChatGPT", "model": "Transcribe", "mark": "openai", "where": "plan",
+             "needs": "codex", "backup": "whisper", "tried": False,
+             "env": {"STT": "chatgpt_plan", "STT_URL": "http://127.0.0.1:8930/v1", "TURN": ""}},
+            {"id": "grok-listen-openrouter", "provider": "OpenRouter", "model": "Grok Speech to Text", "mark": "openrouter", "where": "key",
+             "needs": "OPENROUTER_API_KEY", "words": ["Paid from your own credit there"], "backup": "whisper", "tried": False,
+             "env": {"STT": "openrouter_plan", "STT_URL": "http://127.0.0.1:8930/v1", "TURN": ""}},
         ]},
     "talk": {
         "name": "Talking", "region": "Broca's area", "hint": "Speaks the words.",
@@ -70,6 +79,13 @@ PARTS = {
              "needs": "grok_mind", "backup": "chatterbox",
              "env": {"TTS": "xai_plan", "TTS_VOICE": "eve", "TTS_TAGS": "", "TTS_FALLBACK": "mlx_local",
                      **LOCAL_VOICE}},
+            {"id": "eve-openrouter", "provider": "OpenRouter", "model": "Eve", "title": "Eve", "detail": "OpenRouter", "mark": "openrouter",
+             "where": "key", "needs": "OPENROUTER_API_KEY", "words": ["Paid from your own credit there"], "sample": "eve", "backup": "chatterbox",
+             "tried": False, "env": {"TTS": "xai", "TTS_THROUGH": "openrouter", "TTS_VOICE": "eve", "TTS_TAGS": "",
+                                     "TTS_FALLBACK": "mlx_local", **LOCAL_VOICE}},
+            {"id": "chatgpt-voice-plan", "provider": "ChatGPT", "model": "Alloy", "mark": "openai", "where": "plan",
+             "needs": "codex", "backup": "mac-speech", "tried": False,
+             "env": {"TTS": "chatgpt_plan", "TTS_VOICE": "alloy", "TTS_TAGS": "", "TTS_FALLBACK": "mac_say"}},
             {"id": "phonon", "provider": "Gradium", "model": "Marlowe", "title": "Marlowe", "detail": "Gradium", "mark": "waveform", "where": "mac",
              "words": ["Fast", "English"], "speed": "fast", "sample": "phonon", "backup": "mac-speech",
              "env": {"TTS": "phonon", "TTS_VOICE": "", "TTS_TAGS": "", "TTS_FALLBACK": "mac_say"}},
@@ -195,7 +211,8 @@ CALL_MODES = [
 
 SAMPLE_LINE = "Hi, it's me. This is how I sound when we talk."
 
-KEY_NAMES = {"ASSEMBLYAI_API_KEY": "AssemblyAI", "XAI_API_KEY": "SpaceXSI", "OPENAI_API_KEY": "OpenAI", "ANTHROPIC_API_KEY": "Anthropic"}
+KEY_NAMES = {"ASSEMBLYAI_API_KEY": "AssemblyAI", "XAI_API_KEY": "SpaceXSI", "OPENAI_API_KEY": "OpenAI", "ANTHROPIC_API_KEY": "Anthropic",
+             "OPENROUTER_API_KEY": "OpenRouter"}
 SIGN_INS = {  # a sign-in a Worker harness needs: how to check it and how to start it, each harness's own CLI
     "claude": {"name": "Claude", "check": ["claude", "auth", "status"], "login": ["claude", "auth", "login"]},
     "codex": {"name": "ChatGPT", "check": ["codex", "login", "status"], "login": ["codex", "login"]},
@@ -241,6 +258,7 @@ ACCOUNTS = [
      "key": "OPENAI_API_KEY"},
     {"id": "xai", "name": "SpaceXSI", "product": "Grok", "mark": "xai", "plan": "grok", "mind": "grok_mind", "key": "XAI_API_KEY"},
     {"id": "assemblyai", "name": "AssemblyAI", "product": "", "mark": "assemblyai", "key": "ASSEMBLYAI_API_KEY"},
+    {"id": "openrouter", "name": "OpenRouter", "product": "", "mark": "openrouter", "key": "OPENROUTER_API_KEY"},
 ]
 
 def setup_accounts() -> list[dict]:

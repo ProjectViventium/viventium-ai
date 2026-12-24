@@ -72,7 +72,7 @@ def _coming_file(room: str):
 
 
 def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
-           whose: str | None = None) -> None:  # (under _locked, by write and take_call)
+           whose: str | None = None, speaking: bool = False) -> None:  # (under _locked, by write and take_call)
     """Its own room's status, whole or not at all: a reader never sees it half written (written beside it, then put in
     its place). With its agent's process, so a room whose agent died frees its place at once (_alive)."""
     if room in _ENDED:
@@ -86,7 +86,7 @@ def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
     acted = kept.get("acted", kept.get("t", now)) if kept and bool(kept.get("ears")) == bool(ears) else now
     with state.closed_file(fresh) as f:
         f.write(json.dumps({"room": room, "ears": bool(ears), "call": bool(call), "here": bool(here), "whose": whose,
-                            "mode": mode,
+                            "mode": mode, "speaking": bool(speaking),
                             "pid": os.getpid(), "t": now, "acted": acted}))
     os.replace(fresh, file)
     _apart_file(room).unlink(missing_ok=True)
@@ -94,11 +94,11 @@ def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
 
 
 def write(room: str, ears: bool, mode: str, call: bool | None = None, here: bool | None = None,
-          whose: str | None = None) -> None:
+          whose: str | None = None, speaking: bool = False) -> None:
     """Her agent: its own room's conversation as it is now (never again once its room ended: gone). Whether it holds a
     call's place changes only when `call` says so (her agent's decision, or take_call's grant); a status written
     without it keeps the place as it is, so it never gives back a place just given nor claims one never given. `here`
-    and `whose` the same: kept as written when not said."""
+    and `whose` the same: kept as written when not said. `speaking`: she speaks at this moment (an update of ours waits)."""
     with _locked():
         kept = _kept(room) if call is None or here is None or whose is None else {}
         if call is None:
@@ -107,7 +107,7 @@ def write(room: str, ears: bool, mode: str, call: bool | None = None, here: bool
             here = this_mac(kept)
         if whose is None:
             whose = kept.get("whose")
-        _write(room, ears, mode, call, here, whose)
+        _write(room, ears, mode, call, here, whose, speaking)
 
 
 def take_call(room: str, mode: str, most: int, here: bool | None = None, whose: str | None = None) -> bool:

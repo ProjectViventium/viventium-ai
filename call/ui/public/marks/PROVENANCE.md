@@ -11,6 +11,7 @@ endorsement.
 | assemblyai.svg, xai.svg, openai.svg, qwen.svg, nvidia.svg | @lobehub/icons-static-svg 1.102.0 | MIT |
 | xperfect.svg | xPerfect's logo, mark only | xPerfect |
 | ollama.svg | Ollama's mark | Ollama's own |
+| openrouter.svg | OpenRouter's mark | OpenRouter's own |
 | viventium-v.svg | Viventium AI's V, traced as a vector from the 1024-pixel logo (three polygons) | Viventium AI |
 
 The voice recordings in `public/samples/` were made by each voice itself saying one line (`./vx samples`).

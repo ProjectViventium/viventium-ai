@@ -221,7 +221,7 @@ def private_paths(root: Path) -> list[str]:
                 found.append(rel)
                 continue
             if p.name == '.DS_Store' and p.is_file():
-                continue  # (macOS leaves one wherever Finder looked: nothing of hers, and refused, it held every update back)
+                continue  # (macOS leaves one wherever Finder looked: nothing of hers, and refused, it would hold every update back)
             if rel in owned:
                 pass
             elif not any(s.startswith(rel + '/') for s in owned):
@@ -236,9 +236,16 @@ def private_paths(root: Path) -> list[str]:
     return found
 
 
+class Unowned(RuntimeError):
+    """Something in a release's folder is not the release's (`paths`): it is never moved or removed with it."""
+    def __init__(self, paths):
+        super().__init__('Release contains unowned data: ' + ', '.join(paths))
+        self.paths = paths
+
+
 def assert_release(root):
     if extra := private_paths(root):
-        raise RuntimeError('Release contains unowned data: ' + ', '.join(extra))
+        raise Unowned(extra)
 
 
 # A packaged release from before the lifecycle gate (releases 45 to 62) keeps her data inside its own folder. It is
@@ -248,6 +255,7 @@ def assert_release(root):
 # the older release is left as it was. The older folder is kept as -previous, marked. At the next update (this release
 # has run) its runtime code goes, and anything of hers this list does not name is kept aside in it, never removed.
 ADOPTED = '.vx-adopted'
+HEARS = 'state/plan-hears'  # (whether a connected plan hears by itself, as a start leaves it: vx up)
 LEAVING = '-previous-leaving'  # (the way back being replaced: here by one rename, whole, until the new one is named)
 REMOVING = '-previous-removing'  # (then here, before its removal: a copy half removed never has a way back's name)
 OLDER_DATA = ('logs', 'state', '.vx-app', 'call/ui/.env.local')
@@ -766,6 +774,16 @@ class Runtime:
         kind = (self.mark() or '').split()
         return kind[0] if kind else None
 
+    def stood_at(self):
+        """Where this release stood before a switch (the journal's blocked_before): its mark, and with none, a first setup
+        that never came to her first answer stood before the sign-in. Quit or a shutdown in its downloads ends the start
+        with no mark written, and logs/.first-run stays until vx's first_choice, after the downloads."""
+        kind = self.blocked()
+        logs = self.home / 'logs'
+        if kind is None and (logs / '.first-run').exists() and not (logs / '.first-ready').exists():
+            return 'signin'
+        return kind
+
     def mark(self):
         """Her last start's mark as vx wrote it (the kind and its detail), or None."""
         try:
@@ -887,8 +905,6 @@ def signals() -> list[str]:
         busy.append('call')
     if her_turn():
         busy.append('turn')
-    if jobs.at_work(strict=True):
-        busy.append('worker')  # unreachable work is still owed; never assume it stopped
     if any(e.get('running') if e.get('id') in schedules.NIGHT else e.get('firing_at') for e in schedules._load('due')):
         busy.append('scheduled')  # includes awareness beats until schedules.done; a night routine only while its run is
         # going: one that waits (every route it may use rests) would hold an update until her night ends
@@ -902,10 +918,10 @@ def signals() -> list[str]:
             if pid > 0:
                 os.kill(pid, 0)
                 busy.append('settings')
-        except (FileNotFoundError, ProcessLookupError, ValueError):
-            pass
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+            pass  # (gone; or, after a restart of this Mac, its number is another's now)
     outbox = read(state.STATE_ROOT / 'core/telegram-outbox.json', [])
-    if any(e.get('state') == 'sending' for e in outbox):
+    if any(e.get('state') == 'sending' and jobs._alive(e.get('pid')) for e in outbox):  # (its sender gone: nothing goes out)
         busy.append('telegram-delivery')
     configured = os.environ.get('VX_SIGNAL_STATES', '')
     folders = [Path(p) for p in configured.split(os.pathsep) if p]
@@ -926,6 +942,10 @@ def signals() -> list[str]:
                 busy.append('xperfect')
         except Exception:
             busy.append('xperfect-unknown')
+    # (Unreachable work is still owed; never assume it stopped. A job nobody follows, its conversation closed, is written
+    # down as at work until somebody is back, though its Worker is long done: it holds an update only while a run is there.)
+    if jobs.at_work(strict=True, followed=not (active or queued)):
+        busy.append('worker')
     # (xPerfect counts a Worker that waits for an answer as active: only an answer moves those)
     asking = sum(map(jobs.waits_for_them, jobs.open_jobs(strict=True)))
     if active > asking or (queued and not active):
@@ -975,6 +995,47 @@ class Update:
         self.checkpoint(name)
         checkpoint(name)
 
+    def held(self, by, reason=''):
+        """What holds this update back, in the words Settings of the version in use shows (`status`): BY 'files', 'parts' or
+        'work'. With no REASON, BY holds it no more, and only its own words go. The rest of the notice stays: a build's
+        count of failures is in it."""
+        before = read(self.notice, {})
+        if not reason and before.get('held') != by:
+            return
+        after = {**before, 'held': by if reason else '', 'reason': reason}
+        if after != before:  # (a try comes every two minutes: written once)
+            atomic(self.notice, after)
+
+    def busy(self):
+        """Her work that a switch would cut off, told; [] when there is none."""
+        try:
+            busy = self.runtime.busy()
+        except Exception:  # (not known is not free: it waits, and says that too)
+            self.held('work', 'Update waits · It could not see whether Viventium AI is at work. It tries again by itself.')
+            raise
+        self.held('work', '' if not busy else
+                  'Update waits · Goes in once the microphone is off.' if 'call' in busy else
+                  'Update waits · Goes in once this Mac is online.' if 'offline' in busy else
+                  'Update waits · Goes in once Viventium AI has finished its work.')
+        return busy
+
+    def ready(self):
+        """`prepared`, told when it ends in an error: in a log alone, nobody learns why a Mac stays on its version."""
+        mark, began = self.home / 'logs/blocked', time.time() - 1
+        try:
+            done = self.prepared()
+        except SpaceWait:  # (its own words are there: require_space)
+            raise
+        except Exception:
+            # (vx says there what a download ran into; only what this try wrote is about this try)
+            said = mark.read_text().split() if mark.exists() and mark.stat().st_mtime >= began else []
+            self.held('parts', f'Update waits · Needs {said[1]} GB free.' if said[:1] == ['disk'] and len(said) > 1 else
+                      'Update waits · Its parts could not be fetched yet. It tries again by itself.')
+            raise
+        if done:
+            self.held('parts')
+        return done
+
     def counted(self, backup):
         """The space check again, now that the backup is made (it was counted before it: this is what it took). Under the
         3.5 GB kept free, that backup is removed and the update waits, its rollback counting no failure."""
@@ -1005,6 +1066,13 @@ class Update:
             out.write(json.dumps(line) + '\n')
             out.flush(); os.fsync(out.fileno())
 
+    def unanswered(self, home):
+        """What this release's start answered about who hears (HEARS) goes with a switch that is taken back, where nothing was
+        answered before: the release put back knows no such answer, and a plan connected there would hear from the next try on
+        with no press. Behind her stop, and before the older program stands there again: that one knows no undo of it."""
+        if self.record.get('plan_hears') is False:
+            (home / HEARS).unlink(missing_ok=True)
+
     def rollback(self):
         if self.record.get('adopt'):
             return self._adopt_rollback()
@@ -1031,6 +1099,7 @@ class Update:
             if old is None:
                 raise RuntimeError('Previous release is missing; kept all data for recovery.')
             self.runtime.assert_stopped(old)
+            self.unanswered(self.home)
             mutate('exchange', self.root, old)
         self.step('rollback_rename')
         if self.record.get('backup'):
@@ -1211,7 +1280,7 @@ class Update:
         assert_release(self.staged)
         if self.failed_out():
             return 'waiting'
-        if not self.prepared():
+        if not self.ready():
             return 'waiting'
         if old.busy():
             return self.adoption_waits('Moves to this version once Viventium AI is not busy.')
@@ -1237,8 +1306,8 @@ class Update:
                 return self.adoption_waits(f'Not moved to this version · {error}')
             self.record = {'from': version(self.root), 'to': version(self.staged), 'to_release': release,
                            'staged': str(self.staged), 'from_stamp': (self.root / '.vx-release').read_text(),
-                           'previous_schema': 0, 'failures': failures, 'blocked_before': old.blocked(),
-                           'started': time.time(),
+                           'previous_schema': 0, 'failures': failures, 'blocked_before': old.stood_at(),
+                           'started': time.time(), 'plan_hears': (self.root / HEARS).exists(),
                            'adopt': {'home': str(home), 'running': bool(old.holders()), 'mark': old.mark(),
                                      'steps': [], 'pairs': repoint_pairs(self.root, home, moves), 'repointed': []}}
             old.deadline = time.monotonic() + SWITCH_SECONDS
@@ -1338,6 +1407,7 @@ class Update:
             if old is None:
                 raise RuntimeError('Previous release is missing; kept all data for recovery.')
             new.assert_stopped(old)
+            self.unanswered(home)
             mutate('exchange', self.root, old)
         self.step('rollback_rename')
         repoint(adopt.get('repointed', []), [(new, old) for old, new in adopt['pairs']])
@@ -1371,13 +1441,19 @@ class Update:
         if older(self.root):
             return self.adopt()
         self.runtime.staged = self.staged
-        assert_release(self.root)
+        try:
+            assert_release(self.root)
+        except Unowned as error:
+            self.held('files', f'Update waits · “{error.paths[0]}” in Viventium AI’s folder is not part of it. '
+                               'Move it out and the update goes in.')
+            raise
+        self.held('files')
         assert_release(self.staged)
         if self.failed_out():
             return 'waiting'
-        if not self.prepared():  # (no checkpoints and no data copies in it)
+        if not self.ready():  # (no checkpoints and no data copies in it)
             return 'waiting'
-        if busy := self.runtime.busy():
+        if self.busy():
             return 'waiting'
         documents_answered()
         with closed(self.root):
@@ -1388,7 +1464,7 @@ class Update:
             self.step('lock')
             assert_release(self.root)
             assert_release(self.staged)
-            if busy := self.runtime.busy():
+            if self.busy():
                 return 'waiting'
             before = read(self.notice, {})
             target = version(self.staged)
@@ -1405,7 +1481,8 @@ class Update:
             self.record = {'from': version(self.root), 'to': target, 'to_release': release, 'staged': str(self.staged),
                            'from_stamp': (self.root / '.vx-release').read_text(),
                            'previous_schema': supported_schema(self.root), 'failures': failures,
-                           'blocked_before': self.runtime.blocked(), 'started': time.time()}
+                           'blocked_before': self.runtime.stood_at(), 'started': time.time(),
+                           'plan_hears': (self.home / HEARS).exists()}
             self.runtime.deadline = time.monotonic() + SWITCH_SECONDS
             # One intent protects both directions of the exchange. Data paths are never journalled.
             atomic(self.journal, self.record)

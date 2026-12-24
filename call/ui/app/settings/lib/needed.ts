@@ -1,13 +1,16 @@
-import type { Option, Settings } from './api';
+import type { Account, Option, Settings } from './api';
 
 // What the AIs chosen in Brain still need. No page here: tests/needed.mjs runs it from source.
 
 export type Role = 'mind' | 'manager' | 'hands';
 
+// (A key made in the browser that is no longer known there is refused too: it is not typed again but connected again.)
+export const refused = (key: Account['key']) =>
+  key.state === 'refused' || (!!key.browser && key.state === 'sign_in');
 export function refusedKey(option: Option, settings: Settings) {
   return (
     option.where === 'key' &&
-    settings.accounts.some((a) => a.id === option.account && a.key.state === 'refused')
+    settings.accounts.some((a) => a.id === option.account && refused(a.key))
   );
 }
 export const ready = (option: Option, settings: Settings) =>

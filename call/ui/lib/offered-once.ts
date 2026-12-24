@@ -18,7 +18,11 @@ export function fileLabel(text: string): string {
   );
 }
 
-type Said = { message: string; from?: { isLocal?: boolean } };
+type Said = {
+  message: string;
+  from?: { isLocal?: boolean };
+  attributes?: Record<string, string>;
+};
 
 /** A reply that consists entirely of a file reference must not silently disappear.
  * Other standalone paragraphs in a longer report can still be omitted as before. */
@@ -99,6 +103,7 @@ export function shownInHistory<T extends Said & { id: string }>(
   const left = history.map((one) => ({ his: !!one.from?.isLocal, said: one.message.trim() }));
   const held = new Set<string>();
   for (const line of [...received].reverse()) {
+    if (line.attributes?.['viv.turn']) continue; // (known by its own number: lib/chat-receipt.ts)
     const said = line.message.trim();
     const at = left.findLastIndex(
       (one) => one.his === !!line.from?.isLocal && alike(one.said, said)

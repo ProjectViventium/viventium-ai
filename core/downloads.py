@@ -32,7 +32,7 @@ FIRST_VOICE = ("first-voice", "first-voice-speaker")  # what core/speaking.py sp
 # GB a download leaves free; ROOM_NEEDED for what a talk cannot do without, as Whisper's file does (vx): setup lets a Mac in with
 # 14 free and uses about 3 itself, and with 10 kept for these too such a Mac never heard anybody, and did not say why.
 ROOM, ROOM_NEEDED = 10, 2
-NEEDED = ("ears", *FIRST_VOICE)
+NEEDED = ("ears", "hearing", "turn-en", "turn-multilingual", *FIRST_VOICE)
 
 
 def home():
@@ -135,14 +135,21 @@ def voice_status(value=None):
     os.replace(temporary, path)
 
 
+def one_writer(name):
+    """Whoever fetches these files, one at a time: a second one waits here, then finds them. Held while this process lives."""
+    path = home() / f"{name}.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
 def first_voice(*, lock=False, again=False):
     """Whether her words wait for the voice every Mac has: it is being fetched now, and no try before this one failed. The
     process that fetches it takes the lock and holds it while it lives, so an answer is never left over from one that ended."""
     path = home() / "first-voice.lock"
     if lock:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-        fcntl.flock(handle, fcntl.LOCK_EX)
+        handle = one_writer("first-voice")
         os.ftruncate(handle, 0)
         os.write(handle, b"again" if again else b"")
         return handle
@@ -189,6 +196,33 @@ def first_voice_files(*, again=False):
             time.sleep(5)
 
 
+def no_room(*parts):
+    """What a person can do where the rest of these files has no room; "" while it has, or once every file is here. (A transfer
+    stops before it touches what stays free, so a disk that filled up on the way still has a little more than that.)"""
+    try:
+        missing = 0
+        for part in parts:
+            for name, proof in MANIFEST["hf"][part]["files"].items():
+                path = folder_of(part) / name
+                if not path.is_file():
+                    begun = path.with_name(path.name + ".part")
+                    missing += proof["size"] - (begun.stat().st_size if begun.is_file() else 0)
+        need = room(parts[0]) * 2**30 + missing
+        return (f"The local voice needs {math.ceil(need / 1e9)} GB free on this Mac."  # (as Finder counts them)
+                if missing > 0 and shutil.disk_usage(home()).free < need else "")
+    except OSError:
+        return ""
+
+
+def _asked_again():
+    """Whether her first voice is fetched again by itself: vx's loop for it is at work, or a server named a time (the keeper's)."""
+    try:
+        os.kill(int(data("logs/first-voice.pid", ROOT).read_text()), 0)
+        return True
+    except (OSError, ValueError):
+        return data("logs/blocked-first-voice", ROOT).is_file()
+
+
 def voice_notice():
     from core import which_hearing
     if moved := which_hearing.told():
@@ -197,20 +231,22 @@ def voice_notice():
         from core import speaking
         if speaking.here():
             return ""
-        return ("The local voice is downloading." if first_voice() else
-                "The local voice download paused. The backup voice is available.")
+        if first_voice():
+            return "The local voice is downloading."
+        if full := no_room(*FIRST_VOICE):
+            return full + " The backup voice is available."
+        return ("The local voice download paused and will continue by itself. The backup voice is available." if _asked_again() else
+                "The local voice download paused. The backup voice is available. Restart Viventium AI to retry.")
     if "mlx_local" not in (os.environ.get("TTS", ""), os.environ.get("TTS_FALLBACK", "")):
         return ""
     status = voice_status()
     if status in ("preparing", "downloading") and os.environ.get("TTS") == "mlx_local" and first_voice():
         return "The local voice is downloading."  # (the one that speaks meanwhile is still on its way too)
     if status == "failed":
+        if full := no_room("voice", "speech-tokenizer"):  # (a restart alone would stop at the same place)
+            return full + " The backup voice is available."
         return "The local voice download paused. The backup voice is available. Restart Viventium AI to retry."
-    if status == "preparing":
-        return "The local voice is getting ready. The backup voice is available."
-    if status == "downloading":
-        return "The local voice is downloading. The backup voice is available."
-    return ""
+    return ""  # (on its way, the voice every Mac has speaks meanwhile)
 
 
 class ToolUnavailable(ValueError):
@@ -236,6 +272,9 @@ class RetryDownload(OSError):
 class TransferCut(RetryDownload):
     """A response began but did not deliver the rest of the file."""
 
+
+# Why this Mac's own hearing could not come at the last try (main: logs/blocked-whisper). Her page says it, until bytes come.
+HELD_UP = None
 
 # Temporary failures permit a fresh connection. Other client errors need a change or a server delay.
 RETRY_HTTP = (408, 421, 425, 500, 502, 503, 504)
@@ -276,6 +315,8 @@ def receive(partial, url, spec, *, resume=True, keep=ROOM):
                     if shutil.disk_usage(partial.parent).free < keep * 2**30 + len(chunk):
                         raise DownloadSpace(f"Keep at least {keep} GB free to download")
                     handle.write(chunk)
+                    if HELD_UP:
+                        HELD_UP.unlink(missing_ok=True)
                     # Match the bootstrap transfer. A trickle can keep a socket open indefinitely.
                     received += len(chunk)
                     now = time.monotonic()
@@ -652,6 +693,7 @@ def refusal(error, *, report, background=None):
 
 
 def main():
+    global HELD_UP
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("part", choices=("voice", "first-voice", "hearing", "ears", "harnesses", "preferred", "claude", "codex", "xperfect", "upgrade-report"))
     parser.add_argument("--check", action="store_true")
@@ -692,6 +734,9 @@ def main():
                 voice_status("preparing")
             if args.part == "first-voice" and not args.check:
                 first_voice_files(again=args.again)
+            if args.part == "ears" and not args.check:
+                one_writer("ears")
+                HELD_UP = background
             for key in {"voice": ("voice", "speech-tokenizer"), "first-voice": FIRST_VOICE, "ears": ("ears",)}.get(args.part, ("turn-en", "turn-multilingual")):
                 snapshot(key, check=args.check, report=args.prepare)
             if background:

@@ -569,7 +569,15 @@ function ago(iso: string) {
   return `${Math.round(minutes / 1440)} d ago`;
 }
 
-export function Character({ settings, save }: { settings: Settings; save: Save }) {
+export function Character({
+  settings,
+  current,
+  save,
+}: {
+  settings: Settings;
+  current: boolean;
+  save: Save;
+}) {
   const c = settings.character;
   const [fine, setFine] = useState(false);
   const [all, setAll] = useState(false);
@@ -577,12 +585,14 @@ export function Character({ settings, save }: { settings: Settings; save: Save }
   const presetKeys = useChoiceKeys<HTMLDivElement>();
   const chipKeys = useChoiceKeys<HTMLDivElement>();
   const colors = c.bands.map((b) => b.color);
-  // The switch and the face are one choice for the Mac and its phones: this device's copy follows it.
+  // The switch and the face are one choice for the Mac and its phones: this device's copy follows it, once the Mac has
+  // said it (a kept view is of days ago, and would bring the face of then back).
   const { chosen, face, art } = settings.presence;
   useEffect(() => {
+    if (!current) return;
     const own = followSoul({ shown: chosen, face, art }, settings.companion);
     if (own && !settings.companion) save(own);
-  }, [chosen, face, art, save, settings.companion]);
+  }, [current, chosen, face, art, save, settings.companion]);
   const one = c.bands.find((b) => b.id === picked) ?? c.bands[0];
   const own: Nature = {
     id: 'custom',

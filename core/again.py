@@ -1,12 +1,15 @@
 """Restart her hearing after a crash, or after macOS ended it to free memory (a kill with no stop before it).
 A stop or an ordinary exit is final. The local voice server never restarts here. For either managed service, only its own child listening on the configured loopback port
-can finish preparation. A later startup or shutdown must never inherit a delayed answer from this one.
+can finish preparation, and the voice she speaks with once it has made a sound. A later startup or shutdown must never inherit a delayed answer from this one.
 
 usage: python3 core/again.py [--service=whisper|--service=voice] COMMAND...
 """
+import contextlib
+import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +20,7 @@ from pathlib import Path
 PAUSE, TIMES, MINUTE = 0.5, 5, 60.0
 CRASHES = {signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP, signal.SIGKILL}
 PART = {"whisper": "stt", "voice": "tts"}
+FIRST_WORDS, TRIES = 120.0, 3  # how long her large voice may take for its first sound (it loads then), and how often it is asked
 
 
 def local_worker_owner(model: str) -> str:
@@ -117,6 +121,34 @@ def listening(pid, port, *, owner=None):
                for c in sockets)
 
 
+def speaks_first() -> bool:
+    """Whether the large voice is the one she speaks with. Behind another one it is not loaded before it is needed."""
+    try:
+        from speech.selection import resolve
+        return resolve(dict(os.environ)).get("TTS") == "mlx_local"
+    except Exception:  # (not to be told: the voice is ready as soon as its server listens)
+        return False
+
+
+def spoken(port, asking) -> bool:
+    """One short sentence asked of the large voice, its sound thrown away. Its server listens before it has loaded anything, and
+    the first sentence waits for that. asking: the open line, for a stop meanwhile."""
+    line = http.client.HTTPConnection("127.0.0.1", port, timeout=FIRST_WORDS)
+    try:
+        line.connect()
+        asking.append(line.sock)
+        line.request("POST", "/v1/audio/speech", headers={"Content-Type": "application/json"}, body=json.dumps({
+            "model": os.environ.get("TTS_MODEL", "mlx-community/chatterbox-turbo-8bit"), "voice": "default", "input": "Hi there.",
+            "response_format": "pcm", "stream": True}))
+        answer = line.getresponse()
+        return answer.status == 200 and len(answer.read()) > 0
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        asking.clear()
+        line.close()
+
+
 def _watch(service, pid, port, finished, publish):
     """Withdraw a stale receipt on a lost listener. A rebind by this child restores it."""
     ready = True
@@ -129,6 +161,7 @@ def _watch(service, pid, port, finished, publish):
 def run(command: list[str], service: str = "") -> int:
     stopping = False
     child = None
+    asking = []
     if service:
         from core import downloads, state
 
@@ -137,6 +170,9 @@ def run(command: list[str], service: str = "") -> int:
         stopping = True
         if child is not None and child.poll() is None:
             child.send_signal(signum)
+        for line in asking:  # (its server ends once nobody waits for a sentence)
+            with contextlib.suppress(OSError):
+                line.shutdown(socket.SHUT_RDWR)
 
     def publish(status, *, report=True) -> bool:
         """False only on a write failure. A stop or a change of owner is final."""
@@ -186,12 +222,21 @@ def run(command: list[str], service: str = "") -> int:
                 child.terminate()
             if service == "whisper":
                 publish("preparing")
-            retry = PAUSE
+            retry, unsaid = PAUSE, TRIES if service == "voice" else 0
             while not stopping and child.poll() is None:
                 if retry > PAUSE and not current(service):
                     break
                 if not listening(child.pid, state.LIVE_PORTS[PART[service]]):
                     time.sleep(.25)
+                    continue
+                if unsaid and speaks_first():  # Until she has spoken once, the voice every Mac has speaks at once (speech/factory.py).
+                    if spoken(state.LIVE_PORTS["tts"], asking):
+                        unsaid = 0
+                    elif not (unsaid := unsaid - 1):
+                        publish("failed")
+                        break
+                    else:
+                        time.sleep(PAUSE)
                     continue
                 if publish("ready", report=retry == PAUSE):
                     if not stopping and current(service):

@@ -11,6 +11,7 @@ import {
   type useVoiceAssistant,
 } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
+import { keepHere } from '@/app/settings/lib/last';
 import { usePhonePresence } from '@/hooks/use-phone-presence';
 import { useSoulWork } from '@/hooks/use-soul-work';
 import { useSpeakerOff } from '@/hooks/use-speaker';
@@ -52,6 +53,7 @@ export function usePresence(): Choice {
         if (document.hidden) return;
         try {
           const reply = await fetch('/api/token/settings?presence=1', { cache: 'no-store' });
+          if (reply.status === 403) keepHere(null); // (removed on the Mac: its last settings go from this phone too)
           const told = reply.ok ? await reply.json() : {};
           // (a face just picked in this phone's Settings is still on its way to the Mac: asked again when it is there)
           if (mine === turn && !soulBodyPreference.picking()) followSoul(told, true);
@@ -288,7 +290,7 @@ export function Soulface({
         talking: call ? call.live : talking,
         mode: call?.mode ?? mode,
         speaker: call ? call.output > 0 : speaker,
-        sending: isSending,
+        sending: joined && isSending, // (what waits for her to come is not on its way)
         attaching: files.length > 0,
         workload,
       },

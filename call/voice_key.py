@@ -13,8 +13,10 @@ from collections.abc import Callable
 from core import accounts
 
 # The voice plugin's own provider name, for each online voice and the key it speaks through (speech/factory.KEY_OF:
-# "xai" is xai.TTS, whose provider is "xAI"; her voice on the Grok subscription is "xai_plan", a sign-in, not a key).
-VOICE_KEYS = {"xAI": "XAI_API_KEY"}
+# "xai" is xai.TTS, whose provider is "xAI"; "openai" is core/realtime_voice.py's "OpenAI"; her voice on a subscription
+# is that plan's own name, a sign-in, not a key).
+VOICE_KEYS = {"xAI": "XAI_API_KEY", "OpenAI": "OPENAI_API_KEY", "OpenRouter": "OPENROUTER_API_KEY"}
+CREDIT = {"OPENROUTER_API_KEY"}  # (paid ahead there: 402 is its credit used up, kept and said as a limit)
 
 
 class VoiceKey:
@@ -36,8 +38,9 @@ class VoiceKey:
 
     def refused(self, key: str, event) -> None:
         """A voice's own error (LiveKit's TTSError): its provider refused the key, or asked for one."""
-        failure = accounts.failure_of(getattr(getattr(event, "error", None), "status_code", -1))
-        if accounts.kind(failure) not in accounts.NEEDS_CHANGE:
+        status = getattr(getattr(event, "error", None), "status_code", -1)
+        failure = accounts.failure_of(status, subscription=key in CREDIT)
+        if accounts.kind(failure) not in accounts.NEEDS_CHANGE and not (status == 402 and key in CREDIT):
             return
         self._cleared.discard(key)  # (a reply that speaks later clears it again)
         self._submit(lambda: accounts.down(key, failure, by="voice"))

@@ -20,6 +20,8 @@ export type Option = {
   efforts?: string[];
   effort?: string;
   sample?: string;
+  voices?: GrokVoice[]; // (Grok's row: which of its voices there are, and the one picked in it)
+  voice?: string;
   backup_name?: string;
   alone?: boolean;
   pick?: boolean;
@@ -58,6 +60,13 @@ export type Part = {
   options: Option[];
 };
 export type One = { id: string; effort?: string };
+export type GrokVoice = {
+  id: string;
+  name: string;
+  says?: string;
+  sample?: string;
+  more?: boolean;
+};
 export type Many = { use: string[]; effort: Record<string, string> };
 // One of a feeling's five levels: its word, what it says (main Viventium's words, or yours in their place: `original` is
 // main's), and your own words added to it.
@@ -94,7 +103,16 @@ export type Account = {
   // on: kept (the Keychain, or logged in); use: Light uses it (you can turn it off; nothing is logged out or deleted);
   // state: how it was last found when it is not answering ("limited", "sign_in", "down"), else ""
   // by: what found its fault, "voice" (her voice's own provider) or "" (a turn of her mind's)
-  key: { name: string; on: boolean; use: boolean; state: string; by?: string };
+  key: {
+    name: string;
+    on: boolean;
+    use: boolean;
+    state: string;
+    by?: string;
+    // only a key made in the browser, never pasted (OpenRouter). url: its page, while it waits for them there
+    browser?: { url?: string; failed?: boolean };
+    page?: string; // where a person makes the key they paste, linked beside the open field (OpenAI)
+  };
   plan?: {
     id: string;
     name: string;
@@ -137,6 +155,8 @@ export type Account = {
     registrations?: { account: string; email?: string; workspace?: string }[];
     reconnect?: string; // the registration Reconnect starts from: "" (a new one) once it was revoked or refused
   };
+  // OpenAI's monthly API credit, only where one of your ChatGPT plans has it: that plan, and OpenAI's own page to claim it
+  credit?: { plan: string; url: string };
 };
 export type Added = {
   id: string;
@@ -288,7 +308,7 @@ export type Change = Partial<{
   account_signin: { id: string; account: string };
   profile: string;
   listen: One;
-  talk: One;
+  talk: One & { voice?: string };
   mind: One;
   manager: One;
   hands: Many;
@@ -321,6 +341,7 @@ export type Change = Partial<{
     action: 'connect' | 'cancel' | 'disconnect';
     account?: string;
   };
+  sign_in_for: string; // the voice or hearing row it was pressed in: chosen once it is there (OpenRouter)
   sign_in_cancel: string; // a sign-in of Viventium's own that waits: ended, nothing kept from it
   show: string; // 'privacy': where macOS lists what may read your folders
   remove_file: string; // one file you sent, by its day and name
@@ -350,12 +371,11 @@ export async function look(
 ): Promise<{ settings: Settings; age: number; changed: boolean }> {
   // (?now=1: its last look at once even after a change, told so; this page then asks afresh at once)
   const reply = await fetch(
-    phone ? '/api/token/settings' : fresh ? '/api/settings?fresh=1' : '/api/settings?now=1',
-    {
-      cache: 'no-store',
-    }
+    (phone ? '/api/token/settings' : '/api/settings') + (fresh ? '?fresh=1' : '?now=1'),
+    { cache: 'no-store' }
   );
-  if (!reply.ok) throw new Error('The settings could not be read.');
+  if (!reply.ok)
+    throw new Error('The settings could not be read.', { cause: reply.status === 403 });
   return {
     settings: await reply.json(),
     age: Number(reply.headers.get('x-settings-age') ?? 0),

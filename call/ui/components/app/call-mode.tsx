@@ -6,6 +6,7 @@ import { RoomEvent } from 'livekit-client';
 import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
 import type { Settings } from '@/app/settings/lib/api';
+import { chosenSince, remember } from '@/app/settings/lib/last';
 import { LOOK_AGAIN } from '@/lib/live';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
@@ -42,13 +43,14 @@ export function useCallMode() {
   useEffect(() => {
     if (!here || nativePair()) return;
     // A return from Settings keeps the room. A pending plan check needs a fresh answer. The line looks again by itself
-    // each minute, as presence.tsx does; and while it says Needs setup, once when the person comes back to this window (a
-    // sign-in made outside the app) and once when a reply of hers ends: never on a clock of its own, since such a state can
-    // stay for days. Such a look sets the line alone: the mode it carries can be older than the one lit now.
+    // each minute, as presence.tsx does; and while it says Needs setup or Check connection, once when the person comes
+    // back to this window (a sign-in made outside the app) and once when a reply of hers ends (that very plan may have
+    // given it): never on a clock of its own, since such a state can stay for days. Such a look sets the line alone:
+    // the mode it carries can be older than the one lit now.
     let current: AbortController | undefined;
     let retry: number | undefined;
     let pending = false;
-    let setup = false;
+    let amiss = false;
     let delay = 1000;
     let started = 0;
     const look = (lineOnly: boolean) => {
@@ -58,17 +60,18 @@ export function useCallMode() {
       const request = new AbortController();
       const began = (started = Date.now());
       current = request;
-      fetch(pending || setup ? '/api/settings?fresh=1' : '/api/settings', {
+      fetch(pending || amiss ? '/api/settings?fresh=1' : '/api/settings', {
         cache: 'no-store',
         signal: request.signal,
       })
         .then(conversationSettings)
         .then((s: Settings | null) => {
           if (request.signal.aborted) return;
+          if (s?.profiles && !chosenSince(began)) remember('settings', s); // (the same answer Settings draws: opened from here, it shows its values at once)
           delay = 1000;
           const choice = s ? conversationMind(s) : undefined;
           pending = choice?.state === 'pending';
-          setup = choice?.state === 'setup';
+          amiss = choice?.state === 'setup' || choice?.state === 'connection';
           setHasSettings(!!s?.parts?.mind);
           setMind((was) => (JSON.stringify(was) === JSON.stringify(choice) ? was : choice));
           if (s) retry = window.setTimeout(() => look(true), pending ? 4000 : 60_000);
@@ -88,7 +91,7 @@ export function useCallMode() {
     };
     const refresh = () => look(false);
     const again = () => {
-      if (!setup) return;
+      if (!amiss) return;
       window.clearTimeout(retry); // (never two looks within 4 s: the later one waits)
       retry = window.setTimeout(() => look(true), Math.max(0, started + 4000 - Date.now()));
     };

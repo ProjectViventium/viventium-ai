@@ -2,14 +2,16 @@ import { NextResponse } from 'next/server';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Saved, Settings } from '../../../settings/lib/api';
-import { allowed, fromPhone, headers, picture, settings } from '../../settings/carry';
+import { allowed, fromPhone, headers, picture } from '../../settings/carry';
+import { ahead, apply, seen } from '../../settings/look';
 import { paired, phoneTag } from '../pairing';
 import { STATE } from '../private';
 import { access, phones, remove } from './access';
 import { companion, permitted, soul } from './view';
 
 export const dynamic = 'force-dynamic';
-const reply = (value: unknown, status = 200) => NextResponse.json(value, { status, headers });
+const reply = (value: unknown, status = 200, said = {}) =>
+  NextResponse.json(value, { status, headers: { ...headers, ...said } });
 const refuse = (status = 403) => reply({ ok: false }, status);
 function phone(req: Request, writing: boolean) {
   if (req.headers.has('x-viventium-visit') || !fromPhone(req, writing) || !paired(req)) return null;
@@ -36,10 +38,13 @@ export async function GET(req: Request) {
     if (!tag) return refuse();
     if (status) return reply(access(tag));
     if (!approved(req, tag)) return refuse();
-    if (asked.has('presence')) return reply(shown());
+    if (asked.has('presence')) {
+      ahead(); // (the conversation opened on the phone: its Settings then open on values already read)
+      return reply(shown());
+    }
     if (asked.has('art')) return picture(asked.get('art'));
-    const out = (await settings(['show'])) as Settings;
-    return approved(req, tag) ? reply(companion(out)) : refuse();
+    const { body, said } = await seen(asked);
+    return approved(req, tag) ? reply(companion(body as unknown as Settings), 200, said) : refuse();
   } catch {
     return refuse(503);
   }
@@ -63,7 +68,7 @@ export async function POST(req: Request) {
     if (!tag || phone(req, true) !== tag) return refuse();
     if (!approved(req, tag)) return refuse();
     if (!permitted(body.change)) return refuse(400);
-    const out = (await settings(['apply'], JSON.stringify(body.change))) as Saved;
+    const out = (await apply(body.change)) as unknown as Saved;
     if (!approved(req, tag)) return refuse();
     if (!out.ok || !out.state)
       return reply({

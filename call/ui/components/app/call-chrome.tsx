@@ -25,12 +25,11 @@ import { ConversationToolbar } from './conversation-toolbar';
 // conversation the same room survives every in-app route, including a trip to Brain replay.
 const Conversation = dynamic(() => import('./app').then((m) => m.App), {
   ssr: false,
-  loading: () => (
-    <div className="vx-opening" role="status">
-      Opening conversation…
-    </div>
-  ),
+  // (nothing is said: the Mac app's window reads this mark, and lifts its own sheet once it is gone)
+  loading: () => <div className="vx-opening" aria-hidden />,
 });
+// Asked for with the page's first line of code, not once the page around it is drawn.
+if (typeof window !== 'undefined' && window.location.pathname === '/') void import('./app');
 const chapters = ['Personality', 'Channels', 'Voice', 'Brain', 'Accounts'];
 const views: Record<string, string> = {
   '/': 'Conversation',
@@ -224,6 +223,11 @@ export function CallChrome({
   useEffect(() => {
     setReady(true);
   }, []);
+  // Its page is here before the button is pressed (Next lets go of it after five minutes: the pointer brings it back).
+  const ahead = useCallback(() => {
+    if (chat && !nativePair()) router.prefetch('/settings');
+  }, [chat, router]);
+  useEffect(ahead, [ahead]);
   useEffect(() => {
     if (chat) start(true);
     if (path !== previous.current) {
@@ -380,6 +384,7 @@ export function CallChrome({
           <div className="startcap">
             <button
               className="vx-action"
+              onPointerEnter={ahead}
               onClick={() => go(chat ? '/settings' : settings ? '/' : parent)}
             >
               {chat ? (

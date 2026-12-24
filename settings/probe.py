@@ -37,7 +37,7 @@ REFUSED = {401: "{p} refused its key", 403: "{p} does not let its key use this m
            429: "{p}'s limit is reached"}
 # The same for a mind on your subscription, signed in by Light itself (QUEEN=xai_plan): it has no key
 SIGNED_IN = {"xai_plan", "chatgpt_plan", "claude_plan"}  # (and your Claude subscription, on Claude Code's own sign-in)
-REFUSED_PLAN = {**REFUSED, 401: "{p} needs you to sign in again (Settings, System)", 402: "{p}'s limit is reached",
+REFUSED_PLAN = {**REFUSED, 401: "{p} needs you to sign in again (Settings, Accounts)", 402: "{p}'s limit is reached",
                 403: "{p} does not let your subscription be used here"}
 # A setup that can never work: the provider answered that it has no such model there (not deployed on that endpoint, or
 # not offered to that account). Exit code of `answer`, and of ./vx ready, so the settings page can say so.
@@ -104,7 +104,7 @@ def happened(error: Exception, provider: str) -> tuple[str, str]:
         return "silent", f"{name} is not answering"
     code = error.status_code if isinstance(error, APIStatusError) else -1
     if getattr(error, "turned_off", False):  # (you turned it off, and no backup is declared: brain/queen._TurnedOff)
-        return f"refused {code}", f"{name}: your subscription is turned off for the conscious mind (Settings, System)"
+        return f"refused {code}", f"{name}: your subscription is turned off for the conscious mind (Settings, Accounts)"
     if 400 <= code < 500:
         return f"refused {code}", (REFUSED_PLAN if provider in SIGNED_IN else REFUSED).get(code, "{p} refused it").format(p=name)
     if isinstance(error, Unanswered):
@@ -189,6 +189,7 @@ def next_answers() -> int:
     """Whether one of their other subscriptions answers, in the order her chat goes on with them."""
     import contextlib
     import io
+    from brain import fastmind
     from brain.queen import KEY_OF, _next_subscriptions, first_reset
     from core.provider_switch import turned_off
     from core.state import logs
@@ -202,8 +203,12 @@ def next_answers() -> int:
             code = answer()
         if code == 0:
             return 0
-        connected = connected or code == 2
-        found[name] = refused_as(name, said.getvalue().partition("\n")[0])
+        connected, happened = connected or code == 2, said.getvalue().partition("\n")[0]
+        why = refused_as(name, happened)
+        if name == fastmind.PROVIDER and (fastmind.signed_out() or why in ("", "sign_in") and fastmind.nobodys()):
+            continue  # (nobody signed in to it: none of theirs)
+        # (one that only failed just now may answer at the next try: the limit's end beside it is no time to wait for)
+        found[name] = why or ("down" if happened.startswith(("silent", "failed")) else "")
     print("connected" if connected else "refused")
     print(accounts.plans_out(found, first_reset(found), dated=True))
     return 1

@@ -11,7 +11,7 @@ import { type InlineMode, NATIVE_AUDIO } from '@/lib/native-call';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
 import { mindDown, mindSays } from './mind';
 import { paired, phoneTag, renewed, roundMark } from './pairing';
-import { claim, hearing, hers, ready, rooms, taken } from './ready';
+import { claim, hearing, heldUp, hers, ready, rooms, taken } from './ready';
 import { currentReplies } from './replies';
 
 type ConnectionDetails = {
@@ -107,6 +107,7 @@ export async function GET(req: Request) {
       ready: up,
       here: who,
       hearing: await hearing(),
+      held: await heldUp(),
       ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open; or every one is taken)
       ...((await mindDown()) ? { mind: 'down' } : {}),
       ...(why ? { why } : {}), // (her provider's refusal, as the start says it)

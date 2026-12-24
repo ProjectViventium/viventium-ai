@@ -18,16 +18,20 @@ body {
 }
 .vx-opening {
   height: calc(100dvh - var(--vx-bar));
-  display: grid;
-  place-items: center;
-  font-size: 15px;
 }
-/* Opening and joining are said, softly, only once they have taken two seconds: every control works meanwhile
-   (lib/native-call.ts whenHere). A problem is said at once. */
-.vx-opening,
-.vx-connect:not([data-problem]) {
-  animation: vx-wait-in 180ms ease-out 2s backwards;
+/* A joining that works is not seen, and takes no room, so nothing moves when it is over: every control works meanwhile
+   (lib/native-call.ts whenHere). It is said once it has taken ten seconds (data-late), a problem at once. */
+.vx-connect:not([data-problem], [data-late]) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  min-height: 0;
+  margin: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  clip-path: inset(50%);
 }
+/* A start that takes long shows its turning mark from here on (conversation.css). */
 @keyframes vx-wait-in {
   from {
     visibility: hidden;

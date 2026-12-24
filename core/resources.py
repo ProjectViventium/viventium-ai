@@ -37,5 +37,5 @@ def recovery(memory_gb: float) -> str:
         return f"Use a Mac with Apple silicon and at least {minimum} GB of memory."
     target = selected(int(memory_gb * 2**30))
     if target.startswith("small-"):
-        return "Run ./vx up to use this Mac's supported profile. Sign in or add a key in Settings › System if asked."
+        return "Run ./vx up to use this Mac's supported profile. Sign in or add a key in Settings › Accounts if asked."
     return "Close other heavy programs, then run ./vx up again."

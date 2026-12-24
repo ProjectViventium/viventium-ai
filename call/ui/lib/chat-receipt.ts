@@ -1,101 +1,66 @@
-import { ParticipantKind, type Room } from 'livekit-client';
+import type { LocalParticipant, Room } from 'livekit-client';
+import { ParticipantKind } from 'livekit-client';
 import type { ReceivedMessage } from '@livekit/components-react';
+import type { Unsent } from './outbox';
 
-// A page keeps its Room through a rejoin. Keep the unconfirmed draft there, in memory only.
-// LiveKit sends a local chat echo before the agent has even finished receiving the files.
-type Draft = { key: string; text: string; files: File[] };
-const rooms = new WeakMap<Room, ChatReceipt>();
-
-export function chatReceipt(room: Room) {
-  let receipt = rooms.get(room);
-  if (!receipt) rooms.set(room, (receipt = new ChatReceipt(room)));
-  return receipt;
+/** Whether her program in this room says when a line is hers (viv.chat.saved). */
+export function givesReceipts(room: Pick<Room, 'remoteParticipants'>): boolean {
+  return Array.from(room.remoteParticipants.values()).some(
+    (peer) => peer.kind === ParticipantKind.AGENT && peer.attributes['viv.receipt'] === '1'
+  );
 }
 
-export class DeliveryUnconfirmed extends Error {
-  constructor() {
-    super('Delivery unconfirmed. Retry this message to check.');
-  }
+/** A line that waits (outbox.ts), as the transcript shows it: theirs, with its files, from the moment it was sent. */
+export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
+  return {
+    id: line.key,
+    type: 'chatMessage',
+    timestamp: line.at,
+    message: line.text,
+    from: me,
+    attributes: { 'viv.turn': line.key, 'viv.unsent': '1' },
+    attachedFiles: line.files,
+  } as unknown as ReceivedMessage;
 }
 
-class ChatReceipt {
-  private room: Room;
-
-  constructor(room: Room) {
-    this.room = room;
-  }
-
-  draft?: Draft;
-  private finish?: (saved: boolean) => void;
-
-  send(text: string, files: File[], transfer: (key?: string) => Promise<unknown>) {
-    if (this.finish) throw new Error('Sending this message.');
-    // Installed agents before receipts only confirm the LiveKit transfer. Keep their original
-    // message format and never wait for an acknowledgement they cannot send.
-    const supported = Array.from(this.room.remoteParticipants.values()).some(
-      (peer) => peer.kind === ParticipantKind.AGENT && peer.attributes['viv.receipt'] === '1'
-    );
-    if (!supported) {
-      return transfer().then(() => {
-        this.draft = undefined;
-      });
-    }
-    const last = this.draft;
-    const same =
-      last &&
-      last.text === text &&
-      last.files.length === files.length &&
-      files.every((file, i) => file === last.files[i]);
-    const key = same ? last.key : crypto.randomUUID().replaceAll('-', '');
-    this.draft = { key, text, files };
-    return new Promise<void>((resolve, reject) => {
-      let timeout: ReturnType<typeof setTimeout>;
-      const finish = (saved: boolean) => {
-        if (this.finish !== finish) return;
-        clearTimeout(timeout);
-        this.finish = undefined;
-        if (saved) {
-          this.draft = undefined;
-          resolve();
-        } else reject(new DeliveryUnconfirmed());
-      };
-      this.finish = finish;
-      // A synchronous failure to start the transfer must also release the pending send.
-      try {
-        transfer(key).then(
-          () => {
-            if (this.finish === finish) timeout = setTimeout(() => finish(false), 20_000);
-          },
-          () => finish(false)
-        );
-      } catch {
-        finish(false);
-      }
-    });
-  }
-
-  disconnect() {
-    this.finish?.(false);
-  }
-
-  answer(key: string, saved: boolean) {
-    if (!this.finish || this.draft?.key !== key) return false;
-    this.finish(saved);
-    return saved;
-  }
-}
-
+// LiveKit shows a sent line of its own accord, each time it was sent, before it is known to have arrived. Until it is hers
+// the waiting line stands for it; then the first of LiveKit's does, by the same id, so nothing on the page is drawn anew,
+// or the one in her history.
 export function confirmed(
   messages: ReceivedMessage[],
   earlier: ReceivedMessage[],
-  saved: Set<string>
-) {
-  const seen = new Set(earlier.map((m) => m.id));
-  return messages.filter((m) => {
+  waiting: Unsent[]
+): ReceivedMessage[] {
+  const seen = new Set([...earlier.map((m) => m.id), ...waiting.map((line) => line.key)]);
+  return messages.flatMap((m) => {
     const key = m.from?.isLocal && m.attributes?.['viv.turn'];
-    if (!key) return true;
-    if (!saved.has(key) || seen.has(key)) return false;
+    if (!key) return [m];
+    if (seen.has(key)) return [];
     seen.add(key);
-    return true;
+    return [{ ...m, id: key }];
   });
+}
+
+/** What each line that waits stands behind now: the last message, and one of theirs behind the other. */
+export function standing(behind: Map<string, string>, last: string | undefined, unsent: Unsent[]) {
+  if (!last) return;
+  for (const { key } of unsent) {
+    behind.set(key, last);
+    last = key;
+  }
+}
+
+/** A line that waited stood under everything. Hers now, it stays under what it stood behind (`behind`: its number, and the
+ * id of the last message then), also where LiveKit's own order goes by when it was sent. */
+export function inPlace(
+  messages: ReceivedMessage[],
+  behind: Map<string, string>
+): ReceivedMessage[] {
+  const out = [...messages];
+  for (const [key, last] of behind) {
+    const from = out.findIndex((m) => m.id === key);
+    const to = out.findIndex((m) => m.id === last);
+    if (from >= 0 && to > from) out.splice(to, 0, ...out.splice(from, 1));
+  }
+  return out;
 }

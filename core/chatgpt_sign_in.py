@@ -525,8 +525,9 @@ class Connection:
         of it (or signed in there without a plan) is signed out, another account in it is the one in use (the latest
         account the user signed in with), a limit keeps its reset, the same answer changes nothing. Any other answer (an older
         or missing program, a model it lacks) changes nothing, as at a turn (codex_failed). A browser sign-in made since
-        wins. session, from a reading beside a turn (codex_again): it writes only over the choice it started from, and a
-        limit stays on the same plan, since one that could not be read looks like none. Returns whether anything changed."""
+        wins. A limit stays on the same plan while how much of it is used could not be read, since that looks like none.
+        session, from a reading beside a turn (codex_again): it writes only over the choice it started from, and a limit
+        on the same plan stays whatever was read. Returns whether anything changed."""
         if found.get("checking") or (found.get("on") is not True
                                      and found.get("state") not in ("signed_out", "not_subscription")):
             return False
@@ -545,8 +546,8 @@ class Connection:
                 return True
             identity = found.get("identity") or ""
             if self._same(found, selected):
-                if (session and found.get("plan") == selected.get("plan")
-                        and self._codex_status(selected).get("state") == "limited"):
+                if (found.get("plan") == selected.get("plan") and self._codex_status(selected).get("state") == "limited"
+                        and (session or (found.get("state") == "connected" and found.get("allowance_read") is not True))):
                     return False
                 selected.update(identity=identity, plan=found.get("plan") or selected.get("plan", ""))
             else:

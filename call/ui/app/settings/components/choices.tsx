@@ -1,10 +1,13 @@
 'use client';
 
+import { useId, useState } from 'react';
 import { Clapperboard, Image as ImageIcon } from 'lucide-react';
-import type { Change, Option, Settings, Where } from '../lib/api';
+import type { Account, Change, Option, Settings, Where } from '../lib/api';
 import { refusedKey } from '../lib/needed';
+import { AddCredit, Connect, outOfCredit } from './connect';
 import { Check, Disc, GroupHead, Play, Segmented, useChoiceKeys } from './glass';
 import { Install } from './install';
+import { VoiceName, Voices, voiceOf } from './voices';
 
 // What every table of choices on the page shares: groups named once (pay as you go, your subscription, this
 // Mac), one option's plain facts, its thinking effort, and where to go when it still needs a key or a sign-in.
@@ -80,7 +83,6 @@ export function Bench({ option, settings }: { option: Option; settings: Settings
           {option.decides ? 'Decides itself' : 'With a quick check'}
         </span>
       )}
-      {!option.tried && <span className="vs-tag">Not tried here yet</span>}
     </span>
   );
 }
@@ -117,14 +119,14 @@ if (typeof window !== 'undefined') {
 
 // A choice that cannot run yet says so in two words and points at the one place accounts are kept (Accounts): its
 // company's row opens there, and once it is drawn the line it needs takes the focus. arriving: Settings was opened at
-// it (a link from another page, a reload), not called from this page.
-export function goToAccount(id?: string, route?: string, arriving = false) {
+// it (a link from another page, a reload), not called from this page. off: all it needs is its switch.
+export function goToAccount(id?: string, route?: string, arriving = false, off = false) {
   if (!id) return land(undefined, undefined, arriving);
   window.dispatchEvent(new CustomEvent(OPEN_ACCOUNT, { detail: id }));
-  requestAnimationFrame(() => requestAnimationFrame(() => land(id, route, arriving)));
+  requestAnimationFrame(() => requestAnimationFrame(() => land(id, route, arriving, off)));
 }
 
-function land(id?: string, route?: string, arriving = false) {
+function land(id?: string, route?: string, arriving = false, off = false) {
   const el = document.getElementById(id ? `account-${id}` : 'accounts');
   if (!el) {
     window.location.assign(`/settings#${id ? `account-${id}` : 'accounts'}`);
@@ -141,7 +143,10 @@ function land(id?: string, route?: string, arriving = false) {
   if (id) {
     const focus = target.matches('button, input')
       ? target
-      : target.querySelector<HTMLElement>('.vs-keyform input, button:not(:disabled), a[href]');
+      : (off && target.querySelector<HTMLElement>('[role=switch]')) ||
+        target.querySelector<HTMLElement>('.vs-keyform input') ||
+        (row && target.querySelector<HTMLElement>('.vs-act:not(:disabled)')) || // (before "Use another account")
+        target.querySelector<HTMLElement>('button:not(:disabled), a[href]');
     focus?.focus({ preventScroll: true });
   }
   // Arriving, at once: a smooth scroll is cut short there. The row opening as the page comes in is measured by motion
@@ -163,28 +168,46 @@ function land(id?: string, route?: string, arriving = false) {
   }, 2400);
 }
 
-export function Missing({ option, refused }: { option: Option; refused?: boolean }) {
+// account: its company's, where the row may say that what it needs is there and only turned off, or that you are signed
+// in there for chat and this asks for one more.
+export function Missing({
+  option,
+  refused,
+  account,
+}: {
+  option: Option;
+  refused?: boolean;
+  account?: Account;
+}) {
   if (!option.needs && !refused) return null;
   if (option.companion) return <span className="vs-hint">Set up on Mac</span>;
   if (option.needs === 'model') return <Install item={option.install} />; // one click gets it
+  const need = option.needs.slice(option.needs.indexOf(':') + 1);
+  const line = [account?.mind, account?.plan].find((l) => l?.id === need);
+  const off = option.needs.startsWith('key')
+    ? !!account?.key.on && !account.key.use
+    : !!line?.on && !line.use && !(line === account?.plan && account?.plan?.removed);
+  const more = line === account?.plan && !line?.on && account?.mind?.on;
   return (
     <button
       type="button"
       className="vs-missing"
       data-link="true"
+      data-long={(more && !off) || undefined}
       onClick={(e) => {
         e.stopPropagation();
-        goToAccount(
-          option.account,
-          option.where === 'key' ? 'key' : option.needs.slice('signin:'.length)
-        );
+        goToAccount(option.account, option.where === 'key' ? 'key' : need, false, off);
       }}
     >
       {refused
         ? 'Review key'
-        : option.needs.startsWith('key')
-          ? 'Needs your key'
-          : 'Needs your login'}
+        : off
+          ? 'Off in Accounts'
+          : option.needs.startsWith('key')
+            ? 'Needs your key'
+            : more
+              ? `One more ${account!.product || account!.name} sign-in`
+              : 'Needs your login'}
     </button>
   );
 }
@@ -216,23 +239,41 @@ export function OptionTile({
   on: boolean;
   bench?: boolean;
   settings: Settings;
-  onChoose: () => void;
+  onChoose: (voice?: string) => void;
 }) {
   const refused = refusedKey(option, settings);
   const ready = !option.needs && !option.cannot;
-  const name = `${option.provider} ${option.model}`;
+  const account = settings.accounts.find((a) => a.id === option.account);
+  const [few, setFew] = useState<string[] | null>(null); // (Grok's row: its voices open in it, the few shown first)
+  const others = useId();
+  const voice = voiceOf(option);
+  const model = voice?.name ?? option.model;
+  const name = option.title ? (voice?.name ?? option.title) : `${option.provider} ${model}`;
+  const opens = ready && (option.voices?.length ?? 0) > 1;
   return (
     <div
       className="vs-opt"
       data-on={on}
       data-ready={ready}
+      data-voices={opens || undefined}
       data-cannot={option.cannot}
       onClick={() => ready && !on && onChoose()}
     >
       <Mark mark={option.mark} />
       <span className="vs-opt-main">
         <span className="vs-opt-name">
-          <span className="vs-name">{option.title ?? `${option.provider} ${option.model}`}</span>
+          {opens ? (
+            <VoiceName
+              name={name}
+              open={!!few}
+              controls={others}
+              onOpen={() =>
+                setFew(few ? null : option.voices!.filter((v) => !v.more).map((v) => v.id))
+              }
+            />
+          ) : (
+            <span className="vs-name">{name}</span>
+          )}
           {option.title && <span className="vs-sub">{option.detail}</span>}
         </span>
         {bench ? (
@@ -254,20 +295,41 @@ export function OptionTile({
         )}
       </span>
       <span className="vs-opt-side">
-        {option.sample && <Play sample={option.sample} name={option.title ?? option.model} />}
-        {refused && <Missing option={option} refused />}
+        {option.sample && (
+          <Play
+            key={voice?.id}
+            sample={voice?.sample ?? option.sample}
+            by={voice && option.id}
+            name={voice?.name ?? option.title ?? option.model}
+          />
+        )}
+        {refused &&
+          (account?.key.browser ? (
+            <Connect account={account} row={option.id} />
+          ) : (
+            <Missing option={option} refused />
+          ))}
+        {on && outOfCredit(account) && <AddCredit />}
         {ready || option.cannot ? (
           <Check
             role="radio"
             on={on}
             disabled={option.cannot}
-            label={option.cannot ? `${name}. ${option.words?.join('. ')}` : name}
+            label={[`${option.provider} ${model}`, ...((option.cannot && option.words) || [])].join(
+              '. '
+            )}
             onChange={() => !on && onChoose()}
           />
         ) : (
-          !refused && <Missing option={option} />
+          !refused &&
+          (account?.key.browser && !account.key.on ? (
+            <Connect account={account} row={option.id} />
+          ) : (
+            <Missing option={option} account={account} />
+          ))
         )}
       </span>
+      {opens && <Voices option={option} on={on} few={few} id={others} onPick={onChoose} />}
     </div>
   );
 }
@@ -316,7 +378,7 @@ export function Pair({
                   on={option.id === c.chosen}
                   bench={bench}
                   settings={settings}
-                  onChoose={() => c.choose(option)}
+                  onChoose={(voice) => c.choose(option, voice)}
                 />
               ))}
           </div>
@@ -337,5 +399,5 @@ export type Column = {
   hint: string;
   options: Option[];
   chosen: string;
-  choose: (option: Option) => void;
+  choose: (option: Option, voice?: string) => void;
 };

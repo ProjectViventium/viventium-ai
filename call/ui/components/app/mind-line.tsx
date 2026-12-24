@@ -12,6 +12,19 @@ const LOOK_AGAIN_MS = 30_000;
 export const NO_HEARING = 'Local speech could not start. You can still type.';
 /** Her ears on this Mac are on their way: a first start loads their files, which takes a minute or more. */
 export const HEARING_COMES = 'Getting local speech ready. You can type now.';
+/** Her ears' files cannot come: why, by the last try's word for it (ready.ts heldUp; the menu bar says the same: call/mac_voice.py).
+ * Tried again every two minutes, so the line goes by itself once they come. */
+const HELD_BY_NETWORK = 'Local speech cannot download on this network. You can still type.';
+const HEARING_HELD: Record<string, string> = {
+  disk: 'Local speech needs more free disk space. You can still type.',
+  refused: HELD_BY_NETWORK,
+  trust: HELD_BY_NETWORK,
+  stalled: HELD_BY_NETWORK,
+  unverified: 'The local speech download arrived damaged. You can still type.',
+  failed: NO_HEARING,
+};
+/** Whether that line leaves a tap on the microphone nothing to wait for. */
+export const cannotHear = (line: string) => Object.values(HEARING_HELD).includes(line);
 export const Hearing = createContext('');
 export function useHearing() {
   return useContext(Hearing);
@@ -56,7 +69,7 @@ export function useCallStatus(connection: string) {
           said.hearing === 'failed'
             ? NO_HEARING
             : said.hearing === 'preparing'
-              ? HEARING_COMES
+              ? (HEARING_HELD[said.held] ?? HEARING_COMES)
               : '';
         setSeen({
           down: said.mind === 'down',

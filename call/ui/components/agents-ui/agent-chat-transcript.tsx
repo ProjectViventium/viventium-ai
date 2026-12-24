@@ -178,22 +178,32 @@ function FollowLocalSend({ id }: { id?: string }) {
     if (!viewport) return;
     // WebKit shrinks the transcript in stages for the keyboard. Follow only
     // when the reader was already at the end before the first size change.
+    // It opens at its end and stays there until somebody touches it: rows drawn late
+    // while the view changes its height move the scroll too, which is no reader's doing.
     let height = viewport.clientHeight;
     let following = true;
+    let touched = false;
     const read = () => {
       if (viewport.clientHeight !== height) return;
-      following = viewport.scrollHeight - viewport.scrollTop - height < 12;
+      const end = viewport.scrollHeight - viewport.scrollTop - height < 12;
+      if (end || touched) following = end;
     };
-    read();
     const observer = new ResizeObserver(() => {
-      if (height === viewport.clientHeight) return;
+      if (height === viewport.clientHeight && touched) return;
       height = viewport.clientHeight;
       if (following && height) scrollToEnd({ behavior: 'instant' });
     });
     observer.observe(viewport);
+    if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
+    const touch = () => (touched = true);
+    const hands = ['pointerdown', 'touchstart', 'wheel', 'keydown'];
+    hands.forEach((hand) =>
+      document.addEventListener(hand, touch, { capture: true, passive: true })
+    );
     viewport.addEventListener('scroll', read, { passive: true });
     return () => {
       observer.disconnect();
+      hands.forEach((hand) => document.removeEventListener(hand, touch, { capture: true }));
       viewport.removeEventListener('scroll', read);
     };
   }, [scrollToEnd]);
@@ -318,6 +328,7 @@ export function AgentChatTranscript({
                       <Bubble
                         align={isUser ? 'end' : 'start'}
                         variant={isUser ? 'secondary' : 'ghost'}
+                        data-unsent={receivedMessage.attributes?.['viv.unsent']}
                       >
                         <BubbleContent>
                           {/* Files sent with a chat message (LiveKit's attachments), above its words */}

@@ -11,6 +11,7 @@ import {
   VideoOffIcon,
 } from 'lucide-react';
 import { Toggle } from '@/components/ui/toggle';
+import { useLate } from '@/hooks/use-late';
 import { cn } from '@/lib/shadcn/utils';
 
 export const agentTrackToggleVariants = cva(['size-9'], {
@@ -132,7 +133,8 @@ export function AgentTrackToggle({
     () => (isControlled ? pressed : uncontrolledPressed) ?? false,
     [isControlled, pressed, uncontrolledPressed]
   );
-  const IconComponent = getSourceIcon(source as Track.Source, resolvedPressed, pending);
+  const waits = useLate(pending, 2000); // (simply on at the tap: that it still waits is shown only once it takes long)
+  const IconComponent = getSourceIcon(source as Track.Source, resolvedPressed, waits);
   const handlePressedChange = (nextPressed: boolean) => {
     if (!isControlled) {
       setUncontrolledPressed(nextPressed);
@@ -157,7 +159,7 @@ export function AgentTrackToggle({
       )}
       {...props}
     >
-      <IconComponent className={cn(pending && 'motion-safe:animate-spin')} />
+      <IconComponent className={cn(waits && 'motion-safe:animate-spin')} />
       {props.children}
     </Toggle>
   );

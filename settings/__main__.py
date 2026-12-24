@@ -1,6 +1,7 @@
 """python -m settings show | apply < JSON | menu [apply < JSON] | applier | sample [voice] | install ID | recognize
                       | phone-off | own-sign-in NAME | worker-sign-in NAME
                       | subconscious show|apply | scheduling show|apply | prompts show   (the pages of their own)"""
+import contextlib
 import json
 import os
 import sys
@@ -17,6 +18,9 @@ elif action == "first-run-key":  # the native window, before the page is running
         print(why)
         sys.exit(1)
     print("API key saved.")
+    with contextlib.suppress(Exception):  # (the key is saved, whatever this look says)
+        if service.speaks_with(name, os.environ):
+            print("voice")  # (the window starts her again behind it: her agent took its keys when it started)
 elif action == "setup-accounts":
     print(json.dumps(service.setup_accounts(os.environ)))
 elif action == "setup-connect":
@@ -27,6 +31,9 @@ elif action == "setup-connect":
         print(json.dumps({"state": state}))
     else:
         print("signed_in" if state == "connected" else state)
+        with contextlib.suppress(Exception):  # (signed in, whatever this look says; as for a key above)
+            if state == "connected" and service.speaks_with(sys.argv[2], os.environ):
+                print("voice")
     sys.exit(0 if state == "connected" else 1)
 elif action == "setup-terminal":
     if len(sys.argv) > 3 or not sys.stdin.isatty():

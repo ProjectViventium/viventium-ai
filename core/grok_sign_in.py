@@ -31,7 +31,8 @@ with a token refreshed less than FRESH seconds ago, or one from such a forced re
 refusal is real and no refresh is forced for it; the page then offers to sign in again. Never decided by a provider's
 wording.
 
-Only xAI. auth.x.ai and api.x.ai (https, x.ai hosts) are the only places it goes. A test that names a stand-in of either
+Only xAI. auth.x.ai and api.x.ai (https, x.ai hosts) are the only places it goes, and api.grok.com for hearing, as xAI's
+own page writes that address (core/grok_hearing.py). A test that names a stand-in of either
 on this Mac (GROK_AUTH_ISSUER, GROK_PLAN_URL, loopback only) gets a stand-in item and stand-in locks, and the other one
 is nowhere (a port with nothing on it), never xAI: a sign-in never reaches a stand-in model, nor a stand-in's token xAI.
 
@@ -872,6 +873,9 @@ def main():
     if action == "status":
         print("signed in" if signed_in() else "not signed in")
         sys.exit(0 if signed_in() else 1)
+    if action == "there":  # (vx up; nothing said: the Keychain did not answer)
+        print({True: "yes", False: "no", None: ""}[presence(10)])
+        return
     if action == "cancel":
         sys.exit(0 if cancel() else 1)
     if action in ("login", "start"):

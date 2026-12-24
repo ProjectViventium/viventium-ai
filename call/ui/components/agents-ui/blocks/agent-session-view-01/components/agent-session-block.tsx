@@ -10,7 +10,11 @@ import {
   type AgentControlBarControls,
   type AgentControlBarProps,
 } from '@/components/agents-ui/agent-control-bar';
-import { ConversationStarter, useConversationDraft } from '@/components/app/conversation-draft';
+import {
+  ConversationStarter,
+  useConversationDraft,
+  useSending,
+} from '@/components/app/conversation-draft';
 import { ConversationOrbit } from '@/components/app/conversation-orbit';
 import {
   type ConversationMind,
@@ -24,6 +28,7 @@ import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
 import { useHearingLate } from '@/hooks/use-hearing-late';
+import { useLate } from '@/hooks/use-late';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
 import { offeredOnce, shownInHistory } from '@/lib/offered-once';
@@ -203,18 +208,21 @@ export function AgentSessionView_01({
   const paired = !!nativePair();
   const joined =
     (paired ? session.connectionState === 'connected' : session.isConnected) && agent.isConnected;
-  const { message, files } = useConversationDraft();
-  const keepingDraft = paired && Boolean(message || files.length);
+  const { message, files, unsent } = useConversationDraft();
+  const keepingDraft = paired && Boolean(message || files.length || unsent.length);
   const reachable = useDraftLink(
     session.room,
     keepingDraft,
     paired && joined ? agent.identity : undefined
   );
   const ready = joined && reachable;
+  const joinsLate = useLate(!ready, 10_000);
+  // (a long upload holds up the look whether she can be reached: that never ends the upload)
+  useSending(session.room, joined && session.connectionState === 'connected');
   const waitingForRoom =
     problem === SAY.unpaired || problem === SAY.refused
       ? problem
-      : keepingDraft
+      : paired && Boolean(message || files.length)
         ? 'Reconnecting. Your draft is still here.'
         : !reachable || (paired && session.isConnected && session.connectionState !== 'connected')
           ? 'Reconnecting to your Mac…'
@@ -370,6 +378,7 @@ export function AgentSessionView_01({
           <div
             className="vx-connect"
             data-problem={(!!problem && problem !== SAY.waiting) || undefined}
+            data-late={joinsLate || undefined}
           >
             <p role="status">{waitingForRoom}</p>
             {problem && onRetry && (
@@ -409,6 +418,7 @@ export function AgentSessionView_01({
             isChatOpen={isChatOpen}
             isConnected={session.isConnected}
             waiting={!ready}
+            closed={problem === SAY.unpaired}
             busy={agentState === 'thinking' || agentState === 'speaking'}
             callMode={mode}
             modes={modes}

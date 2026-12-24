@@ -50,6 +50,8 @@ from core import live as conversation  # noqa: E402
 from core import page_sound, tooltrace  # noqa: E402
 from core.downloads import voice_notice  # noqa: E402
 from core.offloop import OrderedIO  # noqa: E402
+from core.plan_hearing import listens, of_a_key  # noqa: E402
+from core.realtime_voice import tells  # noqa: E402
 from call.no_network import reach_this_mac, stays  # noqa: E402
 from call.voice_key import VoiceKey  # noqa: E402
 from call import soul  # noqa: E402
@@ -57,7 +59,7 @@ from speech import live as live_voice  # noqa: E402
 from brain import live_mind  # noqa: E402
 from speech import sounds  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
-from call.ears import FirstWords, ears as without_fillers, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
+from call.ears import FirstWords, ears as without_fillers, last_words, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
 
 TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
 disk = OrderedIO()
@@ -1081,7 +1083,8 @@ async def call(ctx: JobContext) -> None:
     # The page's chat comes to the shared intake (core/attachments.Inbox): each message ordered and timed when it begins
     # to arrive, its files kept only from that person, then answered by typed(), one at a time, in that order.
     inbox = attachments.Inbox(ctx.room, channel_now(), owner=linked,
-                              on_message=lambda words, sender: typed(session, words, sender))
+                              on_message=lambda words, sender: typed(session, words, sender),
+                              recorded=lambda item: bool(life.row_of_item(item)))
     # Her ears and voice for when his microphone is on. A Mac whose voice parts are not set up still types with her: they
     # are made here, and if one cannot be, typing goes on and talking says plainly why it cannot start (set_voice).
     await asyncio.to_thread(live_voice.now)  # (the voice set now: this process may have started, prewarmed, before it was chosen)
@@ -1175,6 +1178,8 @@ async def call(ctx: JobContext) -> None:
             row = relationship.append(item.role, text, channel=channel, call_id=ctx.room.name,
                                       files=(getattr(item, "extra", None) or {}).get("files") if item.role == "user" else None,
                                       item=item.id)
+            if item.role == "user":
+                inbox.saved(item.id)
             if on_phone:
                 phone_output.committed(speech, item, row)
             if item.role == "assistant" and row and voice.pop("behind", False):
@@ -1185,6 +1190,10 @@ async def call(ctx: JobContext) -> None:
                 item.extra.update({"memory_row": row, "memory_digest": life.row_ref(row)["digest"]})
             if item.role == "user":
                 they_began()
+            if keeps := voice.get("phone_keeps"):
+                if (due := voice.get("keeping")) is not None:
+                    due.cancel()
+                voice["keeping"] = asyncio.create_task(keeps())
             if (item.text_content or "").strip():
                 worded["at"] = time.time()
                 said_here["any"] = True
@@ -1252,6 +1261,22 @@ async def call(ctx: JobContext) -> None:
         except Exception as e:  # noqa: BLE001 (the notice itself must never take the conversation down)
             note("error", source=source, error=f"{type(e).__name__}: {str(e)[:160]}")
 
+    def not_heard(words: str, aloud: bool) -> None:
+        """The plan her ears go through does not hear them: written while this Mac hears instead, said when nothing does."""
+        later = asyncio.create_task(tell_plain(words, "hearing_plan", channel_now() if aloud and queen.call_mode != "listen" else "typed"))
+        moving.add(later)
+        later.add_done_callback(moving.discard)
+
+    listens(ears, ctx.proc.userdata.get("vad"), not_heard)
+
+    def not_spoken(words: str) -> None:
+        """The plan her voice goes through does not speak for her: written, while the voice behind it speaks."""
+        later = asyncio.create_task(tell_plain(words, "voice_plan", "typed"))
+        moving.add(later)
+        later.add_done_callback(moving.discard)
+
+    tells(not_spoken)
+
     @session.on("eot_prediction")
     def _on_eot(ev) -> None:
         note("eot", probability=round(ev.probability, 3), threshold=round(ev.threshold, 3), delay=round(ev.delay, 3))
@@ -1296,6 +1321,8 @@ async def call(ctx: JobContext) -> None:
 
     @session.on("agent_state_changed")
     def _on_agent_state(ev) -> None:
+        if "speaking" in (ev.old_state, ev.new_state):
+            told_menu()  # (she begins, or has ended: an update of ours waits for that, tools/menubar/main.swift talkedJustNow)
         if queen.first_speech is not None and session.current_speech is queen.first_speech and ev.new_state == "speaking":
             note("greeting_playout", speech=queen.first_speech.id, at=round(ev.created_at, 3))
         if ev.old_state == "speaking" and session.user_state == "speaking":
@@ -1368,9 +1395,11 @@ async def call(ctx: JobContext) -> None:
             voice["deaf"] = (since, now)
         # Who talks while her hearing is gone waits for an answer that cannot come: told once, when it lasts, until she hears
         # them again (_on_words). By time, never by a count, which each sentence starts anew; two breaks far apart are no loss.
-        if deaf and now - since >= DEAF_AFTER and not voice.get("deaf_told"):
+        # A key that is not taken stays so: told by its name at the first sentence it does not hear.
+        refused = deaf and of_a_key(getattr(ev.error, "error", None))
+        if deaf and (refused or now - since >= DEAF_AFTER) and not voice.get("deaf_told"):
             voice["deaf_told"] = True
-            tell_unheard("Viventium AI cannot hear you right now. What you type is answered.")
+            tell_unheard(refused or "Viventium AI cannot hear you right now. What you type is answered.")
         if getattr(ev.error, "recoverable", True) is not False:
             return
         if type(ev.error).__name__ == "LLMError":
@@ -1539,6 +1568,7 @@ async def call(ctx: JobContext) -> None:
             reply = await workers.approval_reply(text, local_page=ctx.room.name if mac_participant(sender) else "")
             await ctx.room.local_participant.send_text(reply, topic="lk.chat", attributes={"viv.approval.code": press[1]})
             note("shown", text=reply)
+            inbox.saved(words.id)
             return
         they_began()
         if phone_output is not None:
@@ -1680,6 +1710,8 @@ async def call(ctx: JobContext) -> None:
             waiting.let_go()  # (said to be heard: coming late, as a typed chat's words, they would be answered)
         told_menu(call=on)  # (a call now, or not: its place among the calls at once is kept or freed)
         session.input.set_audio_enabled(on)
+        if not on and queen.call_mode == "talk":  # (in Listen and Quiet it would come as words typed to her, and be answered)
+            await last_words(session)
         speaking = session.current_speech
         if speaking is None or speaking.done():
             session.output.set_audio_enabled(on)
@@ -1755,6 +1787,10 @@ async def call(ctx: JobContext) -> None:
         if not already_opened and voice["on"] and queen.call_mode == "talk":
             already_opened = await they_speak_first()
         await queen.greet(ready, running, already_opened=already_opened)
+        # A sound while it was still being written has given it up (they_began): with no words in it she greets after all.
+        if (not already_opened and voice["on"] and queen.call_mode == "talk" and queen.opening is not None
+                and queen.opening.cancelled() and not await they_speak_first()):
+            await queen.greet([], [])
 
     async def place_to_talk() -> bool:
         """Whether this room may talk now (core/live.take_call: at most MOST_CALLS at once). A place check that fails
@@ -1825,13 +1861,14 @@ async def call(ctx: JobContext) -> None:
         of = whose(followed)  # (and which: her voice here coming back after a crash waits for its old self to go)
 
         waits = voice.get("apart", False)
+        speaking = session.agent_state == "speaking"  # (her words are kept once she has said them all: a story takes minutes)
 
         def write() -> None:
             if waits:  # (nobody of his here: no conversation is open)
                 return conversation.apart(ctx.room.name)
             with contextlib.suppress(OSError):
                 conversation.write(ctx.room.name, ears_now, mode if mode is not None else state.setting("call_mode", "talk"),
-                                   call=call, here=here, whose=of)
+                                   call=call, here=here, whose=of, speaking=speaking)
         disk.submit(write)
 
     async def menu_asked(told: dict) -> None:
@@ -1975,6 +2012,10 @@ async def call(ctx: JobContext) -> None:
         closed or loaded again meanwhile never comes back to it: such a room once kept the one place of a small Mac for
         five minutes, until LiveKit closed it. A page whose line is being made again is given a moment."""
         await ctx.connect()
+        # (her page is told when a line is hers, and sends it again until then; and whoever keeps their first words is told
+        # when her end of the microphone's way is made: call/ears.py)
+        with contextlib.suppress(Exception):
+            await ctx.room.local_participant.set_attributes({"viv.receipt": "1", "viv.line": "1"})
         if his.people():
             return True
         await disk.run(conversation.apart, ctx.room.name)  # (no conversation of theirs, and no place of one: core/live.py)
@@ -2204,12 +2245,23 @@ async def call(ctx: JobContext) -> None:
         return {"t": item["t"], "role": item["role"],
                 "text": "" if item.get("files") and text == attachments.reference_text(item["files"]) else text,
                 **({"files": [{"name": f.get("name", ""), "type": f.get("type", ""), "bytes": f.get("bytes", 0)}
-                              for f in item["files"]]} if item["role"] == "user" and item.get("files") else {})}
+                              for f in item["files"]]} if item["role"] == "user" and item.get("files") else {}),
+                **({"turn": key} if (key := attachments.line_key(item.get("item", ""))) else {})}
 
-    async def show_history(rows: list[dict]) -> None:
+    async def show_history(rows: list[dict], topic: str = "viv.history") -> None:
         with contextlib.suppress(Exception):  # (only a courtesy: the conversation works without it)
             await ctx.room.local_participant.send_text(json.dumps(
-                [_on_page(item) for item in rows if item.get("role") in ("user", "assistant")]), topic="viv.history")
+                [_on_page(item) for item in rows if item.get("role") in ("user", "assistant")]), topic=topic)
+
+    async def phone_keeps() -> None:
+        """A paired phone opens on the last of the conversation before she is there (components/app/earlier.ts). What it
+        may keep for that comes from here after each line, from her record as it stands now: so what they asked to forget
+        goes there too, with her answer to it."""
+        await asyncio.sleep(2)  # (a question and its answer, or a few quick lines, once)
+        rows = await asyncio.to_thread(relationship.recent, history_room(call=True))
+        await show_history(rows[-60:], "viv.kept")
+    if ctx.room.metadata == "viv.native-audio.v1":
+        voice["phone_keeps"] = phone_keeps
 
     async def show_again(since: float | None = None) -> None:
         """The page is back: the last of the conversation, as it is now. since: it never left, and only something said
@@ -2268,7 +2320,7 @@ async def call(ctx: JobContext) -> None:
         voice["itself"] = True
         try:
             answer = await ctx.room.local_participant.perform_rpc(destination_identity=page, method="viv.hello", payload="",
-                                                                  response_timeout=30.0)
+                                                                  response_timeout=100.0)  # (her hearing may still load)
         except Exception as e:  # noqa: BLE001 (its answer was lost: watched all the same, if it is on)
             answer = type(e).__name__
         note("hello_unmuted", answer=answer)
@@ -2318,7 +2370,8 @@ async def call(ctx: JobContext) -> None:
         if not quiet() or await asyncio.to_thread(conversation.first_conversation) is None:  # claimed now, once
             return
         setup["voice_controls"] = ears is not None and mouth is not None
-        if speak and os.environ.get("TTS") in ("phonon", "mlx_local") and (notice := await asyncio.to_thread(voice_notice)):
+        if (speak and os.environ.get("TTS") in ("phonon", "mlx_local") and (notice := await asyncio.to_thread(voice_notice))
+                and notice != voice.get("download_notice")):  # (a microphone turned on before her hello has shown it)
             voice["download_notice"] = notice  # (her voice is still on its way, or could not be fetched)
             with contextlib.suppress(Exception):  # (a notice that cannot be sent now: the hello is said all the same)
                 await show(notice)

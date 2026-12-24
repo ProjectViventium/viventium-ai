@@ -120,7 +120,7 @@ def report(facts: dict) -> tuple[list[str], list[str]]:
                 "Starting with this Mac: on, but its keeper has not been heard from (it looks every two minutes).",
                 "Quit Viventium AI and open it again, or: ./vx autostart on")
     else:
-        lines.append("  --   Starting with this Mac: off. (Settings › System turns it on.)")
+        lines.append("  --   Starting with this Mac: off. (Settings › This Mac turns it on.)")
     count = facts.get("reminders", 0)
     if count and not facts.get("stopped"):
         who = "Telegram" if facts.get("telegram") else "this Mac's clock"
@@ -187,26 +187,28 @@ def reconnect(env: dict, has=in_keychain, signed=signed_in) -> list[str]:
     keys = []
     if env.get("STT") == "assemblyai":
         keys.append("ASSEMBLYAI_API_KEY")
-    if env.get("TTS") == "xai" or env.get("QUEEN") == "xai":
+    if (env.get("TTS") == "xai" and not env.get("TTS_THROUGH")) or env.get("QUEEN") == "xai":
         keys.append("XAI_API_KEY")
     if env.get("QUEEN") in ("openai", "anthropic"):
         keys.append(f"{env['QUEEN'].upper()}_API_KEY")
     off = env.get("KEYS_OFF", "").split()
     lines = [f"Your {KEY_NAMES[k]} key: Settings, Accounts, Add key." for k in dict.fromkeys(keys)
              if k not in off and not env.get(k) and not has(key_item(k, env))]
+    if "openrouter" in (env.get("TTS_THROUGH", ""), env.get("STT", "").removesuffix("_plan")) and not has(key_item("OPENROUTER_API_KEY", env)):
+        lines.append("OpenRouter: Settings, Accounts, Connect.")
     from core.grok_sign_in import ITEM as GROK_ITEM, NEEDS as GROK
     grok_asked = env.get("QUEEN") == "xai_plan" and GROK not in off and not has(GROK_ITEM)
     if grok_asked:  # (her mind on your Grok subscription)
-        lines.append("Your Grok sign-in for the conscious mind: Settings, System, SpaceXSI, Sign in.")
+        lines.append("Your Grok sign-in for the conscious mind: Settings, Accounts, SpaceXSI, Sign in.")
     if env.get("WORKERS") == "signed-in":
         for harness in dict.fromkeys([env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(",")]):
             if harness == "grok-build":  # vx shares Light's sign-in with this Worker, never the CLI's model list
                 if GROK not in off and not has(GROK_ITEM) and not grok_asked:
-                    lines.append("Your Grok sign-in for the Workers: Settings, System, SpaceXSI, Sign in.")
+                    lines.append("Your Grok sign-in for the Workers: Settings, Accounts, SpaceXSI, Sign in.")
                     grok_asked = True
                 continue
             if harness in SIGN_INS and not signed(harness):
-                lines.append(f"Your {SIGN_INS[harness][0]} sign-in for the Workers: Settings, System, Log in to subscription.")
+                lines.append(f"Your {SIGN_INS[harness][0]} sign-in for the Workers: Settings, Accounts, Sign in.")
     if env.get("TELEGRAM", "on") != "off" and not has(env.get("TELEGRAM_TOKEN_ITEM") or "viventium-light/telegram_bot_token"):
         lines.append("Your Telegram bot, if you used one: ./vx telegram.")
     if env.get("VX_LAN_ORIGIN"):

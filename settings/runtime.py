@@ -500,6 +500,14 @@ def known_out(name: str) -> bool:
             and 0 <= time.time() - last.get("t", 0) < 3600)
 
 
+def seen_in(name: str) -> bool:
+    """Whether the last look at this Worker program that gave an answer found it signed in, however long ago (_signed_in
+    keeps it over one that gave none), read without asking it again."""
+    with _cache_lock:
+        last = _kept(_sign_ins()).get(name)
+    return isinstance(last, dict) and last.get("ok") is True
+
+
 def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subprocess.CompletedProcess:
     """A harness CLI's own answer, run once per look for the same question (`claude auth status` tells both whether it is
     signed in and who: asked once). Raises as subprocess.run does. (Per sign-in: an added Claude account has this Mac's own
@@ -536,8 +544,10 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
     ok, plan, unavailable, began = False, "", False, None
     if tool := install.tool_path(name):
         try:
-            # (one that gave setup no answer in 4 s, on a slow or busy Mac, is waited for the next time as in every other look)
-            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not last.get("unavailable") else 20)
+            # (one that gave setup no answer in 4 s, on a slow or busy Mac, is waited for the next time as in every other look;
+            # what an earlier day's look found of it says nothing about now)
+            slow = last.get("unavailable") and 0 <= time.time() - last.get("t", 0) < 300
+            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not slow else 20)
             status = connection(name, done.returncode)
             ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
             plan = _plan_said(name, done.stdout) if ok else ""
@@ -1035,8 +1045,9 @@ def own_sign_in_done(name: str) -> bool:
     with saving():
         now = service.show()
         env = store.values(now["profile"], service.KEYS)
-        if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env):
-            apply_when_idle(now["profile"], f"{name} sign-in")
+        from core import which_hearing
+        if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env) or which_hearing.follows(name, env):
+            apply_when_idle(now["profile"], f"{name} sign-in")  # (the last: where nobody chose a hearing, this plan hears)
     return True
 
 
@@ -1044,7 +1055,7 @@ def sign_in(name: str) -> str:
     """Start a harness's own sign-in (it opens your browser), or one Light makes itself (catalog.OWN_SIGN_INS: a quiet
     helper, its code on the page while it waits). Returns "" or why not."""
     if name == "chatgpt_mind":
-        return "Connect ChatGPT in System."
+        return "Connect ChatGPT in Accounts."
     if name in catalog.OWN_SIGN_INS:
         if OFFLINE:
             said = {}

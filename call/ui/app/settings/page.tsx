@@ -32,16 +32,14 @@ const WAITING: Record<string, string> = {
 export default function SettingsPage() {
   const phone = usePathname() === '/settings/phone';
   return phone ? (
-    <PhoneAccess>
-      <Settings phone />
-    </PhoneAccess>
+    <PhoneAccess>{(offline) => <Settings phone offline={offline} />}</PhoneAccess>
   ) : (
     <Settings />
   );
 }
 
-function Settings({ phone = false }: { phone?: boolean }) {
-  const { settings, save, notice, saved, saving } = useSettings(phone);
+function Settings({ phone = false, offline = false }: { phone?: boolean; offline?: boolean }) {
+  const { settings, current, save, notice, saved, saving } = useSettings(phone, offline);
   const [media, setMedia] = useState(false);
   const [flash, setFlash] = useState(false);
   useEffect(() => {
@@ -73,25 +71,27 @@ function Settings({ phone = false }: { phone?: boolean }) {
   }, [drawn]);
   const mind = settings && selectedMind(settings);
   const chat = settings && chatStatus(settings);
-  const applying = settings?.applying;
+  const applying = current ? settings?.applying : undefined; // (a kept view may be of the middle of a switch long over)
   const profile = settings?.profiles.find((p) => p.id === settings.profile);
   const line = notice
     ? { tone: 'warn', text: notice }
-    : applying?.state === 'failed'
-      ? { tone: 'warn', text: applying.why || 'It could not switch over.' }
-      : applying?.state === 'restarting'
-        ? { tone: 'busy', text: 'Switching over. Up to half a minute.' }
-        : applying?.state === 'waiting'
-          ? {
-              tone: 'busy',
-              text: applying.now
-                ? 'Saved. Used from the next reply on.'
-                : (WAITING[applying.for ?? 'settling'] ?? 'Saved.'),
-            }
-          : {
-              tone: '',
-              text: settings?.mix ? 'Your own choice for each part.' : (profile?.line ?? ''),
-            };
+    : offline
+      ? { tone: 'warn', text: 'Mac unavailable. Check the connection to your paired Mac.' }
+      : applying?.state === 'failed'
+        ? { tone: 'warn', text: applying.why || 'It could not switch over.' }
+        : applying?.state === 'restarting'
+          ? { tone: 'busy', text: 'Switching over. Up to half a minute.' }
+          : applying?.state === 'waiting'
+            ? {
+                tone: 'busy',
+                text: applying.now
+                  ? 'Saved. Used from the next reply on.'
+                  : (WAITING[applying.for ?? 'settling'] ?? 'Saved.'),
+              }
+            : {
+                tone: '',
+                text: settings?.mix ? 'Your own choice for each part.' : (profile?.line ?? ''),
+              };
 
   return (
     <MotionConfig reducedMotion="user">
@@ -110,7 +110,10 @@ function Settings({ phone = false }: { phone?: boolean }) {
           </motion.div>
         )}
       </AnimatePresence>
-      <main className={phone ? 'vs-col vs-desktop vs-companion' : 'vs-col vs-desktop'}>
+      <main
+        className={phone ? 'vs-col vs-desktop vs-companion' : 'vs-col vs-desktop'}
+        inert={!!settings && !current}
+      >
         {phone && settings && (
           <nav className="vs-phone-jump" aria-label="Settings sections">
             {['Soulface', 'Voice', 'Brain', 'Accounts'].map((name) => (
@@ -179,16 +182,16 @@ function Settings({ phone = false }: { phone?: boolean }) {
               </div>
             </>
           )}
-          {!settings && (
-            // (nothing read yet: said so, never a value drawn from nothing)
-            <p className="vs-line" data-tone={notice ? 'warn' : 'busy'} role="status">
-              {notice || 'Reading your settings…'}
+          {!settings && line.tone && (
+            // (nothing could be read: said so, never a value drawn from nothing; a wait is never put into words)
+            <p className="vs-line" data-tone="warn" role="status">
+              {line.text}
             </p>
           )}
         </header>
         {settings && (
           <>
-            <Character settings={settings} save={save} />
+            <Character settings={settings} current={current} save={save} />
             {!phone && <Channels settings={settings} save={save} />}
             <Voice settings={settings} save={save} />
             <div className="vs-media" id="media">
