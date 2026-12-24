@@ -28,6 +28,7 @@ import {
   useMessageScroller,
 } from '@/components/ui/message-scroller';
 import { numbersAsText } from '@/lib/her-numbers';
+import { tagsAsText } from '@/lib/her-tags';
 import { nativePair } from '@/lib/native-call';
 import { fileLabel, fileOnlyAnswer, replyFiles } from '@/lib/offered-once';
 import { speechStatus } from '@/lib/speech-status';
@@ -101,6 +102,7 @@ function keepLineBreaks() {
 }
 const HER_MARKDOWN = [
   ...Object.values(defaultRemarkPlugins),
+  tagsAsText,
   plainArtifactLinks,
   numbersAsText,
   markLoneFileLinks,

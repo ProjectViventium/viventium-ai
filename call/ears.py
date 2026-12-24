@@ -10,8 +10,9 @@ This is a filter on the recognizer's own error, never on what the person means. 
 case, no punctuation) with avg_logprob below SURE is no words; a lone "." (nothing but punctuation) is never words; any
 other answer passes untouched. Measured on made-up sounds: with her
 voice filter on, as live, it dropped 9 of 9 false fillers; with it off, 194 of 210; it lost 1 of 131 spoken thank-yous.
-Not yet measured on real use, so each short line is noted in her turns log: how long its sound was, avg_logprob,
-whether it was a filler and was kept, and whether her ears were on their page or on a call leg. Never the words.
+Not yet measured on real use, so each short line is noted in her turns log: how long its sound was, avg_logprob (or the two
+numbers of the hearing without a graphics chip, core/hearing.py), whether it was a filler and was kept, and whether her ears
+were on their page or on a call leg. Never the words.
 
 The plugin's own request and language stay as they are: only the answer its client gets is judged (heard()).
 
@@ -39,6 +40,7 @@ HERE = ("whisper_local", "mac_local")  # (STT: a hearing on this Mac, both at on
 FILLERS = frozenset(("thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching",
                      "thank you for watching", "you", "bye", "bye bye"))
 SURE = -0.25  # (avg_logprob: below it, a lone filler was not speech)
+NOTHING = 2  # (of 32768: an open line that carries no sound yet hands out 1; a microphone in a quiet room more than this)
 FIRST_WORDS = 5.0  # (seconds: how long words said before she was there wait for her ears to open)
 SHORT = 2.0  # (seconds of sound: a line this short, or one dropped, is noted)
 LATE = 3.5  # (seconds a sentence waits for its words before the page says so: Whisper on a graphics chip takes 1 to 2)
@@ -338,10 +340,10 @@ _ParticipantAudioInputStream._create_stream = _made
 def _no_gap(line) -> None:
     """The open line behind kept words begins with its first sound. It runs from the moment she takes the microphone, silent
     until the first packet; the kept words reach up to that packet, so this silence would tear what is said across it. Only
-    what already waits here, and only exact silence; the last one stays (LiveKit's queue, emptied by another hand than its
-    own, never waits again and holds her whole program)."""
+    what already waits here, and only silence (a line that is open and carries nothing hands out 1 of 32768, never quite 0);
+    the last one stays (LiveKit's queue, emptied by another hand than its own, never waits again and holds her whole program)."""
     waits = getattr(getattr(getattr(line, "_stream", None), "_queue", None), "_queue", None) or ()
-    while len(waits) > 1 and waits[0] is not None and not any(bytes(waits[0].frame.data)):
+    while len(waits) > 1 and waits[0] is not None and max(map(abs, waits[0].frame.data), default=0) <= NOTHING:
         waits.popleft()
 
 
@@ -363,9 +365,10 @@ def heard(answer, file, note, where):
     text = getattr(answer, "text", "") or ""
     kept = words(text, sure)
     seconds = _seconds(file)
+    own = {name: number for name in ("sure_words", "sure_voice") if isinstance(number := getattr(answer, name, None), (int, float))}
     if not kept or seconds is None or seconds <= SHORT:
         note("heard", seconds=None if seconds is None else round(seconds, 2),
-             avg_logprob=None if sure is None else round(sure, 3), filler=said(text) in FILLERS, kept=kept, ears=where())
+             avg_logprob=None if sure is None else round(sure, 3), filler=said(text) in FILLERS, kept=kept, ears=where(), **own)
     if kept or not text:
         return answer
     return answer.model_copy(update={"text": ""})

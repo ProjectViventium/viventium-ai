@@ -91,8 +91,9 @@ If a browser shows **Turn on sound**, click it to hear the greeting. If you mute
 While setup runs, Viventium AI looks for context for your first conversation. macOS may ask about your calendar and
 folders. You can decline and still chat. A folder you decline stays closed to Viventium AI, but declining does not stop
 the first look described below. Viventium AI saves what it learns in your Life folder, `~/Documents/Viventium/Life`, so
-it needs your Documents folder for that. Your chosen AI uses the name on your Mac or connected account to ask a first
-question. What it learned from your notes can help it later in the conversation.
+it needs your Documents folder for that. Said no and changed your mind? Open Settings, press Allow under This Mac, and
+macOS asks you again. Your chosen AI uses the name on your Mac or connected account to ask a first question. What it
+learned from your notes can help it later in the conversation.
 
 On Macs with a local memory model, that model reads parts of a few recent notes, documents and message exports in
 the Documents, Desktop and Downloads folders you allow. It does this at setup, and after an update from a version

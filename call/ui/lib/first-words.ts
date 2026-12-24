@@ -86,12 +86,17 @@ LocalAudioTrack.prototype.startPreConnectBuffer = function (
 // what is said meanwhile would be in neither. So its end waits for the first packet of sound, and for her word that her end
 // of the way is made (viv.line, call/ears.py): a busy program of hers makes it later than the sound flows. What is said
 // between the two goes to her once she says so. Should her word never come it is left out: she had it on the line then.
+// One that does not say beforehand that it will tell (the same name, on her in the room) is not waited for.
 // (Its last moment may come twice, a few hundredths of a second; a gap would be a word.)
 const ends = LocalAudioTrack.prototype.stopPreConnectBuffer;
-const FLOWS = 7000; // ms: the longest wait for it. She gives up on the buffer after 10 s (WORDS_ARRIVE in call/agent.py).
-const HERS = 3000; // ms behind the first packet: the longest wait for her word, should it never come
+const FLOWS = 7000; // ms: the longest wait for both. She gives up on the buffer after 10 s (WORDS_ARRIVE in call/agent.py).
 const ending = new WeakSet<object>();
 const made = new Set<string>(); // (the microphones whose way is made at her end)
+let hall: Pick<Room, 'remoteParticipants'> | undefined; // (the page's room, where she is)
+const tells = () =>
+  Array.from(hall?.remoteParticipants.values() ?? []).some(
+    (one) => one.kind === ParticipantKind.AGENT && one.attributes['viv.line'] === '1'
+  );
 async function flows(sender: RTCRtpSender): Promise<boolean> {
   for (const [, one] of await sender.getStats())
     if (one.type === 'outbound-rtp' && one.packetsSent > 0) return true;
@@ -105,17 +110,16 @@ LocalAudioTrack.prototype.stopPreConnectBuffer = function (this: LocalAudioTrack
   if (ending.has(recorder)) return; // (asked by LiveKit and by the page in the same moment)
   ending.add(recorder);
   const most = performance.now() + FLOWS;
-  let since = 0;
+  let flowed = false;
   const look = async () => {
     // (a way that cannot be asked counts as one that flows)
-    const flowing = !!since || (await flows(sender).catch(() => true));
+    const flowing = flowed || (await flows(sender).catch(() => true));
     if (mine.localTrackRecorder !== recorder) return;
-    const now = performance.now();
     const hers = made.has(this.sid ?? '');
     if (flowing && hers) last.get(recorder)?.goes();
-    if (now > most || (flowing && (hers || (since && now - since > HERS)))) return ends.call(this);
-    if (flowing && !since) {
-      since = now;
+    if (performance.now() > most || (flowing && (hers || !tells()))) return ends.call(this);
+    if (flowing && !flowed) {
+      flowed = true;
       last.get(recorder)?.waits();
     }
     setTimeout(look, 20);
@@ -126,7 +130,10 @@ LocalAudioTrack.prototype.stopPreConnectBuffer = function (this: LocalAudioTrack
 // She takes it: LiveKit listens for that only once it has published, and on a slow Mac she can be quicker; the buffer
 // would then go on, and she would give up on it, first words and all. So the page's room listens from its start; this
 // comes after LiveKit's own step in the same moment, which still has to pick the buffer up.
-export function endsAsSheListens(room: Pick<Room, 'on' | 'off'>): () => void {
+export function endsAsSheListens(
+  room: Pick<Room, 'on' | 'off' | 'remoteParticipants'>
+): () => void {
+  hall = room;
   const end = (taken: { track?: unknown }) => {
     setTimeout(() => (taken.track as LocalAudioTrack | undefined)?.stopPreConnectBuffer?.(), 0);
   };
@@ -137,6 +144,7 @@ export function endsAsSheListens(room: Pick<Room, 'on' | 'off'>): () => void {
   room.on(RoomEvent.LocalTrackSubscribed, end);
   room.on(RoomEvent.DataReceived, told);
   return () => {
+    if (hall === room) hall = undefined;
     room.off(RoomEvent.LocalTrackSubscribed, end);
     room.off(RoomEvent.DataReceived, told);
   };

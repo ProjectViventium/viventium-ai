@@ -28,7 +28,7 @@ from livekit.agents import APIConnectOptions, function_tool
 from livekit.agents.llm import ChatContext
 
 from core import helpers, jobs, offered, relationship
-from core.state import STATE_ROOT, closed_dir, logs, setting
+from core.state import STATE_ROOT, closed_dir, first_start, logs, setting
 
 FILE = STATE_ROOT / "core" / "next-greeting.json"
 FIRST_FILE = FILE.with_name("first-greeting.json")
@@ -112,7 +112,8 @@ MORE_LATER = (
 MORE_PANEL = "one part of your panel. {lit}Say in a sentence or two of your own what it gives them. {fact}"
 MORE_LIT = "It lights up for them on its own as you answer, so say nothing of the light. "  # (where the quick check lights it)
 MORE_EFFECTS = {
-    "listen": "Listen has you listen without talking, so you know later what was said.",
+    "listen": "Listen has you listen without talking, so you know later what was said. You can switch it on for them: if "
+              "you offer that, say in the offer that their microphone is on for it.",
     "life": "The folder is their Life folder: the notes you keep about them, for them to read and change.",
 }
 MORE_OWN = ("something you could really take off their hands right now, out of what you know of them or else something small "
@@ -452,20 +453,27 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
 
     async def quietly(draft):  # (her lines on the controls are optional: without them, she writes them as she opens)
         try:
-            return await draft
+            return await timed(draft, "her lines on the controls written")
         except Exception:  # noqa: BLE001
             return ()
+
+    async def timed(draft, part: str):  # (when it was written, for the app's first start: core/state.py)
+        words = await draft
+        if words:
+            first_start(part)
+        return words
     try:
         # Unattended, during setup: nobody waits on it, so it has WRITE_WAIT and one more try (before, her Grok
         # mind took over FIRST_WAIT for her new words, so the page opened with no draft and she wrote it live).
         for _ in range(2):
             if ready.exists() or not pending.exists() or (chatgpt and not attended()):
                 break
+            first_start("her first line asked for")
             try:
                 with auth.use(approval):
                     segments, lines = await asyncio.gather(
-                        plan_first(mind, first_instructions(setup, voice=voice, tour=tour), (),
-                                   APIConnectOptions(timeout=WRITE_WAIT)),
+                        timed(plan_first(mind, first_instructions(setup, voice=voice, tour=tour), (),
+                                         APIConnectOptions(timeout=WRITE_WAIT)), "her first line written"),
                         quietly(plan_tour(mind, tour_instructions(setup, voice=voice, controls=controls), controls,
                                           APIConnectOptions(timeout=WRITE_WAIT))))
             except TimeoutError:
@@ -479,6 +487,7 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
             return False
         kept_lines = {line.control or "close": line.words for line in lines}
         keep({"opening": segments[0].words, **kept_lines}, made, file=FIRST_FILE)
+        first_start("her first line kept")
     finally:
         await mind.aclose()
         if look:  # (it goes on beside her first line; one that reads when her page opens ends its reading)

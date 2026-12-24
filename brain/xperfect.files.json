@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "c392cd508fd8d96533fe181aeac417fa1dc56144c2706dbf2b0ed214fd9b360e"
+      "sha256": "a76d6bd99f64e3b765e635505c23257533440450c2efc19cfe5e9036eb3d1234"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -2706,7 +2706,7 @@
     },
     "runtime_phase1/tests/test_grok_native_edit_files.py": {
       "executable": false,
-      "sha256": "07182a19325ccf169171774f14e9af25ed32bc227de8c08c394c930067e57a6e"
+      "sha256": "8893092cf8ddbee26c88dbad0ec640ed6fef42de7c5584fc1e9127d59d6ac836"
     },
     "runtime_phase1/tests/test_grok_projection.py": {
       "executable": false,
@@ -3706,6 +3706,9 @@
     },
     "xperfect-0085-a-program-slow-to-answer-is-not-missing.patch": {
       "sha256": "1b73f2ddf110bc5b76c2808aa69ba976f14aa0dec81631ee554bdfb009879872"
+    },
+    "xperfect-0086-a-file-a-worker-wrote-and-names-without-a-link-is-taken-too.patch": {
+      "sha256": "10cf1b5d093c5a5943d27189f41874d5bf1762db2536742f74499f9c9430f9b9"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

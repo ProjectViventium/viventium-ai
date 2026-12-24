@@ -453,6 +453,24 @@ def log_file(name: str):
     return closed_file(logs() / name, "a")
 
 
+def first_start(part: str, at: float | None = None) -> None:
+    """When PART of the app's first start came (at: a time already taken): one line more in logs/first-start.log. vx begins
+    that file, in that start alone, and writes the parts of its own (time_note); without it nothing is written here, nor later than
+    ten minutes after her window was ready (her hello comes behind that). It never raises, whatever the disk does."""
+    try:
+        at = at or time.time()
+        ready = logs() / ".first-ready"
+        if ready.exists() and at - ready.stat().st_mtime > 600:
+            return
+        file = os.open(logs() / "first-start.log", os.O_WRONLY | os.O_APPEND)
+        try:
+            os.write(file, f"{at:.1f} {time.strftime('%T', time.localtime(at))} {part}\n".encode())
+        finally:
+            os.close(file)
+    except Exception:  # noqa: BLE001 (what it measures goes on without it)
+        pass
+
+
 OPTIONAL_FAILURES_FILE = "optional-write-failures.json"
 OPTIONAL_FAILURES = {
     "thought": "could not save a Subconscious thought",

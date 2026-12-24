@@ -8,10 +8,13 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import time
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 ROOT_FILES = {".gitignore", ".python-version", "pyproject.toml", "uv.lock", "vx", "LICENSE", "SECURITY.md", "README.md", "CHANGELOG.md",
@@ -191,7 +194,8 @@ def identity_failures(tree, names):
     """Locations in the tree that hold an address, a private path or one of the names. A line APPROVED_NAME_LINES
     names, byte for byte, may hold a name; its addresses and paths are still checked. In the page built at export
     (BUILT_PAGE: minified libraries) a name counts as a whole word only: a library's own longer word that begins like
-    a name is not one; the name alone, in any case, still is."""
+    a name is not one; the name alone, in any case, still is. The libraries in it (PAGE_LIBRARIES) name their makers with
+    their addresses, in the licence texts too: these pass there, and there alone; a private path or a name does not."""
     private_name = re.compile(rb"\b(?:" + b"|".join(map(re.escape, names)) + rb")\w*\b", re.I) if names else None
     whole_name = re.compile(rb"\b(?:" + b"|".join(map(re.escape, names)) + rb")\b", re.I) if names else None
     failed = []
@@ -205,7 +209,8 @@ def identity_failures(tree, names):
             raw = b"\n".join(re.findall(rb"[\x20-\x7e]{8,}", raw))
         for line, value in enumerate(raw.splitlines(), 1):
             emails = set(EMAIL.findall(value)) - APPROVED_ADDRESSES.get(name, set())
-            emails = {email for email in emails if not re.search(rb"\d@\d", email)}
+            emails = {email for email in emails if not re.search(rb"\d@\d", email)
+                      and not name.startswith(PAGE_LIBRARIES + "/")}
             name_hit = names_here and names_here.search(value)
             if name_hit and hashlib.sha256(value).hexdigest() in APPROVED_NAME_LINES.get(name, set()):
                 name_hit = None
@@ -229,13 +234,112 @@ BUILT_PAGE = "call/ui/.next"
 # Her page is built once here, for the app, in this fixed folder: Next writes the folder it built in into its server
 # files, so a build in the checkout or a temporary folder shipped that path (66 files). This one names no one.
 PAGE_BUILD = Path("/private/tmp/viventium-page")
-PAGE_LEFT_OUT = ("cache", "trace", "types")  # (the build's own cache and records: nothing next start reads)
+PAGE_LEFT_OUT = ("cache", "trace", "types", "standalone")  # (the build's own cache and records: nothing its server reads)
 # Next writes keys into the page it builds: a preview (draft mode) signing and encryption key and an action
 # (server action) encryption key, made at random. Shipped, every install would share them. The page uses neither feature,
 # so the build is given these placeholders, which are no secret, through Next's own key cache and environment; vx gives
 # the page server its own action key at every start (start_ui), which Next reads before the built one.
 PAGE_PREVIEW = {"previewModeId": "0" * 32, "previewModeSigningKey": "0" * 64, "previewModeEncryptionKey": "0" * 64}
 PAGE_ACTION_KEY = "A" * 43 + "="  # (32 zero bytes)
+
+
+# What the page runs on goes into the built page, so that a first start fetches nothing and needs node alone: Next's own
+# server (.next/standalone/server.js) as the program .next/next, and the libraries Next names for it (call/ui/next.config.mjs,
+# VX_SHIP_PAGE) in .next/node_modules, where node finds them from there. vx starts it (start_ui), or puts it away.
+PAGE_LIBRARIES = BUILT_PAGE + "/node_modules"
+PAGE_SERVER = (  # (each text stands once in Next's file, or it has changed and must be read again)
+    ("const dir = path.join(__dirname)\n", "const dir = path.join(__dirname, '..')\n"),
+    # (it stays in the folder vx starts it in; next.config.mjs, which reads her data home's settings, does not run here)
+    ("process.chdir(__dirname)\n", "if (process.env.VX_HOME)\n  require('@next/env').loadEnvConfig("
+                                   "path.join(path.resolve(process.env.VX_HOME), 'call', 'ui'))\n"),
+    ("process.env.HOSTNAME || '0.0.0.0'", "'127.0.0.1'"),  # (this Mac only, whatever the environment says)
+)
+# Next names these too, and this page never loads them: its server for a page built by its other builder (TURBOPACK) or with
+# React's experimental half, neither of which this one is, and its panel for developers. 2.6 MB, 0.75 packed.
+PAGE_NEVER_LOADS = {f"next/dist/compiled/{name}.js" for name in (
+    "next-server/app-page-turbo.runtime.prod", "next-server/app-page-experimental.runtime.prod",
+    "next-server/app-page-turbo-experimental.runtime.prod", "next-server/pages-turbo.runtime.prod", "next-devtools/index")}
+LICENCE_TEXT = re.compile(r"(?:licen[cs]e|notice|copying)(?:[-.](?!js|ts|json)[\w-]+)*", re.I)
+NO_LICENCE_TEXT = {"@next/env", "client-only"}  # (their makers put none in the package: docs/licences.md)
+PAGE_ENDS = 15  # (seconds the page's server has to end by itself after its trial)
+PROGRAM_FILE = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\x7fELF")
+
+
+def page_runs_on(ui):
+    """Put what the built page runs on into it: its server, each library file once under its package's own name, with the
+    licence texts that stand on its way, and the list of their sizes vx checks them by."""
+    page, alone = ui / ".next", ui / ".next/standalone"
+    if not (alone / "server.js").is_file():
+        raise SystemExit("The page build wrote no server of its own.")
+    server = (alone / "server.js").read_text()
+    for old, new in PAGE_SERVER:
+        if server.count(old) != 1:
+            raise SystemExit("Next's own server file has changed. Read it and PAGE_SERVER again.")
+        server = server.replace(old, new)
+    (page / "next").write_text("#!/usr/bin/env node\n" + server)
+    (page / "next").chmod(0o755)  # (run by its own name, as Next's command is: vx, start_ui)
+    folders, told, seen, left = {}, set(), set(), set()
+    for file in sorted((alone / "node_modules").rglob("*")):
+        if file.is_symlink() or not file.is_file():  # (pnpm's links: each file is carried once, where it really lies)
+            continue
+        before, _, flat = file.relative_to(alone).as_posix().rpartition("node_modules/")
+        package = "/".join(flat.split("/")[:2 if flat.startswith("@") else 1])
+        home = f"{before}node_modules/{package}"
+        if folders.setdefault(package, home) != home:
+            raise SystemExit(f"The page runs on two copies of one library: {package}")
+        if flat in PAGE_NEVER_LOADS:
+            left.add(flat)
+            continue
+        with file.open("rb") as head:
+            if head.read(4).startswith(PROGRAM_FILE) or file.suffix == ".node":
+                raise SystemExit(f"A library of the page is a program: {flat}")
+        target = page / "node_modules" / flat
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(file, target)
+        for part in Path(flat).parents:
+            if part in seen or not part.as_posix().startswith(package):
+                continue
+            seen.add(part)
+            source = ui / f"{before}node_modules" / part
+            for text in sorted(source.iterdir()) if source.is_dir() else ():
+                if LICENCE_TEXT.fullmatch(text.name) and text.is_file():
+                    shutil.copyfile(text, page / "node_modules" / part / text.name)
+                    told.add(package)
+    if gone := sorted(PAGE_NEVER_LOADS - left):
+        raise SystemExit("Next names other files now. Read PAGE_NEVER_LOADS again: " + ", ".join(gone))
+    if untold := sorted(set(folders) - told - NO_LICENCE_TEXT):
+        raise SystemExit("A library of the page has no licence text: " + ", ".join(untold))
+    carried = [page / "next", *sorted(f for f in (page / "node_modules").rglob("*") if f.is_file())]
+    (page / "start.files").write_text("".join(f"{f.stat().st_size} {f.relative_to(page).as_posix()}\n" for f in carried))
+    print(f"The page brings {len(folders)} libraries: {len(carried)} files, "
+          f"{sum(f.stat().st_size for f in carried) / 1e6:.1f} MB.", file=sys.stderr)
+
+
+def page_answers(ui):
+    """The page as a new Mac starts it: by node alone, with no library beside it but its own."""
+    shutil.rmtree(ui / "node_modules")
+    with socket.socket() as free:
+        free.bind(("127.0.0.1", 0))
+        port = free.getsockname()[1]
+    env = {"PATH": os.environ["PATH"], "PORT": str(port), "VX_ROOT": str(PAGE_BUILD), "NEXT_TELEMETRY_DISABLED": "1"}
+    server = subprocess.Popen([str(ui / ".next/next")], cwd=PAGE_BUILD, env=env, stdout=subprocess.DEVNULL)
+    try:
+        for _ in range(120):
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=10) as said:
+                    return said.status == 200
+            except OSError:
+                if server.poll() is not None:
+                    return False
+                time.sleep(0.25)
+        return False
+    finally:
+        server.terminate()
+        try:
+            server.wait(PAGE_ENDS)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.wait()
 
 
 def ship_page(tree):
@@ -256,7 +360,7 @@ def ship_page(tree):
         shutil.copytree(tree / "call/ui", ui)
         (ui / ".next/cache").mkdir(parents=True)
         (ui / ".next/cache/.previewinfo").write_text(json.dumps({**PAGE_PREVIEW, "expireAt": 4102444800000}))
-        env = {**os.environ, "NEXT_TELEMETRY_DISABLED": "1", "VX_UPDATE_BUILD": "1",
+        env = {**os.environ, "NEXT_TELEMETRY_DISABLED": "1", "VX_UPDATE_BUILD": "1", "VX_SHIP_PAGE": "1",
                "NEXT_SERVER_ACTIONS_ENCRYPTION_KEY": PAGE_ACTION_KEY}
         for key in ("VX_HOME", "NEXT_DIST_DIR"):
             env.pop(key, None)
@@ -268,14 +372,18 @@ def ship_page(tree):
         action = json.loads((ui / ".next/server/server-reference-manifest.json").read_text()).get("encryptionKey")
         if {k: preview.get(k) for k in PAGE_PREVIEW} != PAGE_PREVIEW or action != PAGE_ACTION_KEY:
             raise SystemExit("The page build made its own keys; none may ship.")
+        page_runs_on(ui)
         needles = {os.fsencode(str(p)) for p in (ROOT, ROOT.resolve(), Path.home(), tree, tree.resolve())}
         carried = sorted(str(f.relative_to(ui)) for f in (ui / ".next").rglob("*")
                          if f.is_file() and f.relative_to(ui / ".next").parts[0] not in PAGE_LEFT_OUT
                          and any(n in f.read_bytes() for n in needles))
         if carried:
             raise SystemExit("The page build carries a build or home path (locations only):\n" + "\n".join(carried))
+        if not page_answers(ui):
+            raise SystemExit("The page does not start with what it brings.")
+        # (*.nft.json: Next's notes of which file needs which library; its server does not read them)
         shutil.copytree(ui / ".next", tree / BUILT_PAGE, ignore=lambda folder, names: [
-            n for n in names if Path(folder) == ui / ".next" and n in PAGE_LEFT_OUT])
+            n for n in names if n.endswith(".nft.json") or Path(folder) == ui / ".next" and n in PAGE_LEFT_OUT])
     finally:
         shutil.rmtree(PAGE_BUILD, ignore_errors=True)
         os.close(turn)
@@ -286,22 +394,30 @@ def scan(tree):
     if failed:
         raise SystemExit("Identity scan failed (locations only):\n" + "\n".join(failed))
     # (the scanner's own rules, whole: no note on a line, no settings file in the tree and none of this Mac's lets a key pass)
-    told = [name for name in (".gitleaks.toml", ".gitleaksignore") if os.path.lexists(tree / name)]
+    told = [name for folder in ("", PAGE_LIBRARIES + "/") for name in (folder + ".gitleaks.toml", folder + ".gitleaksignore")
+            if os.path.lexists(tree / name)]
     if told:
         raise SystemExit("The tree carries settings of the secret scan: " + ", ".join(told))
-    with tempfile.TemporaryDirectory(prefix="light-scan-") as temp:
-        report = Path(temp) / "findings.json"
-        result = subprocess.run(["gitleaks", "dir", "--ignore-gitleaks-allow", "--redact=100", "--no-banner",
-                                 "--log-level=error", "--report-format=json", f"--report-path={report}", "."], cwd=tree,
-                                env=scanner_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if result.returncode:
-            found = json.loads(report.read_text()) if report.is_file() else []
-            found = [built_match(tree, item, Path(temp)) for item in found]
-            left = [item for item in found if not approved_finding(tree, item) and not built_code(item)]
-            if result.returncode != 1 or not found or left:
-                for item in left:
-                    print(f"{item['File']}:{item['StartLine']} ({item['RuleID']})")
-                raise SystemExit(f"Secret scan did not pass (gitleaks exit {result.returncode}).")
+    # (the scanner passes over every folder named node_modules without a word: the page's own is scanned from inside)
+    for part in (tree, tree / PAGE_LIBRARIES):
+        if not part.is_dir():
+            continue
+        with tempfile.TemporaryDirectory(prefix="light-scan-") as temp:
+            report = Path(temp) / "findings.json"
+            result = subprocess.run(["gitleaks", "dir", "--ignore-gitleaks-allow", "--redact=100", "--no-banner",
+                                     "--log-level=error", "--report-format=json", f"--report-path={report}", "."], cwd=part,
+                                    env=scanner_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            if result.returncode:
+                found = json.loads(report.read_text()) if report.is_file() else []
+                if part == tree:
+                    found = [built_match(tree, item, Path(temp)) for item in found]
+                    left = [item for item in found if not approved_finding(tree, item) and not built_code(item)]
+                else:
+                    left = [item for item in found if not library_code(part, item)]
+                if result.returncode != 1 or not found or left:
+                    for item in left:
+                        print(f"{(part / item['File']).relative_to(tree).as_posix()}:{item['StartLine']} ({item['RuleID']})")
+                    raise SystemExit(f"Secret scan did not pass (gitleaks exit {result.returncode}).")
 
 
 def public_words(tree):
@@ -330,6 +446,22 @@ BUILT_CODE = re.compile(r"\w{1,3}\.keyCount,\w{1,3}=\w{1,3}\.atlasCount;")
 def built_code(item):
     return (item.get("RuleID") == "generic-api-key" and str(item.get("File", "")).startswith(BUILT_PAGE + "/")
             and not item.get("Tags") and bool(BUILT_CODE.fullmatch(str(item.get("Match", "")))))
+
+
+# Two harmless hits in the libraries the page brings, each for its rule in that very file (its SHA-256): a line of code
+# that hands one variable to three names, and a run of letters inside a small program's text form. Next's next version
+# is another file: read the hit again before its sum goes here.
+LIBRARY_CODE = {
+    ("next/dist/compiled/jsonwebtoken/index.js", "generic-api-key"):
+        "42cae7ba7318ed801eb44009f998be693d19ee5e594b9aeacf12117ac5976f68",
+    ("next/dist/compiled/edge-runtime/index.js", "square-access-token"):
+        "06703ed6b001b0f02f8043bb499f3716f2c3b76b7df628a1cea30d1ee671edb2",
+}
+
+
+def library_code(libraries, item):
+    read = LIBRARY_CODE.get((item.get("File"), item.get("RuleID")))
+    return read is not None and hashlib.sha256((libraries / item["File"]).read_bytes()).hexdigest() == read
 
 
 def built_match(tree, item, temp):

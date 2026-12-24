@@ -204,13 +204,13 @@ QUEEN_WORD_WAIT = float(os.environ.get("QUEEN_WORD_WAIT") or 23)
 # a reply on the bench held past 240 s). The step then ends with APITimeoutError, not retried: that reply ends, the
 # next turn is hers as usual (LiveKit keeps the session; the error is on the speech, SpeechHandle.exception()).
 QUEEN_IDLE_WAIT = float(os.environ.get("QUEEN_IDLE_WAIT") or 30)
-# With no backup behind it, her Grok mind is waited for once xAI has taken the request (its response.created, about a
-# second in) and is thinking, up to QUEEN_ALONE_WAIT for her first word; meanwhile the page shows "Thinking..." and
-# Telegram "typing…" as for any reply. Measured on the real route: a big prompt's first word came at
-# 6.9 to 11.8 s, 3 of 6 past 10 s, and the attempt's own time (LiveKit's 10 s)
-# ended each with "did not answer" while xAI was still streaming its thinking. A request xAI has not taken within the
-# attempt's own time (no connection, no answer) still ends there; one taken that gives no word by QUEEN_ALONE_WAIT ends in
-# the same honest notice. Behind a backup nothing changes: the backup answers at QUEEN_BACKUP_WAIT.
+# With nobody who could answer in its place, her Grok mind is waited for once xAI has taken the request (its response.created,
+# about a second in), for as long as it is alive: it streams its thinking, and each event of it is a sign of life. Only
+# QUEEN_ALONE_WAIT without one ends it; meanwhile the page shows "Thinking..." and Telegram "typing…" as for any reply.
+# Counted from the ask, the same 30 s ended 2 of 5 answers of a long talk that were still thought out (first words at 23.0
+# to 41.5 s, the longest silence in them 16.3 s), each thrown away and begun again. A request xAI has not taken within the
+# attempt's own time (no connection, no answer) still ends there. Behind a backup nothing changes: the backup answers at
+# QUEEN_BACKUP_WAIT.
 QUEEN_ALONE_WAIT = float(os.environ.get("QUEEN_ALONE_WAIT") or 30)
 QUEEN_STEP_WAIT = float(os.environ.get("QUEEN_STEP_WAIT") or 120)
 KEY_OF = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "xai": "XAI_API_KEY",
@@ -243,6 +243,7 @@ class _OnlineMind(openai.responses.LLM):
         stream = super().chat(**kwargs)
         worded = self._word_deadline and ((mark := _WAITING.get()) is None or mark["later"])
         if not self._backed:
+            stream = _waited_while_quiet(stream)
             if worded:
                 stream._run_impl = _within_word_wait(stream, stream._run_impl, again=True)
             return stream
@@ -265,6 +266,32 @@ class _OnlineMind(openai.responses.LLM):
         if worded:
             stream._run_impl = _within_word_wait(stream, once_more)
         return stream
+
+
+def _waited_while_quiet(stream):
+    """`stream`, of a mind with nothing behind it: once its provider has taken the request (response.created), it may think
+    without a sign for as long as a step waits for anything new (QUEEN_IDLE_WAIT). LiveKit's own clock on silence is the
+    ask's time, 10 s: it broke such an answer off and asked for it anew, until the step gave up with nothing said. A request
+    not taken within the ask's time still ends there, and LiveKit's own retry asks again (_GrokPlan keeps its own)."""
+    ask, budget = stream._run_impl, stream._conn_options.timeout
+    stream._idle_timeout = lambda: max(budget, QUEEN_IDLE_WAIT)
+
+    async def taken() -> None:
+        stream._response_id = ""  # (LiveKit keeps it over a retry: each ask is taken for itself)
+        task = asyncio.ensure_future(ask())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # (its failure is raised below, or ended with it)
+        try:
+            await asyncio.wait({task}, timeout=budget)
+            if not task.done() and not stream._response_id:
+                task.cancel()
+                await asyncio.wait({task}, timeout=0.2)
+                raise APITimeoutError(retryable=True)
+            await task
+        except asyncio.CancelledError:
+            task.cancel()
+            raise
+    stream._run_impl = taken
+    return stream
 
 
 def _within_word_wait(stream, run, *, again: bool = False):
@@ -324,9 +351,13 @@ def _mind(provider: str, model: str, effort: str | None, url: str | None, backed
         return _redacting_mind(anthropic.LLM(model=model), os.environ.get("ANTHROPIC_API_KEY", ""),
                                os.environ.get("ANTHROPIC_AUTH_TOKEN", ""))
     if provider == "xai":  # XAI_API_KEY (its usage counted as LiveKit expects: _XaiKey)
-        return _redacting_mind(_XaiKey(model=model), os.environ.get("XAI_API_KEY", ""))
+        mind = _redacting_mind(_XaiKey(model=model), os.environ.get("XAI_API_KEY", ""))
+        mind._alone = alone
+        return mind
     if provider == "chatgpt_plan":
-        return _ChatGPTPlan(model=model, effort=effort)
+        mind = _ChatGPTPlan(model=model, effort=effort)
+        mind._alone = alone
+        return mind
     if provider == "xai_plan":  # your Grok subscription, through Light's own sign-in (core/grok_sign_in), at api.x.ai
         # (store off, as measured: nothing of hers kept at xAI between turns; the effort only when one is
         # given: a model without reasoning refuses any)
@@ -392,7 +423,9 @@ def _small_mind(mind, provider: str, model: str):
 
     def identified(**kwargs):
         ctx = kwargs["chat_ctx"].copy()
-        ctx.add_message(role="system", content=f"The model answering this request is {model} from {label}.")
+        # (the same id in every request: a mind that keeps the talk itself, brain/fastmind.py, takes a new one for something
+        # new said to her, and stops its own answer in the middle of a tool call)
+        ctx.add_message(role="system", id="answering_mind", content=f"The model answering this request is {model} from {label}.")
         stream = chat(**{**kwargs, "chat_ctx": ctx})
 
         async def attributed(events):
@@ -1337,12 +1370,17 @@ def _counted(stream):
 class _XaiKey(xai.responses.LLM):
     """Her mind on your SpaceXSI API key: xAI's own LiveKit plugin, its usage counted as LiveKit expects (_counted): without
     it every completed reply failed at its last event, after all its words."""
+    _alone = False  # (True: nothing behind it, _waited_while_quiet)
 
     def chat(self, **kwargs):
-        return _counted(super().chat(**kwargs))
+        stream = _counted(super().chat(**kwargs))
+        return _waited_while_quiet(stream) if self._alone else stream
 
 
 class _ChatGPTPlan(openai.responses.LLM):
+    _alone = False  # (True: nothing behind it, _waited_while_quiet)
+    _nobodys_behind = False  # (True: only a Claude stands behind it. Its program comes with Viventium AI: fastmind.nobodys)
+
     def __init__(self, *, model, effort=None, purpose=None):
         from core import chatgpt_responses
 
@@ -1350,7 +1388,9 @@ class _ChatGPTPlan(openai.responses.LLM):
                          store=False, prompt_cache_breakpoints=False, reasoning={"effort": effort or "low"})
 
     def chat(self, **kwargs):
-        return _redacting_stream(_counted(super().chat(**kwargs)))
+        stream = _redacting_stream(_counted(super().chat(**kwargs)))
+        alone = self._alone or self._nobodys_behind and fastmind.nobodys()  # (looked at for each ask: a sign-in made since counts)
+        return _waited_while_quiet(stream) if alone else stream
 
     async def aclose(self) -> None:
         await super().aclose()
@@ -1359,12 +1399,19 @@ class _ChatGPTPlan(openai.responses.LLM):
 
 async def _answers_behind(provider: str) -> bool:
     """Whether another mind of theirs could answer in this one's place: a backup declared, or a next subscription that does
-    not rest. Whether their Claude is signed in is asked of it (fastmind.signed_in): a Mac where nobody ever signed in
-    there had it next in line all the same, and an answer still being thought out was ended at QUEEN_BACKUP_WAIT for it."""
+    not rest and did not say no when it was last asked (_last_said_no). Whether their Claude is signed in is asked of it
+    (fastmind.signed_in): a Mac where nobody ever signed in there had it next in line all the same, and an answer still
+    being thought out was ended at QUEEN_BACKUP_WAIT for it. Their ChatGPT plan only with its own admission, as in
+    asked_now: what a Worker brought is told without it, the plan is passed over there, and that result was lost for a
+    mind that is never asked. Where this one is a next subscription itself, only those after it: it found itself in the
+    list, not resting, and was ended for itself."""
     if _mind_backup_available(provider):
         return True
-    for name in list(NEXT):
-        if not await asyncio.to_thread(_rests, name) and (name != fastmind.PROVIDER or await fastmind.signed_in()):
+    names = list(NEXT)
+    for name in names[names.index(provider) + 1 if provider in names else 0:]:
+        if name == "chatgpt_plan" and plan_auth.current.get() is None:
+            continue
+        if not await asyncio.to_thread(_last_said_no, name) and (name != fastmind.PROVIDER or await fastmind.signed_in()):
             return True
     return False
 
@@ -1374,8 +1421,8 @@ class _GrokPlan(_OnlineMind):
     once: _OnlineMind), and:
     - one deadline for the whole attempt until its first word (the token, connecting, the first byte, a refusal's fresh
       token and its second ask): the attempt's own time (QUEEN_BACKUP_WAIT behind a backup), so her backup starts inside
-      it, never after each step's own wait has run in turn; with no backup, a request xAI has taken (response.created)
-      is waited for up to QUEEN_ALONE_WAIT while it thinks;
+      it, never after each step's own wait has run in turn; with nobody to go on with, a request xAI has taken
+      (response.created) is waited for as long as it is alive (QUEEN_ALONE_WAIT);
     - a request refused with 401 or 403 before any word of it gets one fresh token of the one it used, decided by
       auth.x.ai (core/grok_sign_in.refused), and is asked once more; a sign-in that ended is said as a provider's 401;
     - how it was found is kept on her mind's own account (core/accounts), with a backup or without one;
@@ -1401,6 +1448,12 @@ class _GrokPlan(_OnlineMind):
         # time, 10 s, and broke a mind that thinks without a sign off long before QUEEN_ALONE_WAIT)
         stream._idle_timeout = lambda: max(budget, QUEEN_IDLE_WAIT)
         background = accounts.BACKGROUND_WRITE.get()
+        heard, alive = stream._process_event, [0.0]  # (when the last event of it came, its thinking too: LiveKit hands each one here)
+
+        def event_came(event):
+            alive[0] = time.monotonic()
+            return heard(event)
+        stream._process_event = event_came
 
         async def fresh() -> None:
             began = time.monotonic()
@@ -1436,7 +1489,7 @@ class _GrokPlan(_OnlineMind):
             task = asyncio.ensure_future(fresh())
             began = time.monotonic()
             until = began + budget
-            taken, looks, behind = False, False, None
+            taken, looks, behind, alone, told = False, False, None, False, 0.0
             try:
                 while not task.done():
                     if stream._event_ch.output_sent:  # (her first word is out: the attempt's deadline is met)
@@ -1446,19 +1499,21 @@ class _GrokPlan(_OnlineMind):
                         if (noted := _MIND_ATTEMPT.get()) is not None:
                             noted["taken_seconds"] = round(time.monotonic() - began, 4)
                         # (and thinks: waited for when it stands alone, or for the wait its caller set, _WAITING)
-                        wait = QUEEN_ALONE_WAIT if not self._backed else (_WAITING.get() or {}).get("wait")
+                        alone, wait = not self._backed, (_WAITING.get() or {}).get("wait") if self._backed else None
                         if wait:
                             until = max(until, began + wait)
-                            if self._backed:  # (the step waits for it, then a whole window for the backup after it)
-                                _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
+                            # (the step waits for it, then a whole window for the backup after it)
+                            _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
                         looks = self._backed and not wait
                     if looks and time.monotonic() - began >= budget / 3:  # (slow: is there anyone to go on with?)
                         looks, behind = False, asyncio.ensure_future(_answers_behind("xai_plan"))
                     if behind is not None and behind.done():  # (nobody could answer in its place: waited for as alone)
-                        if not behind.cancelled() and behind.exception() is None and not behind.result():
-                            until = max(until, began + QUEEN_ALONE_WAIT)
-                            _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
+                        alone = not behind.cancelled() and behind.exception() is None and not behind.result()
                         behind = None
+                    if alone and alive[0] != told:  # (it lives: so long as it does, neither this nor the step gives it up)
+                        told = alive[0]
+                        until = max(until, min(told + QUEEN_ALONE_WAIT, began + QUEEN_STEP_WAIT))  # (an ask outside a step ends too)
+                        _step_waits_past(until - time.monotonic() + QUEEN_IDLE_WAIT)
                     left = until - time.monotonic()
                     if left <= 0:  # (her backup starts now: what it was waiting on is ended behind it, never waited for)
                         task.cancel()
@@ -1482,6 +1537,8 @@ class _GrokPlan(_OnlineMind):
             finally:
                 if behind is not None:
                     behind.cancel()
+                if taken and not stream._event_ch.output_sent:  # (it ended with no word, by its own silence or with its step)
+                    MIND_FAILED["taken"] = time.time()
             found(None, time.time())
 
         def found(failure: str | None, seen: float) -> None:
@@ -1526,14 +1583,26 @@ def _mind_backup(backup):
     return None
 
 
+def _account(name: str) -> str:
+    """The account this mind of theirs answers on, as core/accounts names it."""
+    return fastmind.next_route() if name == fastmind.PROVIDER else KEY_OF.get(name, name)
+
+
 def _limited(name: str) -> bool:
     """Whether this mind of theirs was found at its limit or refused and still rests (core/accounts)."""
-    return accounts.resting(fastmind.next_route() if name == fastmind.PROVIDER else KEY_OF.get(name, name))
+    return accounts.resting(_account(name))
 
 
 def _rests(name: str) -> bool:
     """The same, or it hung just now."""
     return time.monotonic() - _HUNG.get(name, -1e9) < HUNG_REST or _limited(name)
+
+
+def _last_said_no(name: str) -> bool:
+    """The same, or its last word was a no, however long ago (at its limit, refused, a sign-in needed: an answer of its own
+    or a new sign-in clears it). It is asked after its rest as before, but no other mind's answer is ended for it: a plan
+    at its limit for days, found so without an end, cost them one slow answer in every half hour."""
+    return _rests(name) or accounts.states().get(accounts.route(_account(name)), {}).get("state") in accounts.RESTS
 
 
 # Those that failed the check-in under way (core/routines.beat gives each its own set): none is asked twice in it. A fault
@@ -1675,6 +1744,16 @@ def _plan_of(queen, speech):
     return saved[speech] if isinstance(saved, weakref.WeakKeyDictionary) and speech in saved else None
 
 
+def _turn_yes(queen, at):
+    """The yes to ask your ChatGPT plan that the turn they sent then carries (Queen.prepare), or None: none of theirs. One
+    sent while the plan was no mind of hers (off, not connected) took none; picked before the answer has ended, the plan
+    is asked for the same words of theirs, so the yes is taken now (before, this Mac's own model answered, past every plan)."""
+    turns = getattr(queen, "_plan_turns", {})
+    if at not in turns:
+        return None
+    return turns.pop(at) or plan_auth.capture(plan_auth.Purpose.TURN, attended=True)
+
+
 def _plan_channel(channel: str) -> bool:
     """Whether a reply on this channel may be asked of your ChatGPT plan, so an attended turn there carries the plan's
     admission (core/chatgpt_authorization): her chosen mind on the plan, one that answers next (_next_subscriptions),
@@ -1711,6 +1790,7 @@ def _call_mind(record=None):
     if len(chain) == 1:
         if type(first) is _OnlineMind:  # (nothing behind it: asked once more after her word wait, as her text mind alone)
             first._backed = False
+        first._alone = True  # (a plan's or another key's mind: waited for while it thinks, _waited_while_quiet)
         return _observed_mind(first, record, provider, model)
     slots = ("primary", *(("sibling",) if after is not None else ()), *(("backup",) if second is not None else ()))
     return _observed_mind(_chain(chain), record, provider, model, backup=backup if second is not None else "",
@@ -1759,6 +1839,7 @@ def _text_mind(record=None):
         if key == "grok_mind" and not _usable(key):  # (no backup declared: she says so at each turn, nothing is sent)
             log.warning("her mind's Grok subscription is off or not signed in, and no backup is declared: she cannot answer")
         return _observed_mind(first, record, provider, model)
+    first._nobodys_behind = second is None and NEXT == [fastmind.PROVIDER]
     chain = [first, *others, *([second] if second is not None else [])]
     both = _chain(chain)
     if others:
@@ -2420,7 +2501,8 @@ def _noted(chat_ctx: ChatContext, notes: list[dict]) -> None:
     if at is None:
         return
     when = chat_ctx.items[at].created_at - 1e-3
-    chat_ctx.items[at:at] = [ChatMessage(role=note["role"], created_at=when, extra=note.get("extra") or {},
+    chat_ctx.items[at:at] = [ChatMessage(id=note.get("id") or "note_" + uuid.uuid4().hex[:12], role=note["role"],
+                                         created_at=when, extra=note.get("extra") or {},
                                          content=note["content"] if isinstance(note["content"], list) else [note["content"]])
                              for note in notes]
 
@@ -5462,7 +5544,8 @@ async def read_file(ctx: RunContext, path: str) -> str:
 @function_tool()
 async def put_in_chat(ctx: RunContext, text: str) -> ToolResult:
     """Put text in the user's chat instead of saying it: links, addresses, code, long numbers. Only what
-    they asked for or agreed to; never a link you have not seen. Then say in a few words that it's there.
+    they asked for or agreed to; never a link you have not seen. A letter or a message in their name is
+    signed with the name you know them by, never a placeholder. Then say in a few words that it's there.
 
     Args:
         text: Exactly what to show.
@@ -5642,10 +5725,10 @@ BEAT_ACT = ("You looked up and there is work you said you would do and never sta
 
 async def _tell_quiet(queen, mode: str, text: str, turn_id: str) -> None:
     """A turn heard and kept quiet by the call's mode: whoever listens (Queen.quiet_heard) is told the mode and the turn,
-    never the words, so silence is never left unexplained. Nobody listening (no page): nothing to tell. A telling that
-    fails leaves the turn as it is."""
+    never the words, so silence is never left unexplained. Nobody listening (no page), or the microphone off by now: nothing
+    to tell (the page would take the mode of then for the one chosen since). A telling that fails leaves the turn as it is."""
     tell = getattr(queen, "quiet_heard", None)
-    if text.strip() and tell is not None:
+    if queen.mode == "call" and text.strip() and tell is not None:
         try:
             await tell(mode, turn_id)
         except Exception as error:  # noqa: BLE001
@@ -5785,6 +5868,7 @@ class Queen(Agent):
         # settings page sets where a call starts): "talk", "wing" (quiet beside you, speaks when spoken to) or
         # "listen" (hears and keeps, never speaks).
         self.call_mode = "talk"
+        self.said_in = None  # (their microphone is off: the mode it was on in, for what was said until then)
         # Told when a turn is heard and, by the call's mode, not answered (call/agent.py: the page says so, with one tap
         # to Talk): async (mode, turn_id). None: nothing to tell.
         self.quiet_heard = None
@@ -5855,16 +5939,17 @@ class Queen(Agent):
         said = [item for item in new if not item.get("left_out")]  # (a message a forget left out: its place, no word)
         where = PLACES.get((said or new)[0].get("channel"), "elsewhere")
         chat = self.chat_ctx.copy()
+        # (one item for both contexts, with one id: two would be the same words said to her again, _small_mind)
         if said:
-            chat.add_message(role="system", content=f"Meanwhile, {where}:")
-        if turn_ctx is not None and said:
-            add(f"Meanwhile, {where}:")
+            began = chat.add_message(role="system", content=f"Meanwhile, {where}:")
+            if turn_ctx is not None:
+                add(f"Meanwhile, {where}:", id=began.id)
         for item in new:
             # History keeps event time, but catch-up belongs after the last answer.
             # Append in record order: a reply never appears to answer unseen input.
+            incoming = ChatContext()
+            self._remember(incoming, item)
             for context in (chat, turn_ctx) if turn_ctx is not None else (chat,):
-                incoming = ChatContext()
-                self._remember(incoming, item)
                 context.items.extend(incoming.items)
             self._keep_given(item)
         await self.update_chat_ctx(chat)  # for the turns after this one
@@ -5905,7 +5990,7 @@ class Queen(Agent):
             self._first_segment_started(time.time())
         # (her face shows each mark as that word is played: call/soul.py, on a call's room only)
         line = played.line() if (played := getattr(self, "played", None)) is not None else None
-        async for piece in unvoiced(voicing(typed), heard=line.mark if line else None):
+        async for piece in unvoiced(voicing(typed), heard=line.mark if line else None, spoken=self.channel != "typed"):
             if isinstance(piece, str):
                 copy.append(piece)
                 if line:
@@ -6025,13 +6110,19 @@ class Queen(Agent):
                     begun.set()
             finally:
                 words.close()
+                begun.set()  # (or she has no word to say)
 
         async def run() -> None:
             await begun.wait()  # (her thinking before her first word is no wait for her voice)
             await _run_out(late, SOUND_LATE)
         frames = sounds.voiced(words, speak, voice.sample_rate)
-        reading, running = asyncio.create_task(read()), asyncio.create_task(run())
+        reading, clock = asyncio.create_task(read()), []
         try:
+            if (speaking := sys.modules.get("core.speaking")) is not None and speaking.awaited(voice):
+                await begun.wait()  # (her voice's files still come: her words begin on the page now, and her voice says them then)
+                if not words.closed or not words.empty():
+                    yield _hush(voice.sample_rate)
+            clock.append(running := asyncio.create_task(run()))
             async with late:  # (a voice that takes her words and never makes a sound gives no error: nothing was said or written)
                 first = await anext(frames, None)
             running.cancel()
@@ -6054,7 +6145,7 @@ class Queen(Agent):
                 raise
             yield _hush(voice.sample_rate)
         finally:
-            await utils.aio.cancel_and_wait(reading, running)
+            await utils.aio.cancel_and_wait(reading, *clock)
             delivery.instructions.reset(token)
 
     def _can_use(self, tools) -> list:
@@ -6115,8 +6206,7 @@ class Queen(Agent):
             else:  # (a spoken turn of theirs has its own yes; their microphone may be off again by now)
                 user = next((item for item in reversed(chat_ctx.items)
                              if item.type == "message" and item.role == "user"), None)
-                admissions = getattr(self, "_plan_turns", {})
-                approval = admissions.pop(getattr(user, "created_at", None), None)
+                approval = _turn_yes(self, getattr(user, "created_at", None))
                 if approval is None and self.mode == "call" and self._preemptive(speech):
                     approval = plan_auth.capture(plan_auth.Purpose.TURN, attended=True)
                 if speech is not None and (approval is not None or self.mode == "call"):
@@ -6417,6 +6507,8 @@ class Queen(Agent):
             return None
         now = time.monotonic()
         self._drafts = {k: v for k, v in self._drafts.items() if now - v["at"] < 120}
+        # (each note keeps one id through every step of this reply: a new one is something new said to her, _small_mind)
+        notes = [{**note, "id": "note_" + uuid.uuid4().hex[:12]} for note in notes]
         drafted = self._drafts[speech.id] = {"text": words, "notes": notes, "at": now}
         self.record("draft", asked=True, speech=speech.id)  # (her mind is asked now: a paid request, kept or not)
         return drafted
@@ -7033,7 +7125,7 @@ class Queen(Agent):
         has begun is finished first."""
         thought = self._thought
         if thought is None or thought.done() or not jobs.tellable(saved) or saved.get("dest") not in (None, "", self.channel) \
-                or (self.session.current_speech is thought and self.session.agent_state == "speaking"):
+                or (self.session.current_speech is thought and self.session.agent_state == "speaking") or self.begun(thought):
             return
         self._aside = True
         thought.interrupt()
@@ -7448,8 +7540,7 @@ class Queen(Agent):
             speech_handle=speech, user_message=ChatMessage(role="user", content=[""]), chat_ctx=chat, tools=act.tools.copy(),
             info=_PreemptiveGenerationInfo(new_transcript="", transcript_confidence=1.0, started_speaking_at=None),
             tool_choice=act._tool_choice, created_at=time.time())
-        if _plan_channel(self.channel):
-            self._plan_speeches[speech] = ask["plan"]
+        self._plan_speeches[speech] = ask["plan"]
         self._held = {"job": job, "version": version, "speech": speech, "asks": (words, sorted(tools), ask["plan"] is None),
                       "knew": knew, "out": self._way_out(), "at": time.monotonic(), "asked": False, "worded": False, "whole": False,
                       "out_now": asyncio.Event()}
@@ -8306,7 +8397,7 @@ class Queen(Agent):
 
     def _reply(self, *, plan=None, **options):
         speech = self.session.generate_reply(**options)
-        if _plan_channel(getattr(self, "channel", "")) and hasattr(self, "_plan_speeches"):
+        if hasattr(self, "_plan_speeches"):  # (None too, on any mind: a plan picked while it runs takes no yes of theirs)
             self._plan_speeches[speech] = plan
         return speech
 
@@ -8335,6 +8426,16 @@ class Queen(Agent):
         if back:
             self.record("unknown", jobs=[told[1] for told in back], why="the call dropped")
 
+    def begun(self, speech) -> bool:
+        """Whether words of a reply still being written are with them already, where the channel sends as she writes
+        (chat/telegram.py). False: as LiveKit has it, once she is speaking."""
+        return False
+
+    def reached(self, speech) -> str | None:
+        """What they have of a telling just cut short, where the channel keeps its own record of it (Telegram, whose
+        messages go out one by one as she writes: chat/telegram.py). None: as LiveKit has it."""
+        return None
+
     def _unheard(self) -> list[tuple[str, str]]:
         """The result reply in flight when their turn came: one not playing yet goes back, untouched, to be told after their
         answer; one they talked over is a cut telling (_cut: once more, with what they heard)."""
@@ -8347,9 +8448,11 @@ class Queen(Agent):
                 begun = speech.interrupted or playing or bool(speech.chat_items)  # (it had begun and was talked over)
                 if not speech.done():
                     speech.interrupt()
-                if begun:
-                    heard = " ".join((i.text_content or "").strip() for i in speech.chat_items
-                                     if i.type == "message" and i.role == "assistant")
+                heard = self.reached(speech)  # (where the channel sends as she writes, some may be out before she counts as speaking)
+                if begun or heard:
+                    if heard is None:
+                        heard = " ".join((i.text_content or "").strip() for i in speech.chat_items
+                                         if i.type == "message" and i.role == "assistant")
                     for job, result, version in results:
                         self._cut(job, version, result, heard)
                 else:
@@ -8371,10 +8474,10 @@ class Queen(Agent):
         self.turn += 1
         turn = self.turn
         approval = None
-        if attended and _plan_channel(getattr(self, "channel", "")):
-            approval = plan_auth.capture(plan_auth.Purpose.TURN, attended=True)
-            self._plan_turns = dict(list(self._plan_turns.items())[-31:])
-            self._plan_turns[created_at] = approval
+        if attended:
+            if _plan_channel(getattr(self, "channel", "")):
+                approval = plan_auth.capture(plan_auth.Purpose.TURN, attended=True)
+            self._plan_turns = {**dict(list(getattr(self, "_plan_turns", {}).items())[-31:]), created_at: approval}  # (None: _turn_yes)
         feelings._mark_turn(self.call_id, turn)
         try:
             from core import brain_trace
@@ -8402,7 +8505,7 @@ class Queen(Agent):
             queen._first_linked(speech)
             if _plan_channel(getattr(queen, "channel", "")):
                 words = options.get("user_input")
-                queen._plan_speeches[speech] = queen._plan_turns.pop(getattr(words, "created_at", None), None)
+                queen._plan_speeches[speech] = _turn_yes(queen, getattr(words, "created_at", None))
         return speech
 
     async def _prepare(self, turn_ctx: ChatContext, text: str, created_at: float, voice_note: bool = False) -> None:
@@ -8639,17 +8742,18 @@ class Queen(Agent):
         # before, keeps its own (Listen and Quiet once released a live turn's marker).
         feelings._mark_speech(self.call_id)
         try:
-            if self.mode == "call" and self.call_mode == "listen":  # Listen: heard and kept, never answered
+            mode = self.call_mode if self.mode == "call" else self.said_in
+            if mode == "listen":  # Listen: heard and kept, never answered
                 await self.heard(text)
                 await _tell_quiet(self, "listen", text, new_message.id)
                 raise StopResponse()
-            if self.mode == "call" and self.call_mode == "wing" and not await self.spoken_to(text):
+            if mode == "wing" and not await self.spoken_to(text):
                 await self.heard(text)  # Quiet: words meant for someone else are kept, and she stays quiet
                 await _tell_quiet(self, "wing", text, new_message.id)
                 raise StopResponse()
             before = {item.id for item in turn_ctx.items}
             await self.prepare(turn_ctx, text, new_message.created_at, turn_id=new_message.id,
-                               attended=self.mode == "call" or self.call_mode == "talk")  # (said to her, the microphone off since)
+                               attended=mode is not None)  # (said to her: a turn of theirs)
             self._adopt(turn_ctx, before, new_message)
         finally:
             feelings._end_speech(self.call_id)
@@ -9491,8 +9595,9 @@ HEADLINE = re.compile(r"\[([^\[\]\n]{25,})\]")
 
 # When a step of her mind last failed in this process (its model's own error after its retries, or given up below):
 # the channel then tells the person plainly instead of leaving them with nothing (call/agent.py mind_silent). A failure
-# her backup answered for never reaches here (LiveKit's FallbackAdapter answers inside the stream).
-MIND_FAILED = {"at": 0.0}
+# her backup answered for never reaches here (LiveKit's FallbackAdapter answers inside the stream). "from": when that step
+# began. "taken": when an ask last ended with no word that her mind had taken (_GrokPlan): slow, not gone (mind_silent_words).
+MIND_FAILED = {"at": 0.0, "from": 0.0, "taken": 0.0}
 
 # Her ChatGPT plan's typed stop (core/chatgpt_sign_in STOP_WORDS), as core/accounts.kind names what another account or a new
 # sign-in ends; any other keeps its own words.
@@ -9570,9 +9675,12 @@ def mind_silent_words(streak: int, *, speech=None, asked: bool = True) -> str:
     could not run, and her first notice still said to ask again, on every new page): while it stands (core/accounts
     mind_down: of this profile, and her mind has not answered since), the first notice already says where. Decided by
     repetition and the verdict's structure, never by the error's words. asked: whether anybody waits for this reply
-    (Queen.asked). A first failure of one she makes by herself says nothing ("", it comes again by itself): before, a
-    person who had asked nothing read "Ask again", and five seconds later she told the result. Offline it says nothing
-    either, and that her mind is still not answering is said once: each new try put the same line in the chat."""
+    (Queen.asked). Of one she makes by herself nothing is said ("", it comes again by itself), however often it fails: before,
+    a person who had asked nothing read "Ask again", then "choose another Conscious mind", and she told the result under it.
+    Nor is anybody sent to choose another mind for an ask their mind had taken and was thinking about: it is slow, not gone."""
+    taken = 0 < MIND_FAILED["from"] < MIND_FAILED["taken"]  # (in the step that failed, her mind had taken the ask)
+    if taken and not asked:
+        return ""
     # Only this reply's accepted hand-offs count. An older job, a refused tool call,
     # or words promising work are no evidence that this request started anything.
     accepted = [saved for item in getattr(speech, "chat_items", ())
@@ -9598,23 +9706,24 @@ def mind_silent_words(streak: int, *, speech=None, asked: bool = True) -> str:
     if mind != "ollama" and _mind_backup_available(mind) != "local" and mac_offline():
         return ("This Mac is not online, and Viventium AI's mind needs a connection, so there is no reply. It answers again "
                 "once this Mac is back online.") if asked else ""
-    from core import accounts
-    if (silent := streak + (1 if accounts.mind_down() else 0)) < 2:
-        return "Viventium AI's mind did not answer, so there is no reply. Ask again." if asked else ""
-    if silent > 2 and not asked:  # (said already: a result that waited through an outage put the same line in the chat three times)
+    if not asked:
         return ""
+    from core import accounts
+    if taken or streak + (1 if accounts.mind_down() else 0) < 2:
+        return "Viventium AI's mind did not answer, so there is no reply. Ask again."
     return ("Viventium AI's mind is still not answering, so there is no reply. It may not be able to start here: in Settings, "
             "Brain, choose another Conscious mind.")
 
 
 async def bounded(stream, idle: float | None = None, total: float | None = None, *, record_mind: bool = True):
     """One step of her mind as it streams, given up when nothing new comes for `idle` seconds or it runs past `total`
-    in all (QUEEN_IDLE_WAIT, QUEEN_STEP_WAIT): APITimeoutError, not retried, never a reply that waits forever. Every
-    chunk passes as it came; closing this closes her model's stream."""
+    in all (QUEEN_IDLE_WAIT, QUEEN_STEP_WAIT): APITimeoutError, not retried, never a reply that waits forever. At her
+    first word `total` begins anew: long thought about, she still has the whole of it to say it in. Every chunk passes as
+    it came; closing this closes her model's stream."""
     from livekit.agents import APITimeoutError
     idle = QUEEN_IDLE_WAIT if idle is None else idle
     total = QUEEN_STEP_WAIT if total is None else total
-    end = time.monotonic() + total
+    began, end = time.time(), time.monotonic() + total
     it = stream.__aiter__()
     worded = False  # (a word or a tool call of hers in this step: her mind answered, kept as the step ends)
     answered_by = None
@@ -9639,9 +9748,11 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                 why = f"ran past {total:g} s in all" if time.monotonic() >= end else f"had nothing new for {idle:g} s"
                 log.warning("her mind's step %s: given up", why)
                 MIND_FAILED["at"] = time.time()
+                MIND_FAILED["from"] = began
                 raise APITimeoutError(f"her mind's step {why}", retryable=False) from None
             except Exception as error:  # (her model's own error, after its retries)
                 MIND_FAILED["at"] = time.time()
+                MIND_FAILED["from"] = began
                 alone = (_WAITING.get() or {}).get("later") is False  # (a check-in: nobody asked, so its failure is no
                 # message of hers; the next one is asked, core/routines.py)
                 if record_mind and not alone and plan_auth.current.get() is not None and (
@@ -9660,6 +9771,8 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                 delta = None if isinstance(chunk, str) else getattr(chunk, "delta", None)
                 worded = bool(chunk.strip()) if isinstance(chunk, str) else bool(
                     delta is not None and (str(delta.content or "").strip() or getattr(delta, "tool_calls", None)))
+                if worded:
+                    end, step["end"] = time.monotonic() + total, loop.time() + total
             if isinstance(chunk, _MindChunk) and chunk.delta.content.strip():
                 answered_by = chunk._mind
             yield chunk
@@ -9929,11 +10042,12 @@ async def typed_out(text, names=(), paragraphs: bool = True, his: str = ""):
         yield held
 
 
-async def unvoiced(text, heard=None):
+async def unvoiced(text, heard=None, spoken=True):
     """Her words as the call page shows them: voice controls like [laugh] or <soft>…</soft> are heard, never read (the
     words inside a wrapping one stay), outside code (code stays as she wrote it). Streams; a tag split across chunks is
-    held until it closes (or is clearly not a tag). heard: told each one as it is taken out, for her face."""
-    held, scan = "", Scan()
+    held until it closes (or is clearly not a tag). heard: told each one as it is taken out, for her face. spoken: False
+    where no voice says it: only a control her voices document goes, and the blanks of a letter ("from [day]") stay."""
+    held, scan, control = "", Scan(), TAG if spoken else CONTROLS
     trim_after_command = False
     async for chunk in text:
         if not isinstance(chunk, str):  # (a timed transcript piece: passed on as it is)
@@ -9991,14 +10105,14 @@ async def unvoiced(text, heard=None):
             if end + 1 == len(held) and held[0] == "[":
                 break  # what follows decides: "[label](" is a link, not a tag
             piece, held = held[:end + 1], held[end + 1:]
-            if TAG.fullmatch(piece) and not (piece[0] == "[" and held.startswith("(")):
+            if control.fullmatch(piece) and not (piece[0] == "[" and held.startswith("(")):
                 held = held.lstrip(" ") if not piece.startswith(("[/", "</")) else held
                 if heard:
                     heard(piece)
             else:
                 yield piece
                 scan.feed(piece)
-    if held and (scan.code() or not TAG.fullmatch(held)):
+    if held and (scan.code() or not control.fullmatch(held)):
         yield held if scan.code() else mac_commands.clean(held, allow=False, display=True)
     elif held and heard:
         heard(held)

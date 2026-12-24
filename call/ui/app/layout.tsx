@@ -1,6 +1,7 @@
 import localFont from 'next/font/local';
 import { CallChrome } from '@/components/app/call-chrome';
 import { ThemeProvider } from '@/components/app/theme-provider';
+import { LETTERS } from '@/lib/letters';
 import { cn } from '@/lib/shadcn/utils';
 import '@/styles/globals.css';
 import '@/styles/shell.css';
@@ -54,6 +55,7 @@ export default function RootLayout({ children }: RootLayoutProps) {
       <head>
         <title>Viventium AI</title>
         <meta name="description" content="Viventium AI by xPerfect.ai: your own AI, on your Mac" />
+        <script dangerouslySetInnerHTML={{ __html: LETTERS }} />
       </head>
       <body className="overflow-x-hidden">
         <ThemeProvider

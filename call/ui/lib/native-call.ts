@@ -18,6 +18,8 @@ declare global {
     vivSheet?: boolean;
     vivLast?: Said[]; // the last lines of the conversation, from the app (components/app/earlier.ts)
     vivUnsent?: Omit<Unsent, 'files'>[]; // what they sent and she does not have yet (lib/outbox.ts)
+    vivStarts?: boolean; // the app opened this window as it began to start her: she comes to this page by herself
+    vivUpdates?: boolean; // an update moves in at this moment, said by the app at each of its looks (lib/start-call.ts)
     vivStays?: boolean; // the app keeps this page while the Mac is away: it says so itself and goes on trying
     vivPhoneSettings?: () => void;
   }
@@ -68,17 +70,34 @@ export function nativePair(where: unknown = globalThis): PairBridge | null {
   return nativeCall(where) && bridge && typeof bridge.postMessage === 'function' ? bridge : null;
 }
 
-// An app that can keeps the words that wait to be sent (its protected storage), so they still stand there, and still go,
-// after it was closed. A file waits in the open page only.
+// An app that can keeps the words that wait to be sent, so they still stand there, and still go, after it was closed: the
+// phone's in its protected storage, the Mac's in its window's own until they are hers. A file waits in the open page only.
+const UNSENT = 'viventium.unsent';
+// (the bridge both windows of the Mac's app carry, as in lib/start-call.ts; said here again, for this file runs as it is in Node too)
+const macWindow = () => {
+  const host = globalThis as { webkit?: { messageHandlers?: { appearance?: Partial<Bridge> } } };
+  return typeof host.webkit?.messageHandlers?.appearance?.postMessage === 'function';
+};
+const inWindow = () => {
+  try {
+    return JSON.parse(window.localStorage.getItem(UNSENT) ?? '[]');
+  } catch {
+    return [];
+  }
+};
 export function unsentBefore(): Unsent[] {
-  const kept = nativePair() && window.vivUnsent;
+  const kept = nativePair() ? window.vivUnsent : macWindow() && inWindow();
   return Array.isArray(kept) ? kept.map((line) => ({ ...line, files: [] })) : [];
 }
 export function keepUnsent(lines: Unsent[]) {
   const words = lines.filter((line) => !line.files.length);
-  nativePair()?.postMessage({
-    unsent: JSON.stringify(words.map(({ key, text, at }) => ({ key, text, at }))),
-  });
+  const unsent = JSON.stringify(words.map(({ key, text, at }) => ({ key, text, at })));
+  nativePair()?.postMessage({ unsent });
+  try {
+    if (macWindow()) window.localStorage.setItem(UNSENT, unsent);
+  } catch {
+    /* (no room there: they wait in the open page only) */
+  }
 }
 
 // LiveKit asks for a retry delay when it detects a loss. WebKit may suspend

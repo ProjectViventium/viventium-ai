@@ -2,7 +2,7 @@
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Mark } from '@/components/app/mark';
-import type { Settings } from '../lib/api';
+import { type Settings, unpaired } from '../lib/api';
 import { healthy } from '../lib/connection';
 import { keepHere } from '../lib/last';
 import { Disc, Pane, Row } from './glass';
@@ -18,6 +18,7 @@ function useAccess(mac: boolean) {
   const [saving, busy] = useState(false);
   const [offline, failed] = useState(false);
   const missed = useRef(0);
+  const heard = useRef(false); // (it has answered since this page was last looked at)
   const inFlight = useRef<AbortController | null>(null);
   const refresh = useCallback(
     async (action?: Action) => {
@@ -27,6 +28,12 @@ function useAccess(mac: boolean) {
       inFlight.current = next;
       if (action) busy(true);
       const timer = setTimeout(() => next.abort(), 8000);
+      // (on a phone the settings stand at once: that nothing of them can be pressed yet is told sooner than it is given up,
+      // until the first answer: a Mac that is only slow is there)
+      const slow =
+        mac || heard.current
+          ? undefined
+          : setTimeout(() => inFlight.current === next && failed(true), 2500);
       try {
         const r = await fetch('/api/token/settings?access=1', {
           cache: 'no-store',
@@ -39,7 +46,7 @@ function useAccess(mac: boolean) {
               }
             : {}),
         });
-        if (!mac && r.status === 403 && inFlight.current === next) {
+        if (!mac && unpaired(r) && inFlight.current === next) {
           missed.current = 0;
           set({ status: 'pair' });
           failed(false);
@@ -49,6 +56,7 @@ function useAccess(mac: boolean) {
         const value = await r.json();
         if (inFlight.current !== next) return;
         missed.current = 0;
+        heard.current = true;
         set(value);
         failed(false);
       } catch {
@@ -59,6 +67,7 @@ function useAccess(mac: boolean) {
         if (!mac) set(undefined);
       } finally {
         clearTimeout(timer);
+        clearTimeout(slow);
         if (inFlight.current === next) {
           inFlight.current = null;
           busy(false);
@@ -71,6 +80,7 @@ function useAccess(mac: boolean) {
     const check = () => {
       if (!document.hidden) return void refresh();
       if (mac) return;
+      heard.current = false;
       inFlight.current?.abort(); // (a phone asleep in between is not a Mac that stays silent)
       inFlight.current = null;
     };

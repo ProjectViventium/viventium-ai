@@ -196,17 +196,23 @@ def first_voice_files(*, again=False):
             time.sleep(5)
 
 
+def to_come(*parts):
+    """How many bytes of these files are not here yet: one that has begun counts as far as it is."""
+    missing = 0
+    for part in parts:
+        for name, proof in MANIFEST["hf"][part]["files"].items():
+            path = folder_of(part) / name
+            if not path.is_file():
+                begun = path.with_name(path.name + ".part")
+                missing += proof["size"] - (begun.stat().st_size if begun.is_file() else 0)
+    return missing
+
+
 def no_room(*parts):
     """What a person can do where the rest of these files has no room; "" while it has, or once every file is here. (A transfer
     stops before it touches what stays free, so a disk that filled up on the way still has a little more than that.)"""
     try:
-        missing = 0
-        for part in parts:
-            for name, proof in MANIFEST["hf"][part]["files"].items():
-                path = folder_of(part) / name
-                if not path.is_file():
-                    begun = path.with_name(path.name + ".part")
-                    missing += proof["size"] - (begun.stat().st_size if begun.is_file() else 0)
+        missing = to_come(*parts)
         need = room(parts[0]) * 2**30 + missing
         return (f"The local voice needs {math.ceil(need / 1e9)} GB free on this Mac."  # (as Finder counts them)
                 if missing > 0 and shutil.disk_usage(home()).free < need else "")
@@ -224,29 +230,26 @@ def _asked_again():
 
 
 def voice_notice():
+    """What a person can use about her voice on this Mac: too little room, or a download that stopped. One on its way says
+    nothing: she speaks meanwhile, or her words stand on the page until it is here."""
     from core import which_hearing
     if moved := which_hearing.told():
         return moved
     if os.environ.get("TTS") == "phonon":
         from core import speaking
-        if speaking.here():
+        if speaking.here() or first_voice():
             return ""
-        if first_voice():
-            return "The local voice is downloading."
         if full := no_room(*FIRST_VOICE):
             return full + " The backup voice is available."
         return ("The local voice download paused and will continue by itself. The backup voice is available." if _asked_again() else
                 "The local voice download paused. The backup voice is available. Restart Viventium AI to retry.")
     if "mlx_local" not in (os.environ.get("TTS", ""), os.environ.get("TTS_FALLBACK", "")):
         return ""
-    status = voice_status()
-    if status in ("preparing", "downloading") and os.environ.get("TTS") == "mlx_local" and first_voice():
-        return "The local voice is downloading."  # (the one that speaks meanwhile is still on its way too)
-    if status == "failed":
+    if voice_status() == "failed":
         if full := no_room("voice", "speech-tokenizer"):  # (a restart alone would stop at the same place)
             return full + " The backup voice is available."
         return "The local voice download paused. The backup voice is available. Restart Viventium AI to retry."
-    return ""  # (on its way, the voice every Mac has speaks meanwhile)
+    return ""
 
 
 class ToolUnavailable(ValueError):

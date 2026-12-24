@@ -28,12 +28,13 @@ import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
 import { useHearingLate } from '@/hooks/use-hearing-late';
-import { useLate } from '@/hooks/use-late';
+import { useJoining } from '@/hooks/use-joining';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
 import { offeredOnce, shownInHistory } from '@/lib/offered-once';
 import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
+import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
 import { speechStatus } from '@/lib/speech-status';
 import { SAY, microphoneSentence } from '@/lib/start-call';
@@ -216,7 +217,8 @@ export function AgentSessionView_01({
     paired && joined ? agent.identity : undefined
   );
   const ready = joined && reachable;
-  const joinsLate = useLate(!ready, 10_000);
+  const away = useAway(); // (behind a closed window nobody waits for her)
+  const { late: joinsLate, quiet } = useJoining(ready, away, problem, !paired && !talking);
   // (a long upload holds up the look whether she can be reached: that never ends the upload)
   useSending(session.room, joined && session.connectionState === 'connected');
   const waitingForRoom =
@@ -377,11 +379,11 @@ export function AgentSessionView_01({
         {!ready && (
           <div
             className="vx-connect"
-            data-problem={(!!problem && problem !== SAY.waiting) || undefined}
+            data-problem={(!!problem && problem !== SAY.waiting && !quiet) || undefined}
             data-late={joinsLate || undefined}
           >
-            <p role="status">{waitingForRoom}</p>
-            {problem && onRetry && (
+            <p role="status">{!quiet && waitingForRoom}</p>
+            {problem && onRetry && !quiet && (
               <button type="button" onClick={onRetry}>
                 Try now
               </button>

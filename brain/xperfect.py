@@ -625,15 +625,15 @@ def _asked_address(call: dict) -> str:
     return str({**(call.get("rawInput") or {}), **(meta.get("input") or {})}.get("url") or "")
 
 
-def approval_sentence(call: dict, complete: bool) -> str:
+def approval_sentence(call: dict, complete: bool, workspace: str = "") -> str:
     """A request in one sentence, as the job's own notes keep it for her mind."""
-    return f"The Worker wants to {_approval_wish(call, complete)}."
+    return f"The Worker wants to {_approval_wish(call, complete, workspace)}."
 
 
-def approval_ask(call: dict, complete: bool) -> str:
+def approval_ask(call: dict, complete: bool, workspace: str = "") -> str:
     """The same as the person reads it, on this Mac or on a phone: she asks, for they asked her and have never met a Worker.
     A command names nothing a person knows, so what its Worker said it is for stands behind it."""
-    wish = _approval_wish(call, complete)
+    wish = _approval_wish(call, complete, workspace)
     why = _command_reason(call) if complete else ""
     return f"I'd like to {_ASKED.get(wish, wish)}{f': {why}' if why else ''}{'' if why.endswith(('.', '!', '?', '…')) else '.'}"
 
@@ -679,8 +679,18 @@ _ASKED = {"run a command on this Mac": "run a command on your Mac", "use a tool 
           "use a tool, but I can't show you what it would do, so it can only be denied"}
 
 
-def _approval_wish(call: dict, complete: bool) -> str:
-    """What a request would do, from typed fields only; private contents stay in Details."""
+def _stands_there(paths: list, workspace: str) -> str:
+    """How much is in the one file these name, as it stands on this Mac now; "" for none, an empty one, or a place unknown."""
+    if len(places := {Path(workspace, path) for path in paths if isinstance(path, str)}) == 1 and (place := places.pop()).is_absolute():
+        with contextlib.suppress(OSError, ValueError):
+            there = place.stat()
+            return attachments._size(there.st_size) if stat.S_ISREG(there.st_mode) and there.st_size else ""
+    return ""
+
+
+def _approval_wish(call: dict, complete: bool, workspace: str = "") -> str:
+    """What a request would do, from typed fields only; private contents stay in Details. A file that is there already is
+    replaced, and how much goes is said: the request itself does not tell."""
     if not complete:
         return "use a tool whose effect cannot be shown"
     meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
@@ -700,7 +710,8 @@ def _approval_wish(call: dict, complete: bool) -> str:
     content = args.get("content")
     if operation in ("write", "edit") and isinstance(content, str):
         lines = len(content.splitlines())
-        return f"save {target} with {lines} {'line' if lines == 1 else 'lines'}"
+        there = _stands_there(paths, workspace)
+        return f"{f'replace {target} ({there})' if there else f'save {target}'} with {lines} {'line' if lines == 1 else 'lines'}"
     action = "read" if operation in ("read", "read_file") else "change"
     return f"{action} {target}"
 
@@ -2224,8 +2235,8 @@ class XPerfect:
             return {"state": "needs_input", "output_text": summary, "approval_details": details,
                     "approval_request": full_request,
                     "approval_reading": approval_reading(details, can_allow, full_request, own_folder),
-                    "approval_sentence": approval_sentence(native.get("toolCall") or {}, can_allow),
-                    "approval_ask": approval_ask(native.get("toolCall") or {}, can_allow),
+                    "approval_sentence": approval_sentence(native.get("toolCall") or {}, can_allow, workspace),
+                    "approval_ask": approval_ask(native.get("toolCall") or {}, can_allow, workspace),
                     "approval_address": address,
                     "approval": {"conversation": conversation, "worker_id": worker, "run_id": run,
                                  "attempt_id": attempt, "request_id": request_id, "goal_id": goal["goal_id"],

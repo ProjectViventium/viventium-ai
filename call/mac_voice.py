@@ -4,7 +4,8 @@ The menu bar app starts it (`./vx voice`, as its own child, so macOS asks for th
 when a voice mode is chosen there, and ends it when chat only is chosen. It joins the conversation his page on this Mac
 has open, as that page's call leg (her ears follow it, and the page plays nothing of hers while it is in:
 call/ui/lib/native-call.ts legIn), or, with no page of this Mac open, opens a conversation of its own as the page does
-(app/api/token: PUT, then POST). Her agent is unchanged: it follows this microphone as it follows the page's
+(app/api/token: PUT, then POST), as the leg of a page that is still to come: their window opened meanwhile is that page,
+and shows this conversation. Her agent is unchanged: it follows this microphone as it follows the page's
 (call/agent.py His, set_voice); the mode is her settings', saved by the app before it starts this.
 
 One voice at a time, his latest choice winning:
@@ -85,8 +86,8 @@ LOOK = 0.25  # s: how often it looks whether another conversation started talkin
 LOOK_JOINING = 0.05  # s: the same look until her ears are on this microphone (his tap waits for that)
 OFF_WAIT = 4.0  # s: given to the page asked to turn its own microphone off; still on then, this does not start
 AGENT_WAIT = 25.0  # s: her agent joining a room of its own (LiveKit gives a new room her agent at once)
-FLOWS = 7.0  # s: the longest wait for its microphone's first sound on the line (what was kept has 10 s: call/agent.py WORDS_ARRIVE)
-HERS = 3.0  # s behind it, and never past FLOWS: the longest wait for her word that her end is made
+FLOWS = 7.0  # s: the longest wait for its microphone's first sound on the line and her word that her end is made, both together
+#              (what was kept has 10 s: call/agent.py WORDS_ARRIVE)
 QUIET = 1.5  # s: files only: she has listened this long (her greeting said) before IN is played as the user's voice
 LEG_OF = "viv.leg_of"  # (call/agent.py LEG_OF; app/api/token/route.ts)
 LOCK = state.STATE_ROOT / "core" / "mac-voice.lock"
@@ -631,8 +632,9 @@ async def _run(kind: tuple, waits: bool = False, kept: FirstWords | None = None)
         if said != heard_state["state"]:
             heard_state.update(state=said, since=time.monotonic())
 
-    def page_moved(*_args) -> None:  # (a leg: the page's own microphone on, the latest user choice: the page took the call)
-        mine = room.local_participant.attributes.get(LEG_OF) if leg else None
+    def page_moved(*_args) -> None:  # (the page's own microphone on, the latest user choice: the page took the call. Also in
+        # a room of its own: their window may open on it, as the page it is a leg of: app/api/token inMenuBar)
+        mine = room.local_participant.attributes.get(LEG_OF)
         person = room.remote_participants.get(mine) if mine else None
         if page_look.took_it(room.name, None if person is None else _microphone_on(person)):
             end(PAGE_TOOK, EXIT_OFF)
@@ -642,8 +644,9 @@ async def _run(kind: tuple, waits: bool = False, kept: FirstWords | None = None)
         most = time.monotonic() + FLOWS  # (both waits together: she gives up on what was kept 3 s behind it)
         await sound_flows(track)
         kept.flows()
-        most = min(most, time.monotonic() + HERS)  # (until she says that her end is made, as the page waits: call/ears.py)
-        while publication.sid not in made and time.monotonic() < most:
+        her = room.remote_participants.get(she_is_up.result())  # (until she says that her end is made, as the page waits;
+        tells = her is not None and (her.attributes or {}).get("viv.line") == "1"  # not for one that never said it would)
+        while tells and publication.sid not in made and time.monotonic() < most:
             await asyncio.sleep(0.02)
         if active():
             await kept.send(room.local_participant, publication.sid, she_is_up.result(), publication.sid in made)

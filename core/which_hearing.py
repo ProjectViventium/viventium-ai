@@ -39,10 +39,10 @@ LIMIT = 3.0
 WAKING, GIVE_UP = 30, 10  # s: for the answer that also wakes the model, and for the two that are timed. Nobody is heard meanwhile
 ADDRESS = "http://127.0.0.1:8930/v1"
 # Where nobody chose a hearing (STT_AUTO: the Mac with 8 GB), ONE order: a plan of PLANS, then a key the person
-# connected for it, then this Mac's own. PLANS is empty: a plan hears only where somebody picked its row. A plan or key
-# stands here once it was heard with for real, word for word. A plan that refuses or runs out goes to this Mac's own
-# (core/plan_hearing.py, STT_URL), never by itself to a key. What somebody chose always stands. vx small_voice is this
-# list's twin.
+# connected for it, then this Mac's own. PLANS is empty: a plan hears only where somebody picked its row, and it is put
+# here only once what it hears of a new person's first sentences is right, word for word. A plan that refuses or runs out
+# goes to this Mac's own (core/plan_hearing.py, STT_URL), never by itself to a key. What somebody chose always stands.
+# vx small_voice is this list's twin.
 PLANS = ()  # (the sign-in, STT, TURN)
 KEYS = (("XAI_API_KEY", "xai", "stt"), ("OPENAI_API_KEY", "openai", ""))
 NEEDS_MEMORY, NEEDS_CHIP = "Needs 16 GB of memory", "Needs a real graphics chip"
@@ -104,7 +104,8 @@ def why_not(tier: str, root=ROOT) -> str:
 
 
 def plan_hears(root=ROOT) -> bool:
-    """Whether a connected plan is taken by itself here: not where one was connected before an update could take it (vx up)."""
+    """Whether a connected plan of PLANS is taken by itself here: only where a start left the mark, and while PLANS is empty
+    none does."""
     mark = data("state", root) / "plan-hears"
     return mark.is_file() and mark.stat().st_size > 0
 

@@ -20,6 +20,7 @@ export function fileLabel(text: string): string {
 
 type Said = {
   message: string;
+  timestamp?: number;
   from?: { isLocal?: boolean };
   attributes?: Record<string, string>;
 };
@@ -95,22 +96,33 @@ export function repeatsDownload(
 const alike = (a: string, b: string) =>
   a === b || (a.length > 40 && b.length > 40 && a.slice(0, 40) === b.slice(0, 40)); // (an answer cut short ends earlier)
 
-/** The ids of the received lines that the history holds too, each of its lines standing for one of them. */
-export function shownInHistory<T extends Said & { id: string }>(
+// A line's row is written as it ends, on the clock that stamped its beginning: one of before it is another line, however alike.
+const SLACK = 5000; // ms
+const before = (row: Said, line: Said) => (row.timestamp ?? 0) < (line.timestamp ?? 0) - SLACK;
+
+/** The received lines that the history holds too, by their ids, each with the line of it that stands for it: one for one, but
+ * what they say with a pause in it is one line of her record and one here for each part (LiveKit ends one at every pause). */
+export function heldInHistory<T extends Said & { id: string }>(
   history: T[],
   received: T[]
-): Set<string> {
-  const left = history.map((one) => ({ his: !!one.from?.isLocal, said: one.message.trim() }));
-  const held = new Set<string>();
+): Map<string, T> {
+  const left = history.map((row) => ({ row, his: !!row.from?.isLocal, said: row.message.trim() }));
+  const held = new Map<string, T>();
   for (const line of [...received].reverse()) {
     if (line.attributes?.['viv.turn']) continue; // (known by its own number: lib/chat-receipt.ts)
     const said = line.message.trim();
     const at = left.findLastIndex(
-      (one) => one.his === !!line.from?.isLocal && alike(one.said, said)
+      (one) => one.his === !!line.from?.isLocal && alike(one.said, said) && !before(one.row, line)
     );
-    if (at < 0) continue;
-    held.add(line.id);
-    left.splice(at, 1);
+    if (at >= 0) held.set(line.id, left.splice(at, 1)[0].row);
+    else if (line.from?.isLocal && said) {
+      // (the first written since it began)
+      const turn = left.find((one) => one.his && (one.row.timestamp ?? 0) >= (line.timestamp ?? 0));
+      if (turn?.said.includes(said)) held.set(line.id, turn.row);
+    }
   }
   return held;
 }
+
+export const shownInHistory = <T extends Said & { id: string }>(history: T[], received: T[]) =>
+  new Set(heldInHistory(history, received).keys());

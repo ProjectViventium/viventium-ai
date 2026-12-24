@@ -134,8 +134,8 @@ def signed_out() -> bool:
 def nobodys() -> bool:
     """Whether no look found anybody signed in to it here, neither this process's own nor setup's or Settings', and no
     account was added: its program alone came with Viventium AI. It is no plan of theirs then, and no sentence names it,
-    however its last look ended (slow, or nothing readable: signed_out() knows neither). It decides words only: it is
-    still asked, so a sign-in made meanwhile counts at once."""
+    however its last look ended (slow, or nothing readable: signed_out() knows neither). It decides words, and how long the
+    mind before it may think quietly (queen _waited_while_quiet): it is still asked, so a sign-in made meanwhile counts at once."""
     from core import helpers
     from settings import runtime
     return not (helpers._signed_in["ok"] or helpers._sign_ins() != [""] or runtime.seen_in("claude"))

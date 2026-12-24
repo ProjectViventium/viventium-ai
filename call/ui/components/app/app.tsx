@@ -26,11 +26,12 @@ import { useSpeakerOff } from '@/hooks/use-speaker';
 import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
 import { EARLY, ONE_CHANNEL, endsAsSheListens } from '@/lib/first-words';
+import { JOINS, askedAnew } from '@/lib/joins';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { holdMicrophoneWish, opensAnew, sayMicrophoneGone } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
-import { SAY, claimResult, open, ready } from '@/lib/start-call';
+import { SAY, claimResult, open, ready, saidNow } from '@/lib/start-call';
 import './conversation.css';
 
 // LiveKit 2.22.2 saves getConstraints() for the next capture. Some browsers omit a
@@ -69,6 +70,9 @@ const IN_DEVELOPMENT = process.env.NODE_ENV !== 'production';
 // How long the page waits before it asks again, while Viventium is still starting or after the room closed (a restart):
 // the conversation comes back by itself, nobody has to press anything.
 const AGAIN_MS = 3000;
+
+// How long the conversation behind her closed window on this Mac waits for a return: as she waits for a phone (app/api/token KEPT).
+const AWAY_MS = 30 * 60 * 1000;
 
 // After this many failed starts in a row her side is not coming up by itself: the page stops asking (every ask holds a
 // settings restart back, and a restart may be what fixes it) and says so, with one way to ask again.
@@ -130,11 +134,12 @@ export function App({
     window.addEventListener('pagehide', goodbye);
     return () => window.removeEventListener('pagehide', goodbye);
   }, []);
+  const waits = useRef(false); // (a conversation of this Mac waits for the page that joins now: lib/joins.ts)
   const tokenSource = useMemo(() => {
     if (tokenServerId) return TokenSource.developmentTokenServer(tokenServerId);
     const endpoint = TokenSource.endpoint(tokenEndpoint, {
       get headers() {
-        return returning(pass.current);
+        return { ...returning(pass.current), ...(waits.current && { [JOINS]: '1' }) };
       },
       // The SDK fetches a token before connecting, and prefetches on
       // disconnect. Each request needs its own deadline, including prefetch.
@@ -142,13 +147,18 @@ export function App({
         return nativePair() ? AbortSignal.timeout(6000) : null;
       },
     });
-    return TokenSource.custom(async (options) => {
+    const source = TokenSource.custom(async (options) => {
       pass.current ||= keptPass();
-      const said = await endpoint.fetch(options, true);
-      pass.current = said.participantToken;
-      keepPass(pass.current);
-      return said;
+      try {
+        const said = await endpoint.fetch(options, true);
+        pass.current = said.participantToken;
+        keepPass(pass.current);
+        return said;
+      } finally {
+        waits.current = false;
+      }
     });
+    return askedAnew(source, () => waits.current);
   }, [tokenServerId, tokenEndpoint]);
 
   // The microphone the person picked last time. LiveKit keeps it in this page's storage when they pick one and leaves
@@ -238,7 +248,17 @@ export function App({
   // A native call keeps the page's room even when WebKit sleeps. Never start a
   // second room alongside that leg. Swift owns route changes and any deferred retry.
   const [onCall, setOnCall] = useState(false);
-  const away = useAway(); // (closed on this Mac, kept behind its window: it asks for no room until it is opened again)
+  const away = useAway(); // (closed on this Mac, kept behind its window)
+  const wasAway = useRef(away);
+  const [sent, setSent] = useState(false); // (a line they sent waits for her)
+  useEffect(() => {
+    if (!away || connectionState !== 'connected') return;
+    const over = window.setTimeout(() => {
+      forget();
+      void end();
+    }, AWAY_MS);
+    return () => window.clearTimeout(over);
+  }, [away, connectionState, end, forget]);
   useEffect(() => {
     if (!nativePair()) return;
     const read = () => setOnCall(window.vivCallActive === true);
@@ -287,7 +307,7 @@ export function App({
   const onFailed = useCallback(() => {
     forget();
     failures.current += 1;
-    setProblem('Viventium AI could not join. Trying again…');
+    setProblem(SAY.again);
   }, [forget]);
   const onHere = useCallback(() => {
     failures.current = 0;
@@ -322,7 +342,19 @@ export function App({
     }
     const bridge = nativePair();
     if (bridge && (onCall || window.vivCallActive)) return;
-    if (away || joining.current || retryTimer.current !== undefined) return;
+    // Behind its closed window it asks for no room until it is opened again, but for a line they sent: that goes to her.
+    const rests = away && !sent;
+    const opened = wasAway.current && !away;
+    wasAway.current = away;
+    if (rests || opened) {
+      // Opened again, it joins at once: nothing counts from before, a start that had failed too often neither.
+      joined.current = false;
+      failures.current = 0;
+      window.clearTimeout(retryTimer.current);
+      retryTimer.current = undefined;
+      setProblem('');
+    }
+    if (rests || joining.current || retryTimer.current !== undefined) return;
     if (failures.current >= MOST_FAILURES) {
       if (bridge && !window.vivDraft && !window.vivStays) {
         bridge.postMessage('lost');
@@ -368,11 +400,12 @@ export function App({
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
           const probe = await fetch('/api/token', {
             cache: 'no-store',
-            headers: returning(pass.current),
+            headers: { ...returning(pass.current), [JOINS]: '1' },
             signal,
           });
           const look = await probe.json().catch(() => null);
           signal.throwIfAborted();
+          waits.current = look?.waits === true;
           if (bridge) {
             window.clearTimeout(deadline);
             deadline = window.setTimeout(() => request.abort(), 60_000);
@@ -457,7 +490,7 @@ export function App({
       joining.current = null;
       setChecking(false);
     });
-  }, [connectionState, round, start, end, room, onCall, away, forget]);
+  }, [connectionState, round, start, end, room, onCall, away, sent, forget]);
 
   function retry() {
     if (joining.current || connectionState !== 'disconnected') return;
@@ -474,6 +507,7 @@ export function App({
   const others = useRemoteParticipants({ room: ownRoom });
   const onPhone = legIn(ownRoom.localParticipant.identity, others);
   const silent = speakerOff || onPhone || onCall || away;
+  const said = saidNow(problem);
   return (
     <AgentSessionProvider session={session} muted={silent}>
       <AppSetup onFailed={onFailed} onHere={onHere} coming={coming} />
@@ -482,13 +516,17 @@ export function App({
         <MindLine {...status} />
         <SoundOn muted={silent} />
         <Hearing.Provider value={status.hearing}>
-          <ConversationDraft room={room} joining={checking}>
+          <ConversationDraft room={room} joining={checking} onWaits={setSent}>
             <ViewController
               isVideoInputSupported={isVideoInputSupported}
               onTalkingChange={onTalkingChange}
               onCall={onCall}
-              problem={problem}
-              onRetry={checking || connectionState !== 'disconnected' ? undefined : retry}
+              problem={said}
+              onRetry={
+                checking || said === SAY.updating || connectionState !== 'disconnected'
+                  ? undefined
+                  : retry
+              }
             />
           </ConversationDraft>
         </Hearing.Provider>

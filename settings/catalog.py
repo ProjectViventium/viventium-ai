@@ -272,9 +272,9 @@ def setup_accounts() -> list[dict]:
         row = {**account, "connect": connect, "background": connect not in mind}
         rows.append(row)
         if connect == "chatgpt_mind":
-            row.update(roles="Conversation mind", privacy=CHATGPT_PRIVACY)
+            row.update(roles="For chat", privacy=CHATGPT_PRIVACY)
             rows.append({"id": "codex", "product": "Codex", "mark": account["mark"], "connect": "codex",
-                         "key": "", "background": True, "roles": "Workers"})
+                         "key": "", "background": True, "roles": "For longer jobs"})
     return rows
 
 # Personalities: where the nine feelings rest (brain/feelings_kernel.py PROFILES holds the numbers) and, for the

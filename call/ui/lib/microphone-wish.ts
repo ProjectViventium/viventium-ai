@@ -17,10 +17,26 @@ type Owner<E> = {
 };
 
 const wishes = new WeakMap<object, boolean>();
+const itself = new WeakMap<object, number>(); // (when it went on without a press)
 
 /** The person (or the menu bar for them) chose the microphone on or off on this page. */
 export function wishMicrophone(owner: object, on: boolean): void {
   wishes.set(owner, on);
+  itself.delete(owner);
+}
+
+/** Talk goes on by itself, for the answer to her first hello (components/app/live.ts): told as it is turned on, and `again`
+ * once it is on, unless they chose meanwhile. */
+export function cameOnByItself(owner: object, at = Date.now(), again = false): void {
+  if (!again || itself.has(owner)) itself.set(owner, at);
+}
+
+/** Whether this press that would turn it off was on its way before it lit: they reached for Talk while it was off, so it stays on.
+ * One press, and only within a second: to see it light, decide against it and press takes longer. Any other turns it off. */
+export function meantOn(owner: object, now = Date.now()): boolean {
+  const at = itself.get(owner);
+  itself.delete(owner);
+  return at !== undefined && now - at < 1000;
 }
 
 /** Whether the microphone was chosen on this page at all, on or off. */

@@ -17,7 +17,17 @@ export const SAY = {
   refused: 'This device could not join yet.',
   full: 'Viventium AI has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
   failed: 'Viventium AI could not be reached yet. Trying again.',
+  again: 'Viventium AI could not join. Trying again…',
+  updating: 'Viventium AI is updating and comes back by itself.',
 };
+
+/** What is said in place of `problem` while an update moves in: the Mac's app knows it (window.vivUpdates), and nobody
+ * has to do anything. What needs somebody stays as it is. */
+export function saidNow(problem: string): string {
+  const { vivUpdates } = globalThis as typeof globalThis & { vivUpdates?: boolean };
+  const away = [SAY.starting, SAY.failed, SAY.again].includes(problem);
+  return vivUpdates && away ? SAY.updating : problem;
+}
 
 // WebKit exposes the same appearance bridge in both Mac windows. They have no browser toolbar.
 function macWindow() {

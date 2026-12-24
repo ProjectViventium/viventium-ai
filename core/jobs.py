@@ -439,7 +439,7 @@ def present() -> str:
 
 def page_open() -> bool:
     """Whether her page stands open in use though nobody types there now. It is no channel of his: his results and
-    Telegram go as present() says. A moment nobody else would tell him is said there (core/schedules.where)."""
+    Telegram go as present() says. A result or a moment nobody else would tell him is told there (core/schedules.where)."""
     with _locked(_here_file()) as seen:
         return any(v.get("page") and _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH for pid, v in seen.items())
 
@@ -640,7 +640,8 @@ def take(job_id: str, version, *, given: bool = False, channel: str = "") -> boo
 
 def failed(job_id: str, channel: str, why: str) -> bool:
     """A telling that did not reach him on `channel` (a refused or failed send, nobody there to hear it). After TRIES on
-    one channel the job is released, and that channel waits (WAIT, doubling) before it tries again. True when released."""
+    one channel the job is released, and that channel waits (WAIT, doubling; her page at most twice WAIT) before it
+    tries again. True when released."""
     with _locked() as jobs:
         job = jobs.get(job_id)
         if job is None:
@@ -651,7 +652,8 @@ def failed(job_id: str, channel: str, why: str) -> bool:
         if fails[channel] % TRIES:
             return False
         cycles = fails[channel] // TRIES
-        job.setdefault("wait", {})[channel] = time.time() + WAIT * 2 ** (cycles - 1)
+        # (her open page tries by itself, so its rest stays short: a mind back after hours tells it within ten minutes)
+        job.setdefault("wait", {})[channel] = time.time() + WAIT * (min(cycles, 2) if channel == "typed" else 2 ** (cycles - 1))
         job["owner"] = None
         if channel == "call":
             _arm_call(job)

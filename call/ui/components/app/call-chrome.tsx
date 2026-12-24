@@ -18,7 +18,8 @@ import {
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { nativePair } from '@/lib/native-call';
-import { putAway } from '@/lib/put-away';
+// (it listens before the conversation's own part has loaded)
+import '@/lib/put-away';
 import { ConversationToolbar } from './conversation-toolbar';
 
 // A visit that starts in Settings never allocates a room or requests a token. After the first
@@ -328,8 +329,7 @@ export function CallChrome({
   useEffect(() => {
     if (nativePair()) return;
     const handle = (name: string) => {
-      if (name === 'away' || name === 'here') putAway(name === 'away');
-      else if (name === 'find') setFind((v) => !v);
+      if (name === 'find') setFind((v) => !v);
       else if (locations[name]) go(locations[name]);
     };
     const key = (e: KeyboardEvent) => {

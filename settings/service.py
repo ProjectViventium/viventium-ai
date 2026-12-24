@@ -538,6 +538,7 @@ def accounts(env: dict) -> list[dict]:
                          *[lambda p=p, i=i: runtime.identity(p, i) for p in plans for i in ready[p]])
     states = found.states()  # (again: a sign-in of this Mac's own its program just found ends an older mark: found_in)
     gone = set(removed())
+    hands = read_choice("hands", env)["use"]
     out = []
     for account in catalog.ACCOUNTS:
         name = account["key"]
@@ -565,6 +566,9 @@ def accounts(env: dict) -> list[dict]:
                            # (the saved order of its sign-ins: "" this Mac's own, else an added account's id; the top one first)
                            "order": in_order(harness, ["", *(a["id"] for a in mine)]),
                            "accounts": same(plan, mine, harness in gone)}
+            for sign_in in (row["plan"], *row["plan"]["accounts"]):  # (why it stays, only while it is her Workers' last way)
+                if why := last_way(harness if sign_in is row["plan"] else f"{harness}@{sign_in['id']}", hands, added):
+                    sign_in["stays"] = why
             if row["plan"]["on"] and (email := runtime.email_of(plan)):  # (the page names each sign-in by its address)
                 row["plan"]["email"] = email
             if row["plan"]["on"] and (named := plan_name(runtime.plan_of(plan))):  # (as its sign-in check said it)
@@ -1561,6 +1565,21 @@ def paused(env: dict, now: dict) -> bool:
     return option.get("needs") in catalog.OWN_SIGN_INS and bool(needs("mind", option, env)) and not ready
 
 
+def last_way(way: str, hands: list[str], added: list[dict]) -> str:
+    """Why this way of her Workers cannot go, off or away: it is the only one on, of the Workers you chose (each on this
+    Mac's sign-in or an account you added; one on this Mac's own model is always there). "" when it can. The one rule: a
+    change is refused by it, and the page is told by it before it offers anything."""
+    ways = set()
+    for worker in hands:
+        option = catalog.option("hands", worker)
+        if option is None or option["where"] == "mac":
+            return ""
+        harness = option["harness"]
+        ways |= {harness, *(f"{harness}@{a['account_id']}" for a in added
+                            if PLAN_HARNESS.get(str(a.get("provider"))) == harness and str(a.get("status")) == "ready")}
+    return "Keep at least one way for your Workers to run." if ways - set(turned_off()) == {way} else ""
+
+
 def account(want: dict, env: dict, chosen: dict) -> str | dict:
     """One account turned off or on. A key: not loaded into anything (KEYS_OFF, this Mac's line). A subscription
     on this Mac, or an account you added: her Workers stop running on it (accounts_off, read by each job), and
@@ -1581,19 +1600,9 @@ def account(want: dict, env: dict, chosen: dict) -> str | dict:
     if want["line"] == "account" and not any(str(a.get("account_id")) == str(want.get("account")) for a in connected()):
         return "That account does not exist."
     token = harness if want["line"] == "plan" else f"{harness}@{want['account']}"
+    if not use and (why := last_way(token, chosen["hands"]["use"], connected())):
+        return why
     off = [t for t in turned_off() if t != token] + ([] if use else [token])
-    # Her Workers keep at least one way to run: a Worker you chose, on this Mac's sign-in or an account left on.
-    ways = []
-    for worker in chosen["hands"]["use"]:
-        option = catalog.option("hands", worker)
-        if option is None or option["where"] == "mac":
-            ways.append(worker)
-            continue
-        mine = [a for a in connected() if a.get("provider") == PLAN_PROVIDER.get(next(
-            (plan for plan, h in PLAN_HARNESS.items() if h == option["harness"]), ""), "") and str(a.get("status")) == "ready"]
-        ways += [t for t in [option["harness"], *(f"{option['harness']}@{a['account_id']}" for a in mine)] if t not in off]
-    if not ways:
-        return "Keep at least one way for your Workers to run."
     out = {"accounts_off": off}
     manager = catalog.option("manager", chosen["manager"]["id"])
     if want["line"] == "plan" and not use and manager and manager.get("harness") == harness:
@@ -1648,11 +1657,15 @@ def sign_in_again(want: dict) -> str:
     return ""
 
 
-def remove_account(want: dict) -> str:
-    """An account you added, removed from xPerfect (its own home and sign-in only; nothing of this Mac's)."""
-    account_id = str(want.get("account") or "")
-    if not any(str(a.get("account_id")) == account_id for a in connected()):
+def remove_account(want: dict, hands: list[str] = ()) -> str:
+    """An account you added, removed from xPerfect (its own home and sign-in only; nothing of this Mac's), unless it is the
+    last way of the Workers you chose (hands). Returns why not, or ""."""
+    account_id, added = str(want.get("account") or ""), connected()
+    account = next((a for a in added if str(a.get("account_id")) == account_id), None)
+    if account is None:
         return "That account does not exist."
+    if why := last_way(f"{PLAN_HARNESS.get(str(account.get('provider')), '')}@{account_id}", hands, added):
+        return why
     from core import accounts
     try:
         with runtime.locked("connected-accounts"):
@@ -2429,6 +2442,9 @@ def _apply(want: dict) -> dict:
         store.remember(lambda s: s.__setitem__("telegram_voice", want["telegram_voice"]))
     if want.get("show") == "privacy":  # where macOS lists what may read your folders (you tick it there yourself)
         runtime.show_privacy()
+    if "allow" in want:  # a folder or the calendar you had refused: macOS asks again, by this press alone
+        why = runtime.allow_again(str(want["allow"]))
+        return no(why) if why else {"ok": True, "state": show()}
     if want.get("phone") is False:  # (off at once and for good: its doors closed and its lines written first, so nothing
         # that comes after it, a check that fails included, turns it back on; her parts drop it at their next start)
         phone_off(always=True)
@@ -2510,7 +2526,7 @@ def _apply(want: dict) -> dict:
         why = order_accounts(want["accounts_order"])
         return no(why) if why else {"ok": True, "state": show()}
     if "remove_account" in want and want["remove_account"].get("account"):
-        why = remove_account(want["remove_account"])
+        why = remove_account(want["remove_account"], now["choices"]["hands"]["use"])
         return no(why) if why else {"ok": True, "state": show()}
     if "remove_account" in want or "add_back" in want:
         # This Mac's own sign-in removed from the page: Viventium stops using it (turned off, as its switch does: every

@@ -69,6 +69,14 @@ const NOT_ANSWERING = new Set(['down', 'unavailable', 'refresh_unavailable']);
 // whose chat works while only its Workers' sign-in is gone.
 const GONE = new Set(['sign_in', 'session_expired', 'unauthorized', 'revoked']);
 
+// What macOS was told no to (settings/runtime.py ASKED), in the words of the lines beside it.
+const REFUSED: Record<string, string> = {
+  Documents: 'Use your Documents folder',
+  Desktop: 'Use your Desktop',
+  Downloads: 'Use your Downloads folder',
+  Calendar: 'See your calendar',
+};
+
 // An API's own name, where it is not its maker's (xAI's is Grok's).
 const KEY_NAME: Record<string, string> = { xai: 'Grok' };
 
@@ -288,12 +296,31 @@ function Removing({
   );
 }
 
+// A sign-in that is her Workers' last way to run, at its switch or its ×: why it stays, in the settings' own words, and
+// nothing is offered that they would refuse.
+function Stays({ why, close }: { why: string; close: () => void }) {
+  return (
+    <div className="vs-plan-copy vs-confirm" role="group" aria-label="Why it stays">
+      <span className="vs-kv" role="status">
+        {why}
+      </span>
+      <a href="#brain" className="vs-choose-model" onClick={close}>
+        Show choices
+      </a>
+      <button type="button" className="vs-act" autoFocus onClick={close}>
+        OK
+      </button>
+    </div>
+  );
+}
+
 // Another account you added for a company (xPerfect's own sign-in, for her Workers): its sign-in until it is done, then
 // a line like the others (how it is, a switch), removed with its ×. One signed in as the same account as another is said
 // so: it is no backup.
 function AddedLine({ account, added, save }: { account: Account; added: Added; save: Save }) {
   const [code, setCode] = useState('');
   const [removing, setRemoving] = useState(false);
+  const [why, setWhy] = useState(''); // (why it stays, once its switch or its × was pressed)
   const label = added.email || added.label;
   const ready = added.status === 'ready';
   const signIn = (
@@ -348,7 +375,9 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
             label={`Use ${label}`}
             on={added.use}
             onChange={(on) =>
-              save({ account: { id: account.id, line: 'account', account: added.id, use: on } })
+              !on && added.stays
+                ? setWhy(added.stays)
+                : save({ account: { id: account.id, line: 'account', account: added.id, use: on } })
             }
           />
         )}
@@ -357,11 +386,12 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
           className="vs-x"
           aria-label={`Remove ${label}`}
           title="Remove"
-          onClick={() => setRemoving(true)}
+          onClick={() => (added.stays ? setWhy(added.stays) : setRemoving(true))}
         >
           <X />
         </button>
       </div>
+      {why && <Stays why={why} close={() => setWhy('')} />}
       {removing && (
         <Removing
           label={label}
@@ -442,11 +472,13 @@ function Company({
   const [registration, setRegistration] = useState('');
   // Turned off, Light stops using it (her Workers, her chat, her voice); the log-in and the Keychain item stay.
   const [review, setReview] = useState<'sub' | 'key'>();
+  const [why, setWhy] = useState(''); // (why this Mac's own stays, once its switch or its × was pressed)
   const { mind, plan, key } = account;
   const chatgpt = mind?.id === 'chatgpt_mind' ? mind : undefined;
   const name = account.product || account.name;
   const keyName = KEY_NAME[account.id] ?? account.name;
   const lines = (['plan', 'mind'] as const).filter((line) => kept(account, line));
+  const stays = (kept(account, 'plan') && plan?.stays) || '';
   const subOn = lines.length > 0;
   const subUse = lines.some((line) => account[line]!.use);
   const subRoles = [...new Set([...roles.mind, ...roles.plan])];
@@ -468,6 +500,7 @@ function Company({
       ),
     }));
   const turn = async (what: 'sub' | 'key', on: boolean, confirmed = false) => {
+    if (what === 'sub' && !on && stays) return setWhy(stays);
     if (!on && !confirmed && (what === 'key' ? roles.key : subRoles).length) {
       setReview(what);
       return;
@@ -717,13 +750,19 @@ function Company({
   // this Mac is never touched, only no longer used. It says what stops using it.
   const chatgptKept = !!chatgpt && (chatgpt.on || chatgpt.state === 'scope_missing');
   const removable = (ownListed && !!plan?.on) || chatgptKept;
+  const leaving = stays ? roles.mind : subRoles; // (her Workers keep this Mac's: only what runs on her chat's own)
   const users =
-    subRoles.length > 1
-      ? `${subRoles.slice(0, -1).join(', ')} and ${subRoles[subRoles.length - 1]}`
-      : subRoles[0];
-  const stopping = users ? `${users} will no longer use it` : 'Viventium AI stops using it';
+    leaving.length > 1
+      ? `${leaving.slice(0, -1).join(', ')} and ${leaving[leaving.length - 1]}`
+      : leaving[0];
+  const stopping = users
+    ? `${users} will no longer use it`
+    : stays
+      ? ''
+      : 'Viventium AI stops using it';
+  const ending = chatgptKept ? 'Viventium AI ends the ChatGPT sign-in it made' : '';
   const removeSaid =
-    `Remove ${ownLabel}? ${stopping}${chatgptKept ? ', and Viventium AI ends the ChatGPT sign-in it made' : ''}.` +
+    `Remove ${ownLabel}? ${[stopping, ending].filter(Boolean).join(', and ')}.` +
     (ownListed && plan?.on ? ` You stay signed in to ${name} on this Mac.` : '');
   // (this Mac's own sign-in of a company with a subscription; none for a key alone)
   const ownLine = (mind || plan) && (
@@ -764,12 +803,13 @@ function Company({
             className="vs-x"
             aria-label={`Remove ${ownLabel}`}
             title="Remove"
-            onClick={() => setRemovingOwn(true)}
+            onClick={() => (stays && !chatgptKept ? setWhy(stays) : setRemovingOwn(true))}
           >
             <X />
           </button>
         )}
       </div>
+      {why && <Stays why={why} close={() => setWhy('')} />}
       {removingOwn && (
         <Removing
           label={ownLabel}
@@ -778,7 +818,7 @@ function Company({
           remove={async () => {
             setRemovingOwn(false);
             if (chatgptKept && !(await save({ chatgpt: { action: 'disconnect' } }))) return;
-            if (!(ownListed && plan?.on)) return;
+            if (!(ownListed && plan?.on) || stays) return;
             save({ remove_account: { id: account.id, account: '' } }, (s) => ({
               ...s,
               accounts: s.accounts.map((a) =>
@@ -1252,6 +1292,21 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
           <div className="vs-toggles">
             {row('menubar', 'Show in the menu bar')}
             {row('login', 'Open at login')}
+            {/* (only what macOS was told no to; the press makes macOS ask again) */}
+            {settings.system.refused?.map(({ id, asking }) => (
+              <div key={id} className="vs-toggle">
+                <button
+                  type="button"
+                  className="vs-act"
+                  aria-label={`Allow: ${REFUSED[id]}`}
+                  disabled={asking}
+                  onClick={() => save({ allow: id })}
+                >
+                  Allow
+                </button>
+                <span className="vs-name">{REFUSED[id]}</span>
+              </div>
+            ))}
           </div>
           {/* macOS asks once before a background program may read Documents, Desktop or Downloads */}
           <Expand open={settings.system.blocked}>

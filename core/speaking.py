@@ -12,6 +12,7 @@ nothing to say it ends and gives its memory back. If it fails, the call goes on:
 the sentence. Neither a word nor a sound is ever written to a log.
 """
 import asyncio
+import contextlib
 import ctypes
 import json
 import os
@@ -29,6 +30,8 @@ RATE = 24000  # (samples a second, what the model makes)
 VOICE = "Marlowe"
 QUIET = 120  # s (it holds about 350 MB while it waits)
 WAIT = 30  # s that her first words wait for its files, all together: then the next voice says them, until they are here
+LOOK = 3  # s in which they come and show their pace: too slow to be here in time, and nobody waits any longer
+DROP = 11  # s in which nothing comes at all, together: a line that dropped is asked again every five, twice in this time
 STARTING = 20  # s for its start, the text and the first sound together (a busy Mac may still be reading its files): over
 # well before her voice counts as out, so that the next voice has its turn
 THREADS = 2  # (more are no faster for one sentence, and this Mac has more to do than speak)
@@ -132,22 +135,53 @@ def here() -> bool:
         return False
 
 
+class _Pace:
+    """Whether her files will be here too late, by how they come. A short drop is waited out, and what comes behind it shows
+    its pace anew; a line that is slow for good, or that stays silent, keeps nobody waiting."""
+    first = None  # (when it began to come, or came again, and how much was left)
+    lost = 0.0
+
+    def late(self, now: float, left: int, until: float) -> bool:
+        if self.first is None:
+            self.first, self.moved, self.left = (now, left), now, left
+        if left != self.left:  # (more than before: a wrong file is fetched anew)
+            if left > self.left or now - self.moved >= 1:
+                self.lost += now - self.moved
+                self.first = now, left
+            self.moved, self.left = now, left
+        if now - self.moved >= 1:
+            return self.lost + now - self.moved >= DROP
+        looked, came = self.moved - self.first[0], self.first[1] - left
+        return looked >= LOOK and left * looked > came * (until - now)
+
+
+def awaited(voice) -> bool:
+    """Whether a sentence given to this voice now waits for the files of hers (say): hers is the one that speaks first, and
+    they still come."""
+    from core import downloads
+    one = (getattr(voice, "_tts_instances", None) or [voice])[0]
+    return getattr(one, "_provider", "") == "phonon" and one.waits and not here() and downloads.first_voice()
+
+
 async def say(text: str, *, timeout: float = 10.0, wait: bool = True):
     """The sound of `text` as it is made: 16-bit samples, one channel, RATE a second. Raises Unavailable. wait: for its files,
-    while they still come (WAIT at most); not where another voice had its turn already, she would be silent in a talk."""
+    while they still come and will be here in time (WAIT at most); not where another voice had its turn already, she would be silent in a talk."""
     if not any(letter.isalnum() for letter in text):  # (nothing to pronounce: a pause, never a made-up word)
         yield bytes(RATE // 5)
         return
     from core import downloads
     global waiting, _until
-    waiting += 1
+    waiting, pace = waiting + 1, _Pace()
     try:
         while not here():  # (where they do not come, the next voice has it at once)
             if not wait or not downloads.first_voice():
                 raise Unavailable
             _until = _until or time.monotonic() + WAIT
-            if time.monotonic() >= _until:
+            if (now := time.monotonic()) >= _until:
                 raise Unavailable
+            with contextlib.suppress(OSError):  # (a whole file got its name just then)
+                if pace.late(now, downloads.to_come(*downloads.FIRST_VOICE), _until):
+                    raise Unavailable  # (what she would wait for does not come in time: the next voice speaks now)
             await asyncio.sleep(0.2)
     finally:
         waiting -= 1

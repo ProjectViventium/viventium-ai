@@ -162,7 +162,9 @@ class Hearing:
     def __init__(self, engine, speech):
         self.engine, self.speech, self.turn = engine, speech, asyncio.Lock()
 
-    async def hear(self, sound, language: str, filtered: bool = True) -> str:
+    async def hear(self, sound, language: str, filtered: bool = True, measured: list | None = None) -> str:
+        """The words in this sound. measured: gets how sure the model was of each piece's words and the voice filter of its
+        speech, whatever is then made of them."""
         sure = await asyncio.to_thread(self.speech, sound) if filtered or len(sound) > LONGEST else []
         said = []
         for piece, voice in pieces_of(sound, sure):
@@ -175,6 +177,8 @@ class Hearing:
                 if filtered and not words:
                     words, certain = await asyncio.to_thread(self.engine, np.concatenate((SILENCE, piece, SILENCE)), language)
             spoken = [s for s in voice if s >= SURE]
+            if measured is not None and words and spoken:
+                measured.append((certain, float(np.mean(spoken))))
             if filtered and len(spoken) <= BRIEF and certain < WORDS and np.mean(spoken) < VOICE:
                 continue
             said.append(words)
@@ -199,12 +203,16 @@ def app(hearing: Hearing):
             print(f"not a sound: {type(error).__name__}", flush=True)
             return web.json_response({"error": {"message": "this is not a sound"}}, status=400)
         language = asked.get("language") or os.environ.get("STT_LANGUAGE", "en")
-        text = await hearing.hear(sound, language, asked.get("vad", "") not in ("false", "0"))
+        measured = []
+        text = await hearing.hear(sound, language, asked.get("vad", "") not in ("false", "0"), measured)
         if asked.get("response_format", "json") == "text":
             return web.Response(text=text)
         answer = {"text": text}
-        if asked.get("response_format") == "verbose_json":  # (not how sure it was: that is judged here already, and Whisper's measure is another)
+        if asked.get("response_format") == "verbose_json":
             answer |= {"task": "transcribe", "language": language, "duration": len(sound) / RATE, "segments": []}
+            if measured:  # (how sure it was, of the piece it was least sure of, for the call's log only and under names of its
+                # own: it is judged here already, and Whisper's measure is another)
+                answer |= {name: round(number, 3) for name, number in zip(("sure_words", "sure_voice"), min(measured))}
         return web.json_response(answer)
 
     made = web.Application(client_max_size=MOST)

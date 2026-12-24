@@ -12,7 +12,7 @@ shown and where all of it is, word for word (whole(): a file of its own, made fr
 needed); the room left goes to the newest, whole. What is older than that is named by one note: how many messages, and
 the log that keeps every one of them; then the Life summaries of the week's conversations that ended before the first
 message carried. Computed from the log alone, so a restart, a new call and a new chat start from the same window. The
-log itself always keeps every message whole; the page is sent the whole text (full()).
+log itself always keeps every message whole; the page is sent the whole text (said_last()).
 """
 import fcntl
 import hashlib
@@ -265,6 +265,16 @@ def recent(room: int | None = None) -> list[dict]:
     return picked
 
 
+def said_last() -> list[dict]:
+    """The messages of about the last two days as they stand now, oldest first, each whole, at most as many as the largest
+    mind carries (RECENT_MOST): for a page that shows them, whichever mind reads on. One they asked to forget is not
+    there, nor any word that it was. No copy, no excerpt, no note is written. Raises life.Unreadable."""
+    from core import life, memory
+    if not LOG.exists():
+        return []
+    return life.current_rows(_window(life.record_rows(), RECENT_MOST, memory.withheld_rows()))
+
+
 SUMMARY_MARK = "A summary of an earlier conversation, written from it (not its words):"
 
 
@@ -330,16 +340,6 @@ def summary_now(name: str) -> str:
         text = "\n".join(line for n, line in enumerate(life._now_text(path, root, changes).split("\n"), 1)
                          if line.strip() and not life.bookkeeping(rel, n, line))
         return f"{SUMMARY_MARK} {life.cite(rel, root, her=True)}.\n{text}" if text else ""
-
-
-def full(item: dict) -> str:
-    """A carried message's whole text (the page shows him every word; it costs no model context)."""
-    if item.get("whole"):
-        try:
-            return open(item["whole"]).read()
-        except OSError:
-            pass
-    return item.get("text", "")
 
 
 def call(call_id: str) -> list[dict]:

@@ -1,6 +1,14 @@
 'use client';
 
-import { type ComponentProps, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  type ComponentProps,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
 import { Track } from 'livekit-client';
@@ -16,7 +24,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { type MotionProps, motion } from 'motion/react';
-import { useRoomContext } from '@livekit/components-react';
+import { useRemoteParticipants, useRoomContext } from '@livekit/components-react';
 import { AgentDisconnectButton } from '@/components/agents-ui/agent-disconnect-button';
 import { AgentTrackControl } from '@/components/agents-ui/agent-track-control';
 import {
@@ -35,7 +43,8 @@ import {
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { type FirstWords, firstWords } from '@/lib/first-words';
-import { wishMicrophone } from '@/lib/microphone-wish';
+import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
+import { meantOn, wishMicrophone } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
   EARS_MS,
@@ -146,6 +155,23 @@ function AgentChatInput({
       inputRef.current?.setSelectionRange(saved.start, saved.end);
     }
   }, [chatOpen, here, caret, inputRef]);
+
+  // Typed while nothing has the cursor (lib/letters.ts): the end of their line, and whole lines from before this box was
+  // drawn are sent. (Before the page is seen: a letter between the two would take the place of the kept ones.)
+  useLayoutEffect(() => {
+    if (!here) return;
+    if (closed || !chatOpen) return window.vxBox?.(null);
+    window.vxBox?.((typed) => {
+      if (typed === ' ' && !inputRef.current?.value) return false; // (nothing begun: the page's own, it scrolls)
+      const lines = typed.split('\n');
+      const last = lines.pop() ?? '';
+      for (const line of lines) if (line.trim()) outbox.add(line.trim(), []);
+      setMessage((now) => now + last);
+      inputRef.current?.focus();
+      return true;
+    });
+    return () => window.vxBox?.();
+  }, [here, closed, chatOpen, outbox, setMessage, inputRef]);
 
   const add = useCallback(
     (picked: Iterable<File> | ArrayLike<File>) => {
@@ -518,6 +544,15 @@ export function AgentControlBar({
   const early = useRef(false); // (a tap ended before her ears were there)
   const told = useRef(0); // (the line that says they are there now goes by itself)
   const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
+  // Her voice in this Mac's menu bar has the microphone: lit here too, and turned off here (lib/menu-voice.ts).
+  const others = useRemoteParticipants({ room });
+  const menu = menuVoice(room.localParticipant.identity, others);
+  const there = useRef(menu);
+  useEffect(() => {
+    there.current = menu;
+  });
+  const on = microphoneToggle.enabled || coming || !!menu;
+  const onItsWay = coming || (!!menu && !menu.hears);
   // Their first words in Talk or Listen wait in this page's memory until she is here (lib/first-words.ts); in Quiet, and
   // once the tap is over, nothing is kept. (In their phone's app the microphone is the app's own.)
   const words = useRef<FirstWords | null>(null);
@@ -578,6 +613,7 @@ export function AgentControlBar({
   useEffect(() => () => window.clearTimeout(told.current), []);
   const toggleMicrophone = useCallback(
     async (on: boolean) => {
+      if (!on && meantOn(room.localParticipant)) return; // (it was on its way as Talk lit by itself)
       if (on && deaf) return;
       wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
       const waited = kept.current;
@@ -587,6 +623,7 @@ export function AgentControlBar({
       window.clearTimeout(told.current);
       if (!on) {
         setComing(false);
+        if (there.current) await endMenuVoice(room, there.current).catch(() => undefined);
         return waited ? undefined : microphoneToggle.toggle(false);
       }
       setComing(true);
@@ -676,12 +713,12 @@ export function AgentControlBar({
               <button
                 key={id}
                 type="button"
-                aria-pressed={(microphoneToggle.enabled || coming) && id === callMode}
-                aria-busy={coming && id === callMode}
+                aria-pressed={on && id === callMode}
+                aria-busy={onItsWay && id === callMode}
                 title={modes?.find((m) => m.id === id)?.hint}
-                disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled)}
+                disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled && !menu)}
                 onClick={() =>
-                  void tapMode(microphoneToggle.enabled || coming, callMode, id, {
+                  void tapMode(on, callMode, id, {
                     choose: (mode) => {
                       until.current = Date.now() + KEPT_MS;
                       onMode(mode);
@@ -690,7 +727,7 @@ export function AgentControlBar({
                   })
                 }
               >
-                {coming && id === callMode && (
+                {onItsWay && id === callMode && (
                   <Loader aria-hidden className="motion-safe:animate-spin" />
                 )}
                 {label}
@@ -750,9 +787,9 @@ export function AgentControlBar({
             kind="audioinput"
             aria-label="Toggle microphone"
             source={Track.Source.Microphone}
-            pressed={microphoneToggle.enabled || coming}
-            pending={coming && !microphoneToggle.enabled}
-            disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled)}
+            pressed={on}
+            pending={onItsWay && !microphoneToggle.enabled}
+            disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled && !menu)}
             audioTrack={microphoneTrack}
             onPressedChange={toggleMicrophone}
             onActiveDeviceChange={handleMicrophonePicked}

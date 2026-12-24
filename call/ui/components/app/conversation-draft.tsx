@@ -53,10 +53,12 @@ export function ConversationDraft({
   children,
   room,
   joining,
+  onWaits,
 }: {
   children: ReactNode;
   room: Room;
   joining: boolean;
+  onWaits: (sent: boolean) => void;
 }) {
   const draft = usePageDraft();
   const pending = useRef(false);
@@ -72,6 +74,8 @@ export function ConversationDraft({
         setNotice(`${lost.map((file) => file.name).join(', ')}: could not be read. Not sent.`);
       if (told) setAccepted((count) => count + 1);
     };
+    setUnsent(outbox.lines); // (a line typed before the page was drawn is in it already: lib/letters.ts)
+    if (outbox.lines.length) keepUnsent(outbox.lines);
     const answer = (
       data: Uint8Array,
       sender?: RemoteParticipant,
@@ -95,6 +99,8 @@ export function ConversationDraft({
       room.off(RoomEvent.ConnectionStateChanged, guard.stateChanged);
     };
   }, [room, outbox]);
+  const { isSending } = draft;
+  useEffect(() => onWaits(isSending), [isSending, onWaits]);
   // A room reconnect keeps this provider alive. Only the existence of a draft
   // crosses the boundary. Never persist its words, copy files or auto-submit.
   const busy = Boolean(draft.message || draft.files.length || draft.isSending);

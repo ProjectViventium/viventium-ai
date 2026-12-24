@@ -1,0 +1,104 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 0fe5d0e..5e283a0 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -10515,6 +10515,11 @@ def _workspace_changed_since(root: Path, since_ns: int) -> list[str]:
+     return [path for _depth, _newest, path in found[:_CHANGED_FILES_MAX]]
+ 
+ 
++def _names_file(text: str, name: str) -> bool:
++    """Whether a text names this very file: its whole name, never a piece of a longer one."""
++    return bool(name) and re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text) is not None
++
++
+ def _claude_native_edits(stdout: str, workspace_dir: str, since_ns: int | None = None) -> tuple[tuple[str, str], ...]:
+     """The workspace files this run wrote or edited: each Claude Code file tool use in its stream-json transcript whose
+     result came back without an error, then (with since_ns, the run's start) every other workspace file written during
+@@ -12035,9 +12040,11 @@ raise SystemExit(exit_code)
+                         source_kind, source_root = "managed_tmp", managed_tmp
+                     except ValueError:
+                         # Without full access, one file outside is taken where it lies: the one this run's own file
+-                        # tool wrote, by the bytes that write left. Any other path stays refused.
+-                        written = written_here.get(str(candidate)) if expected_digest is None else None
+-                        if expected_digest is not None or not (selected_host_files or written):
++                        # tool wrote, by the bytes that write left. Any other path stays refused. An answer without
++                        # any link selects it by its name: what it wrote and does not tell is not handed over.
++                        written = written_here.get(str(candidate))
++                        named = expected_digest is None or _names_file(output, candidate.name)
++                        if not named or not (written or (selected_host_files and expected_digest is None)):
+                             reject(candidate, "source_root_unsupported")
+                             continue
+                         relative = candidate.relative_to(candidate.anchor)
+@@ -12057,7 +12064,7 @@ raise SystemExit(exit_code)
+                         capture_relative = canonical.relative_to(canonical.anchor)
+             else:
+                 relative = candidate
+-            if not is_user_deliverable_relative_path(relative, explicit_selection=expected_digest is None):
++            if not is_user_deliverable_relative_path(relative, explicit_selection=expected_digest is None or bool(written)):
+                 if expected_digest is None:
+                     reject(candidate, "not_deliverable")
+                 else:
+diff --git a/runtime_phase1/tests/test_grok_native_edit_files.py b/runtime_phase1/tests/test_grok_native_edit_files.py
+index b49690c..7b0f2a8 100644
+--- a/runtime_phase1/tests/test_grok_native_edit_files.py
++++ b/runtime_phase1/tests/test_grok_native_edit_files.py
+@@ -2,6 +2,7 @@
+ import hashlib
+ import json
+ import os
++import tempfile
+ from pathlib import Path
+ 
+ import pytest
+@@ -137,6 +138,51 @@ def test_a_file_it_wrote_is_taken_also_from_a_folder_that_may_not_be_listed(tmp_
+     assert not scope['rejected_output_files']
+ 
+ 
++def told(events_of, words):
++    """The same run, with another answer of its Worker."""
++    runtime, worker, info, root, stdout, source = events_of
++    events = [json.loads(line) for line in stdout.splitlines()]
++    events[-1]['output'] = words
++    stdout = '\n'.join(map(json.dumps, events))
++    (root / 'stdout.log').write_text(stdout)
++    runtime._parse_output(worker, stdout, '', info)
++    return json.loads((root / 'native-image-scope.json').read_text())
++
++
++@pytest.mark.parametrize('words', ['I saved it as `ski list.md`.', 'It is in {path} now.', 'Saved: **ski list.md**'])
++def test_a_file_it_wrote_and_names_without_a_link_is_taken_too(tmp_path, words):
++    """A Worker wrote a letter where its card said, told its name in code and linked nothing: the file was refused."""
++    run = outside(tmp_path)
++    scope = told(run, words.replace('{path}', str(run[-1])))
++    assert [file['source_root'] for file in scope['output_files']] == ['selected_host']
++    assert scope['output_files'][0]['sha256'] == hashlib.sha256(run[-1].read_bytes()).hexdigest()
++    assert not scope['rejected_output_files']
++
++
++def test_a_named_file_in_the_macs_folder_for_passing_things_is_taken_as_a_linked_one_is(tmp_path):
++    """A workspace's own tmp is left out by itself; /tmp is where the person allowed that very file."""
++    with tempfile.TemporaryDirectory(dir='/tmp') as folder:
++        run = fixture(tmp_path, path=f'{folder}/letter.md')
++        run[1]['execution_mode'] = 'host'
++        scope = told(run, 'I saved it as `letter.md`.')
++        assert [file['source_root'] for file in scope.get('output_files', [])] == ['selected_host'], scope
++
++
++@pytest.mark.parametrize('case', ['not named', 'part of another name', 'changed later', 'in a container', 'no file tools',
++                                  'private', 'another file named'])
++def test_without_a_link_nothing_else_outside_the_workspace_is_taken(tmp_path, case, monkeypatch):
++    run = outside(tmp_path, mode='docker' if case == 'in a container' else 'host', changed=case == 'changed later')
++    source = run[-1]
++    (source.parent / 'diary.md').write_text('never asked for')
++    if case == 'no file tools':
++        run[1]['bootstrap_bundle_json'] = json.dumps({'provider_capabilities': {'native_tools': False}})
++    if case == 'private':
++        monkeypatch.setenv('GLASSHIVE_PROTECTED_SOURCE_ROOTS', str(source.parent))
++    words = {'not named': 'I tidied your settings.', 'part of another name': 'See `my-ski list.md` and `ski list.md.bak`.',
++             'another file named': 'It is in `diary.md`.'}.get(case, 'I saved it as `ski list.md`.')
++    assert not told(run, words).get('output_files')
++
++
+ @pytest.mark.parametrize('case', ['another file', 'not completed', 'changed later', 'a link to it', 'another folder',
+                                   'private', 'in a container', 'no file tools'])
+ def test_any_other_file_outside_the_workspace_is_still_refused(tmp_path, case, monkeypatch):

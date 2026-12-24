@@ -7,7 +7,8 @@ The Mac app is not signed with a Developer ID or notarized yet; see [Build, sign
 
 The Mac disk image includes the native launcher, Viventium AI source, dependency lockfiles, LiveKit starter code,
 fonts and provider marks. Both the disk image and the public source include three voice samples for the settings
-screen. Both exclude the research audio clips. Dependencies and model weights download from their upstream distributors.
+screen. Both exclude the research audio clips. The disk image also brings the conversation page ready to run, with the
+JavaScript libraries it runs on. All other dependencies and the model weights download from their upstream distributors.
 The package excludes the GPL sound-check tool, its test classifier, tests, the unused Aura visualizer and
 unused fonts. See [dependencies.csv](dependencies.csv) for the dependency inventory.
 
@@ -16,6 +17,7 @@ unused fonts. See [dependencies.csv](dependencies.csv) for the dependency invent
 | Part | Licence and notice |
 | --- | --- |
 | LiveKit starter code | MIT. See [LiveKit's licence](../call/ui/LICENSE). Viventium AI removes the Polyform Non-Resale Aura visualizer. |
+| The conversation page's libraries, in the app only (`call/ui/.next/node_modules`) | Next.js, React, Shiki and what they run on: MIT, Apache-2.0 and BSD-3-Clause. Each library's own licence text is beside it there, also for the parts Next.js carries inside, where Next.js has one. Two have no text of their own: `@next/env` belongs to Next.js (MIT, Copyright (c) 2025 Vercel, Inc., in `next/license.md`), and `client-only` to React (MIT, Copyright (c) Meta Platforms, Inc. and affiliates, in `react/LICENSE`). |
 | Inter Tight, Public Sans and Commit Mono | SIL OFL 1.1. The full notices are [beside the fonts](../call/ui/fonts/), including the [Commit Mono font licence](../call/ui/fonts/CommitMono-OFL.txt). |
 | Brain surface | [Colin 27, 2008](https://www.bic.mni.mcgill.ca/ServicesAtlases/Colin27Highres). Copyright (C) 1993–2009 Louis Collins, McConnell Brain Imaging Centre, Montreal Neurological Institute, McGill University. The licence permits modification and redistribution with the copyright notice. The authors provide no warranty. We extracted the grey and white matter surface, simplified it and added lighting data and illustrative paths. The [model](../call/ui/lib/soul/bodies/colin27.glb) embeds the notice. |
 | Brain regions | [CerebrA](https://doi.gin.g-node.org/10.12751/g-node.be5e62/), Manera, Dadar, Fonov and Collins (2020), [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/), accessed through [TemplateFlow](https://github.com/templateflow/tpl-MNI152NLin2009cSym). The simplified overlay uses the thalamus, caudate, putamen, hippocampus, amygdala and brainstem. The surface groups the four outer lobes, cerebellum, brainstem, cingulate and insula using atlas labels and [FreeSurfer lobe conventions](https://surfer.nmr.mgh.harvard.edu/fswiki/CorticalParcellation). The two reference brains differ. This is an illustration. |
@@ -33,7 +35,7 @@ unused fonts. See [dependencies.csv](dependencies.csv) for the dependency invent
 The pinned [xPerfect source](https://github.com/xPerfectAI/xPerfect) downloads with its Apache-2.0 licence
 and NOTICE. When changing the xPerfect pin, update `brain/xperfect.archive.sha256.txt` with the SHA-256
 of GitHub's archive for that commit. Viventium AI's patches to it are in `brain/patches/`; the xPerfect lines they
-carry stay under xPerfect's Apache-2.0 licence. Homebrew tools, Ollama and the Python and JavaScript
+carry stay under xPerfect's Apache-2.0 licence. Homebrew tools, Ollama and the Python and other JavaScript
 packages keep their upstream distribution terms. [Ollama 0.40.15](https://github.com/ollama/ollama/blob/v0.40.15/LICENSE)
 uses MIT. Its release also carries licences for bundled parts. LiveKit's optional Krisp package has its own
 terms and the call page does not import it.

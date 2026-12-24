@@ -7,9 +7,15 @@ import { useConversationDraft } from '@/components/app/conversation-draft';
 import { HEARING_COMES, useHearing } from '@/components/app/mind-line';
 import { answerAloud, inFront } from '@/lib/first-hello';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
-import { choseMicrophone, defaultInputInstead, wishMicrophone } from '@/lib/microphone-wish';
+import {
+  cameOnByItself,
+  choseMicrophone,
+  defaultInputInstead,
+  wishMicrophone,
+} from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
+import { isAway } from '@/lib/put-away';
 
 // The page's side of what the menu bar changes on this conversation (lib/live.ts): her agent's messages on the room's
 // "viv.live" text stream, each done by the page's own controls.
@@ -41,6 +47,7 @@ export function useLive(onMode: (id: string) => void) {
             // The native phone uses CallKit, even while its call is starting.
             // A Mac menu command must never open a parallel WebKit microphone.
             if (nativePair() || window.vivSheet || (on && blocked.current)) return;
+            if (on && isAway()) return; // (never behind a closed window, nor made good once it is opened again)
             wishMicrophone(room.localParticipant, on);
             return room.localParticipant
               .setMicrophoneEnabled(on)
@@ -61,6 +68,8 @@ export function useLive(onMode: (id: string) => void) {
     });
     // (her very first hello was said: Talk goes on by itself for the answer, once: lib/first-hello.ts)
     const me = room.localParticipant;
+    // (beside the conversation, in Settings, nobody sees it go on: it waits for them there as for her hearing on its way)
+    const hears = () => (window.location.pathname === '/' ? blocked.current : HEARING_COMES);
     room.registerRpcMethod('viv.hello', () =>
       answerAloud({
         free: () =>
@@ -70,12 +79,14 @@ export function useLive(onMode: (id: string) => void) {
           !document.hidden &&
           !nativePair() &&
           !window.vivSheet,
-        hearing: () => blocked.current,
-        loads: () => blocked.current === HEARING_COMES,
+        hearing: hears,
+        loads: () => hears() === HEARING_COMES,
         front: () => inFront(window),
         on: async () => {
           wishMicrophone(me, true);
+          cameOnByItself(me);
           await me.setMicrophoneEnabled(true);
+          cameOnByItself(me, Date.now(), true);
           return me.isMicrophoneEnabled;
         },
       })

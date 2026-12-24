@@ -6,6 +6,7 @@ import { AnimatePresence, motion } from 'motion/react';
 import {
   useAgent,
   useLocalParticipant,
+  useRemoteParticipants,
   useSessionContext,
   useSessionMessages,
 } from '@livekit/components-react';
@@ -19,11 +20,12 @@ import {
 } from '@/components/app/call-mode';
 import { useConversationDraft } from '@/components/app/conversation-draft';
 import { listenForMute } from '@/components/app/conversation-state';
-import { useEarlier } from '@/components/app/earlier';
+import { useEarlier, useStanding } from '@/components/app/earlier';
 import { useOfferedFiles } from '@/components/app/file-link';
 import { useLive } from '@/components/app/live';
 import { asSent, confirmed, inPlace, standing } from '@/lib/chat-receipt';
 import { hisLines } from '@/lib/his-lines';
+import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { nativePair } from '@/lib/native-call';
 
@@ -66,20 +68,25 @@ export function ViewController({
   onRetry,
 }: ViewControllerProps) {
   const session = useSessionContext();
-  const { isConnected } = session;
+  const { isConnected, room } = session;
   // Listen before the opening animation yields to the transcript. A Worker can already be waiting.
-  const { messages: received } = useSessionMessages(session);
+  const { messages: heardHere } = useSessionMessages(session);
   const { isMicrophoneEnabled, localParticipant } = useLocalParticipant();
   const his = useRef(new Set<string>()); // (their words through a call leg of this page: his-lines.ts)
   const behind = useRef(new Map<string, string>()); // (what a line that waits stands behind: lib/chat-receipt.ts)
-  const earlier = useEarlier(isConnected);
+  const { earlier, known } = useEarlier(isConnected);
+  const filed = useMemo(
+    () => hisLines(heardHere, localParticipant, his.current),
+    [heardHere, localParticipant]
+  );
+  const received = useStanding(filed, earlier, known);
   const { unsent } = useConversationDraft();
   const messages = useMemo(() => {
     const kept = new Set(earlier.map((line) => line.id)); // (hers already: her word about it was lost on the way)
     const hers = inPlace(confirmed(received, earlier, unsent), behind.current);
     standing(behind.current, hers.at(-1)?.id, unsent);
     return [
-      ...hisLines(hers, localParticipant, his.current),
+      ...hers,
       ...unsent.filter((line) => !kept.has(line.key)).map((line) => asSent(line, localParticipant)),
     ];
   }, [received, earlier, unsent, localParticipant]);
@@ -92,22 +99,30 @@ export function ViewController({
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
   useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
   // One conversation: typing works at once; the microphone, or a tap on a mode in the top bar, makes it a call in the
-  // same room.
-  const talking = isConnected && isMicrophoneEnabled;
-  // Display the real local microphone in Settings too, including during a reconnect.
+  // same room. Her voice in this Mac's menu bar, in this conversation, is the same call (lib/menu-voice.ts).
+  const others = useRemoteParticipants({ room });
+  const menu = menuVoice(localParticipant.identity, others);
+  const there = useRef(menu);
   useEffect(() => {
-    onTalkingChange?.(isMicrophoneEnabled);
-  }, [onTalkingChange, isMicrophoneEnabled]);
+    there.current = menu;
+  });
+  const microphone = isMicrophoneEnabled || !!menu;
+  const talking = isConnected && microphone;
+  // Display this Mac's real microphone in Settings too, including during a reconnect.
+  useEffect(() => {
+    onTalkingChange?.(microphone);
+  }, [onTalkingChange, microphone]);
   useEffect(() => () => onTalkingChange?.(false), [onTalkingChange]);
   useEffect(
     () =>
       listenForMute(window, {
-        setMicrophoneEnabled: (on) => {
+        setMicrophoneEnabled: async (on) => {
           wishMicrophone(localParticipant, on);
+          if (!on && there.current) await endMenuVoice(room, there.current);
           return localParticipant.setMicrophoneEnabled(on);
         },
       }),
-    [localParticipant]
+    [localParticipant, room]
   );
   // (the newest piece of speech-to-text: a new one brings the mode's toast while Quiet or Listen is on)
   const heard = messages.filter((m) => m.type === 'userTranscript').at(-1)?.id;

@@ -132,6 +132,7 @@ export type Account = {
     email?: string; // the address this Mac's own sign-in is signed in with, where it can be told
     removed?: boolean; // this Mac's own sign-in removed from the page: not used, not shown; Add account offers it back
     order?: string[]; // their order of its sign-ins ("" this Mac's own, else an added account's id): the top one first
+    stays?: string; // why this Mac's own cannot go, only while it is her Workers' last way to run
   };
   // The conscious mind on your subscription: a sign-in Viventium makes itself (in your browser, kept in its Keychain
   // item), apart from the Workers' own. setup: where to approve it and your one-time code, while one waits for you;
@@ -164,6 +165,7 @@ export type Added = {
   status: string; // "ready" once its sign-in is done
   use: boolean;
   state: string;
+  stays?: string; // why it cannot go, only while it is her Workers' last way to run
   setup?: { url: string; code: string; input: boolean; again?: boolean }; // again: its sign-in ended unfinished
   checking?: boolean; // a run marked it to sign in again: its own status check has not answered yet
   same?: string; // signed in as the same account as this one ("yours", or another you added): no backup
@@ -274,6 +276,7 @@ export type Settings = {
     login: boolean;
     menubar: boolean;
     blocked: boolean;
+    refused?: { id: string; asking: boolean }[]; // what macOS was told no to, and whether it asks again now
     update?: { version: string; reason: string };
   };
   // the files you sent, kept on this Mac (settings/files.py): newest first, each with the day it goes ("" past its days,
@@ -344,6 +347,7 @@ export type Change = Partial<{
   sign_in_for: string; // the voice or hearing row it was pressed in: chosen once it is there (OpenRouter)
   sign_in_cancel: string; // a sign-in of Viventium's own that waits: ended, nothing kept from it
   show: string; // 'privacy': where macOS lists what may read your folders
+  allow: string; // a folder or the calendar macOS was told no to: it asks again
   remove_file: string; // one file you sent, by its day and name
   phone: boolean; // calling from the phone on the same Wi-Fi, on or off
   forget_phones: boolean; // every paired phone unpaired
@@ -374,14 +378,18 @@ export async function look(
     (phone ? '/api/token/settings' : '/api/settings') + (fresh ? '?fresh=1' : '?now=1'),
     { cache: 'no-store' }
   );
-  if (!reply.ok)
-    throw new Error('The settings could not be read.', { cause: reply.status === 403 });
+  if (!reply.ok) throw new Error('The settings could not be read.', { cause: unpaired(reply) });
   return {
     settings: await reply.json(),
     age: Number(reply.headers.get('x-settings-age') ?? 0),
     changed: reply.headers.get('x-settings-changed') === '1', // (shown at once; a newer look is under way)
   };
 }
+
+/** Told by the Mac's own settings, in their form: this phone is not one of its own any more. Its door refuses a network it
+ * does not know with plain words (call/phone.py _refuse), and that is over once the phone is back. */
+export const unpaired = (reply: Response) =>
+  reply.status === 403 && !!reply.headers.get('content-type')?.includes('json');
 
 export async function show(fresh = false, phone = false): Promise<Settings> {
   return (await look(fresh, phone)).settings;

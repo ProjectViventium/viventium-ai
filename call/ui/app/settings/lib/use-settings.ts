@@ -109,6 +109,7 @@ export function useSettings(phone = false, offline = false) {
   const busy = settings
     ? (settings.applying.state !== 'idle' && settings.applying.state !== 'failed') ||
       settings.installing ||
+      !!settings.system.refused?.some((one) => one.asking) || // (macOS's question stands on this Mac)
       settings.accounts.some(
         (a) =>
           a.plan?.accounts?.some((added) => added.status === 'connecting') ||

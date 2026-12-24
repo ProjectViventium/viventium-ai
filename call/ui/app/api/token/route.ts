@@ -81,6 +81,80 @@ async function back(req: Request, who: 'mac' | 'phone', pass: unknown) {
   }
 }
 
+// One Mac, one person, one conversation: talking from this Mac's menu bar with no page open, they open the window, and it
+// is that conversation, with what was just said in it. Her voice there has been the leg of a page from its first moment
+// (POST below): of one that is still to come. That page is whoever opens here first while nobody of that name is in the
+// room, so nothing ends, no second place is asked for, and a page loaded again comes back to it. Found in LiveKit's own
+// list, never from what is asked; only for a page of this Mac, and only as it joins (JOINS: lib/joins.ts). taking: its
+// token is made now, and a name is never given to two (LiveKit would put the first one out): who asks while a pass of a
+// moment ago is not used yet waits until it is, and is then answered as any other, or until it no longer counts (that
+// window went again), and is that page.
+const JOINS = 'x-viv-joins';
+const COMES = 4_000; // (from its pass until a window is in the room, on a slow Mac)
+let given = { identity: '', at: 0 }; // (that page's name, and when it was given out)
+const onItsWay = (identity: string) => given.identity === identity && Date.now() - given.at < COMES;
+// (once it is in the room it is found there: its pass is used, and a page loaded again a second later is held up by nothing)
+async function arrives(mine: typeof given, room: string) {
+  while (given === mine && onItsWay(mine.identity)) {
+    await new Promise((later) => setTimeout(later, 200));
+    const people = await rooms()
+      .listParticipants(room)
+      .catch(() => []);
+    if (people.some((one) => one.identity === mine.identity)) mine.at = 0;
+  }
+}
+async function inMenuBar(taking = false): Promise<{ identity: string; room: string } | null> {
+  const talks = (await everybody()).flatMap(({ room, people }) => {
+    const voice = people.find((one) => one.identity.startsWith(MAC_VOICE));
+    const identity = voice?.attributes?.[LEG_OF];
+    return identity?.startsWith(MAC_PAGE) && !people.some((one) => one.identity === identity)
+      ? [{ identity, room, since: Number(voice?.joinedAt ?? 0) }]
+      : [];
+  });
+  talks.sort((a, b) => b.since - a.since); // (one that was cut off can stand beside the new one for a few seconds)
+  for (const { identity, room } of talks) {
+    if (!(await hers(room).catch(() => false))) continue;
+    if (onItsWay(identity)) {
+      await new Promise((later) => setTimeout(later, 200));
+      return await inMenuBar(taking);
+    }
+    if (taking) {
+      given = { identity, at: Date.now() };
+      void arrives(given, room);
+    }
+    return { identity, room };
+  }
+  return null;
+}
+
+// The other way round: their window was closed and its page waits behind it (lib/put-away.ts), so none of her conversations
+// is open, and they talk from the menu bar. Her voice goes on in that page's own room, as its leg.
+async function behindWindow(): Promise<{ identity: string; room: string } | null> {
+  for (const { room, people } of await everybody()) {
+    const page = people.find(
+      (one) => one.identity.startsWith(MAC_PAGE) && one.attributes?.[LEG_OF] === undefined
+    );
+    if (!page || people.some((one) => one.identity.startsWith(MAC_VOICE))) continue;
+    if (await hers(room).catch(() => false)) return { identity: page.identity, room };
+  }
+  return null;
+}
+
+/** Who is in each open room, her agents left out. LiveKit does not answer: nobody, and a conversation of its own, as ever. */
+async function everybody() {
+  try {
+    const open = await rooms().listRooms();
+    return await Promise.all(
+      open.map(async ({ name: room }) => ({
+        room,
+        people: (await rooms().listParticipants(room)).filter((one) => one.kind === PERSON),
+      }))
+    );
+  } catch {
+    return [];
+  }
+}
+
 // Whether she can take a call right now, and who is asking: the call page asks before it offers "Start call". "mac" is
 // the page on this computer, "phone" a paired phone; a phone at the phone address that is not paired yet is told so
 // (its page then opens the pairing page, /pair) and learns nothing else. Anyone else: refused, as before. A paired
@@ -100,7 +174,8 @@ export async function GET(req: Request) {
   }
   const fresh = who === 'phone' ? renewed(req) : null;
   const up = await ready();
-  const kept = up && !!(await back(req, who, req.headers.get(PASS)));
+  const waits = up && who === 'mac' && !!req.headers.get(JOINS) && !!(await inMenuBar());
+  const kept = waits || (up && !!(await back(req, who, req.headers.get(PASS))));
   const why = await mindSays();
   return NextResponse.json(
     {
@@ -108,7 +183,8 @@ export async function GET(req: Request) {
       here: who,
       hearing: await hearing(),
       held: await heldUp(),
-      ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open; or every one is taken)
+      ...(waits ? { waits } : {}), // (told only to a page that joins: its pass from before is another room's)
+      ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open, or they talk from the menu bar; or every one is taken)
       ...((await mindDown()) ? { mind: 'down' } : {}),
       ...(why ? { why } : {}), // (her provider's refusal, as the start says it)
       ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
@@ -123,12 +199,17 @@ export async function GET(req: Request) {
 // conversation she takes at once open, nothing is marked and the page is told so (429): it asks again by itself.
 export async function PUT(req: Request) {
   if (!caller(req, true)) return refused();
-  const claimed = await claim(45);
-  if (claimed === 'full')
+  return (await claimed()) ?? new NextResponse(null, { status: 204 });
+}
+
+// Why no conversation can open now, or null once one can.
+async function claimed(): Promise<NextResponse | null> {
+  const place = await claim(45);
+  if (place === 'full')
     return new NextResponse('Viventium AI has every conversation she takes at once open.', {
       status: 429,
     });
-  if (claimed) return new NextResponse(null, { status: 204 });
+  if (place) return null;
   return new NextResponse('Viventium AI is still starting. Try again in a moment.', {
     status: 503,
   });
@@ -163,10 +244,19 @@ export async function POST(req: Request) {
       });
     }
     if (body?.leg !== undefined) return await leg(req, who, body.leg, serverUrl);
-    // Her voice in this Mac's menu bar (call/mac_voice.py): a room of its own, a microphone only (no page open to join).
+    // Her voice in this Mac's menu bar (call/mac_voice.py): no page open to join, so a room of its own, a microphone only,
+    // or that of the page behind their closed window (behindWindow).
     // Only from this Mac: a phone's voice is its own page and its app's leg.
     const voice = body?.voice === true;
     if (voice && who !== 'mac') return refused();
+    const kept = voice ? await behindWindow() : null;
+    if (kept)
+      return await legToken(
+        kept.room,
+        kept.identity,
+        `${MAC_VOICE}${crypto.randomUUID()}`,
+        serverUrl
+      );
     const roomConfig = body?.room_config
       ? RoomConfiguration.fromJson(body.room_config, { ignoreUnknownFields: true })
       : new RoomConfiguration();
@@ -181,7 +271,16 @@ export async function POST(req: Request) {
     // happen in the same room, and her agent follows the microphone (call/agent.py set_voice). Unique per page visit:
     // memory summaries and telemetry group a conversation by its room name.
     // Back from an absence, it is the same page in the same room, if she still waits there (back, KEPT).
-    const same = voice ? null : await back(req, who, req.headers.get(PASS));
+    // Talking from this Mac's menu bar, their window opens on that conversation (inMenuBar).
+    const joins = who === 'mac' && !voice && !!req.headers.get(JOINS);
+    const same = voice
+      ? null
+      : ((joins ? await inMenuBar(true) : null) ?? (await back(req, who, req.headers.get(PASS))));
+    if (joins && !same) {
+      // (told that a conversation waits for it, this page claimed no place; that one ended meanwhile: claimed here)
+      const refusal = await claimed();
+      if (refusal) return refusal;
+    }
     const participantIdentity =
       same?.identity ?? `voice_assistant_user_${voice ? 'voice' : who}_${crypto.randomUUID()}`;
     const roomName = same?.room ?? `conversation_${crypto.randomUUID()}`;
@@ -193,6 +292,8 @@ export async function POST(req: Request) {
       {
         identity: participantIdentity,
         ...(owner ? { attributes: { 'viv.phone_page': owner, 'viv.round': roundMark() } } : {}),
+        // (her voice in the menu bar is the leg of a page from its first moment: of the one that opens on it, if any)
+        ...(voice ? { attributes: { [LEG_OF]: `${MAC_PAGE}${crypto.randomUUID()}` } } : {}),
         name: participantName,
       },
       roomName,
@@ -225,7 +326,8 @@ export async function POST(req: Request) {
 //   LiveKit's own server API must show that identity in that room, as a person (not her agent, not another leg).
 // - her voice in this Mac's menu bar (call/mac_voice.py, no screen): asked as {leg: {room}} from this Mac only; it names
 //   no identity: the route finds the one page of this Mac in that room itself (voice_assistant_user_mac_*, a person, not
-//   a leg), and refuses while a voice of the menu bar is in that room already (one voice at a time).
+//   a leg), and refuses while a voice of the menu bar is in that room already (one voice at a time). With no page open it
+//   has a room of its own, as the leg of a page that is still to come (inMenuBar).
 // The leg is a new identity whose token, signed here, names the page (viv.leg_of): the agent trusts that attribute because
 // only this route signs it, never a name. No metadata grant (it cannot rename itself or change its attributes), and no
 // room config (the room is open already, with her in it). Anything else asked as a leg is refused: never a new room.

@@ -1206,6 +1206,7 @@ start() {  # start NAME PORT COMMAND...  (background, own process group, log + p
     python3 -m call.media_receipt "$phone" "$pid" "$livekit_sum" || return 1
   fi
   echo "  $name: started"
+  ${timed:-:} "started: $name"
 }
 
 open_workspace() {  # her page, in her own window (the app's), never a browser; VX_NO_OPEN=1 opens nothing
@@ -1221,10 +1222,35 @@ start_ui() {  # start_ui NEXT UI: the page only needs to know if a room can publ
   [ "$STT" != off ] || voice=off
   # (its own action key at every start, never on its command line: a shipped page's built one is a placeholder, export.py)
   local actions; actions=$(openssl rand -base64 32) || return 1
+  # A page that came with all it runs on is served by node alone, its server on this computer only by its own text
+  # (.next/next: export.py ship_page); any other by Next's own command, from the libraries fetched for it. Both are run
+  # by their own name: the app gives the microphone to a page whose record (launched) says "next".
+  local serve=("$next" start -H 127.0.0.1 -p "$UI_PORT" "$ui")
+  [ ! -x "$ui/.next/next" ] || serve=("PORT=$UI_PORT" "$ui/.next/next")
   NEXT_SERVER_ACTIONS_ENCRYPTION_KEY="$actions" \
   LIVEKIT_API_SECRET="$LK_SECRET" VX_PHONE_SECRET="$PHONE_SECRET" start ui "$UI_PORT" env NEXT_TELEMETRY_DISABLED=1 LOCAL_ONLY=1 \
     VX_ROOT="$ROOT" LIVEKIT_API_KEY="$LK_KEY" VX_LAN_ORIGIN="${VX_LAN_ORIGIN:-}" VX_LAN_LIVEKIT_URL="${VX_LAN_LIVEKIT_URL:-}" \
-    STT="$voice" "$next" start -H 127.0.0.1 -p "$UI_PORT" "$ui"
+    LIVEKIT_URL="${LIVEKIT_URL:-ws://127.0.0.1:7880}" STT="$voice" "${serve[@]}"
+}
+
+page_first() {  # her page before the rest of a start: the last of the conversation and a box that keeps what is typed stand
+  # there while everything else comes up behind them. It needs its profile and nothing a start finds out later: who does the work
+  # and who hears is asked of the settings package, in the surroundings ./vx settings gives it. Only the page this release came
+  # with, on a port nobody holds and with no update at work: any other page, or one damaged since, is build_page's. What fails
+  # here ends nothing. The same start asks for the same page again at its own place, where it says why, and one that stands is
+  # kept (start: "already running"), also where a plan or a key begins to hear in between: the page is told only that somebody
+  # hears.
+  local ui="$ROOT/call/ui" next="$ROOT/call/ui/node_modules/.bin/next"
+  if [ -e "$ROOT-update.json" ] || [ -n "$(holder "$UI_PORT")" ] || ! page_stands "$ui" "$LOGS/ui-build.pending" ||
+    ! page_startable "$ui" "$next"; then return 0; fi
+  (
+    livekit_keys; phone_key; own_folders
+    # (the two folders of model files, as up sets them further on for all of her parts)
+    export VX_SHARED_HF_CACHE="${VX_SHARED_HF_CACHE:-${HF_HUB_CACHE:-}}" HF_HUB_CACHE="$(data_path state)/downloads/hub"
+    start_ui "$next" "$ui"
+  ) || return 0
+  # (its first look at the last of the conversation is the slow one: done before the window asks)
+  (wait_port ui "$UI_PORT" 20 && curl -s --max-time 15 "http://127.0.0.1:$UI_PORT/api/token/last") </dev/null >/dev/null 2>&1 &
 }
 
 own_listening() {  # own_listening: "PORT PID" for each TCP port one of this checkout's own processes listens on, as
@@ -1648,6 +1674,7 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
       first=""  # (her first line is that answer: no second question while a person waits)
     else  # (its key reaches this one check, in a subshell of its own: no part started after it inherits it)
       local into=/dev/null; [ -n "$looking" ] || { into="$LOGS/mind.log"; mine "$into"; }
+      ${timed:-:} "asks her mind"
       if said=$( (load_keys; cd "$ROOT" && VX_MIND_WAIT="${VX_MIND_WAIT:-25}" "$ROOT/.venv/bin/python" -m settings.probe "$probe") \
           2>"$into"); then first=""
       else
@@ -2323,10 +2350,18 @@ take_up_lock() {  # Display only. The command's parent already owns the kernel l
   rm -f "$LOGS/up.progress"
 }
 
+time_note() {  # time_note PART: when PART of the app's first start begins (the one before it ends there; "started: NAME" goes on beside the
+  # rest), one line in logs/first-start.log, to see where a person's first minutes go. Her agent and her first line add their own
+  # (core/state.py first_start). The time and a part's name, nothing else. It says nothing and stops nothing: where it cannot be
+  # written the start goes on. up alone turns it on, for that one start: ${timed:-:} does nothing everywhere else
+  ( umask 077; at=$(date '+%s %T'); echo "$at $*" >>"$LOGS/first-start.log" ) >/dev/null 2>&1 || true
+}
+
 progress() {  # progress WHAT: what is downloading (and how far), for the app's window and any start waiting on this one
   echo "  download: $*"
   [ "${preparing_whisper:-}${preparing_later:-}" = "" ] || return 0
   echo "download: $*" >"$LOGS/up.progress" 2>/dev/null || true
+  ${timed:-:} "download: $*"
 }
 
 recover_restore() {  # before a profile is read or any part starts: never run on a half-restored state
@@ -2450,6 +2485,8 @@ up() {
     update_python -m core.updates schema || return 1
   fi
   take_up_lock  # (one start at a time: a second one waits for the first, saying how far it is, then looks again)
+  local timed=""; if app_first_start; then timed=time_note; fi
+  ${timed:-:} "start"
   recover_restore
   [ -z "${RELEASE:-}" ] || export VX_UPDATE_ROOT="$ROOT"
   local was; was="$(cat "$LOGS/profile" 2>/dev/null || true)"
@@ -2468,7 +2505,8 @@ up() {
   # its tools are the first download, so this is the one time the space is asked (before, a small
   # Mac that passed here was asked again after Homebrew had used 3 GB of the same budget, and stopped).
   preflight up
-  if needs_setup; then first_part; fi
+  if needs_setup; then first_part
+  elif setup_over; then page_first; fi
   first_voice
   # On a first day what this Mac hears with comes as early: fetched only once setup is over, it would keep the first sentence
   # waiting. Behind what setup needs before her page opens: in macOS's background mode it takes only what the line has
@@ -2483,6 +2521,7 @@ up() {
   fi
   look_at_signin
   shared check || true; shared record
+  ${timed:-:} "tools"
   if needs_setup; then
     brewed; look_at_call_server; harnesses
     installing=yes
@@ -2515,11 +2554,14 @@ up() {
   rm -f "$LOGS/up.progress"
   VX_SCHEMA_WRITE=1 update_python -m core.updates schema || return 1
   local previous_mind="${QUEEN:-}"
+  ${timed:-:} "choice of mind"
   app_first_choice "${1:-}" || return 1
   keep_models
   require_small_mac_sign_in
   small_voice
+  ${timed:-:} "sign-in"
   ask_keys; sign_in
+  ${timed:-:} "keys and folders"
   livekit_keys; phone_key; own_folders  # (before anything starts: no part of a call on a published key, no open state)
   if held_by_other; then rm -rf "$LOGS/up.lock"; exit 1; fi  # (before the switch below stops anything)
   # Her first line is what "Ready" waited for last on a small Mac: written from the moment it is known who answers, while
@@ -2530,6 +2572,7 @@ up() {
     [ "$QUEEN" = chatgpt_plan ] || draft_first_greeting
     greeting_drafting=yes
   fi
+  ${timed:-:} "Grok's program"
   grok_at_start
   # Update every existing install before xPerfect can recover saved work (including retired plan jobs).
   prepare_xperfect
@@ -2554,9 +2597,9 @@ up() {
   echo "Starting Viventium AI ($PROFILE)"
   # Start only the local pieces this profile uses; their models download the first time.
   # The page and the Mac voice share the active hearing requirement, including during a download. Where nobody chose
-  # and a plan or a key was picked by itself (small_voice), this Mac's own stands behind it, fetched and kept running as
-  # before the pick: keep and status read this mark (they never ask the Keychain). It says "behind" then, and nobody waits
-  # for it: the plan or the key hears them already.
+  # and a key was picked by itself (small_voice), this Mac's own stands behind it, fetched and kept running as before the
+  # pick: keep and status read this mark (they never ask the Keychain). It says "behind" then, and nobody waits for it: the
+  # key hears them already.
   if [ "$STT" = whisper_local ] || [ "$STT" = mac_local ]; then : > "$LOGS/.local-hearing"
   elif [ "${STT_AUTO:-}" = 1 ] && local_hearing; then echo behind > "$LOGS/.local-hearing"
   else
@@ -2590,6 +2633,7 @@ up() {
     serve_model worker-model 11436 "$(if [ -n "${SMALL_MAC_TIER:-}" ]; then echo "$MEMORY_MODEL"
       else grep -m1 '^model *=' "$(data_path "brain/codex-home-local/config.toml")" | cut -d'"' -f2; fi)" 10m
   fi
+  ${timed:-:} "choice of mind again"
   first_choice "${1:-}"  # (the first run: Local or Hybrid, now that what both need is here and before anything that differs starts)
   named_meanwhile "$greeting_drafting"
   if [ "$QUEEN" = ollama ]; then serve_model model 11435 "$QUEEN_MODEL" -1 2; fi
@@ -2611,10 +2655,11 @@ up() {
   local workers_down_before=""; [ ! -e "$LOGS/workers-down" ] || workers_down_before=yes
   # Keys go to the voice agent only; Workers keep their own Codex / Claude Code sign-ins.
   # Local model files only (no Hugging Face update checks).
-  # In the app's first setup nobody has a page open and no job waits: she loads beside them, not after them (12 to 17 s).
+  # In the app's first setup nobody has a page open and no job waits: she loads beside them, not after them (12 to 17 s), and her
+  # page stands before them too: it is what setup's window gives way to.
   # At any other start a page may come back at once, and she comes when her Workers can answer for its jobs.
   local beside=""
-  if app_first_start; then start_agent; beside=yes; fi
+  if app_first_start; then start_agent; page_first; beside=yes; fi
   workers_up
   [ -n "$beside" ] || start_agent
   # The doorbell xPerfect's clock rings when a moment has come (core/doorbell.py); it also keeps xPerfect's list
@@ -2667,18 +2712,23 @@ up() {
   # The call page: a production build served on this computer only. No dev server, so no Next.js
   # version check; no telemetry; rebuilt only when its source changed.
   local ui="$ROOT/call/ui" next="$ROOT/call/ui/node_modules/.bin/next"
+  ${timed:-:} "her page"
   build_page "$ui" "$next" || exit 1
   start_ui "$next" "$ui"
+  ${timed:-:} "waits for her page"
   wait_port livekit 7880 20
   wait_port ui $UI_PORT 60
   # A call only reaches an agent that registered before the room opened.
+  ${timed:-:} "waits for her agent"
   wait_agent || exit 1
+  ${timed:-:} "her page's first answer"
   key_proof || { echo "  Calls are not ready yet: ./vx restart"; exit 1; }
   curl -s -o /dev/null "http://localhost:$UI_PORT" || true  # first request warms the server
   workers_judged "$workers_down_before" || { echo "  This release's Workers do not start; see logs/xperfect.log"; exit 1; }
   # (her mind's own answer, last: a running part that cannot answer is not ready. A start whose mind does not answer leaves
   # her parts up, the page among them, where another is chosen, with the reason: never half; it exits 3 or 4, mind_answers.
   # After setup, one its provider refused is there and cannot answer: her window opens all the same, and says why)
+  ${timed:-:} "waits for her mind"
   local unanswered=0; mind_answers || unanswered=$?
   if [ "$unanswered" != 0 ]; then
     rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
@@ -2688,6 +2738,7 @@ up() {
   fi
   rm -f "$LOGS/.first-plan" "$LOGS/.first-key"
   open_at_login
+  ${timed:-:} "Ready"
   echo "Ready: http://localhost:$UI_PORT"  # (her page opens in the conversation: nothing to press first, one path)
   if running chat; then echo "  Telegram: on"; else echo "  Telegram: not connected (./vx telegram)"; fi
   echo "  Its Workers, to watch or steer: http://127.0.0.1:$(xp_ports "$XPERFECT_STATE" ui)"
@@ -2717,17 +2768,38 @@ JS
   )
 }
 
-page_parts() {  # page_parts [all]: the libraries her page needs. A page that came built with its release runs on Next, React
-  # and shiki alone (package.json: dependencies); every other library is in the built page already, and Next's compiler
-  # and sharp (pnpm's optional ones) only build a page or resize pictures, which hers does not ask for. 'all' is what a
-  # build needs, and a page that is not the release's own is built.
-  local ui="$ROOT/call/ui" id=""
-  [ "${1:-}" = all ] || id=$(cat "$ui/.next/BUILD_ID" 2>/dev/null || true)
-  if [ -n "$id" ] && [ -n "${RELEASE:-}" ] && [ ! -e "$LOGS/ui-build.pending" ] && [ "$(page_source "$id")" = "$RELEASE" ] &&
-     page_build_complete "$ui"; then
-    set -- --prod --no-optional
+page_stands() {  # page_stands UI PENDING: the page this release came with (or that was built for it: its stamp) is here, whole
+  local id; id=$(cat "$1/.next/BUILD_ID" 2>/dev/null) || return 1
+  [ -n "$id" ] && [ -n "${RELEASE:-}" ] && [ ! -e "$2" ] && [ "$(page_source "$id")" = "$RELEASE" ] && page_build_complete "$1"
+}
+
+page_brought() {  # page_brought UI: the page came with all it runs on, whole: its server (.next/next) and the libraries in
+  # .next/node_modules, every one there at the size it was shipped with (.next/start.files: export.py ship_page). They
+  # lie in the built page, so a build here puts both away together.
+  [ -x "$1/.next/next" ] && [ -s "$1/.next/start.files" ] &&
+    (cd "$1/.next" && sed 's/^[0-9]* //' start.files | tr '\n' '\0' | xargs -0 /usr/bin/stat -f '%z %N' 2>/dev/null) |
+      cmp -s - "$1/.next/start.files"
+}
+page_startable() {  # page_startable UI NEXT: what the page runs on is here: its own set, whole, or, with none, what was fetched
+  if [ -e "$1/.next/next" ] || [ -e "$1/.next/node_modules" ]; then page_brought "$1"; else command -v "$2" >/dev/null; fi
+}
+
+page_parts() {  # page_parts [all]: the libraries her page needs. A release's page brings them (page_brought): nothing is fetched.
+  # Without them, or with one damaged, a page that is built runs on Next, React and shiki alone (package.json:
+  # dependencies); every other library is in the built page already, and Next's compiler and sharp (pnpm's optional ones)
+  # only build a page or resize pictures, which hers does not ask for. 'all' is what a build needs, and a page that is not
+  # the release's own is built.
+  local ui="$ROOT/call/ui" own=""
+  if [ "${1:-}" != all ] && page_stands "$ui" "$LOGS/ui-build.pending"; then
+    if page_brought "$ui"; then return 0; fi
+    own=1; set -- --prod --no-optional
   else set --; fi
-  pnpm --dir "$ui" --package-import-method clone-or-copy install --frozen-lockfile --silent "$@"
+  pnpm --dir "$ui" --package-import-method clone-or-copy install --frozen-lockfile --silent "$@" || return 1
+  # (what it runs on is here: a damaged set is never started, its server first of all)
+  if [ -n "$own" ]; then rm -f "$ui/.next/next" && rm -rf "$ui/.next/start.files" "$ui/.next/node_modules"; fi
+}
+page_fetch() {  # the same as a download of setup's; an update's preparation says itself what failed
+  if [ "${VX_UPDATE_BUILD:-}" = 1 ]; then page_parts "$@"; else fetching "her page's parts" page_parts "$@"; fi
 }
 
 build_page() {  # a production build and its source stamp are kept together
@@ -2755,8 +2827,9 @@ build_page() {  # a production build and its source stamp are kept together
   # A release's own page (shipped with it, or built for it: its stamp) is used as it is. A release's files never change,
   # and a copied release's file times say nothing (its sources can be newer than the page they came with): a first start
   # built a shipped page again for 83 s. Any other page in a release is built again.
-  if [ -n "$id" ] && [ -n "${RELEASE:-}" ] && [ ! -e "$pending" ] && [ "$(page_source "$id")" = "$RELEASE" ] &&
-     page_build_complete "$ui"; then
+  if page_stands "$ui" "$pending"; then
+    # (what it runs on came with it, or was fetched by setup; damaged since, it is fetched now, before her page starts)
+    page_startable "$ui" "$next" || page_fetch || return 1
     return 0
   fi
   if [ -n "$id" ] && [ -z "${RELEASE:-}" ] && [ ! -e "$pending" ] && [ -z "$(find "$ui/app" "$ui/components" "$ui/hooks" "$ui/lib" "$ui/styles" "$ui/fonts" \
@@ -2767,10 +2840,10 @@ build_page() {  # a production build and its source stamp are kept together
     return 0
   fi
   echo "  ui: building"
-  # (only what a built page runs on is here, by pnpm's own record: the rest first, while her running page still serves)
-  if grep -Eqs '^ *"?devDependencies"?: false,?$' "$ui/node_modules/.modules.yaml"; then
-    if [ "${VX_UPDATE_BUILD:-}" = 1 ]; then page_parts all || return 1
-    else fetching "her page's parts" page_parts all || return 1; fi
+  # (nothing is here beside a page that came whole, or only what a built page runs on, by pnpm's own record: the rest
+  # first, while her running page still serves)
+  if ! command -v "$next" >/dev/null || grep -Eqs '^ *"?devDependencies"?: false,?$' "$ui/node_modules/.modules.yaml"; then
+    page_fetch all || return 1
   fi
   # A clean build; a running server must not write into it (her running page serves another folder during an update).
   [ "${VX_UPDATE_BUILD:-}" = 1 ] || stop ui "$UI_PORT" || return 1
@@ -2994,10 +3067,12 @@ xp_up() {  # xp_up STATE LOG: start that xPerfect. One whose database a power cu
 workers_up() {  # her Workers started: for up, and for keep when they alone are down. One that fails never keeps her from starting:
   # she talks without it, workers-down marks it, and the keeper tries again (workers_rest); in an update, workers_judged
   local down=""
+  ${timed:-:} "the Workers' settings"
   # Each job's background Queen is xPerfect's native coordinator, on this profile's Worker harness;
   # a changed WORKER_PROFILE restarts xPerfect so it takes effect.
   if [ "$(coordinator)" = changed ]; then xp_stop "$XPERFECT_STATE"; fi
   # First start sets the xPerfect UI unlock password from the private file; later starts ignore it.
+  ${timed:-:} "the Workers' engine"
   if xp_up "$XPERFECT_STATE" "$LOGS/xperfect.log"; then
     if [ "${WORKER_GROK_SIGN_IN:-}" != 0 ] || [ -n "$WORKER_PROFILE" ]; then echo "  workers: ready"; fi
   else down=yes; echo "  her Workers did not start; see logs/xperfect.log"; fi
@@ -3007,6 +3082,7 @@ workers_up() {  # her Workers started: for up, and for keep when they alone are 
     if xp_up "$XPERFECT_LOCAL_STATE" "$LOGS/xperfect-local.log"; then echo "  workers on this Mac: ready"
     else down=yes; echo "  the Workers on this Mac did not start; see logs/xperfect-local.log"; fi
   fi
+  ${timed:-:} "the Workers' engine ${down:+not }up"
   # (the mark names the sign-ins this start settled on, sign_in's and grok_at_start's own words: workers_as_started)
   if [ -z "$down" ]; then rm -f "$LOGS/workers-down"
   else printf '%s\n' "${WORKER_PROFILE:-}" "${WORKER_FALLBACK:-}" "${MANAGER_PROFILE:-}" "${WORKER_GROK_SIGN_IN:-}" >"$LOGS/workers-down" || true; fi
@@ -4259,7 +4335,8 @@ harnesses() {  # her Workers' harnesses, when this Mac has none: into Light's ow
 }
 
 xperfect_patches() {  # Peel later patches on a private copy, so overlap cannot hide an earlier patch.
-  python3 - "$ROOT/brain/patches" "${1:-$ROOT/brain/xperfect}" <<'EOF'
+  # xperfect_patches FOLDER fresh: the pin's own files, just unpacked, with no patch on them. All go on in one run, or none does.
+  python3 - "$ROOT/brain/patches" "${1:-$ROOT/brain/xperfect}" "${2:-}" <<'EOF'
 import os, shutil, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -4272,6 +4349,9 @@ def apply(where, *args, check=True):
                           capture_output=True, check=check)
 
 try:
+    if sys.argv[3] == "fresh":
+        apply(xp, "--whitespace=nowarn", *patches)
+        sys.exit()
     with tempfile.TemporaryDirectory(prefix="vx-patches-") as folder:
         probe = Path(folder)
         # Only patched files: never copy an installed environment, state or credentials.
@@ -4308,17 +4388,23 @@ EOF
 
 prepare_xperfect() {
   local xp="$ROOT/brain/xperfect"
+  ${timed:-:} "the Workers' files"
   if [ -f "$ROOT/brain/xperfect.pin" ]; then
     install_pinned_xperfect || download_failed "The Workers' manager" "$?"
   elif [ ! -f "$xp/xperfect" ]; then
     progress "the Workers' manager"
     fetching "her Workers' manager" git -C "$ROOT" submodule update --init brain/xperfect
   fi
-  xperfect_patches || exit 1
-  if ! python3 "$ROOT/core/downloads.py" xperfect >>"$LOGS/setup.log" 2>&1; then
-    echo "The Workers' files do not match this release. Keep this copy and install a fresh copy of Viventium AI."
-    exit 1
+  # (what its own sums prove whole needs no patch step: that one takes every patch off and on again on a copy, and a first start
+  # did it three times. An older copy, or one a patch changed, fails here and is mended as ever, then proved)
+  if ! python3 "$ROOT/core/downloads.py" xperfect >/dev/null 2>&1; then
+    xperfect_patches || exit 1
+    if ! python3 "$ROOT/core/downloads.py" xperfect >>"$LOGS/setup.log" 2>&1; then
+      echo "The Workers' files do not match this release. Keep this copy and install a fresh copy of Viventium AI."
+      exit 1
+    fi
   fi
+  ${timed:-:} "the Workers' files whole"
 }
 
 install_pinned_xperfect() (
@@ -4335,7 +4421,8 @@ install_pinned_xperfect() (
   trap 'rm -rf "$stage"' EXIT
   tar -xz -f "$archive" --strip-components 1 -C "$stage" || exit 1
   [ -x "$stage/xperfect" ] || exit 1
-  xperfect_patches "$stage" || exit 1
+  ${timed:-:} "the Workers' files unpacked"
+  xperfect_patches "$stage" fresh || exit 1
   [ ! -e "$xp" ] && mv "$stage" "$xp" && rm -f "$archive"
 )
 
@@ -4446,8 +4533,11 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
     fetching "her voice's parts" sh -c 'cd "$1/speech/tts" && uv sync --locked --compile-bytecode --quiet' sh "$ROOT"
     if [ "${1:-}" != background ]; then voice_files; fi
   fi
-  progress "the page"
-  fetching "her page's parts" page_parts
+  # (a release's page brings what it runs on: nothing to fetch, nothing to say)
+  if [ ! -x "$ROOT/call/ui/.next/next" ] || ! page_brought "$ROOT/call/ui" || ! page_stands "$ROOT/call/ui" "$LOGS/ui-build.pending"; then
+    progress "the page"
+    fetching "her page's parts" page_parts
+  fi
   # (no LiveKit key here: ./vx gives the page Light's own from the Keychain, in its environment; an older file loses
   # the published sample pair it was made with, and nothing else)
   mkdir -p "$(data_path "call/ui")"
@@ -4457,6 +4547,7 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   for kind in local cloud; do
     state="$(data_path "brain/state-$kind")"
     [ -f "$state/config.json" ] && continue
+    ${timed:-:} "the Workers' own settings: $kind"
     "$ROOT/brain/xperfect/xperfect" doctor --state-dir "$state" --api-port "$(xp_ports "$state" api)" --ui-port "$(xp_ports "$state" ui)" \
       --mcp-port "$(xp_ports "$state" mcp)" >/dev/null 2>&1 || true
     ONLINE_MODELS="$(online_models)" python3 - "$state/config.json" "$kind" "$ROOT" "$(data_path brain/codex-home-local)" <<'EOF'
@@ -4485,6 +4576,7 @@ EOF
   if [ -n "${SMALL_MAC_TIER:-}" ]; then touch "$LOGS/.setup-done.$PROFILE"
   else touch "$LOGS/.setup-done.local" "$LOGS/.setup-done.hybrid" "$LOGS/.setup-done.cloud"; fi
   printf 'profiles\n' > "$LOGS/.setup-done"
+  ${timed:-:} "setup done"
   echo "Setup done."
 }
 
@@ -4558,8 +4650,9 @@ case "${1:-}" in
     done
     [ -f "$ROOT/call/ui/.next/BUILD_ID" ] || { echo "Her page was not built."; exit 1; }
     port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    NEXT_TELEMETRY_DISABLED=1 LOCAL_ONLY=1 VX_ROOT="$ROOT" "$ROOT/call/ui/node_modules/.bin/next" start -H 127.0.0.1 -p "$port" \
-      "$ROOT/call/ui" >/dev/null 2>&1 &
+    serve=("$ROOT/call/ui/node_modules/.bin/next" start -H 127.0.0.1 -p "$port" "$ROOT/call/ui")
+    [ ! -x "$ROOT/call/ui/.next/next" ] || serve=("$ROOT/call/ui/.next/next")  # (as start_ui)
+    PORT="$port" NEXT_TELEMETRY_DISABLED=1 LOCAL_ONLY=1 VX_ROOT="$ROOT" "${serve[@]}" >/dev/null 2>&1 &
     page=$! code=000
     for _ in $(seq 1 90); do
       code=$(curl -s -o /dev/null -m 2 -w '%{http_code}' "http://127.0.0.1:$port/" || true)
@@ -4567,8 +4660,8 @@ case "${1:-}" in
       kill -0 "$page" 2>/dev/null || break
       sleep 0.5
     done
-    kill "$page" 2>/dev/null; wait "$page" 2>/dev/null
-    pkill -f "next start -H 127.0.0.1 -p $port " 2>/dev/null || true
+    # (by its own pid, which is the server's: Next's command hands over to node. How it ended says nothing of the page)
+    kill "$page" 2>/dev/null || true; wait "$page" 2>/dev/null || true
     case "$code" in
       2*|3*) echo "Parts and page ready; the person's own step comes next." ;;
       *) echo "Her page did not answer ($code)."; exit 1 ;;
@@ -4624,7 +4717,8 @@ case "${1:-}" in
   # unless the app (or a test, with files) says where its sound goes (VX_MAC_VOICE).
   voice) cd "$ROOT" && exec "$ROOT/.venv/bin/python" call/mac_voice.py ;;
   app) helper build && echo "Viventium AI: $APP (open it from Applications, Launchpad or Spotlight)" ;;
-  life) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check; echo "$LIFE" ;;
+  life) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check  # (make: Documents allowed behind a no, main.swift allow)
+    [ "${2:-}" != make ] || life_folder >/dev/null; echo "$LIFE" ;;
   preflight) load_profile "${2:-local}" assess; preflight; echo "Profile: $PROFILE." ;;
   ready) load_profile "${2:-$(cat "$LOGS/profile" 2>/dev/null || echo local)}" check; preflight
     require_small_mac_sign_in </dev/null; ask_keys </dev/null; sign_in </dev/null

@@ -1047,7 +1047,7 @@ def own_sign_in_done(name: str) -> bool:
         env = store.values(now["profile"], service.KEYS)
         from core import which_hearing
         if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env) or which_hearing.follows(name, env):
-            apply_when_idle(now["profile"], f"{name} sign-in")  # (the last: where nobody chose a hearing, this plan hears)
+            apply_when_idle(now["profile"], f"{name} sign-in")  # (the last: this plan is in the order that hears where nobody chose)
     return True
 
 
@@ -1147,7 +1147,7 @@ def system() -> dict:
     """The menu bar and starting with this Mac; and whether macOS is letting the keeper read this folder (it asks
     once when the folder is in Documents, Desktop or Downloads; until you allow it, nothing starts by itself)."""
     if BENCH:  # (the installed app's, never the bench's: shown off, and a change says why: set_system)
-        return {"login": False, "menubar": False, "blocked": False}
+        return {"login": False, "menubar": False, "blocked": False, "refused": []}
     autostart, menubar = side_by_side(lambda: vx("autostart"), lambda: vx("menubar"))
     login = "autostart: on" in autostart.stdout
     if OFFLINE:
@@ -1159,7 +1159,35 @@ def system() -> dict:
             blocked = False
     from core.updates import status
     return {"login": login, "menubar": "menubar: on" in menubar.stdout, "blocked": login and blocked,
-            "update": status(ROOT)}
+            "refused": refused(), "update": status(ROOT)}
+
+
+# What macOS asks for this app at setup (tools/menubar/main.swift): the folders, then your calendar.
+ASKED = ("Documents", "Desktop", "Downloads", "Calendar")
+
+
+def refused() -> list[dict]:
+    """What macOS was told no to, as the menu bar app keeps each answer, and whether macOS is asking for it again now."""
+    from core import acquaint, life
+    kept = acquaint.permissions()
+    folders = kept.get("folders") if isinstance(kept.get("folders"), dict) else {}
+    said = {**folders, "Calendar": kept.get("calendar") if life.days_on() else ""}
+    press = acquaint._read(acquaint.folder() / "allow.json")
+    at = press.get("at")  # (its first seconds, then for as long as the app says that it took it: main.swift allowAgain)
+    asking = press.get("what") if isinstance(at, (int, float)) and 0 <= time.time() - at < (300 if press.get("taken") else 10) else ""
+    return [{"id": name, "asking": name == asking} for name in ASKED if said.get(name) == "denied"]
+
+
+def allow_again(name: str) -> str:
+    """Allow, pressed for something macOS was told no to. Kept for the menu bar app, which takes back this app's own answer
+    for that one thing and touches it once, so macOS asks again (main.swift allowAgain). Nothing but this press writes it, and
+    the app takes it in its first seconds or never."""
+    from core import acquaint
+    if name not in ASKED:
+        return "That choice does not exist."
+    if any(one["id"] == name for one in refused()):  # (allowed meanwhile: nothing to ask)
+        acquaint._write(acquaint.folder() / "allow.json", {"what": name, "at": time.time()})
+    return ""
 
 
 def show_privacy() -> None:

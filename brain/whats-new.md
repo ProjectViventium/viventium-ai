@@ -1,9 +1,9 @@
 # What is new
 
-Setup waits for the account you are just connecting, and Viventium AI gives Grok time to think.
-Grok connected? Listen to more of its voices in Settings, under Voice, and pick your favorite.
-Grok sometimes thinks for a while. Viventium AI now waits for its answer.
-Settings opens at once, on your Mac.
-You press Done while an account is still connecting? Setup now waits a few minutes for it.
+Open Viventium AI, and your last conversation is there, with the message box ready.
+Type right away. Viventium AI answers as soon as it is ready.
+You closed the window and open it again? It is there at once. Press Talk, and what you say first is heard.
+An update goes in while the window is open? From this release on, your conversation stays on the page.
+On Telegram, a long answer now comes message by message, not all at the end.
 Everything else is in the changelog.
 Settings, This Mac, shows your version and why an update may be waiting.

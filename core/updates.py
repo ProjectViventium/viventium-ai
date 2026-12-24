@@ -255,7 +255,7 @@ def assert_release(root):
 # the older release is left as it was. The older folder is kept as -previous, marked. At the next update (this release
 # has run) its runtime code goes, and anything of hers this list does not name is kept aside in it, never removed.
 ADOPTED = '.vx-adopted'
-HEARS = 'state/plan-hears'  # (whether a connected plan hears by itself, as a start leaves it: vx up)
+HEARS = 'state/plan-hears'  # (that a connected plan hears by itself: no start writes it while which_hearing.PLANS is empty)
 LEAVING = '-previous-leaving'  # (the way back being replaced: here by one rename, whole, until the new one is named)
 REMOVING = '-previous-removing'  # (then here, before its removal: a copy half removed never has a way back's name)
 OLDER_DATA = ('logs', 'state', '.vx-app', 'call/ui/.env.local')
