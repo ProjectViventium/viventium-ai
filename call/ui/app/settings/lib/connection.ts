@@ -1,5 +1,6 @@
 // Derive the words and targets in Settings from the same options the user can select.
 // A provider can have three separate connections. A Worker sign-in is not a chat plan.
+import { PLAN_TROUBLE } from '@/components/app/conversation-state';
 import type { Account, One, Option, Settings } from './api';
 
 export type Connection = 'key' | 'mind' | 'plan';
@@ -107,7 +108,7 @@ export function chatStatus(s: Settings): { label: string; detail: string; warn?:
         : mind.needs ||
             (mind.where !== 'mac' &&
               (!connection?.on || !connection.use || !healthy(connection.state)))
-          ? 'Check connection'
+          ? (mind.where === 'plan' && PLAN_TROUBLE[connection?.state ?? '']) || 'Check connection'
           : undefined;
   return { ...basis, warn };
 }

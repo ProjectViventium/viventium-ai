@@ -4,6 +4,14 @@ export type ConversationMind = {
   label: string;
   detail: string;
   state: 'selected' | 'paused' | 'backup' | 'setup' | 'pending' | 'connection';
+  accounts?: true; // (what helps stands in Accounts, not in Brain)
+};
+
+// A plan its provider refused, by how it was last found (core/accounts.py kind): no fault of the connection.
+export const PLAN_TROUBLE: Record<string, string> = {
+  limited: 'Plan limit reached',
+  refused: 'Plan refused',
+  sign_in: 'Sign in again',
 };
 
 // A local settings read can fail briefly while the app starts. A denied request must stay closed.
@@ -66,9 +74,10 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
     }
     if (row && (!row.on || !row.use || (row.state && row.state !== 'connected'))) {
       return {
-        label: row.state === 'limited' ? 'Plan limit reached' : 'Check connection',
+        label: PLAN_TROUBLE[row.state ?? ''] ?? 'Check connection',
         detail: configured,
         state: 'connection',
+        ...(PLAN_TROUBLE[row.state ?? ''] ? { accounts: true } : {}),
       };
     }
   }

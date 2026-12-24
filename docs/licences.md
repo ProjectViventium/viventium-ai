@@ -6,7 +6,7 @@ Each release becomes Apache 2.0 two years after that release.
 The Mac app is not signed with a Developer ID or notarized yet; see [Build, sign and package](distribution.md).
 
 The Mac disk image includes the native launcher, Viventium AI source, dependency lockfiles, LiveKit starter code,
-fonts and provider marks. Both the disk image and the public source include two voice samples for the settings
+fonts and provider marks. Both the disk image and the public source include three voice samples for the settings
 screen. Both exclude the research audio clips. Dependencies and model weights download from their upstream distributors.
 The package excludes the GPL sound-check tool, its test classifier, tests, the unused Aura visualizer and
 unused fonts. See [dependencies.csv](dependencies.csv) for the dependency inventory.
@@ -76,8 +76,10 @@ at that revision reads MIT, Copyright (c) 2023 leejet; the projects it builds in
 | Qwen 3.6 and Qwen3 1.7B | Apache-2.0 in the [Qwen 3.6](https://ollama.com/library/qwen3.6) and [Qwen3 1.7B](https://ollama.com/library/qwen3:1.7b) Ollama entries. |
 | Qwen3 Embedding 0.6B | Apache-2.0 from [Qwen](https://huggingface.co/Qwen/Qwen3-Embedding-0.6B). |
 | Whisper large-v3-turbo and Silero VAD 5.1.2 | MIT from [OpenAI](https://huggingface.co/openai/whisper-large-v3-turbo), [whisper.cpp's Whisper conversion](https://huggingface.co/ggerganov/whisper.cpp), and [whisper.cpp's VAD conversion](https://huggingface.co/ggml-org/whisper-vad). |
+| Parakeet TDT 0.6B v3 | CC-BY-4.0 from [NVIDIA](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), and in the [ONNX conversion](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) that Viventium AI downloads unchanged. |
 | LiveKit turn detector | [LiveKit Model License](https://huggingface.co/livekit/turn-detector). Viventium AI uses it only through LiveKit Agents. |
 | Chatterbox Turbo MLX 8-bit | Apache-2.0 in the [conversion card](https://huggingface.co/mlx-community/chatterbox-turbo-8bit). |
+| Phonon 31M English and its voice Marlowe | Apache-2.0 in the [model card](https://huggingface.co/gradium/phonon-31m-en) and the [voices card](https://huggingface.co/gradium/phonon-voices), both from Gradium. The model builds on Pocket TTS and the Mimi codec by Kyutai. [Gradium says](https://gradium.ai/phonon) its catalog voices were designed and none is a recording of a real person. |
 | S3TokenizerV2 MLX | The [conversion card](https://huggingface.co/mlx-community/S3TokenizerV2) identifies [CosyVoice2-0.5B](https://huggingface.co/FunAudioLLM/CosyVoice2-0.5B), which declares Apache-2.0. The conversion publishes no licence of its own. |
 | Z-Image Turbo MLX Q8 | Apache-2.0 in the [pinned model card](https://huggingface.co/mflux-community/z-image-turbo-mflux-q8/tree/4ccff28917346aa9daae49cd3c477cf5260a242c). |
 | Qwen Image 2.1, optional | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE) allows research and evaluation. Commercial use requires a separate licence. |

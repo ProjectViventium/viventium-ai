@@ -219,12 +219,14 @@ export function OptionTile({
   onChoose: () => void;
 }) {
   const refused = refusedKey(option, settings);
-  const ready = !option.needs;
+  const ready = !option.needs && !option.cannot;
+  const name = `${option.provider} ${option.model}`;
   return (
     <div
       className="vs-opt"
       data-on={on}
       data-ready={ready}
+      data-cannot={option.cannot}
       onClick={() => ready && !on && onChoose()}
     >
       <Mark mark={option.mark} />
@@ -254,11 +256,12 @@ export function OptionTile({
       <span className="vs-opt-side">
         {option.sample && <Play sample={option.sample} name={option.title ?? option.model} />}
         {refused && <Missing option={option} refused />}
-        {ready ? (
+        {ready || option.cannot ? (
           <Check
             role="radio"
             on={on}
-            label={`${option.provider} ${option.model}`}
+            disabled={option.cannot}
+            label={option.cannot ? `${name}. ${option.words?.join('. ')}` : name}
             onChange={() => !on && onChoose()}
           />
         ) : (

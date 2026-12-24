@@ -29,7 +29,7 @@ HELPER_EFFORTS = ("none", "low")  # thinking off, or on (each helper thinks its 
 # of it has none to set (its harness sets its own), but a cortex or the coordinator asked there directly does: before,
 # the coordinator thought at low while its card said "This model has one".
 MAC_EFFORTS = ("none", "low", "medium", "high")
-PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "QUEEN", "MEMORY_CORTEX", "MEMORY_URL",
+PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "QUEEN", "MEMORY_CORTEX", "MEMORY_URL", "MEMORY_MODEL",
                 "WORKER_MODEL_CLAUDE_CODE"]
 # Working Memory: a card that hands back neither a thought nor a change to Feelings but writes what she keeps in mind of
 # where they are and their coming days (her view's My days ahead, core/life.refresh_days, on core/clock.py's upkeep). It
@@ -39,6 +39,7 @@ WORKING_PLACE = {"kind": "mac", "name": "this Mac", "effort": "",
                  "note": "Always on this Mac's own model, so your notes never leave this Mac for it."}
 WORKING_NONE = {"kind": "none", "name": "", "effort": "",  # (a Mac too small for a model of its own: core/life._this_mac)
                 "note": "This Mac runs no model of its own for it, so it is not written here."}
+RESTS = "Too slow on this Mac right now, so it rests and tries again by itself."
 
 
 def in_round(cortex: dict) -> bool:
@@ -122,6 +123,8 @@ def show() -> dict:
         c["last"] = last.get(c["id"])
         if c["hands_back"] == WORKING:
             c.update(_working(bool(env.get("MEMORY_URL"))))
+        if c["on"] and c["place"]["kind"] == "mac" and rounds.too_slow(c["hands_back"] == WORKING, env=env):
+            c["place"] = {**c["place"], "note": f"{c['place']['note']} {RESTS}".strip()}
     coordinator["place"] = _runs(rounds.coordinator_place(coordinator, env))
     coordinator["last"] = last.get("coordinator")
     return {

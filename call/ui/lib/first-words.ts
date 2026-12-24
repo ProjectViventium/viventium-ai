@@ -1,7 +1,7 @@
 // "Your first words after the tap are kept": what somebody says while she is still on her way. Their tap opens the
 // microphone, never anything before it, and LiveKit's own pre-connect buffer keeps the sound in this page's memory, never
 // in a file. Once she is here it goes to her once, ahead of anything said later (its agents' room input plays it first).
-import { type LocalAudioTrack, type LocalParticipant, type Room, RoomEvent } from 'livekit-client';
+import { LocalAudioTrack, type LocalParticipant, type Room, RoomEvent } from 'livekit-client';
 
 export type FirstWords = {
   send: (stop: AbortSignal) => Promise<void>; // she is here: the microphone goes to her with what waited
@@ -17,9 +17,79 @@ const readable =
 export const ONE_CHANNEL = { channelCount: 1 };
 export const EARLY = readable ? { preConnectBuffer: true } : {};
 
-// The buffer ends as she takes the microphone. LiveKit listens for that only once it has published, and on a slow Mac she
-// was sometimes quicker: the buffer then went on, and she gave up on it, first words and all. So the page's room listens
-// from its start; the end comes after LiveKit's own step in the same moment, which still has to pick the buffer up.
+// What waited goes to her whole, in the Mac app's own window too. That is WebKit: it cannot walk through a stream as LiveKit
+// does, so there the parcel was opened, never filled and never closed, nothing said early reached her, and she sat out her
+// whole wait for it. And LiveKit ends the stream before the piece that comes with the stop is in it, which in WebKit is up
+// to a second of speech. So the buffer is handed on from here: each piece in its turn, that last one too, then the end.
+const opens = LocalAudioTrack.prototype.startPreConnectBuffer;
+LocalAudioTrack.prototype.startPreConnectBuffer = function (
+  this: LocalAudioTrack,
+  ...asked: Parameters<typeof opens>
+) {
+  type Kept = MediaRecorder & { byteStream: AsyncIterable<Uint8Array> };
+  const mine = this as unknown as { localTrackRecorder?: Kept };
+  const had = mine.localTrackRecorder;
+  opens.apply(this, asked);
+  const recorder = mine.localTrackRecorder;
+  if (!recorder || recorder === had) return; // (asked again while it runs: what waits already stays)
+  const pieces: Blob[] = [];
+  let over = false;
+  let more = () => {};
+  recorder.addEventListener('dataavailable', (piece) => {
+    pieces.push(piece.data);
+    more();
+  });
+  for (const end of ['stop', 'error']) {
+    recorder.addEventListener(end, () => {
+      over = true;
+      more();
+    });
+  }
+  recorder.byteStream = {
+    async *[Symbol.asyncIterator]() {
+      for (;;) {
+        const piece = pieces.shift();
+        if (piece) yield new Uint8Array(await piece.arrayBuffer());
+        else if (over) return;
+        else await new Promise<void>((go) => (more = go));
+      }
+    },
+  };
+};
+
+// The buffer ends once the microphone's own sound flows. LiveKit ends it as she takes the microphone, and she takes it from
+// what the page has told the server: the way for the sound is still being opened then, for up to seconds on a busy Mac, and
+// what is said meanwhile would be in neither. So its end waits for the first packet of sound. (Its last moment may come
+// twice, a few hundredths of a second; a gap would be a word.)
+const ends = LocalAudioTrack.prototype.stopPreConnectBuffer;
+const FLOWS = 7000; // ms: the longest wait for it. She gives up on the buffer after 10 s (WORDS_ARRIVE in call/agent.py).
+const ending = new WeakSet<object>();
+async function flows(sender: RTCRtpSender): Promise<boolean> {
+  for (const [, one] of await sender.getStats())
+    if (one.type === 'outbound-rtp' && one.packetsSent > 0) return true;
+  return false;
+}
+LocalAudioTrack.prototype.stopPreConnectBuffer = function (this: LocalAudioTrack) {
+  const mine = this as unknown as { localTrackRecorder?: object };
+  const { sender } = this;
+  const recorder = mine.localTrackRecorder;
+  if (!recorder || !sender) return ends.call(this); // (never given to her: nothing to wait for)
+  if (ending.has(recorder)) return; // (asked by LiveKit and by the page in the same moment)
+  ending.add(recorder);
+  const most = performance.now() + FLOWS;
+  const look = async () => {
+    // (a way that cannot be asked ends it at once)
+    const done = performance.now() > most || (await flows(sender).catch(() => true));
+    if (mine.localTrackRecorder !== recorder) return;
+    if (done) ends.call(this);
+    else setTimeout(look, 20);
+  };
+  void look();
+};
+
+// She takes it: LiveKit listens for that only once it has published, and on a slow Mac she was sometimes quicker: the
+// buffer then went on, and she gave up on it, first words and all. So the page's room listens from its start; this comes
+// after LiveKit's own step in the same moment, which still has to pick the buffer up.
 export function endsAsSheListens(room: Pick<Room, 'on' | 'off'>): () => void {
   const end = (taken: { track?: unknown }) => {
     setTimeout(() => (taken.track as LocalAudioTrack | undefined)?.stopPreConnectBuffer?.(), 0);
@@ -41,7 +111,7 @@ export function firstWords(
           if (over) return made.stop();
           track = made as LocalAudioTrack;
           track.startPreConnectBuffer();
-          // (LiveKit ends it after 10 s, which cuts a longer start in two; the kept tap's own 20 s end this one)
+          // (LiveKit ends it after 10 s, which cuts a longer start in two; the end of the kept tap ends this one)
           clearTimeout(
             (track as unknown as { autoStopPreConnectBuffer?: number }).autoStopPreConnectBuffer
           );
@@ -49,7 +119,7 @@ export function firstWords(
         .catch(() => undefined); // (blocked or gone: the microphone's own start, once she is here, says why)
   const drop = () => {
     over = true;
-    track?.stopPreConnectBuffer();
+    if (track) ends.call(track);
     track?.stop();
     track = undefined;
   };
@@ -62,9 +132,10 @@ export function firstWords(
       try {
         await me.publishTrack(track);
         if (stop.aborted) await me.unpublishTrack(track, true);
-        // (should that moment never be told: its end all the same, before she gives up on it after 3 s)
+        // (should that moment never be told: its end all the same, before she gives up on it after 10 s, WORDS_ARRIVE in
+        // call/agent.py. Not much sooner: what is said between this end and the first sound on the line is in neither)
         const sent = track;
-        setTimeout(() => sent.stopPreConnectBuffer(), 2000);
+        setTimeout(() => ends.call(sent), 8000);
       } catch {
         drop(); // (the microphone's own start follows, and says what is wrong)
       }

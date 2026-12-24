@@ -9,7 +9,7 @@ import {
 } from 'livekit-server-sdk';
 import { type InlineMode, NATIVE_AUDIO } from '@/lib/native-call';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
-import { mindDown } from './mind';
+import { mindDown, mindSays } from './mind';
 import { paired, phoneTag, renewed, roundMark } from './pairing';
 import { claim, hearing, hers, ready, rooms, taken } from './ready';
 import { currentReplies } from './replies';
@@ -101,6 +101,7 @@ export async function GET(req: Request) {
   const fresh = who === 'phone' ? renewed(req) : null;
   const up = await ready();
   const kept = up && !!(await back(req, who, req.headers.get(PASS)));
+  const why = await mindSays();
   return NextResponse.json(
     {
       ready: up,
@@ -108,6 +109,7 @@ export async function GET(req: Request) {
       hearing: await hearing(),
       ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open; or every one is taken)
       ...((await mindDown()) ? { mind: 'down' } : {}),
+      ...(why ? { why } : {}), // (her provider's refusal, as the start says it)
       ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
       ...(who === 'phone' && onBackup(req) ? { backup: true } : {}), // (the home address, with calling from away on)
     },

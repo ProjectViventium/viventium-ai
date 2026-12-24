@@ -35,6 +35,9 @@ type in a ready conversation. Only that download waits for its service to allow 
 ## 3. Connect your AI
 
 You can press **Connect** right away. If something still has to be prepared, the sign-in opens by itself afterwards.
+One account is enough. Connect the others here too, if you like: this screen stays until you press **Done**.
+Everything else gets ready behind it.
+One account answers in chat, and the others stand by. You can change which one in Settings.
 **Subscription** or an enabled switch means the account is already connected.
 If a plan is off or unavailable, you can choose a different plan.
 If the first plan cannot answer, connect another one. Setup can use it and keeps your saved preferences.
@@ -48,7 +51,7 @@ You can choose another available plan. Codex can also run worker tasks.
 On a Mac with 32 GB of memory or more, you can run fully on the Mac with no account.
 If setup says **Optional**, you can skip sign-in.
 
-If you need a connection, choose one account for chat. Click **Connect** beside it.
+To add an account, click **Connect** beside it.
 A desktop app can be signed in while the browser still needs your approval.
 If you see **Getting ready** or **Connecting…**, wait.
 If you see **Finish in browser**, switch to your browser. It may recognize your account.
@@ -58,16 +61,15 @@ Return to Viventium AI when you finish. If sign-in fails, click **Retry** when i
 For an API key, click **or API key** beside the provider. If the option is hidden, click **More choices** first.
 You can also add accounts later in Settings.
 
-<img src="images/connect.png" alt="Connect your AI with Claude, ChatGPT or Grok" width="460">
+<img src="images/connect.png" alt="Your AI accounts: Claude is on, ChatGPT and Grok each have a Connect button, and Done goes on" width="460">
 
 Viventium AI can save the files you ask for in the folders you allow.
 During setup, macOS asks for your folders, your calendar and your microphone, one after the other. Choose **Allow** for
-the microphone to talk by voice. You can also type. On a Mac with 8 GB, macOS asks for the microphone when you first turn
-on voice.
+the microphone to talk by voice. You can also type.
 
 ## 4. Say hello
 
-When everything is ready, the conversation opens by itself. Viventium AI asks you one short question, by name, and waits.
+Press **Done**, and the conversation opens as soon as everything is ready. Viventium AI asks you one short question, by name, and waits.
 In the Mac window, when Viventium AI has said it aloud and macOS already allows your microphone, **Talk** then turns on
 by itself, this one time, so you can simply answer. Tap **Talk** to turn it off. If you type instead, or say nothing for
 about a minute, it turns off by itself.
@@ -89,8 +91,8 @@ If a browser shows **Turn on sound**, click it to hear the greeting. If you mute
 While setup runs, Viventium AI looks for context for your first conversation. macOS may ask about your calendar and
 folders. You can decline and still chat. A folder you decline stays closed to Viventium AI, but declining does not stop
 the first look described below. Viventium AI saves what it learns in your Life folder, `~/Documents/Viventium/Life`, so
-it needs your Documents folder for that. Your chosen AI can use short observations and the name on your Mac or
-connected account to ask a first question.
+it needs your Documents folder for that. Your chosen AI uses the name on your Mac or connected account to ask a first
+question. What it learned from your notes can help it later in the conversation.
 
 On Macs with a local memory model, that model reads parts of a few recent notes, documents and message exports in
 the Documents, Desktop and Downloads folders you allow. It does this at setup, and after an update from a version

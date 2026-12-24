@@ -33,6 +33,9 @@ def stt(http_session=None):
         return openai.STT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1",
                           language=os.environ.get("STT_LANGUAGE", "en"),
                           **({"prompt": "Names and words that may come up: " + ", ".join(words) + "."} if words else {}))
+    if provider == "mac_local":  # this Mac's own server at the same address (core/hearing.py); it takes no words of his
+        return openai.STT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1",
+                          language=os.environ.get("STT_LANGUAGE", "en"))
     if provider == "assemblyai":  # streaming only; ASSEMBLYAI_API_KEY
         return assemblyai.STT(http_session=http_session,
                               **({"model": os.environ["STT_MODEL"]} if os.environ.get("STT_MODEL") else {}),
@@ -103,30 +106,54 @@ STREAM_SECONDS = float(os.environ.get("TTS_STREAM_SECONDS", "1.0"))  # audio per
 class _LightSpeech(lk_tts.TTS):
     def __init__(self, provider, voice, http_session):
         super().__init__(capabilities=lk_tts.TTSCapabilities(streaming=False), sample_rate=24000, num_channels=1)
-        self._provider = provider
+        self._provider = self._speaks = provider
+        self._english = None
+        self.waits = True  # (for the files of the voice every Mac has, core/speaking.py: as the first voice of a talk, once)
         self.voice = voice
         self.http_session = http_session
 
     @property
-    def provider(self) -> str:
-        return self._provider
+    def provider(self) -> str:  # (the one that speaks: another language than English is the macOS voice's, below)
+        return self._speaks
+
+    def prewarm(self) -> None:
+        if self._provider == "phonon":
+            from core import speaking
+            speaking.warm()
 
     def synthesize(self, text, *, conn_options=DEFAULT_API_CONNECT_OPTIONS):
-        if self.provider == "mac_say":
+        if self._provider in ("mac_say", "phonon"):  # (no sound tags and no delivery commands: plain words)
             from speech.sounds import native_text
             text = native_text(text, "mac-speech")
+            if self._provider == "phonon":
+                from core import speaking
+                self._english = speaking.english(text, self._english)
+                self._speaks = self._provider if self._english else "mac_say"
         elif "[[" in text:
             from speech.mac_commands import clean
             text = clean(text, allow=False)
-        return _LightSpeechChunk(tts=self, input_text=text, conn_options=conn_options)
+        return _LightSpeechChunk(self._speaks, tts=self, input_text=text, conn_options=conn_options)
 
 
 class _LightSpeechChunk(lk_tts.ChunkedStream):
+    def __init__(self, provider, **given):  # (each sentence keeps its own)
+        self._provider = provider
+        super().__init__(**given)
+
     async def _run(self, output_emitter):
         request = utils.shortuuid()
         output_emitter.initialize(request_id=request, sample_rate=24000, num_channels=1, mime_type="audio/pcm")
-        if self._tts.provider == "mac_say":
+        if self._provider == "mac_say":
             output_emitter.push(await asyncio.to_thread(_say, self.input_text))
+            return
+        if self._provider == "phonon":
+            from core import speaking
+            try:
+                async for sound in speaking.say(self.input_text, timeout=self._conn_options.timeout, wait=self._tts.waits):
+                    output_emitter.push(sound)
+            except speaking.Unavailable as stopped:
+                self._tts.waits = False
+                raise APIConnectionError("The voice on this Mac is unavailable", retryable=stopped.again) from None
             return
         from core import grok_sign_in
         from speech.live import read
@@ -187,22 +214,33 @@ def tts(http_session=None):
     if voice_status() in ("preparing", "downloading", "failed"):
         # No connection timeout before the backup while the local files are unavailable.
         if first == "mlx_local":
-            return _voice(backup if backup and backup != "mlx_local" else "mac_say", http_session,
-                          os.environ.get("TTS_FALLBACK_VOICE"))
+            return _chain(_backups(backup if backup and backup != "mlx_local" else "mac_say", http_session))
         backup = "mac_say" if backup == "mlx_local" else backup
     if first == "small_auto":
-        first = "xai" if os.environ.get("XAI_API_KEY") else "openai" if os.environ.get("OPENAI_API_KEY") else "mac_say"
+        first = "xai" if os.environ.get("XAI_API_KEY") else "openai" if os.environ.get("OPENAI_API_KEY") else "phonon"
         backup = "mac_say"
     if not backup or backup == first:
         return _voice(first, http_session, os.environ.get("TTS_VOICE"))
     if (key := KEY_OF.get(first)) and not os.environ.get(key):  # (its key off or missing: not built at all, its backup
-        return _voice(backup, http_session, os.environ.get("TTS_FALLBACK_VOICE"))  # speaks, as her mind's: brain/queen.py)
-    return lk_tts.FallbackAdapter([_voice(first, http_session, os.environ.get("TTS_VOICE")),
-                                   _voice(backup, http_session, os.environ.get("TTS_FALLBACK_VOICE"))], max_retry_per_tts=1)
+        return _chain(_backups(backup, http_session))  # speaks, as her mind's: brain/queen.py)
+    return _chain([_voice(first, http_session, os.environ.get("TTS_VOICE")), *_backups(backup, http_session, first)])
+
+
+def _chain(voices: list):
+    for voice in voices[1:]:
+        voice.waits = False
+    return lk_tts.FallbackAdapter(voices, max_retry_per_tts=1) if len(voices) > 1 else voices[0]
+
+
+def _backups(name, http_session, first=None) -> list:
+    """The voices behind the first one. The macOS voice stands behind the one every Mac has (core/speaking.py), never
+    before it: it is heard only where that one's files could not be fetched, or when it fails."""
+    names = ["phonon", name] if name == "mac_say" else [name]
+    return [_voice(one, http_session, os.environ.get("TTS_FALLBACK_VOICE")) for one in names if one != first]
 
 
 def _voice(provider: str, http_session, name: str | None):
-    if provider in ("xai_plan", "mac_say"):
+    if provider in ("xai_plan", "mac_say", "phonon"):
         return _LightSpeech(provider, name, http_session)
     if provider == "openai":
         return _AlloyTTS(model="gpt-4o-mini-tts", voice=name or "alloy", response_format="wav")

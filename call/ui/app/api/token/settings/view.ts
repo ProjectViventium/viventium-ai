@@ -83,6 +83,7 @@ const option = (o: Option) => ({
     'mark',
     'where',
     'words',
+    'cannot',
     'speed',
     'smart',
     'timed',

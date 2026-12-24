@@ -25,7 +25,7 @@ import {
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
 import { useConversationDraft } from '@/components/app/conversation-draft';
-import { NO_HEARING, useHearing } from '@/components/app/mind-line';
+import { HEARING_COMES, NO_HEARING, useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import {
@@ -39,9 +39,11 @@ import { type FirstWords, firstWords } from '@/lib/first-words';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
+  EARS_MS,
   type InlineDial,
   KEPT_MS,
   TOO_LATE,
+  YOU_CAN_TALK,
   handOff,
   inlineCalls,
   nativeCall,
@@ -555,7 +557,9 @@ export function AgentControlBar({
     now.current = { here: !waiting && !hearing, hearing: waiting ? '' : hearing, mode: callMode };
   }, [waiting, hearing, callMode]);
   const kept = useRef<AbortController | null>(null);
-  const until = useRef(0); // (20 s from the last tap on the bar)
+  const until = useRef(0); // (20 s from the last tap on the bar, longer while her ears are on their way)
+  const early = useRef(false); // (a tap ended before her ears were there)
+  const told = useRef(0); // (the line that says they are there now goes by itself)
   const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
   // Their first words in Talk or Listen wait in this page's memory until she is here (lib/first-words.ts); in Quiet, and
   // once the tap is over, nothing is kept. (In their phone's app the microphone is the app's own.)
@@ -594,6 +598,16 @@ export function AgentControlBar({
     kept.current = null;
     setComing(false);
   }, [deaf, away]);
+  useEffect(() => {
+    if (hearing || waiting || !early.current) return;
+    early.current = false;
+    onDeviceError?.({
+      source: Track.Source.Microphone,
+      error: new StartProblem(YOU_CAN_TALK),
+    });
+    told.current = window.setTimeout(() => onAsked?.(), 10_000);
+  }, [hearing, waiting, onDeviceError, onAsked]);
+  useEffect(() => () => window.clearTimeout(told.current), []);
   const toggleMicrophone = useCallback(
     async (on: boolean) => {
       if (on && deaf) return;
@@ -601,6 +615,8 @@ export function AgentControlBar({
       const waited = kept.current;
       waited?.abort();
       kept.current = null;
+      early.current = false;
+      window.clearTimeout(told.current);
       if (!on) {
         setComing(false);
         return waited ? undefined : microphoneToggle.toggle(false);
@@ -609,11 +625,16 @@ export function AgentControlBar({
       onAsked?.();
       if (!now.current.here) {
         const mine = (kept.current = new AbortController());
-        until.current = Date.now() + KEPT_MS;
+        const tapped = Date.now();
+        until.current = tapped + KEPT_MS;
         const came = await whenHere(
           () => now.current.here,
           mine.signal,
-          () => until.current
+          () => {
+            if (now.current.hearing === HEARING_COMES)
+              until.current = Math.max(until.current, tapped + EARS_MS);
+            return until.current;
+          }
         );
         if (kept.current !== mine) return;
         // (tapped before she was in the room: she hears the mode before the microphone opens)
@@ -630,7 +651,8 @@ export function AgentControlBar({
         kept.current = null;
         if (!voice) {
           setComing(false);
-          // (still loading her hearing: the status line says so already)
+          // (still loading her hearing: the status line says so already, and says too when it is there)
+          early.current = !came && now.current.hearing === HEARING_COMES;
           if (!came && !now.current.hearing)
             onDeviceError?.({
               source: Track.Source.Microphone,

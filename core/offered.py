@@ -178,6 +178,39 @@ def refresh_soon(older_than: float = FRESH) -> bool:
     return True
 
 
+def hear(names, most: float) -> list[str]:
+    """For who is about to choose from the list: these programs asked now, each by itself, so that none waits for another.
+    Back once all have ended, after `most` seconds in any case: a slower one goes on, and its answer joins the list then: these."""
+    if os.environ.get("VX_SETTINGS_OFFLINE") or not asker():
+        return []
+    until = time.monotonic() + most
+    slow = []
+    for name, asking in [(name, subprocess.Popen([sys.executable, "-m", "core.offered", name], cwd=CODE, stdin=subprocess.DEVNULL,
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)) for name in names]:
+        try:
+            asking.wait(max(0.0, until - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            slow.append(name)
+    return slow
+
+
+def ask_one(program: str) -> bool:
+    """This program alone asked, and its answer kept as soon as nobody else is writing the list. Whether it is there."""
+    found = asker()
+    path = found and found.installed(_not_connected() if program == "grok-build" else None).get(program)
+    if not path:
+        return False
+    until = time.monotonic() + 2 * found.WAIT  # (who asks them all holds the list for no longer than that)
+    said_by = found.version(path, found.WAIT / 2)
+    answer = found.ASK[program](path)
+    begin(file())
+    while not found.keep(file(), program, answer, said_by) and time.monotonic() < until:
+        if not answer.get("signed_in") or found.read(file()).get(program, {}).get("signed_in"):
+            break  # (nothing more to say, or it is there)
+        time.sleep(0.1)
+    return True
+
+
 def how_old(seconds: float) -> float:
     """How old the kept list may be: as old as asked, but 0.0 where Codex's sign-in was written since the programs were
     last asked. Another account can have another list."""
@@ -221,4 +254,4 @@ def _local() -> str:
 
 if __name__ == "__main__":
     os.umask(0o077)
-    print(time.strftime("%F %T"), "models", ask(how_old(FRESH)))
+    print(time.strftime("%F %T"), "models", ask_one(sys.argv[1]) if sys.argv[1:] else ask(how_old(FRESH)))

@@ -11,6 +11,8 @@ import { dataPath } from '../../../lib/paths';
 // page saying to choose another mind after the provider came back). It counts only while it is of the profile running
 // now (logs/profile), no older than her agent's start (logs/agent.pid) and newer than her last answer on any channel
 // (state/core/mind-answered). Paths are read at each ask, as the rest of the page reads them.
+// A refusal keeps its own sentence on a third line (settings/probe.py: which plan, that it ran out or was refused, and
+// what helps). The page says it while the verdict stands, for a limit too: a start asked, and nothing else can answer.
 const NEEDS_CHANGE = new Set([401, 403]);
 
 function folders(): { logs: string; state: string } {
@@ -32,7 +34,7 @@ async function changed(file: string): Promise<number | null> {
   }
 }
 
-export async function mindDown(): Promise<boolean> {
+async function standing(): Promise<string[] | null> {
   const { logs, state } = folders();
   let said: string[];
   let profile: string;
@@ -42,14 +44,23 @@ export async function mindDown(): Promise<boolean> {
     written = (await fs.stat(path.join(logs, 'mind-answer'))).mtimeMs;
     profile = (await fs.readFile(path.join(logs, 'profile'), 'utf8')).trim();
   } catch {
-    return false;
+    return null;
   }
-  const what = said[0].trim().split(' ').filter(Boolean);
-  if (!what.length || !profile || (said[1] ?? '').trim() !== profile) return false;
-  const definite =
-    what[0] === 'load' || (what[0] === 'refused' && NEEDS_CHANGE.has(Number(what[1])));
-  if (!definite) return false;
+  if (!profile || (said[1] ?? '').trim() !== profile) return null;
   const started = await changed(path.join(logs, 'agent.pid'));
   const answered = await changed(path.join(state, 'core', 'mind-answered'));
-  return !(started !== null && started > written) && !(answered !== null && answered >= written);
+  if ((started !== null && started > written) || (answered !== null && answered >= written))
+    return null;
+  return said;
+}
+
+export async function mindDown(): Promise<boolean> {
+  const what = ((await standing())?.[0] ?? '').trim().split(' ').filter(Boolean);
+  return what[0] === 'load' || (what[0] === 'refused' && NEEDS_CHANGE.has(Number(what[1])));
+}
+
+/** Why her mind cannot answer, in the start's own sentence, or '' when it has none that stands. */
+export async function mindSays(): Promise<string> {
+  const said = await standing();
+  return said?.[0].startsWith('refused ') ? (said[2] ?? '').trim() : '';
 }

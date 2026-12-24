@@ -71,14 +71,15 @@ def _health(status):
             if accounts.states().get(accounts.route(sign_in.NEEDS), {}).get("state"):
                 accounts.up(sign_in.NEEDS, seen=time.time())
         else:
-            accounts.down(sign_in.NEEDS, accounts.failure_of(status), seen=time.time())
+            accounts.down(sign_in.NEEDS, accounts.failure_of(status, subscription=True), seen=time.time())
 
 
 def _auth_error(error):
     state = sign_in.stop_state(error)
     status = 429 if state == "limited" else 404 if state == "model_unavailable" else (
         401 if isinstance(error, sign_in.NotSignedIn) else 503)
-    if state in ("signed_out", "revoked", "scope_missing", "refresh_unavailable"):
+    # (a limit too: refused here until the provider's reset, it is still why, long after the provider itself said so)
+    if state in ("signed_out", "revoked", "scope_missing", "refresh_unavailable", "limited"):
         _health(status)
     return _plan_error(state, status)
 

@@ -8,7 +8,7 @@ endorsement.
 | viventium-logo.png | Viventium AI's own mark | Viventium AI |
 | telegram.svg, whatsapp.svg | Simple Icons, brand colour added | CC0 |
 | claude.svg | Simple Icons (via react-icons 5.5.0) | CC0 |
-| assemblyai.svg, xai.svg, openai.svg, qwen.svg | @lobehub/icons-static-svg 1.102.0 | MIT |
+| assemblyai.svg, xai.svg, openai.svg, qwen.svg, nvidia.svg | @lobehub/icons-static-svg 1.102.0 | MIT |
 | xperfect.svg | xPerfect's logo, mark only | xPerfect |
 | ollama.svg | Ollama's mark | Ollama's own |
 | viventium-v.svg | Viventium AI's V, traced as a vector from the 1024-pixel logo (three polygons) | Viventium AI |

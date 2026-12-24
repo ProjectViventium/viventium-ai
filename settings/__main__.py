@@ -12,7 +12,7 @@ if action == "applier":
     runtime.applier()
 elif action == "first-run-key":  # the native window, before the page is running
     name = sys.argv[2] if len(sys.argv) > 2 else "OPENAI_API_KEY"
-    why = runtime.first_run_key(sys.stdin.read(301).strip(), os.environ, name)
+    why = runtime.first_run_key(sys.stdin.read(301).strip(), os.environ, name, *sys.argv[3:4])
     if why:
         print(why)
         sys.exit(1)
@@ -38,7 +38,13 @@ elif action == "setup-terminal":
 elif action == "goes-on":  # (vx next_plan: the mind this profile runs on, from its environment)
     sys.exit(0 if service.goes_on({"where": "plan", "env": {"QUEEN": os.environ.get("QUEEN", "")}}, os.environ) else 1)
 elif action == "keep-models":  # (vx, before a start: 0 when it wrote a line this start has to read)
-    sys.exit(0 if service.keep_models() else 1)
+    late = sys.argv[2:3] == ["late"]  # (the first setup, right before she starts)
+    if late:
+        service.hear_late()
+    joined = late and service.join_workers()
+    sys.exit(0 if service.keep_models() or joined else 1)
+elif action == "join-workers":  # (the first setup's window, she being ready: an account connected meanwhile)
+    service.join_workers()
 elif action == "setup-mind":
     sys.exit(0 if service.setup_mind(os.environ) else 1)
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)

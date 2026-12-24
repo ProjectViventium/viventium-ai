@@ -135,7 +135,7 @@ function Status({ activity }: { activity?: string }) {
 }
 
 function WorkerCount({ count }: { count: number }) {
-  const label = count === 1 ? '1 active worker' : count + ' active workers';
+  const label = count === 1 ? '1 active task' : count + ' active tasks';
   return (
     <span className="vx-worker-count" aria-label={label}>
       {count}
@@ -397,7 +397,7 @@ export function ConversationOrbit({
         {compact && !!report?.workload && (
           <span className="vx-active-work">
             <WorkerCount count={report.workload} />
-            {report.workload === 1 ? 'worker' : 'workers'}
+            {report.workload === 1 ? 'task' : 'tasks'}
           </span>
         )}
         {!inline && compact && report && (

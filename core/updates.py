@@ -220,11 +220,14 @@ def private_paths(root: Path) -> list[str]:
             if p.is_symlink():
                 found.append(rel)
                 continue
+            if p.name == '.DS_Store' and p.is_file():
+                continue  # (macOS leaves one wherever Finder looked: nothing of hers, and refused, it held every update back)
             if rel in owned:
                 pass
             elif not any(s.startswith(rel + '/') for s in owned):
-                if p.is_dir() and not any(p.iterdir()):
-                    continue  # (an empty folder holds nothing of hers; it moves aside with the release)
+                if p.is_dir() and all(c.name == '.DS_Store' and c.is_file() and not c.is_symlink() for c in p.iterdir()):
+                    continue  # (an empty folder, one Finder looked into too, holds nothing of hers; it moves aside with
+                    # the release)
                 found.append(rel)
                 continue
             if p.is_dir() and not p.is_symlink():

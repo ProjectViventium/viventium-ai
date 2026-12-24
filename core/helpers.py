@@ -551,7 +551,7 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
     mind's own next request finds it)."""
     import httpx2
     import openai
-    from core import grok_sign_in as sign_in
+    from core import accounts, grok_sign_in as sign_in
     from core.provider_switch import turned_off
     sign_in.redacting()  # (no log record of this process carries her tokens)
     messages = [*messages, *([{"role": "system", "content": "Reply with one JSON object and nothing else."}] if json_out else [])]
@@ -604,7 +604,7 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
             try:
                 text = await ask(token)
             except openai.APIStatusError as error:
-                if error.status_code not in (401, 403):
+                if accounts.status_meant(error.status_code, error) not in (401, 403):
                     raise
                 try:
                     fresh = await asyncio.to_thread(sign_in.refused, token)
@@ -622,9 +622,10 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
     except (openai.APITimeoutError, TimeoutError) as error:
         raise _unavailable(error) from None
     except openai.APIStatusError as error:
+        status = accounts.status_meant(error.status_code, error)
         if tells:
-            _grok_found(error.status_code)
-        raise _unavailable(error) from None
+            _grok_found(status)
+        raise _unavailable(error, status_code=status) from None
     except Exception:  # noqa: BLE001 (it broke off, could not be read, or this Mac failed: the next helper is asked)
         if tells:
             _grok_found(-1)
@@ -655,7 +656,7 @@ def _unavailable(error=None, *, status_code=None) -> "Unavailable":
     status, name = status_code or getattr(error, "status_code", None), type(error).__name__
     why = ("not_deployed" if status == 404 else "auth" if status in (401, 403) else "rate_limited" if status == 429 else
            "timeout" if "Timeout" in name else "unreachable" if "Connection" in name else f"status_{status}")
-    return Unavailable(why, lasting=status in (400, 401, 403, 404))
+    return Unavailable(why, lasting=status in (400, 401, 402, 403, 404))
 
 
 class Unavailable(Exception):

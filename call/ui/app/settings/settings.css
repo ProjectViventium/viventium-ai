@@ -792,8 +792,9 @@
   cursor: default;
 }
 .vs-opt[data-ready='false'] > .vs-disc,
-.vs-opt[data-ready='false'] > .vs-opt-main {
-  opacity: 0.55;
+.vs-opt[data-ready='false']:not([data-cannot]) > .vs-opt-main,
+.vs-opt[data-cannot] .vs-opt-name {
+  opacity: 0.55; /* (why this Mac cannot run it stays easy to read) */
 }
 .vs-opt-main {
   flex: 1;

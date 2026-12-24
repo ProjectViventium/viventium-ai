@@ -1,0 +1,58 @@
+'use client';
+
+import { useEffect, useState } from 'react';
+import { type Room, RoomEvent } from 'livekit-client';
+import { useSessionContext } from '@livekit/components-react';
+
+// While a sentence waits for its words her agent says "late" on herself in the room, again every few seconds, and
+// takes it back once they are here (call/agent.py hearing_late). A part of hers that ended says nothing more, so a
+// line stands only this long after the last word of it.
+const STANDS = 10_000;
+const LINES: Record<string, string> = {
+  late: 'Still working out what you said. You can also type.',
+  lost: 'That did not come through. Please type it, or say it again.',
+};
+
+export function watchHearing(room: Room, say: (line: string) => void) {
+  let last = 0; // (when the newest word was said, on her Mac's clock: an older one never comes back)
+  let over: number | undefined;
+  const look = () => {
+    let word = '';
+    let at = 0;
+    for (const participant of room.remoteParticipants.values()) {
+      if (!participant.isAgent) continue;
+      const [said, stamp] = (participant.attributes['viv.hearing'] ?? '').split(' ');
+      if (Number(stamp) > at) [word, at] = [said, Number(stamp)];
+    }
+    if (at && at === last) return;
+    window.clearTimeout(over);
+    if (at < last || !at) return say('');
+    last = at;
+    say(LINES[word] ?? '');
+    over = window.setTimeout(() => say(''), STANDS);
+  };
+  const events = [
+    RoomEvent.ParticipantAttributesChanged,
+    RoomEvent.ParticipantConnected,
+    RoomEvent.ParticipantDisconnected,
+    RoomEvent.ConnectionStateChanged,
+  ] as const;
+  for (const event of events) room.on(event, look);
+  look();
+  return () => {
+    for (const event of events) room.off(event, look);
+    window.clearTimeout(over);
+  };
+}
+
+/** What stands beside the microphone while her hearing is late with a sentence, '' otherwise. */
+export function useHearingLate(): string {
+  const { room } = useSessionContext();
+  const [line, setLine] = useState('');
+  useEffect(() => {
+    if (!room) return;
+    setLine('');
+    return watchHearing(room, setLine);
+  }, [room]);
+  return line;
+}

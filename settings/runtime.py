@@ -414,8 +414,9 @@ def add_key(name: str, value: str, env: dict) -> str:
     return "" if done.returncode == 0 and not done.stderr.strip() and key_kept(name, env) else "The Keychain did not take it."
 
 
-def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY") -> str:
-    """Save and turn on the key the person chose in the first-run window."""
+def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY", plan: str = "") -> str:
+    """Save and turn on the key the person chose in the first-run window. plan: the subscription that is on there already and
+    can answer: the key is added beside it (setup_mind's note, the plan first, the typed key under it)."""
     try:
         if why := add_key(name, value, env):
             return why
@@ -431,7 +432,8 @@ def first_run_key(value: str, env: dict, name: str = "OPENAI_API_KEY") -> str:
                 block["KEYS_OFF"] = " ".join(key for key in off if key != name)
                 store.save_block(path, block)
         own_off(name, False)
-        store.write(LOGS / ".first-key", name)  # (its name: setup takes no other saved key in its place, setup_mind)
+        # (its name: setup takes no other saved key in its place, setup_mind)
+        store.write(LOGS / ".first-key", f"{plan}\n{name}" if plan in catalog.SIGN_INS or plan in catalog.OWN_SIGN_INS else name)
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return "The key was saved. Viventium AI could not turn it on. Try again."
     return ""
@@ -534,7 +536,8 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
     ok, plan, unavailable, began = False, "", False, None
     if tool := install.tool_path(name):
         try:
-            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup else 20)
+            # (one that gave setup no answer in 4 s, on a slow or busy Mac, is waited for the next time as in every other look)
+            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not last.get("unavailable") else 20)
             status = connection(name, done.returncode)
             ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
             plan = _plan_said(name, done.stdout) if ok else ""
@@ -1431,14 +1434,18 @@ def applying() -> dict:
         return {**said, "now": True} if said["state"] == "waiting" and live_mind.answers_next(pending) else said
     record, verdict = LOGS / "settings-restart.code", LOGS / "mind-answer"
     code = read(record).split()[:1]  # (written last, so it settles the question; an older record has words after its number)
-    heard = read(verdict).split()[:1]
+    heard, why = read(verdict).split()[:1], "".join(read(verdict).splitlines()[2:3])
     if not code or code == ["0"]:  # (switched over, and heard: what a later start finds is the app's and the menu bar's to say)
         return {"state": "idle"}
     later = bool(heard) and verdict.stat().st_mtime > record.stat().st_mtime
     if later or code in (["3"], ["4"]):  # (her mind's own latest result)
         if heard == ["answered"]:
             return {"state": "idle"}
-        return {"state": "failed", "why": {"silent": RESTART_SILENT, "offline": RESTART_OFFLINE}.get("".join(heard), RESTART_MIND)}
+        from core import accounts
+        if why and accounts.ANSWERED.exists() and accounts.ANSWERED.stat().st_mtime >= verdict.stat().st_mtime:
+            return {"state": "idle"}  # (she has answered since)
+        refused = f"Your change is saved. {why}" if why else RESTART_MIND  # (her provider's no, in the start's own sentence)
+        return {"state": "failed", "why": {"silent": RESTART_SILENT, "offline": RESTART_OFFLINE}.get("".join(heard), refused)}
     return {"state": "failed", "why": RESTART_FAILED + ("" if BENCH else RESTART_AGAIN)}
 
 

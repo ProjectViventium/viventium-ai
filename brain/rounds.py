@@ -61,7 +61,7 @@ from contextvars import Context, ContextVar, copy_context
 from dataclasses import dataclass, field, replace
 
 from core import chatgpt_authorization as plan_auth
-from core import offered
+from core import offered, state
 from settings import catalog, models
 from settings import subconscious as page
 
@@ -668,6 +668,64 @@ async def _held_off(held, deadline: float) -> bool:
     return True
 
 
+LOAD_WAIT, TRY_WAIT = 150.0, 60.0  # s: the short try of this Mac's own model, its loading and then its page, at most
+TRY_KEEP = 1800.0  # s: what that try found is taken as so for this long, then tried again
+# What one thought there takes in all (tokens read and written, seconds it has): Deep Memory's two asks (recorded: up to
+# 4,800 read, 374 to 1,383 written by its judge), and My days ahead without thinking.
+THOUGHT, DAYS = (5000, 1600, WAIT["mac"]), (6000, 900, 900.0)
+
+
+def _speed(model: str) -> dict | None:
+    """What the last short try of this Mac's own model found ({"read", "write"}: tokens a second; 0 when it gave none in
+    time), while it still counts: kept beside the logs, so her agent and the clock's own jobs try it once between them."""
+    try:
+        kept = json.loads((state.logs() / "mac-model-speed.json").read_text())
+        return kept if kept["model"] == model and 0 < kept["until"] - time.time() <= TRY_KEEP else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+async def _try_speed(url: str, model: str) -> None:
+    """A made-up page read and a few words written by this Mac's own model, loaded first, timed by its server, and kept."""
+    import httpx
+    asked = url.rstrip("/").removesuffix("/v1") + "/api/generate"
+    page = f"Page {uuid.uuid4().hex}. " + "The lamp on the pier was cleaned and lit again before the evening boat came in. " * 25
+    found = {"model": model, "until": time.time() + TRY_KEEP, "read": 0.0, "write": 0.0}
+    try:
+        async with httpx.AsyncClient(follow_redirects=False, trust_env=False) as client:
+            if (await client.post(asked, json={"model": model}, timeout=LOAD_WAIT)).status_code != 200:
+                return  # (it could not be asked, or is not here yet: no word on how fast it is)
+            found["until"] = time.time() + TRY_KEEP / 3  # (no answer from here on may only be another ask before it)
+            reply = await client.post(asked, timeout=TRY_WAIT, json={
+                "model": model, "prompt": page, "stream": False, "think": False, "options": {"num_predict": 16}})
+        if reply.status_code != 200:
+            return
+        said = reply.json()
+        found |= {"read": said["prompt_eval_count"] / said["prompt_eval_duration"] * 1e9,
+                  "write": said["eval_count"] / said["eval_duration"] * 1e9, "until": time.time() + TRY_KEEP}
+    except httpx.TimeoutException:
+        pass  # (no answer in all that time: too slow just now)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, ZeroDivisionError):
+        return
+    with contextlib.suppress(OSError):
+        path = state.logs() / "mac-model-speed.json"
+        fresh = path.with_suffix(f".{os.getpid()}")
+        fresh.write_text(json.dumps(found))
+        os.replace(fresh, path)
+
+
+def too_slow(days: bool, thinks: bool = False, env=None) -> bool:
+    """Whether, on a small Mac, the last short try says its own model cannot finish a whole thought in the time it has
+    (THOUGHT, or DAYS: My days ahead, with room to think first or without). One measure for every ask of that thought and
+    for its card: a small first ask is never begun for a second one that cannot end."""
+    env = env if env is not None else os.environ
+    if env.get("MEMORY_CORTEX") != "mac" or local(env) or not (found := _speed(env.get("MEMORY_MODEL") or "qwen3.6:latest")):
+        return False
+    read, write, wait = DAYS if days else THOUGHT
+    write += THINK_ROOM // 2 if days and thinks else 0
+    return not found["read"] or not found["write"] or read / found["read"] + write / found["write"] > wait
+
+
 async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, json_out: bool, busy,
                quiet, room: int = THINK_ROOM, temperature: float = 0.3, whole: bool = False,
                cut: bool = False, sampling: dict | None = None) -> tuple[str, str]:
@@ -678,7 +736,9 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
     token limit or anything else ended first, or one with no reason given, is none ("", "cut"); every other caller
     gets what there is, as before. cut: one its token limit ended (finish reason "length") before any word is none
     ("", "cut"); one it ended after some words is kept as it is (Deep Memory's judge: _judged). sampling: its
-    temperature and top_p instead of `temperature` (_judge_sampling)."""
+    temperature and top_p instead of `temperature` (_judge_sampling). Where that model is there for her optional thoughts
+    alone (MEMORY_CORTEX=mac, a small Mac), one that a short try shows it cannot finish in its time is never begun
+    ("", "too_slow"): it took the whole Mac for minutes, and what it had was thrown away."""
     url = os.environ.get("MEMORY_URL")
     if not url:
         return "", "no_place"
@@ -703,6 +763,21 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
             left = deadline - time.monotonic()
             if left <= 1:
                 return "", "timeout"
+            if os.environ.get("MEMORY_CORTEX") == "mac" and not local():
+                if _speed(body["model"]) is None:
+                    trying = asyncio.ensure_future(_try_speed(url, body["model"]))
+                    watch = asyncio.ensure_future(_until(held))
+                    try:
+                        await asyncio.wait({trying, watch}, timeout=left, return_when=asyncio.FIRST_COMPLETED)
+                        if not trying.done():
+                            continue  # (she began to speak, your work began, or no time is left: seen above)
+                    finally:
+                        for task in (trying, watch):
+                            task.cancel()
+                        await asyncio.gather(trying, watch, return_exceptions=True)
+                    left = max(deadline - time.monotonic(), 1.0)
+                if too_slow(wait > WAIT["mac"], where.effort != "none"):  # (only My days ahead has longer)
+                    return "", "too_slow"
             client = openai.AsyncOpenAI(base_url=url, api_key="local", max_retries=0, timeout=left)
             body["messages"][1]["content"] = _said_now(user)  # (as it stands now: after her answer and their work)
             call = asyncio.ensure_future(client.chat.completions.create(**body))
@@ -1995,23 +2070,39 @@ def searches_of(text: str) -> list[str]:
     return [line for line in lines if line and line.strip(".").upper() != "NOTHING"][:3]
 
 
+def _shipped(path: str) -> bool:
+    """Whether a note in their Life is, to the byte, still the one the folder started with (life-template): our words on
+    how the folder is laid out, never a memory of theirs."""
+    from core import life
+    try:
+        return (life.ROOT / "life-template" / path).read_bytes() == (life.life() / path).read_bytes()
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _finds(talk: list[tuple[str, str]], looks: list[str], seen: tuple[str, ...]):
     """What a memory card is shown, one pass: the nearest on the conversation's own words, as before, and for each of
     its searches the nearest by meaning and by words (as her recall searches). By passage, never by file
     (memory.is_new: one with a line not shown yet is new, so a long note's other facts still come); the best of each
     search by meaning and by words, each in turn (meaning 1, words 1, meaning 2, words 2, ..., then the conversation's
     own words: before, the words stood behind the five by meaning and were hardly reached), so that no one search
-    crowds out another; a find whose lines a find already taken holds is not shown twice; FINDS in all. Not answered
-    (memory.Near) only when nothing could be searched."""
+    crowds out another; a find whose lines a find already taken holds is not shown twice; FINDS in all. The folder's own
+    first notes, still as they came, are no finds (_shipped: for a new person they were all there was, and "nothing about
+    them turned up" came back as a thought and was said aloud). Not answered (memory.Near) only when nothing could be
+    searched."""
     from core import life, memory
+
+    def theirs(finds):
+        finds[:] = [find for find in finds if not _shipped(find["path"])]
+        return finds
     with life.one_pass():
-        bare = memory.deep(talk, seen)
+        bare = theirs(memory.deep(talk, seen))
         if not looks:
             return bare
         lists = []
         for words in looks:
-            near = memory.deep([("user", words)], seen)
-            lists += [list(near) if memory.answered(near) else [], memory.deep_words(words, seen)]
+            near = theirs(memory.deep([("user", words)], seen))
+            lists += [list(near) if memory.answered(near) else [], theirs(memory.deep_words(words, seen))]
         lists.append(list(bare) if memory.answered(bare) else [])
         if not any(lists) and not memory.answered(bare):
             return bare

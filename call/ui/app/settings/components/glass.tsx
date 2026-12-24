@@ -60,7 +60,8 @@ export function Pane({
 
 // A group of choices is one stop for Tab: the chosen one (else the first that can be chosen). The arrow keys and Home
 // and End move between its choices; Space or Enter chooses. Moving never chooses by itself: a choice here applies at
-// once (some restart Viventium), so it waits for the key that says so.
+// once (some restart Viventium), so it waits for the key that says so. One this Mac cannot run is stopped at too: its
+// name says why.
 function choicesOf(group: HTMLElement) {
   return [...group.querySelectorAll<HTMLElement>('[role=radio]')].filter(
     (r) => r.closest('[role=radiogroup]') === group
@@ -82,7 +83,7 @@ export function useChoiceKeys<T extends HTMLElement>() {
       { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 } as Record<string, number>
     )[e.key];
     if (!step && e.key !== 'Home' && e.key !== 'End') return;
-    const all = choicesOf(e.currentTarget).filter(usable);
+    const all = choicesOf(e.currentTarget).filter((r) => !r.hasAttribute('disabled'));
     if (!all.length) return;
     const at = all.indexOf(document.activeElement as HTMLElement);
     if (at < 0) return; // (the key was meant for something else inside the group)

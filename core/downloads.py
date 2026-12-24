@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -25,6 +26,13 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from core.paths import data
 MANIFEST = json.loads((ROOT / "core/downloads.json").read_text())
+
+
+FIRST_VOICE = ("first-voice", "first-voice-speaker")  # what core/speaking.py speaks with
+# GB a download leaves free; ROOM_NEEDED for what a talk cannot do without, as Whisper's file does (vx): setup lets a Mac in with
+# 14 free and uses about 3 itself, and with 10 kept for these too such a Mac never heard anybody, and did not say why.
+ROOM, ROOM_NEEDED = 10, 2
+NEEDED = ("ears", *FIRST_VOICE)
 
 
 def home():
@@ -127,16 +135,81 @@ def voice_status(value=None):
     os.replace(temporary, path)
 
 
+def first_voice(*, lock=False, again=False):
+    """Whether her words wait for the voice every Mac has: it is being fetched now, and no try before this one failed. The
+    process that fetches it takes the lock and holds it while it lives, so an answer is never left over from one that ended."""
+    path = home() / "first-voice.lock"
+    if lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        os.ftruncate(handle, 0)
+        os.write(handle, b"again" if again else b"")
+        return handle
+    try:
+        with path.open("rb") as handle:
+            if not handle.read():
+                fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError as error:
+        return isinstance(error, BlockingIOError)
+    return False
+
+
+def first_voice_files(*, again=False):
+    """Fetch them. Her first word waits for them, not for long (core/speaking.py's WAIT). After half a minute with less than
+    1 KB a second (receive's measure too), whatever the connection is doing, nobody waits any more, in this talk or the next: the
+    next voice speaks and this goes on beside it.
+    again: such a try has ended already, and nobody waits for this one."""
+    lock, over = first_voice(lock=True, again=again), threading.Event()
+
+    def arrived():
+        try:
+            return sum(path.lstat().st_size for key in FIRST_VOICE for path in named(key).parents[1].rglob("*"))
+        except OSError:  # (a whole file got its name just then)
+            return 0
+
+    def clock():
+        had, since = arrived(), time.monotonic()
+        while time.monotonic() - since < 30:
+            time.sleep(1)
+            if (have := arrived()) >= had + 30 * 1024:
+                had, since = have, time.monotonic()
+            had = min(had, have)  # (less than before: a file that did not match is fetched anew)
+        over.set()
+        os.write(lock, b"again")
+    threading.Thread(target=clock, daemon=True).start()
+    while True:
+        try:
+            for key in FIRST_VOICE:
+                snapshot(key, report=True)
+            return
+        except (RetryDownload, DownloadStalled, urllib.error.URLError, ConnectionError, TimeoutError, http.client.HTTPException) as error:
+            if over.is_set() or (isinstance(error, urllib.error.HTTPError) and refusal(error, report=False) != 1):
+                raise
+            time.sleep(5)
+
+
 def voice_notice():
+    from core import which_hearing
+    if moved := which_hearing.told():
+        return moved
+    if os.environ.get("TTS") == "phonon":
+        from core import speaking
+        if speaking.here():
+            return ""
+        return ("The local voice is downloading." if first_voice() else
+                "The local voice download paused. The backup voice is available.")
     if "mlx_local" not in (os.environ.get("TTS", ""), os.environ.get("TTS_FALLBACK", "")):
         return ""
     status = voice_status()
+    if status in ("preparing", "downloading") and os.environ.get("TTS") == "mlx_local" and first_voice():
+        return "The local voice is downloading."  # (the one that speaks meanwhile is still on its way too)
     if status == "failed":
         return "The local voice download paused. The backup voice is available. Restart Viventium AI to retry."
     if status == "preparing":
-        return "The local voice is getting ready. The backup voice is available. You can keep talking or typing."
+        return "The local voice is getting ready. The backup voice is available."
     if status == "downloading":
-        return "The local voice is downloading. The backup voice is available. You can keep talking or typing."
+        return "The local voice is downloading. The backup voice is available."
     return ""
 
 
@@ -168,7 +241,11 @@ class TransferCut(RetryDownload):
 RETRY_HTTP = (408, 421, 425, 500, 502, 503, 504)
 
 
-def receive(partial, url, spec, *, resume=True):
+def room(part):
+    return ROOM_NEEDED if part in NEEDED else ROOM
+
+
+def receive(partial, url, spec, *, resume=True, keep=ROOM):
     offset = partial.stat().st_size if resume and partial.exists() else 0
     request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
     try:
@@ -196,8 +273,8 @@ def receive(partial, url, spec, *, resume=True):
                     if size is not None and handle.tell() + len(chunk) > size:
                         raise Unverified(f"{partial.name} is larger than expected")
                     handle.flush()  # Count short writes and other activity during a slow read.
-                    if shutil.disk_usage(partial.parent).free < 10 * 2**30 + len(chunk):
-                        raise DownloadSpace("Keep at least 10 GB free to download")
+                    if shutil.disk_usage(partial.parent).free < keep * 2**30 + len(chunk):
+                        raise DownloadSpace(f"Keep at least {keep} GB free to download")
                     handle.write(chunk)
                     # Match the bootstrap transfer. A trickle can keep a socket open indefinitely.
                     received += len(chunk)
@@ -222,7 +299,7 @@ def receive(partial, url, spec, *, resume=True):
         raise Unverified(f"{partial.name} did not verify")
 
 
-def fetch(path, url, spec):
+def fetch(path, url, spec, *, keep=ROOM):
     """Only publish verified bytes. Retry this file first, before restarting all of setup."""
     if matches(path, spec):
         return
@@ -237,7 +314,7 @@ def fetch(path, url, spec):
         if "size" in spec and partial.exists() and partial.stat().st_size >= spec["size"]:
             partial.unlink()
         try:
-            receive(partial, url, spec, resume=resume)
+            receive(partial, url, spec, resume=resume, keep=keep)
             break
         except Unverified:
             partial.unlink(missing_ok=True)
@@ -269,11 +346,22 @@ def fetch(path, url, spec):
     os.replace(partial, path)
 
 
+def folder_of(key):
+    """Where this release's files of a model stand, once snapshot() has checked every one."""
+    spec = MANIFEST["hf"][key]
+    return home() / "hub" / ("models--" + spec["repo"].replace("/", "--")) / "snapshots" / spec["revision"]
+
+
+def named(key):
+    """The file that names the revision of these files that is here whole."""
+    spec = MANIFEST["hf"][key]
+    return folder_of(key).parents[1] / "refs" / spec["alias"]
+
+
 def snapshot(key, *, check=False, report=False):
     spec = MANIFEST["hf"][key]
-    cache = home() / "hub" / ("models--" + spec["repo"].replace("/", "--"))
-    folder = cache / "snapshots" / spec["revision"]
-    alias = cache / "refs" / spec["alias"]
+    folder = folder_of(key)
+    alias = named(key)
     bad = [name for name, proof in spec["files"].items() if not matches(folder / name, proof)]
     # Never leave a default/tag reference pointing at a partial or changed snapshot.
     if bad:
@@ -293,7 +381,7 @@ def snapshot(key, *, check=False, report=False):
             voice_status("downloading")
     for name in bad:
         url = f"{spec.get('origin', 'https://huggingface.co')}/{spec['repo']}/resolve/{spec['revision']}/{name}"
-        fetch(folder / name, url, spec["files"][name])
+        fetch(folder / name, url, spec["files"][name], keep=room(key))
     # Check every file, including a previous cache hit, before the library can resolve its alias.
     if any(not matches(folder / name, proof) for name, proof in spec["files"].items()):
         raise ValueError(f"{key} did not verify")
@@ -481,6 +569,10 @@ def fetch_harness(name):
         os.replace(pending, link)
     if not harness_ready(name, full=True):
         raise Unverified(f"{name} did not verify")
+    # macOS looks at a program the first time it runs, and at one of this size that takes a while: run once for its version
+    # beside everything (as her call server is, in vx), so that it is over before somebody presses Connect.
+    subprocess.Popen(["/usr/bin/nice", "-n", "10", "/usr/bin/perl", "-e", "alarm shift; exec @ARGV", "120", link, "--version"], cwd="/",
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def xperfect_proof(root=ROOT, pin=None):
@@ -561,16 +653,18 @@ def refusal(error, *, report, background=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("part", choices=("voice", "hearing", "harnesses", "preferred", "claude", "codex", "xperfect", "upgrade-report"))
+    parser.add_argument("part", choices=("voice", "first-voice", "hearing", "ears", "harnesses", "preferred", "claude", "codex", "xperfect", "upgrade-report"))
     parser.add_argument("--check", action="store_true")
-    parser.add_argument("--prepare", action="store_true", help="prepare hearing or voice in the background for the running conversation")
+    parser.add_argument("--prepare", action="store_true", help="prepare hearing, ears or voice in the background for the running conversation")
     parser.add_argument("--pending", action="store_true", help="mark voice preparation before starting its background process")
+    parser.add_argument("--again", action="store_true", help="first-voice: a try failed before, so nobody waits for this one")
     parser.add_argument("--pin", help="the xPerfect gitlink already read by status")
     args = parser.parse_args()
     # Foreground setup may stop the app. Optional speech downloads only defer their own retry.
     background = None
-    if args.prepare and not args.check and args.part in ("hearing", "voice"):
-        background = data(f"logs/blocked-{args.part}", ROOT)
+    if args.prepare and not args.check and args.part in ("hearing", "ears", "voice", "first-voice"):
+        # (this Mac's own hearing waits as one part, whichever model it is: vx prepare_hearing)
+        background = data(f"logs/blocked-{'whisper' if args.part == 'ears' else args.part}", ROOT)
     try:
         if args.part == "upgrade-report":
             print(json.dumps(upgrade_report(), indent=2))
@@ -596,7 +690,9 @@ def main():
         else:
             if args.part == "voice" and args.prepare:
                 voice_status("preparing")
-            for key in (("voice", "speech-tokenizer") if args.part == "voice" else ("turn-en", "turn-multilingual")):
+            if args.part == "first-voice" and not args.check:
+                first_voice_files(again=args.again)
+            for key in {"voice": ("voice", "speech-tokenizer"), "first-voice": FIRST_VOICE, "ears": ("ears",)}.get(args.part, ("turn-en", "turn-multilingual")):
                 snapshot(key, check=args.check, report=args.prepare)
             if background:
                 background.unlink(missing_ok=True)
@@ -613,7 +709,7 @@ def main():
             print("  Could not verify the download service.", file=sys.stderr)
             return 80
         if isinstance(error, DownloadSpace) or (isinstance(error, OSError) and error.errno == errno.ENOSPC):
-            print("  Keep at least 10 GB free to download.", file=sys.stderr)
+            print(f"  Keep at least {room(args.part)} GB free to download.", file=sys.stderr)
             return 28  # vx asks for space and resumes the same transfer.
         if isinstance(error, OSError) and (
                 error.errno in (errno.EROFS, errno.EDQUOT, errno.EFBIG, errno.EISDIR, errno.ENOTDIR)

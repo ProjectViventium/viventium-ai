@@ -65,7 +65,7 @@ def _grants() -> list[str]:
 def _out(route: str) -> bool:
     """Whether that AI's sign-in is at its usage limit until a reset still to come, with no other account of it: it is set
     up, and can read nothing now (without a known reset it may answer any minute). Its own look comes once it is back. Only
-    in the first 24 hours after setup began: later, a limit met at work never sends their notes to another provider."""
+    in the first 24 hours after setup began: later, a plan out of usage never starts this look."""
     from brain import acquaint as routine
     from core import accounts
     from brain.xperfect import PROVIDER

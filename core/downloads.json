@@ -151,6 +151,63 @@
           "git": "4783fe10ac3adce15ac8f358ef5462739852c569"
         }
       }
+    },
+    "ears": {
+      "repo": "istupakov/parakeet-tdt-0.6b-v3-onnx",
+      "revision": "14bad591109f9512ad41f964d38c55b3c5d4a67e",
+      "alias": "main",
+      "files": {
+        "decoder_joint-model.int8.onnx": {
+          "size": 23543873,
+          "sha256": "4a4a463225c6fb65618ce2d26b4a38e825a372a170b7dcbc1cd23a3e6d6dc5b0"
+        },
+        "encoder-model.int8.onnx": {
+          "size": 636386400,
+          "sha256": "9aae7296cc0207f48dab8f983a8a359ec21cf7bdc224d0e70af1a817681cc441"
+        },
+        "nemo128.onnx": {
+          "size": 138778,
+          "sha256": "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07"
+        },
+        "vocab.txt": {
+          "size": 93939,
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+        }
+      }
+    },
+    "first-voice": {
+      "repo": "gradium/phonon-31m-en",
+      "revision": "a924866d9e6e2ad91fc3c797d3ef28587f021026",
+      "alias": "main",
+      "files": {
+        "LICENSE": {
+          "size": 11357,
+          "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+        },
+        "config.json": {
+          "size": 4634,
+          "sha256": "b5d0f88353638370d94035b7d73d7d6577c0554d78f8d7ecfd40490aae39ae85"
+        },
+        "model.q8.gguf": {
+          "size": 64512352,
+          "sha256": "a7d9aad2cd6dc66473f24a08bc6d2939030ef4d751ef82349361fbef3272dbae"
+        },
+        "tokenizer.json": {
+          "size": 277967,
+          "sha256": "691a00068fa7b989f2f3e5ae5daa2d1a5bb319f2d5360deafcfb19a8bb6e7936"
+        }
+      }
+    },
+    "first-voice-speaker": {
+      "repo": "gradium/phonon-voices",
+      "revision": "6eb682034a8b7ddf8b0cc14664975b93f1bcb403",
+      "alias": "main",
+      "files": {
+        "voices/Bla6SbVMczYnOhfK.safetensors": {
+          "size": 256136,
+          "sha256": "f739e8c4c76ee7f92e7c94a82002748c8cd22e99582ac49f7b9b94cd63786e18"
+        }
+      }
     }
   },
   "harnesses": {

@@ -523,10 +523,8 @@ async def hear(source: bytes | Path, seconds: float | None = None) -> str:
     from livekit import rtc
     from livekit.agents.stt import SpeechEventType
     from speech import factory
-    if os.environ.get("STT") == "off":  # (no ears to ask: she is told why in Settings' own words. A key saved since her
-        # start is not missing, her ears open with it at her next start: then only that hearing is off)
-        from settings import service
-        raise ListenError("unavailable", await asyncio.to_thread(service.voice_need, dict(os.environ)) or "hearing is off")
+    if os.environ.get("STT") == "off":  # (no ears to ask)
+        raise ListenError("unavailable", "hearing is off")
     pcm = await _decode(source, seconds)
     if not pcm:
         return ""

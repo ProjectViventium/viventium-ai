@@ -1,5 +1,5 @@
-"""Restart Whisper after a crash. A stop or an ordinary exit is final. The local voice server never
-restarts here. For either managed service, only its own child listening on the configured loopback port
+"""Restart her hearing after a crash, or after macOS ended it to free memory (a kill with no stop before it).
+A stop or an ordinary exit is final. The local voice server never restarts here. For either managed service, only its own child listening on the configured loopback port
 can finish preparation. A later startup or shutdown must never inherit a delayed answer from this one.
 
 usage: python3 core/again.py [--service=whisper|--service=voice] COMMAND...
@@ -15,7 +15,7 @@ import time
 from pathlib import Path
 
 PAUSE, TIMES, MINUTE = 0.5, 5, 60.0
-CRASHES = {signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP}
+CRASHES = {signal.SIGSEGV, signal.SIGBUS, signal.SIGABRT, signal.SIGILL, signal.SIGFPE, signal.SIGTRAP, signal.SIGKILL}
 PART = {"whisper": "stt", "voice": "tts"}
 
 

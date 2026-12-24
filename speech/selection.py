@@ -15,7 +15,7 @@ def resolve(env: dict, *, subscription: bool | None = None, key: bool | None = N
     subscription = subscription and "grok_mind" not in off and not runtime.own_is_off("grok_mind")
     key = key and "XAI_API_KEY" not in off and not runtime.own_is_off("XAI_API_KEY")
     local = env.get("SMALL_MAC_TIER") not in ("8", "16")
-    name = "eve-plan" if subscription else "eve" if key else "chatterbox" if local else "mac-speech"
+    name = "eve-plan" if subscription else "eve" if key else "chatterbox" if local else "phonon"
     voice = dict(catalog.option("talk", name)["env"])
     # Keep this instance's local endpoint/model, including isolated test servers.
     for setting in catalog.LOCAL_VOICE:

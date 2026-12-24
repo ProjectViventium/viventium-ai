@@ -10,11 +10,13 @@
                                       line, by structure ("refused STATUS": its provider's own 4xx; "silent": no answer in
                                       time, the only one that may pass by asking again; "failed [STATUS]": a server error,
                                       no connection, or an answer with no word in it) and the same in plain words on the
-                                      next (no gender, no path: the app shows it).
+                                      next (no gender, no path: the app shows it). A refusal that another account ends has
+                                      a third: the one sentence her page and her channels say of it (accounts.plans_out).
 
     python -m settings.probe next     the same for their other subscriptions, one after the other, where her chosen one and
                                       her backup do not answer: 0 when one gave a word; else 1, with "connected" on the
-                                      first line when their ChatGPT plan is signed in (it is asked by her words alone).
+                                      first line when their ChatGPT plan is signed in (it is asked by her words alone), and
+                                      that sentence on the next, for all that refused (VX_FIRST: what her chosen one said).
 
 What is only for now (a key or a subscription refused, a limit, a server error, no answer in time) is her declared
 backup's to answer, at a start and in ./vx ready alike; only NOT_THERE is never covered by a backup (vx mind_answers).
@@ -24,6 +26,9 @@ import os
 import select
 import stat
 import sys
+
+from core import accounts
+from core.accounts import codes
 
 NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "SpaceXSI", "chatgpt_plan": "ChatGPT",
          "claude_plan": "Claude"}
@@ -76,25 +81,6 @@ def why(error: Exception, provider: str = "") -> str:
                                                          f"{type(error).__name__}{f' {code}' if code else ''}")
 
 
-def codes(body) -> set:
-    """A provider's own error codes in its answer's body, by its structure only: "code" and "type", at its top and in
-    its "error" object (the OpenAI SDK keeps the inner object, Anthropic's the whole answer, a redacted one is JSON
-    text). Never its message."""
-    import json
-    if isinstance(body, (str, bytes)):
-        try:
-            body = json.loads(body)
-        except ValueError:
-            return set()
-    found, places = set(), [body]
-    if isinstance(body, dict) and isinstance(body.get("error"), dict):
-        places.append(body["error"])
-    for place in places:
-        if isinstance(place, dict):
-            found |= {str(place[k]) for k in ("code", "type") if isinstance(place.get(k), (str, int))}
-    return found
-
-
 def not_there(error: Exception) -> bool:
     """Whether the provider answered that it has no such model there: a setup that can never work (NOT_THERE). Decided
     by its HTTP status (404) or its own error code (NO_SUCH_MODEL) on another client error; a status in FOR_NOW is
@@ -128,6 +114,30 @@ def happened(error: Exception, provider: str) -> tuple[str, str]:
     return "failed", f"{name} could not be reached"
 
 
+def refused_as(provider: str, happened: str) -> str:
+    """Why a plan refused, as core/accounts.out_or says it, from the line `answer` prints first ("refused 402"); "" for a key,
+    or for a refusal that says nothing of the plan itself (no such model there)."""
+    what, _, status = happened.partition(" ")
+    failure = accounts.failure_of(int(status), subscription=True) if what == "refused" and status.isdigit() else ""
+    return accounts.out_or(failure) if failure and provider in SIGNED_IN else ""
+
+
+def tell(provider: str, happened: str, words: str, *, off=False) -> None:
+    """What `answer` prints: what happened, its plain words, and for a refusal the whole sentence a person reads."""
+    print(happened)
+    print(words)
+    if off and provider in accounts.PLAN_NAMES:
+        print(f"Your {accounts.PLAN_NAMES[provider]} is turned off: turn it on or {accounts.CONNECT}")
+    elif why := refused_as(provider, happened):
+        end = 0
+        if why == "limited":
+            from brain.queen import reset_end
+            end = reset_end(provider)
+        print(accounts.plans_out({provider: why}, end, dated=True))  # (kept in logs/mind-answer until she answers)
+    elif off or happened in ("refused 401", "refused 402", "refused 403"):  # (a key's own: another one helps. No such model
+        print(f"{words.rstrip('.')}: {accounts.CONNECT}")  # there, or a key asked too fast: no other account helps)
+
+
 def answer(*, attended=False) -> int:
     from core import chatgpt_sign_in, grok_sign_in
     grok_sign_in.checking()  # (a check: it never forces a refresh for a refusal, and never signs her out)
@@ -156,8 +166,8 @@ def answer(*, attended=False) -> int:
                     state = getattr(error, "plan_state", "unavailable")
         status_code = {"limited": 429, "model_unavailable": 404, "unavailable": 503,
                        "refresh_unavailable": 503, "stream_ended": 503, "timeout": 504}.get(state, 401)
-        print(f"{'failed' if status_code >= 500 else 'refused'} {status_code}")
-        print(chatgpt_sign_in.STOP_WORDS.get(state, chatgpt_sign_in.STOP_WORDS["unavailable"]))
+        tell(provider, f"{'failed' if status_code >= 500 else 'refused'} {status_code}",
+             chatgpt_sign_in.STOP_WORDS.get(state, chatgpt_sign_in.STOP_WORDS["unavailable"]), off=state == "off")
         return 1  # (a subscription that does not offer the model is its backup's to answer, as any refusal of a plan)
     from brain.queen import _mind
     try:
@@ -170,7 +180,7 @@ def answer(*, attended=False) -> int:
         kind, words = happened(e, provider)
         if there:
             words = THERE_NOT.format(p=NAMES.get(provider, provider), m=os.environ.get("QUEEN_MODEL", ""))
-        print(f"{kind}\n{words}")
+        tell(provider, kind, words, off=getattr(e, "turned_off", False))
         return NOT_THERE if there else 1
     return 0
 
@@ -179,16 +189,23 @@ def next_answers() -> int:
     """Whether one of their other subscriptions answers, in the order her chat goes on with them."""
     import contextlib
     import io
-    from brain.queen import _next_subscriptions
-    connected = False
-    for name, model, effort in _next_subscriptions(os.environ.get("QUEEN", "")):
+    from brain.queen import KEY_OF, _next_subscriptions, first_reset
+    from core.provider_switch import turned_off
+    from core.state import logs
+    connected, chosen = False, os.environ.get("QUEEN", "")
+    need = KEY_OF.get(chosen, "")
+    # (turned off in Settings, it refused nothing)
+    found = {} if turned_off(need, marker=logs() / f"{need}.off") else {chosen: refused_as(chosen, os.environ.get("VX_FIRST", ""))}
+    for name, model, effort in _next_subscriptions(chosen):
         os.environ.update(QUEEN=name, QUEEN_MODEL=model, QUEEN_EFFORT=effort or "", QUEEN_URL="")
-        with contextlib.redirect_stdout(io.StringIO()):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
             code = answer()
         if code == 0:
             return 0
         connected = connected or code == 2
+        found[name] = refused_as(name, said.getvalue().partition("\n")[0])
     print("connected" if connected else "refused")
+    print(accounts.plans_out(found, first_reset(found), dated=True))
     return 1
 
 

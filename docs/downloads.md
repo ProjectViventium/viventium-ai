@@ -17,9 +17,11 @@ The package contains source and locks; it does not contain a model.
 | xPerfect Python packages | Its pinned archive includes the runtime and UI uv locks. Its host uses `uv sync --frozen --no-dev`. | Editable local source is covered by the source-file verdict; installed environments remain runtime state. |
 | Call UI / npm | `call/ui/pnpm-lock.yaml` has exact versions and integrity; `pnpm install --frozen-lockfile`. `package.json` names pnpm 9.15.9. A release brings its page built, so only what the page runs on comes (`--prod --no-optional`: Next, React and shiki). A page that has to be built, in a checkout or after damage, gets the full set first. | On a Mac with Homebrew, its pnpm executable is shared. Package lifecycle/build code is trusted from the lock. Developer-only `shadcn@latest` is not an installer action. |
 | Voice snapshot | `mlx-community/chatterbox-turbo-8bit` at `2f2e21a03863f86a1274d1060dcc188e7cde77e1`. Each runtime file has its upstream LFS SHA-256 or Git blob digest and size in `core/downloads.json`. | Custom, unreviewed voice models stop with a way to select the shipped voice. |
+| First voice | `gradium/phonon-31m-en` at `a924866d9e6e2ad91fc3c797d3ef28587f021026` and one voice file, Marlowe, from `gradium/phonon-voices` at `6eb682034a8b7ddf8b0cc14664975b93f1bcb403`: about 65 MB, on every Mac. Each file has its SHA-256 and size in `core/downloads.json` and is checked again before the voice loads. | It speaks English; the macOS voice speaks other languages. The first spoken word waits for it up to 30 seconds; then the macOS voice speaks until it is here. Where nothing arrives, setup asks again each minute. |
 | Speech tokenizer snapshot | `mlx-community/S3TokenizerV2` at `e0c9886f0e1c35ae85b1f27277416fb19fc72bec`, every runtime file checked as above. | mlx-audio's nested default-branch lookup resolves only to this verified private cache, offline. |
 | LiveKit turn snapshots | English `ebcab0c09c2b62d926e92180d364df3aaae68a09`; multilingual `87e35fcb1e60a569bea70346191c4886ea92e281`. Required tokenizer/config/language files and quantized ONNX files have checked digests and sizes. The plugin's tag aliases resolve to these commits in Viventium AI's private cache. | No training weights or other ONNX variants are fetched. This replaces the plugin's mutable-tag download step. |
 | Whisper hearing / VAD | Immutable HF commits `5359861c739e955e79d9a303bcbc70fb988958b1` and `9ffd54a1e1ee413ddf265af9913beaf518d1639b`; both binary SHA-256 values remain in `vx`. | Existing Whisper cache location is unchanged. Each file verifies before the hearing server starts. |
+| Parakeet hearing, on a Mac Whisper is too slow on | `istupakov/parakeet-tdt-0.6b-v3-onnx` at `14bad591109f9512ad41f964d38c55b3c5d4a67e`: four files, about 660 MB, every size and SHA-256 in `core/downloads.json`. | It resumes, starts only once every file is verified, and runs on the onnxruntime `uv.lock` already pins. |
 | Ollama server | 0.40.15 Darwin archive SHA-256 in `vx`; stage unpack, then publish. | Existing executable installs are reused; there is no full executable-file audit for Ollama. |
 | Ollama model pulls | Selected profile names: Qwen 3.6, Qwen 3 1.7B, embedding models, or the person's selected model. Ollama checks content-addressed blobs before it publishes its model manifest. | Tags, including `latest`, remain mutable. Viventium AI adds no model-digest pins to Ollama. |
 | Optional picture/video tools | Settings has immutable HF media revisions and file verification; MFLUX has its own requirements, stable-diffusion.cpp its qualified source commit. `tools/media/make` builds it. | Optional runtimes and their transitive dependencies are not frozen. See `settings/install.py` and `tools/media`. |
@@ -63,11 +65,11 @@ Shared HF snapshots and blobs are read in place, including files under older rev
 the manifest's size and every digest. Viventium AI tries an APFS clone, then a hard link, then a copy. It verifies the
 staged file again before publishing it. Shared files and refs are never edited. Only unmatched files are fetched.
 
-`vx up` prepares the voice, turn models and Whisper in background processes. Setup called by `up` also defers the
+`vx up` prepares the first voice, the larger local voice, turn models and the hearing in background processes. The first voice begins as soon as setup's first part is in. Setup called by `up` also defers the
 HF files. The agent and conversation do not wait for these downloads or for voice warm-up. Missing turn files keep
 the optional local inference runners out of agent startup; that worker uses the existing turn fallback until its
 next restart. The voice reports preparation, downloading or failure in the conversation. It uses its configured
-backup, or the existing macOS voice, then changes back in the same call when the verified download completes.
+backup, or the first voice, then changes back in the same call when the verified download completes.
 
 On smaller Macs using online chat, a private model used only for Deep Memory can download and
 warm up while you type. The memory refresh starts when the model answers. `vx status` shows preparation

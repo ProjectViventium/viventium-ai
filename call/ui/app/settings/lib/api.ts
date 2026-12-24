@@ -30,6 +30,7 @@ export type Option = {
   said?: string; // (the one thing to say of it where it is chosen)
   decides?: boolean; // (a mind) it decides itself when work goes to a Worker; false: a quick check beside it does
   tried: boolean;
+  cannot?: boolean; // (this Mac cannot run it: gray, and `words` says why)
   needs: string; // "" | "key:NAME" | "signin:NAME" | "model"
   needs_name?: string;
   connection?: 'key' | 'mind' | 'plan' | ''; // the exact credential route, even when available
@@ -163,7 +164,6 @@ export type Settings = {
   }[];
   mix: boolean;
   voice_available?: boolean;
-  voice_need?: string;
   choices: { listen: One; talk: One; mind: One; manager: One; hands: Many };
   parts: Record<PartId, Part>;
   ask: string;

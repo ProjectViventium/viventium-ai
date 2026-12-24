@@ -1238,7 +1238,7 @@ def recorded_only(goal: dict) -> bool:
 
 def kept_for_room(goal: dict) -> bool:
     """A goal whose dispatch xPerfect refused for room (a ROOM class), with no run yet: not refused for good. xPerfect
-    keeps it and gives it its run by itself at one of its next looks (its recover_dispatches), so its job waits. (A backup
+    keeps it and gives it its run by itself at one of its next looks (its recover_dispatches), so its job waits. (A job
     refused so for a moment was told as failed; its Worker did the work seconds later, and nobody was told.)"""
     return goal.get("state") == "blocked" and not goal.get("run_id") and goal.get("blocker") in ROOM
 

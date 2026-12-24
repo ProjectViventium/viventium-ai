@@ -870,7 +870,7 @@ class _Turn(lk_llm.LLMStream):
                     if status in (401, 403):
                         which = claude.route.partition("@")[2]  # (refused for its sign-in: checked again at the next start)
                         (helpers._signed_in_added.get(which, {}) if which else helpers._signed_in)["at"] = -1e9
-                    if isinstance(status, int) and (failure := accounts.failure_of(status)):
+                    if isinstance(status, int) and (failure := accounts.failure_of(status, subscription=True)):
                         # (as a Worker's refusal marks its account: the same states and rests, its provider's own reset)
                         claude.retire()
                         await accounts.during_question_async(accounts.down, claude.route, failure, until=reset)
@@ -900,7 +900,17 @@ class _Turn(lk_llm.LLMStream):
 
 # -- Her chain and her conversation ----------------------------------------------------------------------------------
 
-def own_recovery(chain, attended=lambda: True) -> None:
+def _for_good(llm, error: Exception) -> bool:
+    """Whether its provider's refusal stands for this answer, by its status alone: the sign-in or key not taken, or a plan
+    that ran out or is at its limit. (A key's 429 is how fast it is asked, and passes by itself: asked again as before.)"""
+    from brain import queen
+    from core import accounts
+    plan = isinstance(llm, (ClaudePlan, queen._ChatGPTPlan, queen._GrokPlan))
+    failure = accounts.failure_of(getattr(error, "status_code", -1), subscription=plan)
+    return bool(failure) and (plan or accounts.kind(failure) != "limited")
+
+
+def own_recovery(chain, attended=lambda: True, answer=lambda: None) -> None:
     """Her chain: an online mind set aside by a failure is asked first again by the next request someone waits on
     (attended(), read where the request is made), and is said back the moment it gives a word again. LiveKit's
     background probe is never run for these minds (it repeats a whole request on their account and throws the answer away).
@@ -911,7 +921,10 @@ def own_recovery(chain, attended=lambda: True) -> None:
     - A request nobody waits on (a check-in) is answered by the chain as it stands: it neither asks a mind set aside
       nor spends its recovery.
     - A mind asked as this request's recovery attempt is asked once in it, as any request to that mind is asked (its
-      own transport rules included); LiveKit's retry of the whole request does not ask it again."""
+      own transport rules included); LiveKit's retry of the whole request does not ask it again.
+    - A mind its provider refused for good (_for_good) is not asked again for the same answer (answer(): the reply being
+      made, its later steps too), and a request each of them refused so ends at once. (A plan that ran out was asked round
+      after round, and the person waited 34 s to read that there was no reply.)"""
     from livekit.agents.llm.fallback_adapter import AvailabilityChangedEvent
     from livekit.plugins import anthropic, openai
 
@@ -922,9 +935,15 @@ def own_recovery(chain, attended=lambda: True) -> None:
         return
     chat = chain.chat
     awaiting: set = set()  # (asked again after being set aside, and not yet heard: said back on its first word)
+    latest: dict = {}  # (the replies made last: what each mind's provider said of it for good)
 
     def asked(**kwargs):
         recovers = attended()
+        refused: dict = {}
+        if (making := answer()) is not None:  # (a request of no reply, beside one, has its own)
+            refused = latest.setdefault(making, refused)
+            while len(latest) > 8:
+                latest.pop(next(iter(latest)))
         stream = chat(**kwargs)
         recover, generate, run = stream._try_recovery, stream._try_generate, stream._run
         recovering: set = set()  # (the minds this request asks as their recovery attempt)
@@ -935,14 +954,19 @@ def own_recovery(chain, attended=lambda: True) -> None:
             nonlocal started
             if not started:  # (nothing awaited before LiveKit's own run reads the same availability)
                 started = True
-                aside = {mind for mind, status in online.items() if not status.available}
+                aside = {mind for mind, status in online.items() if not status.available and mind not in refused}
                 if recovers and aside:
                     recovering.update(aside)
                     awaiting.update(aside)
                     if any(status.available for status in chain._status):
                         for mind in aside:
                             online[mind].available = True
-            await run()
+            try:
+                await run()
+            except APIConnectionError as error:  # (LiveKit's own word that every mind of the chain failed)
+                if all(mind in refused for mind in chain._llm_instances):
+                    error.retryable = False
+                raise
         stream._run = run_once
 
         def try_recovery(llm) -> None:
@@ -951,16 +975,23 @@ def own_recovery(chain, attended=lambda: True) -> None:
         stream._try_recovery = try_recovery
 
         async def try_generate(*, llm, check_recovery=False):
+            if llm in refused:
+                raise refused[llm]
             if llm in tried:
                 raise APIConnectionError("Asked once already as this request's recovery attempt.", retryable=False)
             if llm in recovering:
                 tried.add(llm)
-            async for chunk in generate(llm=llm, check_recovery=check_recovery):
-                if llm in awaiting and chunk.has_response():
-                    awaiting.discard(llm)
-                    online[llm].available = True
-                    chain.emit("llm_availability_changed", AvailabilityChangedEvent(llm=llm, available=True))
-                yield chunk
+            try:
+                async for chunk in generate(llm=llm, check_recovery=check_recovery):
+                    if llm in awaiting and chunk.has_response():
+                        awaiting.discard(llm)
+                        online[llm].available = True
+                        chain.emit("llm_availability_changed", AvailabilityChangedEvent(llm=llm, available=True))
+                    yield chunk
+            except APIStatusError as error:
+                if llm in online and _for_good(llm, error):
+                    refused[llm] = error
+                raise
         stream._try_generate = try_generate
         return stream
     chain.chat = asked

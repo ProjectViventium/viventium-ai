@@ -47,7 +47,8 @@ OWN = {"grok_mind", "chatgpt_mind"}
 # missing put Grok behind an account at its limit for a day, and they were told to sign in to a Grok that answered.
 ALONE = {"grok-build": "workers:grok"}
 # xPerfect's typed failure classes, as one word for the page
-LIMITED = {"provider_rate_limited", "provider_quota_exhausted"}
+OUT = "provider_payment_required"  # (a plan with nothing left: its credit, a full week, or no such plan at all: its provider's one no, no time with it)
+LIMITED = {"provider_rate_limited", "provider_quota_exhausted", OUT}
 SIGN_IN = {"provider_auth_missing", "provider_unauthorized",
            "provider_connected_account_reconnect_required"}  # (a connected account that must sign in again)
 REFUSED = {"provider_forbidden"}  # (the key is known and valid, but not allowed this: its permissions, at the provider)
@@ -199,8 +200,89 @@ def failure_of(status: int, subscription: bool = False) -> str:
     (reported on xAI's subscription route); anything else is not answering (a key allowed only the voice
     endpoint was shown as "not answering" while every chat turn was refused)."""
     known = {401: "provider_unauthorized", 403: "provider_forbidden", 429: "provider_rate_limited",
-             **({402: "provider_quota_exhausted"} if subscription else {})}
+             **({402: OUT} if subscription else {})}
     return known.get(status, "")
+
+
+# A provider's own typed code that says more than the HTTP status it came with, as the status that means it: xAI answers a
+# plan that has no credits left with 403, the status of a sign-in it refuses, and names the difference in its code alone.
+CODE_STATUS = {"personal-team-blocked:spending-limit": 402}
+
+
+def codes(body) -> set:
+    """A provider's own error codes in its answer's body, by its structure only: "code" and "type", at its top and in
+    its "error" object (the OpenAI SDK keeps the inner object, Anthropic's the whole answer, a redacted one is JSON
+    text). Never its message."""
+    if isinstance(body, (str, bytes)):
+        try:
+            body = json.loads(body)
+        except ValueError:
+            return set()
+    found, places = set(), [body]
+    if isinstance(body, dict) and isinstance(body.get("error"), dict):
+        places.append(body["error"])
+    for place in places:
+        if isinstance(place, dict):
+            found |= {str(place[k]) for k in ("code", "type") if isinstance(place.get(k), (str, int))}
+    return found
+
+
+def status_meant(status: int, error) -> int:
+    """The status of a provider's refusal, or the one its own code means (CODE_STATUS). error: the OpenAI SDK's own, or
+    LiveKit's made from it. Read from the answer as it came: the SDK keeps only what stands under "error", and a code
+    beside it is lost."""
+    for each in (error, getattr(error, "__context__", None)):
+        try:
+            raw = each.response.text
+        except Exception:  # noqa: BLE001 (no answer behind it, or one not read: what the SDK kept)
+            raw = getattr(each, "body", None)
+        for code in codes(raw):
+            if code in CODE_STATUS:
+                return CODE_STATUS[code]
+    return status
+
+
+# Why there is no reply when no mind of theirs can give one, and the one thing that helps: one sentence, the same at a start
+# (settings/probe.py), on her page, on a call and in Telegram (brain/queen.plan_resting_words).
+PLAN_NAMES = {"chatgpt_plan": "ChatGPT plan", "claude_plan": "Claude plan", "xai_plan": "Grok plan"}
+CONNECT = "connect another account in Settings, Accounts."
+PLANS_SAID = (("out", "has nothing left right now", "have nothing left right now"), ("limited", "is at its limit", "are at their limits"), ("refused", "refused this", "refused this"),
+              ("sign_in", "needs you to sign in again", "need you to sign in again"))
+
+
+def out_or(failure_class: str) -> str:
+    """kind(), and "out" for a plan with nothing left: another account helps at once there, and waiting only may."""
+    return "out" if failure_class == OUT else kind(failure_class)
+
+
+def when(end, dated=False) -> str:
+    """When a limit resets, in their own hours, the day with it on another day (dated: always, for words that are kept and
+    read later); "" when it is not known or over."""
+    end, now = float(end or 0), time.time()
+    if end <= now:
+        return ""
+    day = dated or time.localtime(end)[:3] != time.localtime(now)[:3]
+    return time.strftime("%b %-d at %-I:%M %p" if day else "at %-I:%M %p", time.localtime(end))
+
+
+def plans_out(found: dict, end: float = 0, dated=False) -> str:
+    """found: each plan that cannot answer ("xai_plan") and why (out_or()), in their order; end: the first reset among
+    them, where each provider gave one (dated: when()). "" when it names none. A limit resets by itself, so nobody is sent
+    to connect or buy anything for it; a sign-in beside it helps at once."""
+    parts = []
+    for state, one, more in PLANS_SAID:
+        names = [f"your {PLAN_NAMES[plan]}" for plan, why in found.items() if why == state and plan in PLAN_NAMES]
+        if names:
+            parts.append(" and ".join(filter(None, (", ".join(names[:-1]), names[-1]))) + f" {more if names[1:] else one}")
+    said = " and ".join(parts)
+    if said and "limited" in found.values() and "sign_in" not in found.values():
+        who, whose = ("It", "its") if len(found) == 1 else ("Viventium AI", "a")
+        return f"{said[0].upper()}{said[1:]}. {who} answers again {when(end, dated) or f'once {whose} limit resets'}."
+    if said and set(found.values()) == {"out"}:
+        again = "They may answer again when their limits reset" if len(found) > 1 else "It may answer again when its limit resets"
+        return f"{said[0].upper()}{said[1:]}. {again}. To go on sooner, {CONNECT}"
+    help = "open Settings, Accounts." if parts and set(found.values()) <= {"sign_in", "limited"} else CONNECT
+    return f"{said[0].upper()}{said[1:]}: {help}" if said else ""
 
 
 # Her mind as the last start found it (vx mind_answers keeps its verdict in logs/mind-answer: what happened on its first
@@ -324,6 +406,7 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
         ends = [t for t in (_epoch(until), _epoch(last.get("until")) if same else None) if t is not None and t > at]
         harness = name.partition("@")[0]
         known[key] = {"state": state, "since": (last.get("since") if same else None) or at, "seen": at,
+                      **({"out": True} if failure_class == OUT else {}),
                       **({"by": by} if by else {}), **({"of": harness} if harness in PLANS else {}),
                       **({"until": max(ends)} if ends else {}),
                       **({"told": last["told"]} if same and last.get("told") else {}),

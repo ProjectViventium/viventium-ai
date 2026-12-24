@@ -42,7 +42,6 @@ export function Voice({ settings, save }: { settings: Settings; save: Save }) {
   });
   return (
     <Pane title="Voice" id="voice">
-      {settings.voice_need && <p className="vs-hint">{settings.voice_need}</p>}
       <Pair left={column('listen')} right={column('talk')} settings={settings} />
       <div className="vs-foot">
         <span className="vs-kv">

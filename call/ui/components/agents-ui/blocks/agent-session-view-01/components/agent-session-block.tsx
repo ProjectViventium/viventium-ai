@@ -23,6 +23,7 @@ import {
 import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
+import { useHearingLate } from '@/hooks/use-hearing-late';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { nativePair } from '@/lib/native-call';
 import { offeredOnce, shownInHistory } from '@/lib/offered-once';
@@ -275,7 +276,8 @@ export function AgentSessionView_01({
   // sentence above the bar until it works; typing goes on meanwhile.
   const [micProblem, setMicProblem] = useState('');
   const hearing = useHearing();
-  const notice = micProblem || (supportsAudioInput && ready ? hearing : '');
+  const late = useHearingLate();
+  const notice = micProblem || (supportsAudioInput && ready ? hearing || late : '');
   // LiveKit recreates its device observer whenever its error handler changes.
   const onDeviceError = React.useCallback<NonNullable<AgentControlBarProps['onDeviceError']>>(
     ({ source, error }) => {
@@ -392,7 +394,7 @@ export function AgentSessionView_01({
           {hasSettings && (
             <Link
               className="vx-mind"
-              href="/settings#brain"
+              href={mind?.accounts ? '/settings#accounts' : '/settings#brain'}
               prefetch={false}
               data-state={mind?.state}
               title={mind?.detail ?? 'Choose a mind in Brain'}

@@ -147,8 +147,11 @@ def values(profile: str, keys: list[str], blocks: bool = True) -> dict:
     texts = [read(base) + "\n" + NOT_CHOSEN + "\n", read(machine), read(own), CHOSEN_ONLY + "\n"]
     if not blocks:
         texts = [texts[0], split(texts[1])[0], split(texts[2])[0], texts[3]]
-    context = ["SMALL_MAC_TIER", "KEYS_OFF", "XAI_API_KEY_ITEM"] if "TTS" in keys else []
+    context = ["SMALL_MAC_TIER", "KEYS_OFF", "XAI_API_KEY_ITEM", "OPENAI_API_KEY_ITEM", "STT_AUTO", "STT_URL"] if {"TTS", "STT"} & set(keys) else []
     values = shell_values(texts, list(dict.fromkeys([*keys, *context])))
+    if "STT" in keys and values.get("SMALL_MAC_TIER"):
+        from core.which_hearing import resolve as hears
+        values = hears(values, ROOT)
     if values.get("TTS") == "auto":
         from speech.selection import resolve
         values = resolve(values)

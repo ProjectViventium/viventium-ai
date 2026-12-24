@@ -45,12 +45,12 @@
       <b>1. Download it</b> and drag it into Applications. When macOS says
       <b>Not Opened</b>, choose <b>Done</b>, not Move to Trash. Then go to
       <b>System Settings › Privacy &amp; Security</b> and click <b>Open Anyway</b>.<br><br>
-      <b>2. Connect one AI account</b> you already have. One is enough.<br><br>
+      <b>2. Connect the AI accounts</b> you already have, then press <b>Done</b>. One is enough.<br><br>
       <b>3. Say hello.</b> The conversation opens by itself.<br><br>
       <a href="docs/install.md">Each step, with a picture</a>
     </td>
     <td width="46%" align="center">
-      <img src="docs/images/connect.png" alt="Connect your AI: Claude, ChatGPT and Grok, each with a Connect button" width="368">
+      <img src="docs/images/connect.png" alt="Your AI accounts: Claude is on, ChatGPT and Grok each have a Connect button, and Done goes on" width="368">
     </td>
   </tr>
 </table>
@@ -162,9 +162,9 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 
 | Memory | What runs on this Mac | Free space |
 | --- | --- | --- |
-| 8 GB | Typing and word search | About 14 GB |
+| 8 GB | Talking, typing and word search | About 14 GB |
 | 16 GB | Adds meaning search and a small local model for Deep Memory | About 14 GB |
-| 24 GB | Adds a local voice for one call at a time | About 15 GB |
+| 24 GB | Adds a local voice that can laugh and sigh, for one call at a time | About 15 GB |
 | 32 GB and up | Everything, online or fully on this Mac | About 35 GB |
 
 <a name="what-stays-on-your-mac"></a>

@@ -149,6 +149,9 @@ def setting_all() -> dict:
 def _checkouts() -> list[Path]:
     """This checkout, and the one it is a git worktree of (where his own Light runs), if it is one."""
     found = [ROOT, HOME / ".viventium-light", HOME / ".viventium-light-home"]
+    here = ROOT.resolve()
+    if not any(os.path.lexists(folder / ".git") for folder in (here, *here.parents)):
+        return found  # (no checkout, as git itself looks. Without Apple's developer tools git is a stub that opens their install window)
     try:
         common = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--path-format=absolute", "--git-common-dir"],
                                 capture_output=True, text=True, timeout=10).stdout.strip()
@@ -264,7 +267,7 @@ def refuse_live() -> None:
 # phone's two doors). A test, a probe, an eval or the bench never listens on one, and reaches one only when the person
 # running it names that part (tests/sandbox.py). tests/hygiene_test.py fails when vx and this table differ.
 LIVE_PORTS = {"ui": 3400, "livekit": 7880, "livekit-tcp": 7881, "livekit-udp": 7882, "agent": 8870, "doorbell": 8869,
-              "stt": 8930, "tts": 8940, "model": 11435, "worker-model": 11436, "embed-model": 11437,
+              "stt": 8930, "whisper-try": 8931, "tts": 8940, "model": 11435, "worker-model": 11436, "embed-model": 11437,
               "xperfect": 8866, "xperfect-mcp": 8867, "xperfect-ui": 8880,
               "xperfect-local": 8876, "xperfect-local-mcp": 8877, "xperfect-local-ui": 8890,
               "phone-page": 3443, "phone-call": 7443}

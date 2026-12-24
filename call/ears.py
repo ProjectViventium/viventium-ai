@@ -13,23 +13,39 @@ voice filter on, as live, it dropped 9 of 9 false fillers; with it off, 194 of 2
 Not yet measured on real use, so each short line is noted in her turns log: how long its sound was, avg_logprob,
 whether it was a filler and was kept, and whether her ears were on their page or on a call leg. Never the words.
 
-The plugin's own request, errors and language stay as they are: only the answer its client gets is judged (heard()).
+The plugin's own request and language stay as they are: only the answer its client gets is judged (heard()).
+
+And a sentence is not lost because her hearing is slow, still starting or away for a moment: it is asked for again, up to
+GIVEN, and after LATE the page says that it waits, or at the end that it did not come through (class Waiting).
 """
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
 import io
 import os
 import re
 import time
 import wave
+from types import SimpleNamespace
 
+from httpx2 import ConnectError
+from openai import APIError
+
+HERE = ("whisper_local", "mac_local")  # (STT: a hearing on this Mac, both at one address)
 FILLERS = frozenset(("thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching",
                      "thank you for watching", "you", "bye", "bye bye"))
 SURE = -0.25  # (avg_logprob: below it, a lone filler was not speech)
 FIRST_WORDS = 5.0  # (seconds: how long words said before she was there wait for her ears to open)
 SHORT = 2.0  # (seconds of sound: a line this short, or one dropped, is noted)
+LATE = 3.5  # (seconds a sentence waits for its words before the page says so: Whisper on a graphics chip takes 1 to 2)
+GIVEN = 90.0  # (seconds a sentence may wait for its words. LiveKit hung up on a slow Whisper at 30, which then began anew)
+AGAIN = 2.0  # (seconds before a hearing that is not there is asked again)
+BROKEN = 3  # (times her hearing may break off over one sentence: a sound that ends it must not end it for good)
+STANDS = 10.0  # (seconds the page says that a sentence did not come through)
+BEGUN = 1.0  # (a sentence that ends this many seconds after a switch was begun before it)
+APART = 0.3  # (seconds: no two sentences end this close together, the voice detection waits longer than that for an end)
 
 
 def said(text: str) -> str:
@@ -44,27 +60,133 @@ def words(text: str, sure: float | None) -> bool:
     return bool(plain) and not (plain in FILLERS and sure is not None and sure < SURE)
 
 
-def ears(made, note, where):
+async def nobody(_said: str) -> None:
+    """(no page to tell)"""
+
+
+def ears(made, note, where, late=nobody):
     """Her ears as speech/factory.stt() made them; on this Mac's Whisper, with heard() on each answer. note(kind,
-    **fields) writes her turns log; where() says whom her ears follow now ("page" or "leg")."""
+    **fields) writes her turns log; where() says whom her ears follow now ("page" or "leg"); late(said) tells the page of a
+    sentence that waits for its words (Waiting)."""
     client = getattr(made, "_client", None)
-    if os.environ.get("STT", "whisper_local") != "whisper_local" or client is None:
+    if os.environ.get("STT", "whisper_local") not in HERE or client is None:
         return without_its_request(made)
-    transcriptions = client.audio.transcriptions
+    transcriptions, waiting = client.audio.transcriptions, Waiting(note, late)
 
     async def create(*, file, **asked):
-        made.asked = getattr(made, "asked", 0) + 1  # (a sound is out for its words: FirstWords' hold waits for them)
-        try:
-            answer = await transcriptions.create(file=file, **asked)
-        finally:
-            made.asked -= 1
+        async def ask():
+            made.asked = getattr(made, "asked", 0) + 1  # (a sound is out for its words: FirstWords' hold waits for them)
+            try:
+                return await transcriptions.create(file=file, **{**asked, "timeout": GIVEN})
+            finally:
+                made.asked -= 1
+
+        answer = await waiting.answer(ask)
+        if answer is None:
+            return SimpleNamespace(text="")
         try:
             return heard(answer, file, note, where)
         except Exception:  # noqa: BLE001 (keep the user's words if this filter fails)
             return answer
 
-    made._client = _As(client, audio=_As(client.audio, transcriptions=_As(transcriptions, create=create)))
+    made._client, made.waiting = _As(client, audio=_As(client.audio, transcriptions=_As(transcriptions, create=create))), waiting
     return made
+
+
+class Waiting:
+    """Sentences that wait for their words, one at a time (LiveKit asks for the next only once this one is over). A
+    hearing that is not there yet, or was started again, is asked again with the same sound, for GIVEN since it was said:
+    nobody is answered to words of minutes ago."""
+
+    def __init__(self, note, late) -> None:
+        self.note, self.late = note, late
+        self.since = self.over = 0.0  # (when the one that is asked for now was said, and when the last answer came)
+        self.said = collections.deque(maxlen=300)  # (when somebody stopped speaking, each time)
+        self.limit: asyncio.Timeout | None = None  # (how long that one is asked for)
+        self.gone = -BEGUN  # (when they were last let go of)
+        self.telling: asyncio.Task | None = None  # (what tells the page: one word after the other)
+        self.lost = self.stands = False  # (whether a "lost" is still to be told, and whether a line stands there)
+        self.until = 0.0  # ("lost" stands at least until then)
+
+    def ended(self) -> None:
+        """Somebody stopped speaking now (her session's own voice detection: call/agent.py _on_user_state)."""
+        self.said.append(asyncio.get_running_loop().time())
+
+    async def answer(self, ask):
+        """One sentence's answer, or None: it did not come through, and the page says so."""
+        clock = asyncio.get_running_loop().time
+        behind, last = clock() - self.over < 0.25, self.since
+        self.since = clock()
+        if behind:  # (it may have stood behind another: said when somebody stopped speaking next after that one)
+            self.since = next((at for at in self.said if at > last + APART), self.since)
+        broken, why, lost = 0, "", True
+        self._tell(self._waits(self.since + LATE))
+        try:
+            async with asyncio.timeout_at(self.since + (LATE if self.since - self.gone < BEGUN else GIVEN)) as self.limit:
+                await asyncio.sleep(0)  # (its time was up before its turn came: not asked for at all)
+                while broken < BROKEN:
+                    try:
+                        answer = await ask()
+                        lost = False
+                        return answer
+                    except (APIError, ValueError) as e:  # (ValueError: an answer that cannot be read)
+                        why, status = type(e).__name__, getattr(e, "status_code", 0)
+                        if 400 <= status < 500:  # (the sound itself is refused)
+                            broken = BROKEN
+                        elif status != 503 and not isinstance(e.__cause__, ConnectError):  # (those two: not there yet)
+                            broken += 1
+                    if broken < BROKEN:
+                        await asyncio.sleep(AGAIN)
+        except TimeoutError:
+            why = why or "TimeoutError"
+        except asyncio.CancelledError:  # (the call, or this hearing, is over)
+            lost = False
+            raise
+        finally:
+            self.over, self.limit = clock(), None
+            waited = self.over - self.since
+            if lost or waited >= LATE:
+                with contextlib.suppress(Exception):
+                    self.note("hearing_late", seconds=round(waited, 1), broken=broken, why=why, lost=lost)
+            self.lost = self.lost or lost
+            self._tell(self._over())
+        return None
+
+    def let_go(self) -> None:
+        """What was said until now is waited for no longer than LATE."""
+        self.gone = asyncio.get_running_loop().time()
+        if self.limit is not None:
+            with contextlib.suppress(RuntimeError):  # (its limit is over in this very moment)
+                self.limit.reschedule(max(self.gone, self.since + LATE))
+
+    def _tell(self, words) -> None:
+        if self.telling is not None:
+            self.telling.cancel()
+        self.telling = asyncio.create_task(words)
+
+    async def _waits(self, at: float) -> None:
+        await self._owed()
+        await self._rest(at)
+        while True:  # (again and again: a page drops the line of a part that ended)
+            self.stands = True
+            await self.late("late")
+            await asyncio.sleep(LATE)
+
+    async def _over(self) -> None:
+        await self._owed()
+        if self.stands:
+            await self._rest(0.0)
+            await self.late("")
+            self.stands = False
+
+    async def _owed(self) -> None:
+        if self.lost:  # (told also when the next sentence began before it could be)
+            self.stands = True
+            await self.late("lost")
+            self.until, self.lost = asyncio.get_running_loop().time() + STANDS, False
+
+    async def _rest(self, at: float) -> None:
+        await asyncio.sleep(max(at, self.until) - asyncio.get_running_loop().time())
 
 
 def without_its_request(made):
@@ -100,7 +222,7 @@ async def wake(made, note) -> None:
     the server's own voice filter off: with it on, silence is dropped before the model is ever read. What Whisper says of
     it is thrown away. Never a provider's hearing: that one is asked only for his own words."""
     client = getattr(made, "_client", None)
-    if os.environ.get("STT", "whisper_local") != "whisper_local" or client is None:
+    if os.environ.get("STT", "whisper_local") not in HERE or client is None:
         return
     client = getattr(client, "_real", client)  # (not through heard(): nothing was said)
     began = time.monotonic()
@@ -115,14 +237,16 @@ class FirstWords:
     """Their first words, said while she was on her way or their microphone was, come with it (LiveKit's own pre-connect
     buffer: call/ui/lib/first-words.ts, ios/Light/Sources/Call.swift), some tenths of a second before her ears open: a
     place to talk is asked for first. LiveKit drops whatever reaches closed ears, so the words wait for hers. Their
-    microphone off again meanwhile, or her ears still closed after FIRST_WORDS (every place taken): the words go."""
+    microphone off again meanwhile, or her ears still closed after FIRST_WORDS (every place taken): the words go. Words that
+    began to come and did not come whole are lost too: the page is told so (lost), once."""
 
     def __init__(self) -> None:
         self.given, self.seconds = asyncio.Event(), 0.0  # (handed to her ears, and how long they are)
         self.heard = False  # (words of theirs were heard in this room: the greeting's hold, call/agent.py they_speak_first)
 
-    def keep(self, session, room, late: bool) -> None:  # (late: their microphone was on before this, its buffer is past)
+    def keep(self, session, room, late: bool, lost=nobody) -> None:  # (late: their microphone was on before this, its buffer is past)
         early = session.room_io._pre_connect_audio_handler
+        early._max_delta_s = early._timeout  # (a busy Mac takes the microphone late: LiveKit threw away what was over 1 s old, unsaid)
         take = early.wait_for_data
         if late:
             self.given.set()
@@ -132,18 +256,40 @@ class FirstWords:
                        for t in p.track_publications.values())
 
         async def wait_for_data(track_id: str):
+            begun, frames, failed = bool(early._tasks), [], None  # (LiveKit is reading them already)
             try:
-                frames, end = await take(track_id), time.monotonic() + FIRST_WORDS
-                while frames and not session.input.audio_enabled:
+                try:
+                    frames = await take(track_id)
+                except Exception as e:  # (LiveKit notes why)
+                    if on(track_id) and (begun or early._tasks or not isinstance(e, TimeoutError)):
+                        self.telling = asyncio.create_task(lost("lost"))
+                    failed = e
+                end = time.monotonic() + FIRST_WORDS
+                while not session.input.audio_enabled:  # (with nothing in it too: what comes on the open line waits behind this)
                     if time.monotonic() > end or not on(track_id):
                         frames = []
+                        break
                     await asyncio.sleep(0.02)
+                if failed:
+                    raise failed
+                if frames:
+                    _no_gap(getattr(session.room_io, "audio_input", None))
                 self.seconds = sum(frame.duration for frame in frames)
                 return frames
             finally:
                 self.given.set()
 
         early.wait_for_data = wait_for_data
+
+
+def _no_gap(line) -> None:
+    """The open line behind kept words begins with its first sound. It runs from the moment she takes the microphone, silent
+    until the first packet; the kept words reach up to that packet, so this silence would tear what is said across it. Only
+    what already waits here, and only exact silence; the last one stays (LiveKit's queue, emptied by another hand than its
+    own, never waits again and holds her whole program)."""
+    waits = getattr(getattr(getattr(line, "_stream", None), "_queue", None), "_queue", None) or ()
+    while len(waits) > 1 and waits[0] is not None and not any(bytes(waits[0].frame.data)):
+        waits.popleft()
 
 
 def _silence(seconds: float = 0.5, rate: int = 16000) -> bytes:

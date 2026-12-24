@@ -232,6 +232,10 @@ export type InlineDial = { mode: InlineMode; posted: boolean };
 // shown on its button, and starts by itself the moment she is here. Never later than this: a microphone opening long
 // after the tap is not what was asked for. No microphone opens before a tap.
 export const KEPT_MS = 20_000; // (from the finger, by the clock on the wall: a Mac that slept meanwhile starts nothing)
+// While her ears on this Mac are still on their way, the tap and what is said meanwhile wait longer: as long as she waits
+// for one sentence herself (call/ears.py GIVEN). Past that nothing is kept, and the page says when talking works.
+export const EARS_MS = 90_000;
+export const YOU_CAN_TALK = 'You can talk now.';
 export const TOO_LATE = 'The call could not start. Try again in a moment.';
 
 // (a Mac without a voice is known as one only once this page is in its room: a tap made before then ends there, unsaid)

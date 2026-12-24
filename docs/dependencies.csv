@@ -73,6 +73,7 @@ python: Viventium AI,prometheus_client,0.26.0,Apache-2.0 AND BSD-2-Clause
 python: Viventium AI,propcache,0.5.4,Apache-2.0
 python: Viventium AI,protobuf,7.36.2,3-Clause BSD License
 python: Viventium AI,psutil,7.2.2,BSD-3-Clause
+python: Viventium AI,ptts,0.10.0,MIT OR Apache-2.0
 python: Viventium AI,pycparser,3.12,BSD-3-Clause
 python: Viventium AI,pydantic,2.14.3,MIT
 python: Viventium AI,pydantic_core,2.50.4,MIT
@@ -892,6 +893,9 @@ model,ggml-large-v3-turbo (whisper.cpp),main branch file,MIT (OpenAI and convers
 model,ggml-silero-v5.1.2 (whisper.cpp VAD),main branch file,MIT (conversion model card)
 model,livekit/turn-detector,"v1.2.2-en, v0.4.1-intl",LiveKit Model License (use only with LiveKit Agents)
 model,mlx-community/chatterbox-turbo-8bit,2f2e21a,Apache-2.0 (its model card)
+model,gradium/phonon-31m-en,a924866,Apache-2.0 (its model card)
+model,"gradium/phonon-voices, Marlowe",6eb6820,Apache-2.0 (its model card)
+model,istupakov/parakeet-tdt-0.6b-v3-onnx,14bad59,CC-BY-4.0 (its model card)
 model,mlx-community/S3TokenizerV2,e0c9886,Base CosyVoice2-0.5B is Apache-2.0. The conversion has no licence field.
 model,mflux-community/z-image-turbo-mflux-q8,4ccff28,"Apache-2.0 (its model card, inherited from Tongyi-MAI/Z-Image-Turbo)"
 model,mflux-community/qwen-image-2-1-mflux-q8,f5c8cc7 (not installed),Qwen Research License (research and evaluation only without commercial licence)

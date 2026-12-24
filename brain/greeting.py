@@ -103,6 +103,12 @@ MORE_ANSWER = (
     "so there is nothing to look up and no job to start; show them one thing: {step} Only this one thing, never a list, "
     "then one easy question to them. Nothing they already know, like which Mac this is. Your guide is only for a real "
     "question about how you work or about their privacy.")
+# The same, once their words went elsewhere or she has made an offer of her own: only an ask for more of her takes it up
+# (a "yes" to her offer means that offer). It waits so until it has been given.
+MORE_LATER = (
+    "They can still ask you for more of yourself. Unless their words now ask to see or hear more of you, or what else you "
+    "can do, answer them as you would and say nothing of this. If they do ask, there is nothing to look up and no job to "
+    "start; show them one thing: {step} Only this one thing, never a list, then one easy question to them.")
 MORE_PANEL = "one part of your panel. {lit}Say in a sentence or two of your own what it gives them. {fact}"
 MORE_LIT = "It lights up for them on its own as you answer, so say nothing of the light. "  # (where the quick check lights it)
 MORE_EFFECTS = {
@@ -111,9 +117,10 @@ MORE_EFFECTS = {
 }
 MORE_OWN = ("something you could really take off their hands right now, out of what you know of them or else something small "
             "and ordinary, offered in a sentence or two of your own.")
-# One word more for the quick check (brain/modes/hands_gate.md), added behind its question in these two turns alone
-# (Queen._hands): the check reads it, she never does. A mind that decides its own tools is not asked for the check, but in
-# these two turns it is asked beside her answer, for this one word.
+# One word more for the quick check (brain/modes/hands_gate.md), added behind its question (Queen._hands) at their first
+# words, at their answer to her question, and after that while she still has something of herself to show: the check reads
+# it, she never does. A mind that decides its own tools is not asked for the check, but in these turns it is asked beside
+# her answer, for this one word.
 OWN_WORD = (
     "own: one more word, for this once. These are the first words this person ever says to Viventium AI, which had only "
     "called out to them. Say own when they want something of their own answered, written or thought through, which "
@@ -123,6 +130,11 @@ MORE_WORD = (
     "more: one more word, for this once. Viventium AI has just offered to show them more of itself, or to get to something "
     "of theirs. Say more when the last words take up the first, or simply go along. Something they want for themselves is "
     "never more.")
+MORE_WORD_LATER = (
+    "more: one more word, for now. Say more only when the last words ask Viventium AI to show or tell them more of itself, "
+    "or what else it has or can do, or tell it to go on when it has just shown them something of itself. When it has just offered "
+    "to do something for them, a yes and a go on mean that, never more. A thanks, a question about how it works and "
+    "anything they want for themselves are never more.")
 
 
 def first_name(setup: dict) -> str:
@@ -256,15 +268,17 @@ def first_answer(setup: dict, controls: tuple[str, ...], *, written: bool = True
 
 
 def more_steps(*, voice_controls: bool, tour: bool) -> list[str]:
-    """What she has left to show once she has asked whether they want more, one at a time: Listen where she has a voice,
-    their Life folder, then one offer of help (that alone with the menu bar off)."""
-    return [*(("listen",) if voice_controls and tour else ()), *(("life",) if tour else ()), "own"]
+    """What she has left to show once she has asked whether they want more, one at a time: first one offer of help out of
+    what she knows of them (that alone with the menu bar off), then Listen where she has a voice, then their Life folder.
+    (With Listen first, that offer out of what she knows of them came last.)"""
+    return ["own", *(("listen",) if voice_controls and tour else ()), *(("life",) if tour else ())]
 
 
-def more_answer(step: str, *, lit: bool = False) -> str:
-    """Her note for their next words after that question (MORE_ANSWER), with the one thing it hands her. lit: the quick
-    check lights it in the panel; where none is asked, she tells of it in words alone."""
-    return MORE_ANSWER.format(step=MORE_PANEL.format(fact=MORE_EFFECTS[step], lit=MORE_LIT if lit else "")
+def more_answer(step: str, *, lit: bool = False, later: bool = False) -> str:
+    """Her note for their next words after that question (MORE_ANSWER), with the one thing it hands her; later: for their
+    words after those (MORE_LATER). lit: the quick check lights it in the panel; where none is asked, she tells of it in
+    words alone."""
+    return (MORE_LATER if later else MORE_ANSWER).format(step=MORE_PANEL.format(fact=MORE_EFFECTS[step], lit=MORE_LIT if lit else "")
                               if step in MORE_EFFECTS else MORE_OWN)
 
 
@@ -305,8 +319,7 @@ def first_instructions(setup: dict, *, voice: bool, tour: bool) -> str:
     """Her identity and voice first, as every other reply of hers begins (brain/queen.py character()), then the moment.
     Without them, four first greetings on clean Macs read as one product manual, nearly word for word;
     with her whole character (its core behaviours too) her Grok mind took 9 to 35 s and gave nothing 3 times in 12.
-    What Getting to know you has learned of them by then has no place in it: her first line only calls out to them, and
-    what is known comes up in her answer (FIRST_ANSWER)."""
+    What Getting to know you has learned of them by then has no place in it: her first line only calls out to them."""
     return "\n\n".join((_own(voice), first_notes(setup, voice=voice, tour=tour), FIRST_ASK))
 
 

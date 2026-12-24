@@ -2,6 +2,89 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 164 · 24 December 2026
+
+Talk to Viventium AI on every Mac now. It hears you and answers in a warm voice of its own, with no key to paste.
+
+- Every Mac hears you now, also one with 8 GB of memory.
+- No Grok? Viventium AI now speaks English with a warm voice of its own, in place of the one built into macOS.
+- Hearing takes longer than usual? Viventium AI tells you so and waits for what you said.
+- You speak right after you press Talk? On macOS 15.4 or later, the beginning of your sentence now arrives too.
+- Setup stays open until you press Done, so you can connect more than one account right there.
+- A new Mac? More gets ready side by side now.
+
+### Also in this release
+
+- You add or move something in your calendar? You can ask about it right away.
+- In your first conversation, ask to see more, and Viventium AI first offers to help you with something, often out of
+  what it already knows about you.
+- If a note says that something is a surprise, Viventium AI now takes care not to bring it up, unless you ask.
+- Voice or hearing cannot be reached while your Mac is online? The page says so, and what you type is answered.
+- Your plan is at its limit or has nothing left? Once setup is done, Viventium AI still opens and tells you what helps.
+- If you allow the microphone later in System Settings and choose Quit & Reopen, Viventium AI now opens again by itself.
+- On a Mac with 32 GB or more, an account you connect while this Mac's own AI still downloads is used at once. The
+  download goes on beside it.
+- An update now waits when you have just been talking.
+- On some Macs an update tried again and again and never went in. Several causes of that are gone now.
+- Your first chat starts with the model your account recommends today. If the account is slow to say which, that model
+  comes with the next start.
+- On a 16 or 24 GB Mac, Deep Memory now gives way to your chat and your calls. When the Mac is too slow for it, its card
+  says so, and it tries again later.
+- Nothing in your calendar for the next days? Viventium AI says so at once.
+- The notes that came with a new Life folder no longer count as something Viventium AI found out about you.
+- While it gets ready, Viventium AI uses plainer words. Beside its face stands how many tasks are running.
+- Something needs your OK, and you typed yes? Viventium AI now tells you kindly where to press.
+- Ask which voice or which AI is at work, and Viventium AI now knows it with every voice you can choose.
+- The install page now says how the first question is made: by your name alone, not from your notes.
+- Known limits:
+  - On a 16 or 24 GB Mac, Deep Memory can still slow down your very first talk.
+  - Hearing is slow, and you type what you just said? You can then get two answers.
+  - If somebody else talks in the background, their words can land in yours.
+  - The voice cannot be reached for a while? A longer reply then shows once it is finished, not word by word.
+  - Chatterbox is your voice? Right after a restart, the first reply may be written instead of spoken.
+  - In a call on the iPhone, replies are not written down when the voice cannot be reached.
+  - No Grok, and you use another language than English on a Mac with less than 24 GB of memory? You still hear the voice
+    built into macOS.
+  - A short hum near the microphone can be taken for a word such as Mm.
+  - A single short word said very quietly or from far away may not be taken.
+  - An account you connect in setup once Viventium AI is already up takes on longer jobs from the next start.
+  - Viventium AI already answers with your API key, and you then connect a plan in setup? Your chat stays on the key
+    until you change it in Settings.
+  - Viventium AI opens before you have approved a sign-in in the browser? That account is then on, but your chat does not
+    go to it by itself.
+  - You press Done while Connect still says it is getting ready? Connect that account again in Settings.
+  - On a 16 or 24 GB Mac, hearing on your Mac can take a while to get ready after an update. You can type until then.
+  - On a 16 or 24 GB Mac that is very busy during its first start, Whisper can stay gray in Settings until the next
+    update. Viventium AI hears you another way meanwhile.
+  - ChatGPT as your only account on a Mac with less than 32 GB of memory? Feelings, the summaries of your talks and,
+    without Codex, the thoughts of the Subconscious wait until you connect Claude or Grok.
+  - On a very busy Mac, a longer job can still fail now and then. Ask for it once more.
+  - A longer job on a second Claude account that you added in Settings cannot use your Chrome. Of your own Claude folder
+    it has the skills, commands and agents, not your plugins, settings or CLAUDE.md.
+  - You began with ChatGPT, nobody could take on longer jobs, and you connected Grok later in Settings? Grok does them
+    now, but Settings does not show it as ticked yet, and a tick there is refused.
+  - Did your Mac lose power in the middle of an update? Give Viventium AI some time, more on a busy Mac. It sorts that
+    out by itself.
+  - Grok can be slow at busy hours. If it takes too long to begin, Viventium AI tells you. Then ask again.
+  - Has the hello already begun? Let it finish before you speak. On your Mac, what you say during it is not heard yet.
+  - Talk in the menu bar does not keep your first words while local speech is still getting ready.
+  - Hearing takes longer than a minute and a half to get ready after you pressed Talk? Press Talk again and repeat what
+    you said.
+  - On a call with online hearing, a long time offline can still end the call. Close the window and open it again.
+  - Grok as your only account? The deeper feeling usually shows on the face a little later.
+  - Do you chat with the AI on your Mac? The face reacts to what you say only after the answer.
+  - You may still hear one result twice now and then, or see the link to a file twice.
+  - On an older build, and this update has not come? Close the window, then open Viventium AI once more.
+  - Two copies of version 0.5.1 open? Both close during the update. Open Viventium AI once and you are set.
+  - macOS may say software from "xPerfect.ai" can run in the background. That is Viventium AI: xPerfect.ai is the name
+    on its signing certificate.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then
+    twice for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - On a busy Mac, a face you pick can take a moment to show on the other device. The last one you picked stays.
+  - A reminder can come late.
+  - Your Wi-Fi goes off while you talk in the window? The change to the model on your Mac can still take a while.
+
 ## 0.5.3 · release 163 · 23 December 2026
 
 A new Mac is ready to talk sooner, and Viventium AI no longer signs you out of Codex.

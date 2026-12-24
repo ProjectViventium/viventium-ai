@@ -10,6 +10,8 @@ const LOOK_AGAIN_MS = 30_000;
 
 /** Her ears cannot start here: only then is there nothing to wait for. Anything else said about them passes by itself. */
 export const NO_HEARING = 'Local speech could not start. You can still type.';
+/** Her ears on this Mac are on their way: a first start loads their files, which takes a minute or more. */
+export const HEARING_COMES = 'Getting local speech ready. You can type now.';
 export const Hearing = createContext('');
 export function useHearing() {
   return useContext(Hearing);
@@ -17,6 +19,7 @@ export function useHearing() {
 
 interface CallStatus {
   down: boolean;
+  why: string;
   phone: boolean;
   backup: boolean;
   hearing: string;
@@ -25,6 +28,7 @@ interface CallStatus {
 export function useCallStatus(connection: string) {
   const [seen, setSeen] = useState<CallStatus>({
     down: false,
+    why: '',
     phone: false,
     backup: false,
     hearing: 'Checking microphone availability…',
@@ -52,10 +56,11 @@ export function useCallStatus(connection: string) {
           said.hearing === 'failed'
             ? NO_HEARING
             : said.hearing === 'preparing'
-              ? 'Getting local speech ready. You can type now.'
+              ? HEARING_COMES
               : '';
         setSeen({
           down: said.mind === 'down',
+          why: typeof said.why === 'string' ? said.why : '',
           phone: said.here === 'phone',
           backup: said.backup === true,
           hearing,
@@ -87,25 +92,38 @@ export function useCallStatus(connection: string) {
 
 // The start found her mind cannot answer until something is changed (a clean Mac: the page said nothing of it
 // until something was typed): one plain line at the top, its advice a link to Settings at Brain, where another is
-// chosen; on a paired phone, where Settings does not open, the same advice for the Mac. Nothing more.
-export function MindLine({ down, phone, backup }: CallStatus) {
-  if (!down && !backup) return null;
+// chosen; on a paired phone, where Settings does not open, the same advice for the Mac. Nothing more. Refused by its
+// provider (a plan that ran out), the start's own sentence stands there, the one her channels say, and leads to Accounts.
+export function MindLine({ down, why, phone, backup }: CallStatus) {
+  const out = down || !!why;
+  if (!out && !backup) return null;
   // (on the page's own ground, as the bar below is: a message scrolled under it never shows through its words; above her
   // presence, and clear of the header's corners)
   return (
     <div className="pointer-events-none relative z-10 flex justify-center px-4 pt-2">
       <p
-        role={down ? 'alert' : 'status'}
-        data-mind-down={down || undefined}
+        role={out ? 'alert' : 'status'}
+        data-mind-down={out || undefined}
         className="text-muted-foreground bg-background max-w-md rounded-xl px-3 py-1 text-center text-xs leading-4 md:text-sm md:leading-5"
       >
-        {!down ? (
+        {why ? (
+          phone ? (
+            why.replace(/ Accounts\.$/, ' Accounts on your Mac.')
+          ) : (
+            <Link
+              href="/settings#accounts"
+              className="text-foreground pointer-events-auto underline-offset-4 hover:underline"
+            >
+              {why}
+            </Link>
+          )
+        ) : !down ? (
           // (fallbacks are named when they take over: this phone came by the home Wi-Fi's address, not Tailscale)
           'Using your home Wi-Fi address, not Tailscale.'
         ) : (
           <>Viventium AI&apos;s mind is not answering. </>
         )}
-        {!down ? null : phone ? (
+        {why || !down ? null : phone ? (
           'On your Mac, choose another Conscious mind in Settings, Brain.'
         ) : (
           <Link
