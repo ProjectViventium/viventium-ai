@@ -48,6 +48,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import inspect
 import json
 import logging
@@ -146,6 +147,7 @@ def from_finds(words: str, found: list[dict]) -> str:
 TURN_CHARS = 100000
 ONLINE_TURN_CHARS = 300000
 BACKGROUND_CHARS = 16000  # the conversation before the turn, at most: every line at least as its excerpt
+NEAR, NEAR_NOW = 40, 8  # how many of its last lines have that room first (NEAR_NOW: an early look, and her one word)
 THOUGHT_CHARS = 2400  # a thought handed to her, at most (longer: its excerpt, with where all of it is)
 HAD_CHARS = 8000  # her earlier thoughts a part is shown, the newest whole within this (and how many more there are)
 WAIT = {"mac": 240.0, "helpers": 90.0, "worker": 900.0}  # one cortex's run, at most
@@ -214,6 +216,7 @@ class Turn:
     # the Worker results among them come with them
     refs: list = field(default_factory=list)  # each talk line's row in the record ({"row", "digest"}, None: not one of
     # the record): what they ask to forget meanwhile is taken out when each part is asked (Subconscious.standing)
+    older: bool = False  # the record has messages from before these, which her own context does not hold (part_missing)
 
 
 def local(env=None) -> bool:
@@ -349,6 +352,16 @@ def turn_room(where: Place) -> int:
     return TURN_CHARS
 
 
+def talk_room(where: Place) -> int:
+    """How much of the conversation before the turn a part on this place is given in all when older lines are added to the
+    last ones (_background): this Mac's own model may have a window of 8,192 tokens, and its finds, its thinking and its
+    answer need most of it."""
+    from core import helpers, relationship
+    if where.kind == "mac" or where.kind == "helpers" and "mac" in {kind for kind, _ in helpers.routes()}:
+        return relationship.room_for(int(os.environ.get("LOCAL_CONTEXT") or 65536))
+    return BACKGROUND_CHARS
+
+
 # -- What a part reads --
 
 RESULT = "worker"  # a Worker result she was given (the record's own role for it, core/relationship)
@@ -405,6 +418,47 @@ def transcript(talk: list[tuple[str, str]], room: int = BACKGROUND_CHARS, theirs
     return _shown(talk, room, theirs_first, seen, at)[0]
 
 
+def _background(talk: list[tuple[str, str]], near: int, room: int, seen: list | None = None) -> tuple[str, bool, bool]:
+    """The conversation before the turn, as far as its letters fit: its last `near` lines first, as if there were no older
+    ones; the older ones in what that leaves of `room`, from the newest back (a line's name takes room only where the line
+    is given: counted for every line there is, hundreds of them left none for their words). Its text, whether every line
+    given is whole, and whether its beginning is missing."""
+    from core import relationship
+    start, shown = _start(talk, near), []
+    text, whole = _shown(talk[start:], BACKGROUND_CHARS, seen=shown, at=start)
+    gone = len(shown) < sum(bool(words.strip()) for _, words in talk[start:])
+    at, left = start, min(room, BACKGROUND_CHARS) - len(text) - 1
+    room = left
+    while at and not gone:
+        role, words = talk[at - 1]
+        if words := words.strip():
+            left -= len(_line(role, "")) + 1 + min(len(words), relationship.SHOWN_AT_LEAST)
+            if left < 0:
+                gone = True
+                break
+        at -= 1
+    if at < start:
+        before = []
+        older, all_whole = _shown(talk[at:start], room, seen=before, at=at)
+        text, whole, shown = "\n".join(filter(None, (older, text))), whole and all_whole, before + shown
+    if seen is not None:
+        seen.extend(shown)
+    return text, whole, gone
+
+
+def part_missing(whole: bool, gone: bool, record: bool = False) -> str:
+    """Said with a conversation a part does not get all of, "" when it has all of it. Untold, a part took the lines it
+    was given for the whole talk: it found nothing of what they had said earlier, handed back that they never said it,
+    and she took back an answer that was right. It says where the gap is: what was or was not said just now can still
+    be judged. record: this part can open files, so it is told where every message is kept."""
+    from core import life
+    says = ["its beginning is missing: what you do not find may have been said before the first line here, so never conclude "
+            "from this that it was never said"] if gone else []
+    if record and (gone or not whole):
+        says.append(f"every message is kept, word for word, as it stands now, in {life.record_where()}")
+    return f" ({'; '.join(says)})" if says else ""
+
+
 def split(talk: list[tuple[str, str]], count: int = 0) -> tuple[list, list]:
     """The conversation before the turn that just ended, and that turn (their words, one message or several, and her
     answer). count: how many of the last lines of theirs and hers are the turns that just ended (several, after a
@@ -445,21 +499,20 @@ def _had_lines(had: list | tuple, room: int = HAD_CHARS, prefix: str = "- ", see
 
 
 def conversation(talk: list[tuple[str, str]], subject: str, had: list | tuple = (), room: int = TURN_CHARS,
-                 count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False) -> str:
+                 count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False,
+                 older: bool = False, back: int = BACKGROUND_CHARS, record: bool = True) -> str:
     """The conversation as a part is given it: what came before, for background, the thoughts Viventium already had in
     it, then the turn that just ended, on its own, their words first and whole. In one block, with "the last two lines are
     the turn that just ended", Qwen 3.6 drifted to older turns: the coordinator missed a wrong
     number (3 of 4 caught) and Reality check, asked about a plan, corrected an older answer; given the turn on its own,
     4 of 4 and 3 of 3 (tests/subconscious_eval.py). seen, seen_had: filled with the index in talk of every line it shows
-    and with every earlier thought it shows (what a thought made from it depends on)."""
-    from core import life
+    and with every earlier thought it shows (what a thought made from it depends on). older: Turn.older; back: talk_room;
+    record: part_missing's."""
     before, turn = split(talk, count)
     parts = []
-    if before:
-        text, complete = _shown(before, BACKGROUND_CHARS, seen=seen)
-        parts.append("The conversation before it, for background" + (
-            "" if complete else f" (every message is kept, word for word, as it stands now, in {life.record_where()})")
-            + f":\n{text}")
+    if before or older:
+        text, whole, gone = _background(before, NEAR_NOW if just_said else NEAR, back, seen)
+        parts.append(f"The conversation before it, for background{part_missing(whole, gone or older, record)}:\n{text or '(none of it)'}")
     if had:
         parts.append("Viventium's own earlier thoughts in this conversation, each marked said or kept in mind:\n"
                      + _had_lines(had, seen=seen_had))
@@ -499,7 +552,8 @@ def thought_of(text: str) -> str:
 
 
 def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None, had: list | tuple = (),
-             count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False) -> str:
+             count: int = 0, seen: list | None = None, seen_had: list | None = None, just_said: bool = False,
+             older: bool = False) -> str:
     from core import clock, life
     parts = []
     if found is not None and not getattr(found, "answered", True):  # (it could not search: never "found nothing")
@@ -521,17 +575,21 @@ def _context(where: Place, talk: list[tuple[str, str]], found: list[dict] | None
             parts.append(note)
     except life.Unreadable as e:
         parts.append(f"(What the user changed in their memory cannot be read: {e}.)")
-    parts.append(conversation(talk, "your subject", had, turn_room(where), count, seen, seen_had, just_said))
+    parts.append(conversation(talk, "your subject", had, turn_room(where), count, seen, seen_had, just_said, older,
+                              talk_room(where), where.kind == "worker"))
     return "\n\n".join(parts)
 
 
-def gate_words(told: str, talk: list[tuple[str, str]], thoughts: list, earlier: list | tuple = ()) -> str:
+def gate_words(told: str, talk: list[tuple[str, str]], thoughts: list, earlier: list | tuple = (), older: bool = False,
+               back: int = BACKGROUND_CHARS) -> str:
     """What her one-word question is asked when thoughts reach her (Queen._continue, brain/modes/surfacing_gate.md):
     what she is told about them, the recent conversation (before, each line was cut at 400 characters, so a caution
     she had already given further on looked new), the thoughts she already had in this conversation, each marked said
-    or kept (one she said is no news; one she kept may matter now), and the thoughts now."""
+    or kept (one she said is no news; one she kept may matter now), and the thoughts now. older: as Turn.older; back:
+    her mind's room for the talk."""
+    text, whole, gone = _background(talk, NEAR_NOW, back)
     parts = [f"What Viventium is told about its own background thoughts:\n{told}",
-             f"Its recent conversation:\n{transcript(talk) or '(none yet)'}"]
+             f"Its recent conversation{part_missing(whole, gone or older)}:\n{text or '(none yet)'}"]
     if earlier:
         parts.append("Its earlier background thoughts in this conversation, each marked said or kept in mind:\n"
                      + _had_lines(earlier, prefix=""))
@@ -726,6 +784,17 @@ def too_slow(days: bool, thinks: bool = False, env=None) -> bool:
     return not found["read"] or not found["write"] or read / found["read"] + write / found["write"] > wait
 
 
+def not_here_yet(env=None) -> bool:
+    """Whether a small Mac's own model, there for her optional thoughts alone (MEMORY_CORTEX=mac), is not on this Mac yet:
+    its download comes last, behind all she needs to talk. Asked now it could only refuse."""
+    env = os.environ if env is None else env
+    if env.get("MEMORY_CORTEX") != "mac" or local(env):
+        return False
+    from settings import install
+    model = env.get("MEMORY_MODEL") or "qwen3.6:latest"
+    return install.kind(model) == "model" and not install.installed(model)  # (a name of another form is asked, as ever)
+
+
 async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, json_out: bool, busy,
                quiet, room: int = THINK_ROOM, temperature: float = 0.3, whole: bool = False,
                cut: bool = False, sampling: dict | None = None) -> tuple[str, str]:
@@ -742,6 +811,8 @@ async def _mac(where: Place, system: str, user, max_tokens: int, wait: float, js
     url = os.environ.get("MEMORY_URL")
     if not url:
         return "", "no_place"
+    if not_here_yet():  # (nothing is waited for: neither her turn's end nor the server)
+        return "", "not_here_yet"
     import openai
     body = {"model": os.environ.get("MEMORY_MODEL") or "qwen3.6:latest",
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": ""}],
@@ -1445,8 +1516,8 @@ def thoughts_file():
     return STATE_ROOT / "core" / "subconscious-thoughts.jsonl"
 
 
-THOUGHTS_READ = 256 * 1024  # bytes a call or chat start reads of her thoughts: their tail, far more than it carries
-THOUGHTS_KEPT = 1024 * 1024  # the file is cut back to its latest this many bytes whenever it grows to twice that
+THOUGHTS_READ = 1024 * 1024  # bytes a call or chat start reads of her thoughts: their tail, far more than it carries
+THOUGHTS_KEPT = 4 * 1024 * 1024  # the file is cut back to its latest this many bytes whenever it grows to twice that
 
 
 def _keep_thought(entry: dict) -> None:
@@ -1585,7 +1656,7 @@ class Subconscious:
         if not gone and all(word is None for word in now):
             return turn, False
         return Turn(words=turn.words, reply=turn.reply, talk=talk, number=turn.number, covers=list(turn.covers),
-                    count=count if turn.count else 0, refs=refs), gone
+                    count=count if turn.count else 0, refs=refs, older=turn.older), gone
 
     def stands(self, refs: list) -> bool:
         """Whether every row these were made from still stands (none they asked to forget since)."""
@@ -1840,7 +1911,8 @@ class Subconscious:
 
             def user() -> str:  # (made when it is asked, as the conversation stands by their change list then)
                 now, seen = self.standing(turn)[0], []
-                text = conversation(now.talk, "the one to judge", self.kept(had), turn_room(where), now.count, seen)
+                text = conversation(now.talk, "the one to judge", self.kept(had), turn_room(where), now.count, seen,
+                                    older=now.older, back=talk_room(where), record=where.kind == "worker")
                 read["refs"] = [now.refs[i] for i in seen if i < len(now.refs) and now.refs[i]]
                 return text
             async def asked_there() -> tuple[str, str]:
@@ -1893,7 +1965,8 @@ class Subconscious:
             with self._steerable(f"Cortex: {cortex['name']} (what to look for)", turn, rows):
                 text, how = await ask(looks_place(where, cortex), cortex["looks_for"].strip(),
                                       lambda: _context(where, self.standing(turn)[0].talk, None, (),
-                                                       self.standing(turn)[0].count, just_said=judging is not None),
+                                                       self.standing(turn)[0].count, just_said=judging is not None,
+                                                       older=turn.older),
                                       name=f"Cortex: {cortex['name']} (what to look for)", max_tokens=LOOKS_ROOM,
                                       wait=WAIT.get(where.kind, WAIT["mac"]), busy=self.busy, quiet=self.quiet, ran=ran0,
                                       beside=True)
@@ -1933,7 +2006,8 @@ class Subconscious:
 
         def user() -> str:  # (made when it is asked, as the conversation stands by their change list then)
             now, seen, seen_had = self.standing(turn)[0], [], []
-            text = _context(where, now.talk, found, self.kept(had), now.count, seen, seen_had, just_said=judging is not None)
+            text = _context(where, now.talk, found, self.kept(had), now.count, seen, seen_had, just_said=judging is not None,
+                            older=now.older)
             # (what its thought is made from: the rows its words showed, whole or as their excerpt, and those of the
             # earlier thoughts they showed; never the lines the room left out)
             refs = [now.refs[i] for i in seen if i < len(now.refs) and now.refs[i]]
@@ -2070,12 +2144,22 @@ def searches_of(text: str) -> list[str]:
     return [line for line in lines if line and line.strip(".").upper() != "NOTHING"][:3]
 
 
+# Notes an earlier version began a Life folder with, which life-template words or places otherwise now: each one's SHA-256.
+SHIPPED_BEFORE = {
+    "Communications/README.md": "16addb180605ca54bf36f386c29cddc9c3071e7c1458c432880c5023378654f5",
+    "Communications/Wing_Mode/README.md": "439141146da43d99274f39815908899fdaac5468c4f45abcb10dcc2e87e8adb1",
+    "Communications/Listen_Only/README.md": "eab8d13e55ef82b130081fd4d0bca55a24849b1da545376cdc2fba4d0f9241c2",
+    "Memory/Conversations/_template/CONVERSATION_SUMMARY.md": "a59c3813e35087656b22eec4bd8fd556e686a753f28e0aea310047cd3b435a6e",
+}
+
+
 def _shipped(path: str) -> bool:
-    """Whether a note in their Life is, to the byte, still the one the folder started with (life-template): our words on
-    how the folder is laid out, never a memory of theirs."""
+    """Whether a note in their Life is, to the byte, still the one the folder started with (life-template now, or as an
+    earlier version had it): our words on how the folder is laid out, never a memory of theirs."""
     from core import life
     try:
-        return (life.ROOT / "life-template" / path).read_bytes() == (life.life() / path).read_bytes()
+        note = (life.life() / path).read_bytes()
+        return hashlib.sha256(note).hexdigest() == SHIPPED_BEFORE.get(path) or (life.ROOT / "life-template" / path).read_bytes() == note
     except (OSError, ValueError, TypeError):
         return False
 
@@ -2124,7 +2208,7 @@ _PART: ContextVar[dict | None] = ContextVar("subconscious_part", default=None)  
 STEER_KEPT = 20  # their newest messages kept for a part not dispatched yet (Subconscious._said)
 
 
-def words_turn(lines: list, words: str, number: int) -> Turn:
+def words_turn(lines: list, words: str, number: int, older: bool = False) -> Turn:
     """The turn as their words arrive (Subconscious.early): the conversation so far, each line with its row in the
     record (as the mind's own _lines give them: role, words, ref, ...), then their words, which end it."""
     talk, refs = [(line[0], line[1]) for line in lines], [line[2] for line in lines]
@@ -2132,17 +2216,19 @@ def words_turn(lines: list, words: str, number: int) -> Turn:
         talk, refs = talk + [("user", words)], refs + [None]
     newest = 0  # (their messages in a row since hers; a Worker result among them comes with them, never counted)
     for role, _ in reversed(talk):
+        if newest == NEAR_NOW:  # (an hour in which she only listened is no one turn: what is older is background)
+            break
         if role == "user":
             newest += 1
         elif role != RESULT:
             break
-    return Turn(words=words, reply="", talk=talk, number=number, count=max(1, newest), refs=refs)
+    return Turn(words=words, reply="", talk=talk, number=number, count=max(1, newest), refs=refs, older=older)
 
 
 def _merged(old: Turn, new: Turn) -> Turn:
     """A turn that ended while an earlier one still waited for its round: one round reads both as the turns that just
     ended (the earlier one's messages come right before the newer one's in its conversation)."""
     own = new.count or ended(new.talk)
-    count = min(len(said(new.talk)), own + (old.count or ended(old.talk)))
+    count = min(NEAR, len(said(new.talk)), own + (old.count or ended(old.talk)))
     return Turn(words=new.words, reply=new.reply, talk=new.talk, number=new.number, covers=[*old.covers, old.number],
-                count=count, refs=list(new.refs))
+                count=count, refs=list(new.refs), older=new.older)

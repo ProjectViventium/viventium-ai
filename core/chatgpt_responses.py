@@ -171,6 +171,16 @@ async def _pause(grant, headers=None, code=None):
         await asyncio.to_thread(sign_in.connection.pause, grant, seconds, usage=code == sign_in.USAGE_CODE)
 
 
+async def _stopped(admission, grant, status, headers=None, code=None):
+    """A failure of the plan: paused while limited, and its health kept. Not for the first look at their notes: it is asked
+    beside her first hello, and what is said to it is no word on her chat."""
+    if admission is not None and admission.purpose == auth.Purpose.FIRST_LOOK:
+        return
+    if status == 429:
+        await _pause(grant, headers, code)
+    await asyncio.to_thread(_health, status)
+
+
 class _Stream:
     def __init__(self, stream, grant, names, admission=None, *, helper=False):
         self.stream = stream
@@ -201,9 +211,7 @@ class _Stream:
     async def _failed(self, code):
         """The plan's own failure, by its documented code: paused while limited, its health said, and the person told."""
         status = STREAM_STATUS.get(code, -1)
-        if status == 429:
-            await _pause(self.grant, code=code)
-        await asyncio.to_thread(_health, status)
+        await _stopped(self.admission, self.grant, status, code=code)
         if status == 401:
             # Prepare the next request. The current turn may have shown text.
             with suppress(sign_in.SignInError):
@@ -385,9 +393,7 @@ def client(*, purpose=None):
             except openai.APIStatusError as error:
                 if error.status_code == 401 and attempt == 0:
                     continue
-                if error.status_code == 429:
-                    await _pause(grant, error.response.headers, error.code)
-                await asyncio.to_thread(_health, error.status_code)
+                await _stopped(admission, grant, error.status_code, error.response.headers, error.code)
                 shaped = _error(error.status_code, error.code, error.request_id, error.body)
                 raise _scrubbed(shaped, grant.token) from None
             except (httpx.TimeoutException, openai.APITimeoutError):

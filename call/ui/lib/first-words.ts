@@ -16,14 +16,14 @@ export type FirstWords = {
   drop: () => void; // taken back, Quiet, or no start: thrown away, the microphone closed
 };
 
-// (the one form of it her agent reads; a browser without it starts the microphone once she is here, as before)
-const readable =
+// (the one form of it her agent reads; a browser without it starts the microphone once she is here, and keeps nothing before)
+export const KEEPS =
   typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported('audio/webm;codecs=opus');
 
 // What the page's room opens every microphone with: one channel (two would be played to her at half speed), and the
 // same buffer for the moment between its opening and her hearing it.
 export const ONE_CHANNEL = { channelCount: 1 };
-export const EARLY = readable ? { preConnectBuffer: true } : {};
+export const EARLY = KEEPS ? { preConnectBuffer: true } : {};
 
 // What waited goes to her whole, in the Mac app's own window too. That is WebKit: it cannot walk through a stream as LiveKit
 // does, so there the parcel was opened, never filled and never closed, nothing said early reached her, and she sat out her
@@ -151,9 +151,10 @@ export function endsAsSheListens(
 }
 
 export function firstWords(
-  me: Pick<LocalParticipant, 'createTracks' | 'publishTrack' | 'unpublishTrack'>
+  me: Pick<LocalParticipant, 'createTracks' | 'publishTrack' | 'unpublishTrack'>,
+  opens?: (track?: LocalAudioTrack) => void // (the microphone this page keeps for her, and nothing once it is thrown away)
 ): FirstWords {
-  let over = !readable;
+  let over = !KEEPS;
   let track: LocalAudioTrack | undefined;
   const opened = over
     ? Promise.resolve()
@@ -172,12 +173,14 @@ export function firstWords(
           clearTimeout(
             (track as unknown as { autoStopPreConnectBuffer?: number }).autoStopPreConnectBuffer
           );
+          opens?.(track);
         })
         .catch(() => undefined); // (blocked or gone: the microphone's own start, once she is here, says why)
   const drop = () => {
     over = true;
     if (track) ends.call(track);
     track?.stop();
+    if (track) opens?.();
     track = undefined;
   };
   return {

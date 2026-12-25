@@ -405,8 +405,9 @@ export function Check({
       data-on={on}
       whileTap={disabled ? undefined : { scale: 0.88 }}
       onClick={(e) => {
+        if (disabled) return; // (the row it stands in says where a press leads)
         e.stopPropagation();
-        if (!disabled) onChange();
+        onChange();
       }}
     >
       <AnimatePresence initial={false}>
@@ -452,7 +453,10 @@ export function Play({
     playing?.pause();
     const a = (audio.current ??= new Audio(`/samples/${sample}.wav${by ? `?by=${by}` : ''}`));
     a.currentTime = 0;
-    a.onended = a.onpause = () => setOn(false);
+    a.onended = a.onpause = () => {
+      setOn(false);
+      if (sample === 'mac') audio.current = null; // (this Mac's own voice may be another one at the next press)
+    };
     a.onplay = () => setOn(true);
     a.onplaying = () => setWaiting(false);
     a.onerror = () => {

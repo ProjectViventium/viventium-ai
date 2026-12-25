@@ -37,6 +37,8 @@ from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
+from core.paths import data
+
 CORE_NAME = "viventium-light-core.md"
 CORE_MAX_AGE_H = 24
 CORE_LEARN_H = 1        # after a new conversation, the core relearns once it is this old
@@ -358,6 +360,9 @@ def record_change(entry: dict, turn: Turn | None = None) -> None:
         if written != len(line):
             os.ftruncate(f.fileno(), start)
             raise OSError("the change list could not be written whole")
+        for name in ("last-seen", "last-seen.part"):  # (her window's picture of the conversation may show it: tools/menubar/main.swift)
+            with contextlib.suppress(OSError):
+                data(f"window/{name}").unlink()
         try:
             os.fsync(f.fileno())
         except OSError as e:
@@ -408,11 +413,15 @@ def _day(at: float) -> str:
 
 @functools.lru_cache(maxsize=256)
 def words_pattern(words: str, any_case: bool = True) -> re.Pattern:
-    """These exact words, never inside a longer word ("cat" is not in "category")."""
-    body = re.escape(words)
-    if re.match(r"\w", words[:1]):
+    """These exact words, never inside a longer word ("cat" is not in "category"), whatever space stands between them (two
+    behind a full stop, a tab, a line's end, the narrow one in "2:00 PM")."""
+    words = words.split()
+    if not words:
+        return re.compile(r"(?!)")  # (nothing said is nowhere)
+    body = r"\s+".join(map(re.escape, words))
+    if re.match(r"\w", words[0][:1]):
         body = r"(?<!\w)" + body
-    if re.match(r"\w", words[-1:]):
+    if re.match(r"\w", words[-1][-1:]):
         body += r"(?!\w)"
     return re.compile(body, re.IGNORECASE if any_case else 0)
 

@@ -20,7 +20,7 @@ body {
   height: calc(100dvh - var(--vx-bar));
 }
 /* A joining that works is not seen, and takes no room, so nothing moves when it is over: every control works meanwhile
-   (lib/native-call.ts whenHere). It is said once it has taken ten seconds (data-late), a problem at once. */
+   (lib/native-call.ts whenHere). What it says, and when: hooks/use-joining.ts. */
 .vx-connect:not([data-problem], [data-late]) {
   position: absolute;
   width: 1px;
@@ -86,6 +86,24 @@ body {
       .vx-colors *
     ) {
     scale: 0.97;
+  }
+  /* ...and keeps its own place for the pointer meanwhile: 3 % of a wide row is 16 px at each end, and a press there
+     would let go beside it and do nothing. As much as it lost and no more; under what stands in it, so a button inside
+     keeps its own press; weaker than any class, so a target of its own (.vs-check) stays. A link only where it is a
+     whole tile, never one in a text; nor a button whose words stand there (her code block's own). */
+  :where(
+    :is(button, [role='button'], [role='tab'], [role='switch'], a.vsx-door):not(
+        [data-streamdown]
+      ):active
+  )::after {
+    content: '';
+    position: absolute;
+    inset: -1.54%;
+    z-index: -1;
+  }
+  /* (one with a spring of its own, whileTap, steps in twice) */
+  :where(button[style*='scale(']:active)::after {
+    inset: -4.5%;
   }
 }
 .vx-colors button:focus-visible {

@@ -133,7 +133,7 @@ export function AgentTrackToggle({
     () => (isControlled ? pressed : uncontrolledPressed) ?? false,
     [isControlled, pressed, uncontrolledPressed]
   );
-  const waits = useLate(pending, 2000); // (simply on at the tap: that it still waits is shown only once it takes long)
+  const waits = useLate(pending && source !== Track.Source.Microphone, 2000); // (the microphone is simply on at the tap)
   const IconComponent = getSourceIcon(source as Track.Source, resolvedPressed, waits);
   const handlePressedChange = (nextPressed: boolean) => {
     if (!isControlled) {

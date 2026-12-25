@@ -27,6 +27,7 @@ import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
 import { EARLY, ONE_CHANNEL, endsAsSheListens } from '@/lib/first-words';
 import { JOINS, askedAnew } from '@/lib/joins';
+import { keepPass, keptAlone, keptPass } from '@/lib/kept-pass';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { holdMicrophoneWish, opensAnew, sayMicrophoneGone } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
@@ -78,23 +79,6 @@ const AWAY_MS = 30 * 60 * 1000;
 // settings restart back, and a restart may be what fixes it) and says so, with one way to ask again.
 const MOST_FAILURES = 3;
 
-const PASS_KEY = 'viv.pass';
-const keptPass = () => {
-  try {
-    return (nativePair() && window.localStorage.getItem(PASS_KEY)) || '';
-  } catch {
-    return '';
-  }
-};
-const keepPass = (pass: string) => {
-  try {
-    if (!nativePair()) return;
-    if (pass) window.localStorage.setItem(PASS_KEY, pass);
-    else window.localStorage.removeItem(PASS_KEY);
-  } catch {
-    // (only this page's own return then)
-  }
-};
 const returning = (pass: string): Record<string, string> => (pass ? { 'X-Viv-Pass': pass } : {});
 
 function AppSetup(at: {
@@ -125,15 +109,15 @@ export function App({
 }: AppProps) {
   // Her room, to come back to: the pass this page was last given. While she waits there (app/api/token KEPT), a return is
   // the same room; a room she left or could not answer in is never asked for again.
-  // iOS may throw a sleeping page away: the app's next page then comes back to the same room too. A page that closes or
-  // reloads says goodbye, and leaves nothing to come back to.
+  // The app's next page comes back to the same room too, where the one before ended without a goodbye (lib/kept-pass.ts).
+  // A page that closes or reloads says goodbye, and leaves nothing to come back to.
   const pass = useRef('');
   useEffect(() => {
-    if (!nativePair()) return;
     const goodbye = () => keepPass('');
     window.addEventListener('pagehide', goodbye);
     return () => window.removeEventListener('pagehide', goodbye);
   }, []);
+  useEffect(() => keptAlone(() => pass.current), []);
   const waits = useRef(false); // (a conversation of this Mac waits for the page that joins now: lib/joins.ts)
   const tokenSource = useMemo(() => {
     if (tokenServerId) return TokenSource.developmentTokenServer(tokenServerId);
@@ -254,6 +238,7 @@ export function App({
   useEffect(() => {
     if (!away || connectionState !== 'connected') return;
     const over = window.setTimeout(() => {
+      window.vivAsLeft = false;
       forget();
       void end();
     }, AWAY_MS);
@@ -369,7 +354,7 @@ export function App({
         }, AGAIN_MS);
         return;
       }
-      setProblem('Viventium AI could not answer. Try now, or open Settings.');
+      setProblem(SAY.lost);
       return;
     }
     // A single timer owns both startup retries and reconnects. An explicit retry replaces
@@ -397,6 +382,8 @@ export function App({
       const said = await ready(true, {
         microphone: async () => undefined, // (asked for only when the user turns it on, or once after her very first hello: lib/first-hello.ts)
         claim: async () => {
+          // (asked with its own place from the first moment: without it, the conversation it comes back to counts as another's)
+          pass.current ||= keptPass();
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
           const probe = await fetch('/api/token', {
             cache: 'no-store',

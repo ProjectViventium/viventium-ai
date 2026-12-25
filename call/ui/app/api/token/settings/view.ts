@@ -9,8 +9,12 @@ const id = (x: unknown): x is string => typeof x === 'string' && x.length > 0 &&
 const keys = (x: Record<string, unknown>, ...names: string[]) =>
   Object.keys(x).every((k) => names.includes(k));
 export function permitted(change: unknown): boolean {
-  if (!object(change) || Object.keys(change).length !== 1) return false;
-  const [[kind, x]] = Object.entries(change);
+  if (!object(change)) return false;
+  // (the Workers the page showed go with the list pressed there, and with nothing else)
+  const { had, ...asked } = change;
+  if ('had' in change && !('hands' in asked && Array.isArray(had) && had.every(id))) return false;
+  if (Object.keys(asked).length !== 1) return false;
+  const [[kind, x]] = Object.entries(asked);
   switch (kind) {
     case 'profile':
     case 'nature':

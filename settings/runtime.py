@@ -228,17 +228,20 @@ SIGN_IN_WAIT = float(os.environ.get("VX_SIGN_IN_WAIT") or 600)
 
 
 @contextlib.contextmanager
-def locked(name: str, *, wait: bool = True):
+def locked(name: str, *, wait: float = True):
     """One at a time across every process of hers that changes this (each page click is a process of its own). A
-    caller that must not wait (wait=False) gets None when another holds it, and checks for it."""
+    caller that must not wait (wait=False), or only so many seconds, gets None when another holds it, and checks for it."""
     with private_open(LOGS / f"{name}.lock", "a") as handle:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
-        except BlockingIOError:
-            if wait:
-                raise
-            yield None
-            return
+        until = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if wait is True else fcntl.LOCK_NB))
+                break
+            except BlockingIOError:
+                if time.monotonic() >= until:
+                    yield None
+                    return
+                time.sleep(0.05)
         try:
             yield handle
         finally:
@@ -449,6 +452,7 @@ def _signing() -> Path:
 
 LOGIN_FOR = 900.0  # s a harness's own login may wait for the person in their browser (worker_sign_in_done)
 SIGNING_FOR = 300.0  # s such a sign-in is looked at afresh at every look, until it is signed in
+PATIENT = 20  # s a sign-in's own program, or the Keychain, may take where nobody waits at a page for its answer
 _cache_lock = threading.Lock()  # (one look asks two sign-ins at once; each keeps its answer in the same file)
 
 
@@ -479,15 +483,16 @@ def recheck(plan: str) -> None:
                     private_write(path, json.dumps({k: v for k, v in known.items() if not mine(k)}))
 
 
-def signed_in(name: str, *, setup: bool = False) -> bool:
+def signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool:
     """Whether a Worker harness is signed in, asked of its own CLI (remembered for a minute: the page asks often; asked
     afresh while a sign-in started here is under way). A harness whose CLI has no sign-in status to tell (Grok Build:
-    core/harness_status) is never asked: its answer could only be no (before, `grok models` went to xAI at every look)."""
+    core/harness_status) is never asked: its answer could only be no (before, `grok models` went to xAI at every look).
+    `patient`: a look that gave no answer in time is taken again, with PATIENT seconds."""
     if OFFLINE or BENCH:
         return name in os.environ.get("VX_SETTINGS_SIGNED_IN", "").split()
     if connection(name, 0) != Connection.CONNECTED:
         return False
-    return asked(("signed_in", name, setup), lambda: _signed_in(name, setup=setup))
+    return asked(("signed_in", name, setup, patient), lambda: _signed_in(name, setup=setup, patient=patient))
 
 
 def known_out(name: str) -> bool:
@@ -520,7 +525,7 @@ def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subpro
     return asked(("tool", tool, *args, env.get("HOME", ""), env.get("CLAUDE_CONFIG_DIR", "")), ran)
 
 
-def _signed_in(name: str, *, setup: bool = False) -> bool:
+def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool:
     spec, waiting = catalog.SIGN_INS[name], signing_in(name)
     with _cache_lock:
         known = _kept(_sign_ins())
@@ -534,7 +539,8 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
     # A working Claude Code command can use a key. First chat requires the
     # same subscription as core.helpers._claude_signed_in, even on a cache hit.
     chat = setup and name == "claude"
-    if not waiting and name in known and 0 <= time.time() - known[name]["t"] < max_age:
+    again = patient and last.get("unavailable")
+    if not waiting and not again and name in known and 0 <= time.time() - known[name]["t"] < max_age:
         row = known[name]
         if not chat or not row["ok"] or row.get("unavailable"):
             return row["ok"]
@@ -547,7 +553,7 @@ def _signed_in(name: str, *, setup: bool = False) -> bool:
             # (one that gave setup no answer in 4 s, on a slow or busy Mac, is waited for the next time as in every other look;
             # what an earlier day's look found of it says nothing about now)
             slow = last.get("unavailable") and 0 <= time.time() - last.get("t", 0) < 300
-            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not slow else 20)
+            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not slow and not patient else PATIENT)
             status = connection(name, done.returncode)
             ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
             plan = _plan_said(name, done.stdout) if ok else ""
@@ -690,7 +696,8 @@ def _emails_said() -> Path:  # (tests: the address each sign-in's own tool would
 def _identity(name: str, account_id: str, key: str) -> dict:
     cache = _identities()
     known = _kept(cache)
-    if key in known and time.time() - known[key]["t"] < 60:
+    if key in known and time.time() - known[key]["t"] < 60 and (known[key].get("who") or key != "codex:own"):
+        # (Codex's own is a file read at no cost: one signed in this minute is named at once)
         return {"who": str(known[key].get("who") or ""), "email": str(known[key].get("email") or "")}
     home = account_home(account_id) if account_id else None
     who, email = ("", "") if account_id and home is None else _who(name, home)
@@ -752,6 +759,11 @@ def _who(name: str, home: Path | None) -> tuple[str, str]:
     return "", ""
 
 
+def codex_on_a_plan() -> bool:
+    """Whether the sign-in Codex holds on this Mac is a ChatGPT account's, never a key's (its own "signed in" says both)."""
+    return bool(_who("codex", None)[0])
+
+
 def installed(name: str) -> bool:
     """Whether a provider's own sign-in tool is on this Mac at all (if not, it is one click: settings/install.py)."""
     return install.tool_ready(name)
@@ -772,7 +784,7 @@ def own_presence(name: str) -> tuple[bool, bool]:
     return asked(("own", name), lambda: _own_presence(name))
 
 
-def _own_presence(name: str) -> tuple[bool, bool]:
+def _own_presence(name: str, wait: float = OWN_WAIT) -> tuple[bool, bool]:
     cache = LOGS / "settings-own-sign-in.json"
     try:
         known = json.loads(cache.read_text())
@@ -786,7 +798,7 @@ def _own_presence(name: str) -> tuple[bool, bool]:
     if last and not kept and time.time() - float(last.get("t") or 0) < OWN_FRESH:
         _own_now[name] = (bool(last.get("on")), False)
         return _own_now[name]
-    said = grok_sign_in.presence(OWN_WAIT)
+    said = grok_sign_in.presence(wait)
     if said is None:  # (no answer in time: what it last said, still being checked; just kept: kept, by its own record)
         _own_now[name] = (True, False) if kept else (bool(last.get("on")), True)
         return _own_now[name]
@@ -842,10 +854,11 @@ def own_is_off(name: str) -> bool:
     return (LOGS / f"{name}.off").exists()
 
 
-def own_sign_in(name: str) -> dict:
+def own_sign_in(name: str, *, patient: bool = False) -> dict:
     """Such a sign-in, as the page shows it: {"on"}, with "checking" while the Keychain has not said yet, "setup" ({"url",
     "code"}: where to approve it, and your one-time code) while one waits for you, or "last" (how the last one ended
-    when it did not: "denied", "expired", "failed", "ended"). Never a token, and never more than OWN_WAIT of waiting."""
+    when it did not: "denied", "expired", "failed", "ended"). Never a token, and never more than OWN_WAIT of waiting
+    (`patient`: PATIENT, the Keychain asked anew)."""
     if name == "chatgpt_mind":
         return chatgpt_status()
     if OFFLINE:  # (tests: a sign-in under way, and whether one is kept, are a file of theirs)
@@ -854,7 +867,7 @@ def own_sign_in(name: str) -> dict:
         except (OSError, ValueError):
             said = {}
         return {"on": own_signed_in(name) or bool(said.get("on")), **{k: said[k] for k in ("setup", "last", "checking") if k in said}}
-    on, checking = own_presence(name)
+    on, checking = _own_presence(name, PATIENT) if patient else own_presence(name)
     from core import grok_sign_in
     status = dict(grok_sign_in.status(on=on))
     if on and (state := _plan_state(name)):
@@ -903,6 +916,20 @@ def check_existing_plan() -> bool:
             return True
     except (OSError, ValueError):
         return False
+
+
+def join_soon(wanted: list[str]) -> None:
+    """Have a detached helper look whether these join her Workers (service.workers_later), at most every ten minutes for the same
+    ones, whatever it found: Settings never waits for it."""
+    flag, said = LOGS / "settings-join", " ".join(sorted(wanted))
+    with contextlib.suppress(OSError):
+        with locked("settings-join", wait=False) as gate:
+            if gate is None or flag.is_file() and 0 <= time.time() - flag.stat().st_mtime < 600 and read(flag) == said:
+                return
+            write(flag, said)
+            env = {**clean_env(), **{k: os.environ[k] for k in ("VX_SETTINGS_ROOT", "VX_STATE", "XPERFECT_STATE", "XPERFECT_LOCAL_STATE") if k in os.environ}}
+            subprocess.Popen([sys.executable, "-m", "settings", "workers-later"], cwd=CODE, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def chatgpt_status() -> dict:
@@ -1167,7 +1194,8 @@ ASKED = ("Documents", "Desktop", "Downloads", "Calendar")
 
 
 def refused() -> list[dict]:
-    """What macOS was told no to, as the menu bar app keeps each answer, and whether macOS is asking for it again now."""
+    """What macOS was told no to, as the menu bar app keeps each answer, and whether macOS is asking for one of them again
+    now: it asks one thing at a time, so every Allow rests meanwhile."""
     from core import acquaint, life
     kept = acquaint.permissions()
     folders = kept.get("folders") if isinstance(kept.get("folders"), dict) else {}
@@ -1175,7 +1203,7 @@ def refused() -> list[dict]:
     press = acquaint._read(acquaint.folder() / "allow.json")
     at = press.get("at")  # (its first seconds, then for as long as the app says that it took it: main.swift allowAgain)
     asking = press.get("what") if isinstance(at, (int, float)) and 0 <= time.time() - at < (300 if press.get("taken") else 10) else ""
-    return [{"id": name, "asking": name == asking} for name in ASKED if said.get(name) == "denied"]
+    return [{"id": name, "asking": bool(asking)} for name in ASKED if said.get(name) == "denied"]
 
 
 def allow_again(name: str) -> str:
@@ -1185,7 +1213,7 @@ def allow_again(name: str) -> str:
     from core import acquaint
     if name not in ASKED:
         return "That choice does not exist."
-    if any(one["id"] == name for one in refused()):  # (allowed meanwhile: nothing to ask)
+    if any(one["id"] == name and not one["asking"] for one in refused()):  # (allowed meanwhile, or macOS asks now: no press)
         acquaint._write(acquaint.folder() / "allow.json", {"what": name, "at": time.time()})
     return ""
 
@@ -1433,9 +1461,10 @@ def tests_running() -> bool:
     return (LOGS / "tests.lock").is_dir() and alive(LOGS / "tests.lock" / "pid")
 
 
-def busy() -> str:
+def busy(unsure: str = "") -> str:
     """Why she cannot be restarted this second: "" (free), "call" or "work". Asked of her own state (VX_STATE: the
-    bench's on the bench, so a bench call is never cut either); a test may say it in a file instead."""
+    bench's on the bench, so a bench call is never cut either); a test may say it in a file instead. unsure: what a look
+    without an answer counts as. A change somebody saved goes on then; a restart nobody asked for does not ("work")."""
     if OFFLINE and (LOGS / "busy").exists():  # (so it can change while the helper waits)
         return read(LOGS / "busy").strip()
     env = {**clean_env(), **{name: os.environ[name] for name in ("VX_STATE", "VX_LOGS", "XPERFECT_STATE", "XPERFECT_LOCAL_STATE")
@@ -1443,9 +1472,10 @@ def busy() -> str:
     code = ("from core import state, jobs\n"
             "print('call' if state.call_live() else 'work' if jobs.at_work() else '')")
     try:
-        return subprocess.run([sys.executable, "-c", code], cwd=CODE, env=env, capture_output=True, text=True, timeout=15).stdout.strip()
+        look = subprocess.run([sys.executable, "-c", code], cwd=CODE, env=env, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
-        return ""
+        return unsure
+    return unsure if look.returncode else look.stdout.strip()
 
 
 RESTART_FAILED = "Your change is saved, but Viventium AI could not switch over to it."
@@ -1488,10 +1518,17 @@ def applying() -> dict:
     return {"state": "failed", "why": RESTART_FAILED + ("" if BENCH else RESTART_AGAIN)}
 
 
-def apply_when_idle(profile: str, why: str = "") -> None:
-    """Note that she must restart on this profile, and make sure one quiet helper is waiting to do it. `why` names what
+def quit_by_you() -> bool:
+    """Whether you turned her off (./vx down) and nothing has started her since."""
+    return (LOGS / "stopped").exists()
+
+
+def apply_when_idle(profile: str, why: str = "", apart: bool = False) -> None:
+    """Note that she must restart on this profile (none: on the one she has by then), and make sure one quiet helper is waiting
+    to do it. `why` names what
     asked (the settings that changed, never their values): kept with every choice still waiting, and written in
-    logs/restarts.log by the restart it leads to (vx's VX_ASKED_BY)."""
+    logs/restarts.log by the restart it leads to (vx's VX_ASKED_BY). apart: asked from one of her own background parts,
+    which a start may end; the helper outlives it."""
     try:
         asked = json.loads((LOGS / "settings-pending.json").read_text()).get("asked", [])
     except (OSError, ValueError, AttributeError):
@@ -1506,13 +1543,17 @@ def apply_when_idle(profile: str, why: str = "") -> None:
                                                          "VX_STATE", "XPERFECT_STATE", "XPERFECT_LOCAL_STATE")  # (busy asks with them)
                                     if k in os.environ}}
     child = subprocess.Popen([sys.executable, "-m", "settings", "applier"], cwd=Path(__file__).resolve().parents[1], env=env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=apart)
     store.write(LOGS / "settings-apply.pid", str(child.pid))
+
+
+UNASKED = ["workers"]  # (what a restart nobody asked for says it is for: service.workers_later)
 
 
 def applier() -> None:
     """The quiet helper: waits for a calm moment, restarts her once, and goes. A change saved meanwhile is
-    picked up before it leaves."""
+    picked up before it leaves. A restart nobody asked for (UNASKED) waits for no call and no work, since it would come right
+    behind them: it goes at once, or not now, and never once you quit."""
     pending_file = LOGS / "settings-pending.json"
 
     def current():
@@ -1529,8 +1570,18 @@ def applier() -> None:
             pending = current()
             if not pending:
                 return
+            unasked = pending.get("asked") == UNASKED
+            unsure = "work" if unasked else ""
             wait = "settling" if settling(handle, pending) else ""
-        wait = wait or busy()
+        wait = wait or busy(unsure)
+        if unasked and (quit_by_you() or wait not in ("", "settling")):
+            with locked("settings-save"):
+                if current().get("at") != pending["at"]:
+                    continue
+                store.write(LOGS / ".workers-wait", f"{time.time()}\n")  # (the next quiet time finds it: vx workers_later)
+                pending_file.unlink(missing_ok=True)
+                (LOGS / "settings-apply.pid").unlink(missing_ok=True)
+                return
         if wait:
             if pending.get("for") != wait:
                 with locked("settings-save"):
@@ -1543,7 +1594,7 @@ def applier() -> None:
         from core.updates import GUARDIAN, SWITCH_SECONDS  # (a slow start has the same time here as in an update)
         with closed(ROOT):
             # The final quiet check and restart share one kernel boundary with call claims.
-            if busy():
+            if busy(unsure) or unasked and quit_by_you():
                 continue
             # A phone save can itself need admission. Never wait for its lock while
             # holding admission, or hold the save lock during the restart.
@@ -1553,7 +1604,7 @@ def applier() -> None:
                 store.write(pending_file, json.dumps({**pending, "state": "restarting", "for": ""}))
             with private_open(LOGS / "settings-restart.log") as log:
                 command = [sys.executable, '-c', GUARDIAN, str(os.getpid()), str(SWITCH_SECONDS), '1',
-                           '/bin/bash', str(ROOT / 'vx'), 'restart', pending['profile']]
+                           '/bin/bash', str(ROOT / 'vx'), 'restart', pending['profile'] or profile_now()]
                 asked = "settings: " + (", ".join(pending.get("asked") or []) or "a saved change")
                 code = subprocess.run(command, cwd=ROOT, pass_fds=(descriptor(ROOT),),
                                       env={**clean_env(), "VX_NO_OPEN": "1", "VX_KEEP_UI": "1", "VX_ASKED_BY": asked,
@@ -1567,7 +1618,8 @@ def applier() -> None:
             else:
                 if code != 0:  # (its own words, whole, stay in settings-restart.log; their end goes to her settings log too)
                     logged(f"switching over to {pending['profile']}", f"exit {code}\n" + "\n".join(read(LOGS / "settings-restart.log").splitlines()[-12:]))
-                store.write(LOGS / "settings-restart.code", str(code))
+                if not unasked:  # (it is said of a change you made: applying)
+                    store.write(LOGS / "settings-restart.code", str(code))
                 pending_file.unlink(missing_ok=True)
                 (LOGS / "settings-apply.pid").unlink(missing_ok=True)
                 return

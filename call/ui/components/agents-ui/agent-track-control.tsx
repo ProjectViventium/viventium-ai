@@ -1,5 +1,6 @@
 'use client';
 
+import { useEffect, useState } from 'react';
 import { type VariantProps, cva } from 'class-variance-authority';
 import { Track } from 'livekit-client';
 import {
@@ -90,7 +91,19 @@ type TrackDeviceSelectProps = React.ComponentProps<typeof SelectTrigger> &
      * Callback when the active device changes.
      */
     onActiveDeviceChange?: (deviceId: string) => void;
+    /**
+     * Callback when the list is opened or closed.
+     */
+    onOpenChange?: (open: boolean) => void;
   };
+
+// The inputs by name, as last seen: a list read anew has none for a moment, and the button would go and come back.
+const named = new Map<MediaDeviceKind, MediaDeviceInfo[]>();
+function inputs(kind: MediaDeviceKind, devices: MediaDeviceInfo[]) {
+  const now = devices.filter((device) => device.deviceId && device.label);
+  if (now.length) named.set(kind, now);
+  return now.length ? now : (named.get(kind) ?? []);
+}
 
 /**
  * A select component for selecting a media device.
@@ -114,6 +127,7 @@ function TrackDeviceSelect({
   className,
   onMediaDeviceError,
   onActiveDeviceChange,
+  onOpenChange,
   ...props
 }: TrackDeviceSelectProps) {
   const room = useMaybeRoomContext();
@@ -124,8 +138,11 @@ function TrackDeviceSelect({
     requestPermissions: false,
     onError: onMediaDeviceError,
   });
-  const choices = devices.filter((device) => device.deviceId && device.label);
-  if (choices.length < 2) return null;
+  const choices = inputs(kind, devices);
+  const shown = choices.length > 1;
+  // (a list that goes away while it is open, its inputs unplugged, is closed)
+  useEffect(() => (shown ? () => onOpenChange?.(false) : undefined), [shown, onOpenChange]);
+  if (!shown) return null;
 
   const select = async (id: string) => {
     const current = () => room?.localParticipant.getTrackPublication(Track.Source.Microphone);
@@ -174,7 +191,7 @@ function TrackDeviceSelect({
   };
 
   return (
-    <Select value={activeDeviceId} onValueChange={select}>
+    <Select value={activeDeviceId} onValueChange={select} onOpenChange={onOpenChange}>
       <SelectTrigger
         aria-label={kind === 'audioinput' ? 'Microphone input' : 'Camera input'}
         className={cn(selectVariants({ size, variant }), className)}
@@ -272,7 +289,11 @@ export function AgentTrackControl({
   onActiveDeviceChange,
 }: AgentTrackControlProps) {
   // The published track stays live during enumeration. Keep Mute available.
-  // Refresh the picker alone when capture starts or stops and labels can change.
+  // Refresh the picker alone when capture starts or stops and labels can change: never while its list is open.
+  const capture = pressed && !pending ? 'active' : 'idle';
+  const [listOpen, setListOpen] = useState(false);
+  const [labelsOf, setLabelsOf] = useState(capture);
+  if (!listOpen && labelsOf !== capture) setLabelsOf(capture);
   return (
     <div
       className={cn(
@@ -310,7 +331,8 @@ export function AgentTrackControl({
       </AgentTrackToggle>
       {kind && (
         <TrackDeviceSelect
-          key={pressed && !pending ? 'active' : 'idle'} // (the devices have their names once one is open)
+          key={labelsOf} // (the devices have their names once one is open)
+          onOpenChange={setListOpen}
           size="sm"
           kind={kind}
           variant={variant}

@@ -2,20 +2,22 @@
 
     .venv/bin/python -m core.clock        (./vx up starts it when Telegram is not connected)
 
-wake_due(queen, taker) is what every channel runs every 20 s: Telegram's clock (chat/telegram.py), a call or the
-typed chat while the person is in it (call/agent.py). core/schedules.due decides who takes what: the person's moments
-go to the channel they are on (a call with them in it, the typed chat around their turns, else Telegram, else her page
-open in use), or to the one a moment names; her beat is the always-on channel's; the night any always-on process starts
-(brain/night.py).
+wake_due(queen, taker) is what every channel runs every 20 s: Telegram's clock (chat/telegram.py), a call or the typed
+chat while the person is in it (call/agent.py; also as a notice comes, core/doorbell.py). core/schedules.due decides
+who takes what: the person's moments go to the channel they are on (a call with them in it, the typed chat around
+their turns, else Telegram, else her page open in use), or to the one a moment names; her beat is the always-on
+channel's; the night any always-on process starts (brain/night.py).
 The same Queen decides what a moment needs (woken): she tells it, starts the work it asks for, or says nothing.
 
 Execution apart from delivery (work started for a moment ran again when her "started" was not sent):
 work her reply starts for a moment settles that moment at once, as work, by its accepted job's receipt, whatever
 happens to the message that says so; a hand-off that started nothing is tried again, at most three times; only a
-message that was not sent is tried again, at the next pause when she was talked over. A telling is marked as under way
+message that was not sent, or broke off when her mind failed in the middle of it (three times at most too), is tried
+again, at the next pause when she was talked over. A telling is marked as under way
 before anything is sent: after a crash it is settled from what is known (its job), else "unknown", and a message
 whose delivery is unknown is never sent again by itself. During a call the call takes a moment exactly when the
-channel rule (core/jobs.present) names it: in Wing or Listen it is the channel he is on otherwise.
+channel rule (core/jobs.present) names it: in Talk and in Quiet (what they asked to be told is their own wish; her
+own beats and thoughts stay silent there). In Listen it is the channel he is on otherwise.
 
 With no bot this process is the clock (main below). With no call and no page in use nobody can be told at that minute,
 so this Mac shows the moment's own words at once, and the moment waits, within its window, for the next call, chat or
@@ -122,9 +124,20 @@ def tests_running() -> bool:
         return not (LOCK / "pid").exists() and time.time() - made < 60  # (a run that is just starting)
 
 
+def app_shows() -> bool:
+    """The app runs and shows what comes due: the process that said so lives."""
+    try:
+        return schedules.alive({"pid": (LOCK.parent / ".reminders-shown-by").read_text()})
+    except OSError:
+        return False
+
+
 def show(text: str) -> bool:
-    """macOS's own notification, with the reminder's own words and nothing else. The words travel as an
-    argument, never inside the script, so nothing in them can be run."""
+    """The app shows it itself while it runs (tools/menubar/main.swift remindersWaiting). Without it, macOS's own
+    notification, with the reminder's own words and nothing else: a Mac that never allowed its script tool shows none.
+    The words travel as an argument, never inside the script, so nothing in them can be run."""
+    if app_shows():
+        return True
     try:
         return subprocess.run(["osascript", "-e", "on run argv", "-e",
                         'display notification (item 1 of argv) with title "Viventium AI" subtitle "Reminder"',
@@ -209,10 +222,11 @@ def woken(queen, item: dict) -> asyncio.Task:
     is never a second telling: core/schedules.presenting). Work settles it only by its accepted job's receipt; a
     hand-off that started nothing is tried again only while nothing was said about it (core/schedules.retry): once
     she told them, or may have, it ends failed with why, never another message; a message settles it once delivered; a
-    message cut short is tried again at the next pause; one whose delivery is unknown (a reply that broke after it
-    began too) is never sent again by itself. A call no longer in Talk (Wing, Listen), before or after the telling is
-    marked, gives it back to the channel he is on."""
-    from brain.queen import _words
+    message cut short is tried again at the next pause; one that her mind's own failure broke off is tried again like
+    work that could not start (schedules.unsaid, retry); one whose delivery is unknown (a reply that raised after it
+    began too) is never sent again by itself. A call that went to Listen, before or after
+    the telling is marked, gives it back to the channel he is on."""
+    from brain.queen import LOOKS, _words
 
     from core import chatgpt_authorization as auth
 
@@ -221,20 +235,23 @@ def woken(queen, item: dict) -> asyncio.Task:
         from core import jobs
         from core.routines import _delivery, accepted
         occurrence = item["occurrence"]
-        if any(j.get("schedule") == item["id"] and schedules.same(str(j.get("occurrence", "")), occurrence)
-               for j in jobs.open_jobs()):  # (its work was accepted before a restart: settled as work, never run twice)
+
+        def begun() -> bool:
+            return any(j.get("schedule") == item["id"] and schedules.same(str(j.get("occurrence", "")), occurrence)
+                       for j in jobs.open_jobs())
+        if begun():  # (its work was accepted before a restart: settled as work, never run twice)
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work")
             return
         await queen._quiet()
         if schedules._settled(item["id"], occurrence):
             return
-        if getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") != "talk":
-            schedules.again(item["id"], occurrence)  # (Wing or Listen: the user's current channel takes it, core/schedules.where)
+        if getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") == "listen":
+            schedules.again(item["id"], occurrence)  # (Listen: the user's current channel takes it, core/schedules.where)
             return
         if not await asyncio.to_thread(schedules.presenting, item["id"], occurrence):
             return  # (another process is telling it, or it was settled meanwhile)
-        if getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") != "talk":
-            schedules.presenting(item["id"], occurrence, on=False)  # (it went to Wing or Listen meanwhile)
+        if getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") == "listen":
+            schedules.presenting(item["id"], occurrence, on=False)  # (it went to Listen meanwhile)
             schedules.again(item["id"], occurrence)
             return
         queen.record("woken", schedule={k: item.get(k) for k in ("id", "what", "when", "repeat", "occurrence")})
@@ -272,7 +289,11 @@ def woken(queen, item: dict) -> asyncio.Task:
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work", jobs=started)
             return
         said = any(i.type == "message" and _words(i.text_content) for i in speech.chat_items)
-        if speech.interrupted:  # talked over: tried again at the next pause, on this path
+        if said and getattr(speech, "_person_stopped", False):  # (they pressed Stop on it: told, never begun again)
+            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work" if begun() else "told",
+                                    why="you pressed Stop on it")
+            return
+        if speech.interrupted:  # talked over, or stopped before a word of it: tried again at the next pause, on this path
             schedules.presenting(item["id"], occurrence, on=False)
             schedules.again(item["id"], occurrence)
             return
@@ -285,6 +306,11 @@ def woken(queen, item: dict) -> asyncio.Task:
                 return
             await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)  # (nothing was said)
             await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the work could not start")
+            return
+        if getattr(speech, "_broke_off", False) is True and (said or calls) and calls <= set(LOOKS):
+            # (her mind failed in the middle of it, or behind a look: half a reminder is none)
+            await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
+            await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off")
             return
         if said:
             got = await _delivery(queen, speech)

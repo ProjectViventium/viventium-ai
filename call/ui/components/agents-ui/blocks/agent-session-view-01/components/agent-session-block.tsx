@@ -2,42 +2,51 @@
 
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
-import { type Room, RpcError } from 'livekit-client';
-import { type ReceivedMessage, useAgent, useSessionContext } from '@livekit/components-react';
+import { type LocalAudioTrack, type Room, RpcError } from 'livekit-client';
+import {
+  type ReceivedMessage,
+  useAgent,
+  useLocalParticipant,
+  useSessionContext,
+} from '@livekit/components-react';
 import { AgentChatTranscript } from '@/components/agents-ui/agent-chat-transcript';
 import {
   AgentControlBar,
   type AgentControlBarControls,
   type AgentControlBarProps,
 } from '@/components/agents-ui/agent-control-bar';
-import {
-  ConversationStarter,
-  useConversationDraft,
-  useSending,
-} from '@/components/app/conversation-draft';
+import { useConversationDraft, useSending } from '@/components/app/conversation-draft';
 import { ConversationOrbit } from '@/components/app/conversation-orbit';
 import {
   type ConversationMind,
   type FaceSize,
+  aloud,
+  followFaceSize,
   preferThread,
   readFaceSize,
   saveFaceSize,
-  talkedBefore,
+  someoneAsked,
 } from '@/components/app/conversation-state';
 import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
-import { useHearingLate } from '@/hooks/use-hearing-late';
+import { Tip } from '@/components/ui/tooltip';
+import { LINES, useHearingLate } from '@/hooks/use-hearing-late';
 import { useJoining } from '@/hooks/use-joining';
+import { useMoves } from '@/hooks/use-moves';
+import { useSaid } from '@/hooks/use-said';
+import { useThought } from '@/hooks/use-thought';
+import { KEEPS } from '@/lib/first-words';
 import { MICROPHONE_FAILED } from '@/lib/live';
-import { nativePair } from '@/lib/native-call';
+import { TOO_LATE, nativePair } from '@/lib/native-call';
 import { offeredOnce, shownInHistory } from '@/lib/offered-once';
+import { isSpoken, oneBubble } from '@/lib/one-bubble';
 import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
 import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
 import { speechStatus } from '@/lib/speech-status';
-import { SAY, microphoneSentence } from '@/lib/start-call';
+import { SAY, macWindow, microphoneSentence } from '@/lib/start-call';
 import { TileLayout } from './tile-view';
 
 // The socket can still look connected for several seconds after a Mac goes
@@ -203,7 +212,6 @@ export function AgentSessionView_01({
   const isChatOpen = true;
   const agent = useAgent();
   const presence = usePresence();
-  const agentState = agent.state;
   // LiveKit keeps isConnected true during signaling and media recovery.
   // A paired phone can continue typing, but must wait for both before sending or dialing.
   const paired = !!nativePair();
@@ -218,7 +226,18 @@ export function AgentSessionView_01({
   );
   const ready = joined && reachable;
   const away = useAway(); // (behind a closed window nobody waits for her)
-  const { late: joinsLate, quiet } = useJoining(ready, away, problem, !paired && !talking);
+  // (in the Mac's own window a talk goes on by itself, and what is said until then is kept, but in Quiet: agent-control-bar.tsx)
+  const {
+    late: joinsLate,
+    quiet,
+    says,
+  } = useJoining(
+    ready,
+    away,
+    problem,
+    !paired && (!talking || (KEEPS && macWindow() && mode !== 'wing')),
+    !!onRetry
+  );
   // (a long upload holds up the look whether she can be reached: that never ends the upload)
   useSending(session.room, joined && session.connectionState === 'connected');
   const waitingForRoom =
@@ -226,9 +245,11 @@ export function AgentSessionView_01({
       ? problem
       : paired && Boolean(message || files.length)
         ? 'Reconnecting. Your draft is still here.'
-        : !reachable || (paired && session.isConnected && session.connectionState !== 'connected')
+        : !reachable ||
+            (paired && (!problem || problem === SAY.waiting)) ||
+            (paired && session.isConnected && session.connectionState !== 'connected')
           ? 'Reconnecting to your Mac…'
-          : problem || preConnectMessage;
+          : says;
   const identity = joined ? agent.identity : undefined;
   const { room } = session;
   useEffect(() => {
@@ -243,20 +264,30 @@ export function AgentSessionView_01({
   const held = useMemo(() => shownInHistory(earlier ?? [], messages), [earlier]);
   const shown = useMemo(
     () =>
-      offeredOnce(
-        earlier?.length ? [...earlier, ...messages.filter((line) => !held.has(line.id))] : messages
+      oneBubble(
+        offeredOnce(
+          earlier?.length
+            ? [...earlier, ...messages.filter((line) => !held.has(line.id))]
+            : messages
+        )
       ),
     [earlier, held, messages]
   );
   // The face and thread share vertical space. Resizing never tears down the transcript or
   // changes the stream. Only Auto lets a new turn bring the words back into focus.
   const turns = useMemo(() => messages.filter((line) => speechStatus(line) !== 'live'), [messages]);
+  // (their newest line, not the talk's: her thinking can be told before the words it is about)
+  const agentState = useThought(
+    agent.state,
+    isSpoken(turns.findLast((line) => line.from?.isLocal))
+  );
   const [size, setSize] = useState(readFaceSize);
   const desktopToolbar = React.useContext(ConversationToolbar);
   const chooseSize = useCallback((next: FaceSize) => {
     setSize(next);
     saveFaceSize(next);
   }, []);
+  useEffect(() => followFaceSize(setSize), []);
   const inline = paired && document.documentElement.hasAttribute('data-viv-inline');
   const thread = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -276,22 +307,53 @@ export function AgentSessionView_01({
     };
   }, [inline, chooseSize]);
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
-  const compact = preferThread(turns, talking || onCall, agentState === 'thinking', size);
+  // (a window opened again keeps the place its words had, until that conversation is over: app.tsx; tools/menubar/main.swift)
+  const compact =
+    preferThread(turns, aloud(talking, onCall, shown), size) ||
+    (size === 'auto' && !!window.vivAsLeft);
+  useMoves(thread, !paired && compact);
   const localSendId = turns.findLast(
     (m) => m.type === 'chatMessage' && m.from?.isLocal && !m.attributes?.['viv.approval.choice']
   )?.id;
-  const idle = ready && !talking && agentState !== 'thinking' && agentState !== 'speaking';
 
   // Why the microphone could not be turned on (blocked for this page, none found, held by another app), in one plain
   // sentence above the bar until it works; typing goes on meanwhile.
   const [micProblem, setMicProblem] = useState('');
   const hearing = useHearing();
-  const late = useHearingLate();
-  const notice = micProblem || (supportsAudioInput && ready ? hearing || late : '');
+  const [late, over] = useHearingLate();
+  // (what was said here has waited too long for its words: this page says so itself, however busy her Mac is)
+  const { microphoneTrack } = useLocalParticipant();
+  // (said before she is here, it waits as well: the same microphone is hers once she is)
+  const [early, setEarly] = useState<LocalAudioTrack>();
+  const hers = microphoneTrack?.track;
+  if (hers && early) setEarly(undefined);
+  const theirs = turns.findLast((line) => line.type === 'userTranscript');
+  const waits = useSaid(
+    hers ?? early,
+    mode === 'talk' && (!!early || (talking && ready)),
+    agentState === 'speaking',
+    `${theirs?.id} ${theirs?.message}`,
+    over,
+    !hers
+  );
+  const notice =
+    micProblem ||
+    (supportsAudioInput && ready ? hearing || late : '') ||
+    (supportsAudioInput ? (LINES[waits] ?? '') : '');
+  const unheard = useRef(false);
+  unheard.current = !!waits;
+  useEffect(() => {
+    // (she knows nothing of it: Talk stays open for the next try, call/agent.py)
+    if (waits === 'lost' && hers)
+      room.localParticipant.sendText('1', { topic: 'viv.unheard' }).catch(() => undefined);
+  }, [waits, hers, room]);
   // LiveKit recreates its device observer whenever its error handler changes.
   const onDeviceError = React.useCallback<NonNullable<AgentControlBarProps['onDeviceError']>>(
     ({ source, error }) => {
-      if (source === 'microphone') setMicProblem(microphoneSentence(error));
+      if (source !== 'microphone') return;
+      const says = microphoneSentence(error);
+      // (a start that is over, and they said something into it: they are told that, not of a call)
+      setMicProblem(says === TOO_LATE && unheard.current ? LINES.lost : says);
     },
     []
   );
@@ -327,7 +389,8 @@ export function AgentSessionView_01({
       className={cn('vx-conversation', className)}
       data-compact={compact}
       data-size={size}
-      data-thread={shown.length > 0 || size === 'large'}
+      // (the room for her first words is there before them, so her face keeps its place as they come)
+      data-thread={!paired || shown.length > 0 || size === 'large'}
       {...props}
     >
       <header ref={setToolbar} className="vx-phone-tools" aria-label="Conversation controls" />
@@ -358,8 +421,11 @@ export function AgentSessionView_01({
       </ConversationOrbit>
       <div className="vx-thread" ref={thread}>
         <AgentChatTranscript
-          agentState={agentState}
+          agentState={onCall || someoneAsked(turns, shown) ? agentState : undefined}
           messages={shown}
+          waiting={
+            ready && agentState !== 'speaking' && unsent.length > 0 && !unsent[0].files.length
+          }
           localSendId={localSendId}
           onApprovalReply={(text, code) =>
             room.localParticipant.sendText(text, {
@@ -369,31 +435,33 @@ export function AgentSessionView_01({
           }
           className="mx-auto"
         />
-        {ready && shown.length === 0 && !idle && agentState !== 'thinking' && (
-          <p role="status" className="vx-prompt">
-            {preConnectMessage}
-          </p>
-        )}
+        {ready &&
+          talking &&
+          shown.length === 0 &&
+          agentState !== 'thinking' &&
+          agentState !== 'speaking' && (
+            <p role="status" className="vx-prompt">
+              {preConnectMessage}
+            </p>
+          )}
       </div>
       <div className="vx-compose-wrap">
-        {!ready && (
-          <div
-            className="vx-connect"
-            data-problem={(!!problem && problem !== SAY.waiting && !quiet) || undefined}
-            data-late={joinsLate || undefined}
-          >
-            <p role="status">{!quiet && waitingForRoom}</p>
-            {problem && onRetry && !quiet && (
-              <button type="button" onClick={onRetry}>
-                Try now
-              </button>
-            )}
-          </div>
-        )}
-        {!compact && idle && talkedBefore(earlier) && !preferThread(turns, false, false) && (
-          <ConversationStarter recentPending={presence.recentPending} />
-        )}
-        <div>
+        {/* (the iPhone's app learns that she is here from what comes and goes directly in .vx-compose-wrap: Shell.swift painted) */}
+        <div key={paired && ready ? 'here' : 'away'} className="vx-told">
+          {!ready && (
+            <div
+              className="vx-connect"
+              data-problem={(!!problem && problem !== SAY.waiting && !quiet) || undefined}
+              data-late={joinsLate || undefined}
+            >
+              <p role="status">{!quiet && waitingForRoom}</p>
+              {problem && onRetry && !quiet && (
+                <button type="button" onClick={onRetry}>
+                  Try now
+                </button>
+              )}
+            </div>
+          )}
           {notice && (
             <p
               role={micProblem ? 'alert' : 'status'}
@@ -402,16 +470,20 @@ export function AgentSessionView_01({
               {notice}
             </p>
           )}
-          {hasSettings && (
-            <Link
-              className="vx-mind"
-              href={mind?.accounts ? '/settings#accounts' : '/settings#brain'}
-              prefetch={false}
-              data-state={mind?.state}
-              title={mind?.detail ?? 'Choose a mind in Brain'}
-            >
-              <span>{mind?.label ?? 'Choose a mind'}</span>
-            </Link>
+        </div>
+        <div>
+          {/* (in a first setup the start has not chosen yet what she thinks with: nothing is missing there) */}
+          {hasSettings && !(mind?.state === 'setup' && !ready && window.vivStarts) && (
+            <Tip text={mind?.detail ?? 'Choose a mind in Brain'}>
+              <Link
+                className="vx-mind"
+                href={mind?.accounts ? '/settings#accounts' : '/settings#brain'}
+                prefetch={false}
+                data-state={mind?.state}
+              >
+                <span>{mind?.label ?? 'Choose a mind'}</span>
+              </Link>
+            </Tip>
           )}
           <AgentControlBar
             toolbar={paired ? toolbar : desktopToolbar}
@@ -427,6 +499,7 @@ export function AgentSessionView_01({
             onMode={onMode}
             onDeviceError={onDeviceError}
             onAsked={forget}
+            onKept={setEarly}
             onDisconnect={session.end}
           />
         </div>

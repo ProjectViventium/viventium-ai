@@ -1,6 +1,6 @@
-# Viventium LIFE v0.01
+# Viventium AI LIFE v0.01
 
-This is the public-safe additive bootstrap for each local user's canonical Viventium LIFE folder.
+This is the public-safe additive bootstrap for each local user's canonical Viventium AI LIFE folder.
 It provides a stable working context for harness-backed Viventium AI agents without activating the
 broader night-worker, Brain Pack, or Insights automation thesis.
 

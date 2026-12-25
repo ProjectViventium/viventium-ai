@@ -19,6 +19,9 @@ declare global {
     vivLast?: Said[]; // the last lines of the conversation, from the app (components/app/earlier.ts)
     vivUnsent?: Omit<Unsent, 'files'>[]; // what they sent and she does not have yet (lib/outbox.ts)
     vivStarts?: boolean; // the app opened this window as it began to start her: she comes to this page by herself
+    vivAsLeft?: boolean; // the app shows the window as it was last seen, with the larger thread: the page opens so
+    vivTalks?: string; // the mode that was on in this window as the app ended (its id): it goes on again by itself
+    vivBeside?: boolean; // another copy of the Mac's app ran as this window was made (lib/kept-pass.ts)
     vivUpdates?: boolean; // an update moves in at this moment, said by the app at each of its looks (lib/start-call.ts)
     vivStays?: boolean; // the app keeps this page while the Mac is away: it says so itself and goes on trying
     vivPhoneSettings?: () => void;
@@ -31,7 +34,9 @@ export type Said = {
   role: 'user' | 'assistant';
   turn?: string;
   text: string;
+  gone?: (Pick<Said, 't' | 'role' | 'turn'> & { text?: string })[]; // on the first: what was forgotten (core/last_lines.py told)
   interrupted?: boolean;
+  spoken?: boolean; // (theirs, said aloud: lib/one-bubble.ts)
   files?: { name: string; type: string; bytes: number }[];
 };
 
@@ -284,6 +289,16 @@ export const KEPT_MS = 20_000; // (from the finger, by the clock on the wall: a 
 // for one sentence herself (call/ears.py GIVEN). So they do while this page keeps what is said (its microphone is open since
 // the tap): a small Mac may need half a minute to start her. Past that nothing is kept, and the page says when talking works.
 export const EARS_MS = 90_000;
+// Her page opened before a start of hers is through (window.vivStarts): she comes to it by herself, so the tap stands as long as
+// that start may take and no longer, whatever the app says of it. What is said meanwhile is kept as long behind that start as
+// behind a tap, for her hearing may come after it.
+export const START_MS = 360_000;
+export function stands(until: number, tapped: number, now: number, keeps: boolean, comes: boolean) {
+  if (keeps) until = Math.max(until, tapped + EARS_MS);
+  if (comes)
+    until = Math.max(until, Math.min(now + (keeps ? EARS_MS : KEPT_MS), tapped + START_MS));
+  return until;
+}
 export const YOU_CAN_TALK = 'You can talk now.';
 export const TOO_LATE = 'The call could not start. Try again in a moment.';
 

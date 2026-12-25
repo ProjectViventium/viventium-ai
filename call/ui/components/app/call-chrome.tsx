@@ -17,10 +17,12 @@ import {
   X,
 } from 'lucide-react';
 import * as Dialog from '@radix-ui/react-dialog';
+import { Tip } from '@/components/ui/tooltip';
 import { nativePair } from '@/lib/native-call';
 // (it listens before the conversation's own part has loaded)
 import '@/lib/put-away';
 import { ConversationToolbar } from './conversation-toolbar';
+import { glassAhead } from './mark';
 
 // A visit that starts in Settings never allocates a room or requests a token. After the first
 // conversation the same room survives every in-app route, including a trip to Brain replay.
@@ -31,7 +33,9 @@ const Conversation = dynamic(() => import('./app').then((m) => m.App), {
 });
 // Asked for with the page's first line of code, not once the page around it is drawn.
 if (typeof window !== 'undefined' && window.location.pathname === '/') void import('./app');
-const chapters = ['Personality', 'Channels', 'Voice', 'Brain', 'Accounts'];
+const chapters = ['Soulface', 'Channels', 'Voice', 'Brain', 'Accounts'];
+// (the first card: Soulface on top, the personality and the feelings under it)
+const partOf = (c: string) => (c === 'Soulface' ? 'personality' : c.toLowerCase());
 const views: Record<string, string> = {
   '/': 'Conversation',
   '/settings': 'Settings',
@@ -51,15 +55,9 @@ const locations: Record<string, string> = {
   memory: '/settings/memory',
   prompts: '/settings/prompts',
   scheduling: '/settings/scheduling',
-  ...Object.fromEntries(chapters.map((x) => [x.toLowerCase(), '/settings#' + x.toLowerCase()])),
+  ...Object.fromEntries(chapters.map((x) => [partOf(x), '/settings#' + partOf(x)])),
 };
-const shortcuts = [
-  'chat',
-  ...chapters.map((x) => x.toLowerCase()),
-  'subconscious',
-  'replay',
-  'memory',
-];
+const shortcuts = ['chat', ...chapters.map(partOf), 'subconscious', 'replay', 'memory'];
 const themes = [
   ['system', 'System', Monitor],
   ['light', 'Light', Sun],
@@ -67,8 +65,8 @@ const themes = [
 ] as const;
 type Result = [string, string, string];
 const index: Result[] = [
-  ['Soulface', '/settings#soulface', 'face presence dots'],
-  ['Personality', '/settings#personality', 'character clown zen curious warm'],
+  ['Soulface', '/settings#soulface', 'face presence dots size large small'],
+  ['Personality', '/settings#personalities', 'character clown zen curious warm'],
   ['Feelings', '/settings#feelings', 'emotion levels energy mood baseline'],
   ['Channels', '/settings#channels', 'web mobile phone pairing telegram qr'],
   [
@@ -136,11 +134,13 @@ function Finder({
   const rows = found.slice(0, 8);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
-      <Dialog.Trigger asChild>
-        <button className="vx-action" title="Find a setting · ⌘F" aria-label="Find a setting">
-          <Search size={18} />
-        </button>
-      </Dialog.Trigger>
+      <Tip text="Find a setting · ⌘F">
+        <Dialog.Trigger asChild>
+          <button className="vx-action" aria-label="Find a setting">
+            <Search size={18} />
+          </button>
+        </Dialog.Trigger>
+      </Tip>
       <Dialog.Portal>
         <Dialog.Overlay className="vx-dimmer" />
         <Dialog.Content aria-describedby={undefined} className="vx-finder vx-colors">
@@ -226,7 +226,9 @@ export function CallChrome({
   }, []);
   // Its page is here before the button is pressed (Next lets go of it after five minutes: the pointer brings it back).
   const ahead = useCallback(() => {
-    if (chat && !nativePair()) router.prefetch('/settings');
+    if (!chat || nativePair()) return;
+    router.prefetch('/settings');
+    glassAhead();
   }, [chat, router]);
   useEffect(ahead, [ahead]);
   useEffect(() => {
@@ -300,7 +302,7 @@ export function CallChrome({
       if (!settings) return;
       let active = 0;
       chapters.forEach((c, i) => {
-        const y = document.getElementById(c.toLowerCase())?.getBoundingClientRect().top;
+        const y = document.getElementById(partOf(c))?.getBoundingClientRect().top;
         if (y != null && y < Math.max(138, innerHeight * 0.22)) active = i;
       });
       if (scrollY > 0 && scrollY + innerHeight >= document.documentElement.scrollHeight - 3)
@@ -385,7 +387,10 @@ export function CallChrome({
             <button
               className="vx-action"
               onPointerEnter={ahead}
-              onClick={() => go(chat ? '/settings' : settings ? '/' : parent)}
+              onClick={(event) => {
+                // (one button for both ways: a double click on it goes there, and not back again)
+                if (event.detail < 2) go(chat ? '/settings' : settings ? '/' : parent);
+              }}
             >
               {chat ? (
                 <Settings2 size={17} />
@@ -397,15 +402,16 @@ export function CallChrome({
               <span>{chat ? 'Settings' : settings ? 'Conversation' : views[parent]}</span>
             </button>
             {!chat && talking && (
-              <button
-                className="vx-action vx-mic"
-                title={muteError ? 'Could not mute. Try again.' : 'Microphone on · Mute'}
-                aria-label={muteError ? 'Mute failed. Try again' : 'Mute microphone'}
-                onClick={() => window.dispatchEvent(new Event('viv:mute'))}
-              >
-                <Mic size={16} />
-                <span>{muteError ? 'Retry' : 'Mute'}</span>
-              </button>
+              <Tip text={muteError ? 'Could not mute. Try again.' : 'Microphone on · Mute'}>
+                <button
+                  className="vx-action vx-mic"
+                  aria-label={muteError ? 'Mute failed. Try again' : 'Mute microphone'}
+                  onClick={() => window.dispatchEvent(new Event('viv:mute'))}
+                >
+                  <Mic size={16} />
+                  <span>{muteError ? 'Retry' : 'Mute'}</span>
+                </button>
+              </Tip>
             )}
           </div>
           <div ref={setToolbar} className="vx-tools" hidden={!chat} />
@@ -414,9 +420,8 @@ export function CallChrome({
               {chapters.map((c, i) => (
                 <button
                   key={c}
-                  title={c + ' · ⌘' + (i + 1)}
                   aria-current={section === i ? 'location' : undefined}
-                  onClick={() => go(locations[c.toLowerCase()])}
+                  onClick={() => go(locations[partOf(c)])}
                 >
                   {c}
                 </button>
@@ -430,15 +435,15 @@ export function CallChrome({
             {!chat && (
               <div className="schemes" role="group" aria-label="Appearance">
                 {themes.map(([key, title, Icon]) => (
-                  <button
-                    key={key}
-                    title={title}
-                    aria-label={title}
-                    aria-pressed={ready && key === theme}
-                    onClick={() => setTheme(key)}
-                  >
-                    <Icon size={15.5} />
-                  </button>
+                  <Tip key={key} text={title}>
+                    <button
+                      aria-label={title}
+                      aria-pressed={ready && key === theme}
+                      onClick={() => setTheme(key)}
+                    >
+                      <Icon size={15.5} />
+                    </button>
+                  </Tip>
                 ))}
               </div>
             )}

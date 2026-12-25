@@ -2,6 +2,67 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 168 · 25 December 2026
+
+Connect your Claude or Grok plan, in setup or later, and it takes on longer jobs by itself.
+
+- Each plan that can do longer jobs is switched on by itself. Change that, or its model, in Settings, and your choice
+  stays.
+
+### Also in this release
+
+- Send a PDF, and Viventium AI now reads its text on every Mac, with nothing to install.
+- With Grok, photos taken with an iPhone now open, too.
+- With Grok, answers now begin sooner.
+- Press Stop, and what you stopped stays stopped.
+- Talk was on when you quit? It comes back on by itself when you open Viventium AI again.
+- Reminders now show on your Mac when their time comes, even while the window is closed.
+- The conversation no longer jumps when an answer comes.
+- The conversation now stays on its newest words until you scroll up.
+- Details you open under a question stay where they are while you read.
+- Some links in answers opened a wrong address. They now open the right page.
+- What you say in one go now shows as one message.
+- Talk for minutes without a pause, and all of it is now written down.
+- Every voice in Settings now has a play button.
+- In Talk, Viventium AI now tells you when something you said did not come through.
+- In Settings, under Brain, each company's sign-in or key is now asked for once in a list, not on every row.
+- In Settings, ChatGPT now shows in the list for Chat before you have signed in.
+- Send a second message while an answer is on its way, and the conversation stands still.
+- You connect an account, and its page has yet to open? The row now says so, and you can cancel.
+- Save a key during setup, and its row now shows at once that it is being saved.
+- After setup, the window now opens as soon as Viventium AI is ready.
+- Ask for a laugh or a sigh, and a voice that cannot do it now says so.
+- An answer broke off halfway? Viventium AI now says so, and tells you when what you asked for may already be done.
+- A reminder that broke off halfway is now told again.
+- Ask what you said earlier in a long conversation, and Viventium AI no longer takes a true answer back.
+- A request that waits for your answer now stays in sight while you go on talking, where the window has room for it.
+- Known limits:
+  - You write right after an update? You may read that too many conversations are open. Just wait: what you wrote is
+    answered as soon as Viventium AI is ready.
+  - On Macs that hear with Whisper, spoken words are understood in English for now. Typing works in any language.
+  - If somebody else talks in the background, their words can land in yours.
+  - No Grok, and you use another language than English on a Mac with less than 24 GB of memory? You still hear the voice
+    built into macOS.
+  - You connect another account while Viventium AI is running? It joins in for longer jobs a little later, once you have
+    stopped talking for a while.
+  - Viventium AI already answers with your API key, and you then connect a plan in setup? Your chat stays on the key
+    until you change it in Settings.
+  - Viventium AI opens before you have approved a sign-in in the browser? That account is then on, but your chat does not
+    go to it by itself.
+  - ChatGPT as your only account on a Mac with less than 32 GB of memory? Feelings, the summaries of your talks and,
+    without Codex, the thoughts of the Subconscious wait until you connect Claude or Grok.
+  - Grok can take a while to think before it answers.
+  - Has the hello already begun? Let it finish before you speak. On your Mac, what you say during it is not heard yet.
+  - You may still hear one result twice now and then, or see the link to a file twice.
+  - On an older build, and this update has not come? Close the window, then open Viventium AI once more.
+  - You update from release 166 or older? macOS may still say that software from "xPerfect.ai" can run in the
+    background. That is Viventium AI.
+  - A Grok Worker may ask your permission a few times for one job, even just to look something up, and now and then
+    twice for the same file.
+  - Add art on the iPhone has been tried only in Apple's simulator so far.
+  - A reminder can come late.
+  - You asked Viventium AI to forget something? It can stay on the open page until you quit and open the app again.
+
 ## 0.5.3 · release 166 · 24 December 2026
 
 Open Viventium AI, and your last conversation is there, with the message box ready.

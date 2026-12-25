@@ -1,4 +1,4 @@
-# Listen-Only
+# Listen
 
 Communication view over eligible ambient evidence under `Memory/Ambient/`, governed by the user's
 explicit mode and retention policy. It is not normal chat history, does not duplicate the evidence,

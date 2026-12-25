@@ -15,3 +15,4 @@ endorsement.
 | viventium-v.svg | Viventium AI's V, traced as a vector from the 1024-pixel logo (three polygons) | Viventium AI |
 
 The voice recordings in `public/samples/` were made by each voice itself saying one line (`./vx samples`).
+Alloy's was made the same way through a ChatGPT plan, and macOS's own voice brings none: this Mac says the line as it is played.

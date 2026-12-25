@@ -1,12 +1,23 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { lightCanvas, useStill } from './light-canvas';
 import styles from './mark.module.css';
 
 // Keep the original glass render. Its alpha and folds describe the surface
 // seen by the moving studio lights. Only the reflection turns toward a hand.
 const SRC = '/marks/v-glass.webp';
+// Kept once it is in this window (no browser may keep it: next.config.mjs), so the next mark is lit as its page is first
+// drawn. The page before Settings asks for it (call-chrome.tsx).
+let glass: HTMLImageElement | undefined;
+export function glassAhead() {
+  if (glass) return;
+  const picture = new Image();
+  picture.onload = () => {
+    glass = picture;
+  };
+  picture.src = SRC;
+}
 
 const CORNERS = `#version 300 es
 
@@ -111,12 +122,13 @@ export function Mark({
     return () => clearTimeout(again);
   }, [missing, tries]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = canvas.current;
     if (!el || plain || missing) return;
-    const picture = new Image();
+    const picture = glass ?? new Image();
     let stop: (() => void) | undefined;
-    picture.onload = () => {
+    const light = () => {
+      glass = picture;
       stop = lightCanvas(
         el,
         CORNERS,
@@ -151,8 +163,12 @@ export function Mark({
       );
       if (!stop) setFailed(true);
     };
-    picture.onerror = () => setMissing(true);
-    picture.src = src;
+    if (picture === glass) light();
+    else {
+      picture.onload = light;
+      picture.onerror = () => setMissing(true);
+      picture.src = src;
+    }
     return () => {
       picture.onload = picture.onerror = null;
       stop?.();

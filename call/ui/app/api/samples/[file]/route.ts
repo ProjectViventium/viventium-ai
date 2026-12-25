@@ -5,8 +5,31 @@ import { dataPath } from '../../../../lib/paths';
 import { ROOT, allowed } from '../../settings/carry';
 
 // One recording of each voice, to hear it before it is chosen. One of Grok's others (grok-<voice>.wav) is made the first time
-// this Mac's own Settings plays it, said by that voice itself (core/grok_voices.py), and kept.
+// this Mac's own Settings plays it, said by that voice itself (core/grok_voices.py), and kept. macOS's voice is whichever
+// this Mac is set to, so it says the line anew at each play, into a file and without a sound.
 const making = new Map<string, Promise<unknown>>();
+const LINE = "Hi, it's me. This is how I sound when we talk."; // (settings/catalog.py SAMPLE_LINE)
+function macSays(folder: string): Promise<unknown> {
+  const run =
+    making.get('') ??
+    (async () => {
+      const part = path.join(folder, 'mac-part.wav');
+      await fs.mkdir(folder, { recursive: true });
+      await new Promise<void>((done, no) =>
+        execFile(
+          '/usr/bin/say',
+          ['-o', part, '--data-format=LEI16@24000', LINE],
+          { timeout: 12_000 },
+          (failed) => (failed ? no(failed) : done())
+        )
+      );
+      await fs.rename(part, path.join(folder, 'mac.wav'));
+    })()
+      .catch(() => undefined) // (the one it said before is played, or the button says that nothing came)
+      .finally(() => making.delete(''));
+  making.set('', run);
+  return run;
+}
 function made(voice: string, by: string): Promise<unknown> {
   const run =
     making.get(voice) ??
@@ -41,6 +64,7 @@ export async function GET(request: Request, context: { params: Promise<{ file: s
       }
     }
   };
+  if (file === 'mac.wav' && allowed(request, false)) await macSays(dataPath('state/voices', root));
   let bytes = await found();
   const voice = /^grok-(.+)\.wav$/.exec(file)?.[1];
   const by = new URL(request.url).searchParams.get('by') ?? '';

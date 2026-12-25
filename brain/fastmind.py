@@ -68,6 +68,8 @@ INSTRUCTIONS_ID = "lk.agent_task.instructions"  # LiveKit's own id for her instr
 SERVER = "her"  # her tools' in-process MCP server, as the process names it (mcp__her__<tool>)
 START_WAIT = 20.0  # s a new process may take to start and acknowledge (its initialize) before it counts as failed
 DRAIN_WAIT = 5.0  # s a turn cut off (a barge-in, a stop, its time out) may take to end before its process is stopped
+ENDING_WAIT = 1.0  # s their next words wait for that end (0.03 at most, measured); still ending then, a new process, 0.3 to 2 s to
+# its first word, answers them
 IDLE = float(os.environ.get("CLAUDE_MIND_IDLE") or 600)  # s a warm process is kept with no turn; then the next starts anew
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 # The CLI's own typed error on an answer it could not give, as the HTTP status her chain reads (core/accounts.failure_of).
@@ -228,8 +230,9 @@ def _digest(item) -> str:
     """What an item says, apart from what each reply's own copy may leave out as it ages (its files' texts and pictures:
     core/attachments.settle): a change here is a change of what was said."""
     if item.type == "message":
-        fold = set((getattr(item, "extra", None) or {}).get("fold") or [])
-        said = [c for c in item.content if isinstance(c, str) and c not in fold]
+        extra = getattr(item, "extra", None) or {}
+        fold, plain = set(extra.get("fold") or []), extra.get("plain") or {}
+        said = [plain.get(c, c) for c in item.content if isinstance(c, str) and c not in fold]
         body = json.dumps([item.role, said])
     else:
         body = json.dumps([item.type, getattr(item, "name", ""), _text(item)])
@@ -728,6 +731,11 @@ class _Turn(lk_llm.LLMStream):
         mind: ClaudePlan = self._llm
         self._offered = schemas(self._tools)
         claude, items, alone = mind._for(self._chat_ctx, self._offered)
+        if not alone and (ending := claude.draining) is not None and not ending.done():  # (a turn cut off just now)
+            await asyncio.wait([ending], timeout=min(ENDING_WAIT, max(0.0, until - time.monotonic())))
+            if not ending.done():
+                claude.retire()  # (stopped once it ends, at the latest after DRAIN_WAIT)
+            claude, items, alone = mind._for(self._chat_ctx, self._offered)
         request = "claude_" + uuid.uuid4().hex[:16]
         await self._take(claude, until, alone)
         turn = _turn(items)
@@ -825,6 +833,7 @@ class _Turn(lk_llm.LLMStream):
         from brain import queen
         worded = streamed = False
         error = reset = None
+        block = False
         while True:
             wait = queen.QUEEN_IDLE_WAIT if worded else until - time.monotonic()
             try:
@@ -852,9 +861,12 @@ class _Turn(lk_llm.LLMStream):
             if kind == "stream_event":
                 inner = event.get("event") or {}
                 delta = inner.get("delta") or {}
-                if inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
+                if inner.get("type") == "content_block_start":
+                    block = (inner.get("content_block") or {}).get("type") == "text"  # (a further piece of the same answer)
+                elif inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
                     streamed = worded = True
-                    self._word(claude, request, delta["text"])
+                    self._word(claude, request, delta["text"], apart=block)
+                    block = False
                 elif inner.get("type") == "message_start":
                     streamed = False
             elif kind == "rate_limit_event":  # (its provider's own reset, when it refuses for a limit)
@@ -866,10 +878,10 @@ class _Turn(lk_llm.LLMStream):
                     error = event["error"]
                     continue
                 if not streamed:  # (its words came whole, not as they were made)
-                    for block in (event.get("message") or {}).get("content") or []:
-                        if isinstance(block, dict) and block.get("type") == "text" and block.get("text"):
+                    for whole in (event.get("message") or {}).get("content") or []:
+                        if isinstance(whole, dict) and whole.get("type") == "text" and whole.get("text"):
                             worded = True
-                            self._word(claude, request, block["text"])
+                            self._word(claude, request, whole["text"], apart=True)
             elif kind == "result":
                 self._ended = True
                 self._usage(request, event.get("usage") or {})
@@ -892,7 +904,9 @@ class _Turn(lk_llm.LLMStream):
                 await accounts.during_question_async(_answered, claude.route)
                 return True
 
-    def _word(self, claude: _Claude, request: str, text: str) -> None:
+    def _word(self, claude: _Claude, request: str, text: str, *, apart: bool = False) -> None:
+        if apart and claude.said and not claude.said[-1].isspace() and not text[0].isspace():
+            text = " " + text  # (it thought again in between: "on the list.So, rope or wood?" is two sentences)
         claude.said += text
         self._event_ch.send_nowait(ChatChunk(id=request, delta=ChoiceDelta(role="assistant", content=text)))
 

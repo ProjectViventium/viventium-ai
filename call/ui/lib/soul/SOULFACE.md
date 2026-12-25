@@ -2,7 +2,7 @@
 
 ## Use a picture
 
-1. Open **Settings → Personality → Soulface**. Turn Soulface on if needed.
+1. Open **Settings → Soulface**. Turn Soulface on if needed.
 2. Choose **Add art** and pick a PNG, JPEG or WebP. Try a cutout on transparent pixels.
 3. Try **Listening** and **Talking**. Both run silently without the microphone. Watch the light
    gather as the face listens and ripple out in time with the reply.

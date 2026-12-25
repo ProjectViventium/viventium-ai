@@ -6,7 +6,7 @@ Each release becomes Apache 2.0 two years after that release.
 The Mac app is not signed with a Developer ID or notarized yet; see [Build, sign and package](distribution.md).
 
 The Mac disk image includes the native launcher, Viventium AI source, dependency lockfiles, LiveKit starter code,
-fonts and provider marks. Both the disk image and the public source include three voice samples for the settings
+fonts and provider marks. Both the disk image and the public source include four voice samples for the settings
 screen. Both exclude the research audio clips. The disk image also brings the conversation page ready to run, with the
 JavaScript libraries it runs on. All other dependencies and the model weights download from their upstream distributors.
 The package excludes the GPL sound-check tool, its test classifier, tests, the unused Aura visualizer and

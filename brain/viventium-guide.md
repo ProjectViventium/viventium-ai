@@ -6,7 +6,7 @@ Viventium AI is a personal AI that lives on your Mac, an extension of you. Its L
 
 ## Settings
 
-Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, go to Personality to choose a style. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In Accounts, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings. If you said no when macOS asked for a folder or your calendar, press Allow beside it in Settings, under This Mac: macOS then asks again.
+Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, the first card, Soulface, has the face and the personality: choose a style there. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In Accounts, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings. If you said no when macOS asked for a folder or your calendar, press Allow beside it in Settings, under This Mac: macOS then asks again.
 
 ## Controls
 

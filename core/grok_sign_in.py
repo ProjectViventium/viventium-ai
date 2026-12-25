@@ -696,10 +696,12 @@ def _alive(said: dict) -> bool:
 
 def status(on: bool | None = None) -> dict:
     """For the page: {"on": kept here, "setup": {"url", "code"} while a sign-in waits for you, "last": how the last one
-    ended when it did not (see ENDED), "at": when that was}. Never a token. on: what the page
+    ended when it did not (see ENDED), "at": when that was, "name": whose it is, as x.ai said it}. Never a token. on: what the page
     already knows of the item (settings/runtime asks it once, briefly); else it is read here."""
     out: dict = {"on": signed_in() if on is None else on}
     said = _said()
+    if out["on"] and said.get("state") == "signed_in" and said.get("name"):
+        out["name"] = str(said["name"])
     if said.get("state") == "starting" and _alive(said):
         out["pending"] = True
     elif said.get("state") == "waiting" and float(said.get("until") or 0) > time.time() and _alive(said):
@@ -739,8 +741,9 @@ def begin() -> dict:
 
 def login(show=None, open_page: bool = True, sleep=None, *, browser_only: bool = False) -> str:
     """Sign her in: a code from auth.x.ai, its page opened in your browser (the code filled in), then asked every few
-    seconds until you approve, refuse, cancel or its time is up. "signed_in", "denied", "expired", "failed", "cancelled",
-    "keychain_locked" or "busy" (another sign-in is under way on this Mac). show(url, code): where a terminal says them."""
+    seconds until you approve, refuse, cancel or its time is up (a server error in between ends nothing). "signed_in",
+    "denied", "expired", "failed", "cancelled", "keychain_locked" or "busy" (another sign-in is under way on this Mac).
+    show(url, code): where a terminal says them."""
     try:
         device_lock = _locked("grok-sign-in.device.lock", wait=0)
         device_lock.__enter__()
@@ -817,7 +820,12 @@ def _login(show, open_page: bool, sleep, *, browser_only: bool = False) -> str:
         if error == "slow_down":
             every += 5
             continue
-        how = {"access_denied": "denied", "authorization_denied": "denied", "expired_token": "expired"}.get(error, "failed")
+        final = {"access_denied": "denied", "authorization_denied": "denied", "expired_token": "expired"}
+        if error not in final and (status_ == 429 or status_ >= 500):
+            # (a limit or an error of the server says nothing of this sign-in: asked again until its time is up)
+            every += 5 if status_ == 429 else 0
+            continue
+        how = final.get(error, "failed")
         log.warning("her Grok sign-in did not finish (%s %s)", status_, error or "no code")
         return how if _pending(cancel_for=me, state=how) else "cancelled"
     return "expired" if _pending(cancel_for=me, state="expired") else "cancelled"
@@ -832,7 +840,7 @@ def _approved(said: dict, until: float, cancelled, started: float) -> str:
             if time.time() >= until or cancelled():  # (right before it is kept: its time, or a cancel)
                 raise Unavailable("past its time")
             try:
-                _keep(_tokens(said, None))
+                _keep(tokens := _tokens(said, None))
             except KeychainLocked:
                 return "keychain_locked" if _pending(unless_cancelled_since=started, state="keychain_locked") else "cancelled"
             except (OSError, ValueError) as e:
@@ -841,7 +849,8 @@ def _approved(said: dict, until: float, cancelled, started: float) -> str:
             # The success and cancel writes share a lock. Only one may win while the prior sign-in is restorable.
             failed = False
             try:
-                kept = time.time() < until and _pending(unless_cancelled_since=started, state="signed_in")
+                kept = time.time() < until and _pending(unless_cancelled_since=started, state="signed_in",
+                                                         **{k: tokens[k] for k in ("name",) if k in tokens})
             except OSError:
                 kept, failed = False, True
             if not kept:

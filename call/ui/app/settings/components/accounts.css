@@ -256,7 +256,7 @@
 .vs-co-pick:hover {
   background-color: var(--inner);
 }
-/* This Mac: its name, then each switch at the end of its own line, as in the picture */
+/* This Mac: its name, then each switch on its own line, right beside its words */
 #accounts .vs-system {
   margin-top: 26px;
 }
@@ -266,8 +266,6 @@
   margin-top: 8px;
 }
 #accounts .vs-toggle {
-  flex-direction: row-reverse;
-  justify-content: space-between;
   min-height: 46px;
 }
 @media (max-width: 520px) {

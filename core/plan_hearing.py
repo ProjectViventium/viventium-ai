@@ -37,8 +37,8 @@ LASTED = 30.0  # s a line must have held for a cut to be only a cut: a new one i
 OFF = 2.0  # s without a frame: their microphone is off, and a line that is closed then was closed for its quiet
 FAINT = 500  # of 32,768: sound below this holds no words
 KEPT = 30.0  # s of sound kept while it waits for its words,
-EARLY = 90.0  # and before her first words: what was said while she was still on her way comes at once, with all the quiet
-# behind it, and is kept as long as the page keeps it (call/ui/lib/native-call.ts EARS_MS)
+EARLY = 360.0  # and before her first words: what was said while she was still on her way comes at once, with all the quiet
+# behind it, and is kept as long as the page keeps it (call/ui/lib/native-call.ts EARS_MS, and START_MS behind a first start)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -109,6 +109,12 @@ class Hearing(lk.STT):
             self._told = True
             there = self._moved and self._there()
             self.tell(plainly(self.plan.name, e, there, self.route in plans.KEYS, coming=self._moved and not there), not there)
+
+    def again(self) -> None:
+        """A recording: neither the plan nor this Mac heard this piece. Where this Mac's own hearing is not there, the next
+        try asks the plan first again; one that is there is only slow, and is asked for one piece at a time (resting). (A
+        conversation stays with this Mac, and was told so.)"""
+        self._moved = self._moved and self._there()
 
     def _there(self) -> bool:
         """Whether this Mac's own hearing answers: its address opens once its model is loaded. One without an address does."""

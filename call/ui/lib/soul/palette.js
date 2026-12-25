@@ -116,6 +116,14 @@ const CURIOUS = lab('#5cd6ea');
 const WARM = lab('#f28fb0'); // care: a warm rose, never a beige
 const STRAIN = lab('#ff6a3d'); // tension: a hot coral, never a mud
 export const LOVE = lab('#e8335f'); // love: a romantic red-rose
+/** A reaction's own colour on the small body of points, so it is told apart from the others and from her rest. */
+export const OWN = {
+  laugh: PLAY,
+  spark: lab('#ffb21f'), // joy: gold
+  heart: LOVE,
+  surprise: lab('#9a6bff'), // violet
+  sigh: lab('#93a5b8'), // a breath let go: pale slate
+};
 /** The little heart itself (love's moment): a romantic, maroon red; wine on pearl, a deep crimson glow on the sea. */
 export const LOVE_PEAK = { dark: lab('#b3163c'), light: lab('#7d1431') };
 

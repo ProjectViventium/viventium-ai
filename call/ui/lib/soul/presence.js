@@ -48,6 +48,7 @@ export async function mount(element, initial = {}) {
     hover = false,
     pointValid = false;
   let large = false,
+    width = 1,
     pixelCap = 2,
     frames = 0,
     slow = 0;
@@ -96,16 +97,49 @@ export async function mount(element, initial = {}) {
     settling = performance.now() + 620;
     wake();
   }
-  function resize() {
-    if (disposed) return;
-    const w = Math.max(1, canvas.clientWidth);
-    const h = Math.max(1, canvas.clientHeight);
+  let fitted = '';
+  function fit(w, h) {
     // Bound fragment cost on Retina displays, including a transiently oversized layout.
     const ratio = Math.min(pixelCap, devicePixelRatio || 1, 1000 / Math.max(w, h));
+    if (fitted === `${w} ${h} ${ratio}`) return false;
+    fitted = `${w} ${h} ${ratio}`;
+    width = w;
     renderer.setDrawingBufferSize(w, h, ratio);
     world.layout(w, h);
-    touch();
+    return true;
   }
+  function resize() {
+    if (disposed) return;
+    const emptied = fit(Math.max(1, canvas.clientWidth), Math.max(1, canvas.clientHeight));
+    touch();
+    // (back from Settings it has its room again a picture before it is said to be in sight)
+    if (!emptied || !shape || !canvas.clientWidth || document.hidden) return;
+    try {
+      draw(1 / 240); // (a new size empties the canvas: she is drawn with the page around her, never one picture later)
+    } catch {
+      fail();
+    }
+  }
+  // Her picture as she stands now, for a page drawn before a face of its own can run (Settings). Drawn and copied in one
+  // go, so it also works while this canvas is out of sight.
+  canvas.portrait = (into, id, art) => {
+    const same = shape && state.body === id && shape.source === (id === 'art' ? art : undefined);
+    if (disposed || !same || !into.clientWidth) return false;
+    try {
+      fit(into.clientWidth, into.clientHeight);
+      into.width = canvas.width;
+      into.height = canvas.height;
+      shape.uniforms.uFade.value = 1;
+      dirty = true;
+      draw(1 / 60, null);
+      into.getContext('2d').drawImage(canvas, 0, 0);
+      return true;
+    } catch {
+      return false; // (that page waits for its own face, as before)
+    } finally {
+      resize();
+    }
+  };
   function visibility() {
     if (!canSee()) {
       release(retained);
@@ -251,8 +285,7 @@ export async function mount(element, initial = {}) {
     }
     if (changed) touch();
   }
-  function draw(dt) {
-    const input = voice ? voice(reduced()) : options.sample?.();
+  function draw(dt, input = voice ? voice(reduced()) : options.sample?.()) {
     if (input) update(input);
     // Under Reduce Motion we can still check for the end of speech without redrawing a still pose.
     if (reduced() && !dirty) return;
@@ -283,7 +316,7 @@ export async function mount(element, initial = {}) {
       } else leaving.update(f, env);
     }
     if (corona) {
-      corona.object.visible = state.body === 'field' && canvas.clientWidth >= 146;
+      corona.object.visible = state.body === 'field' && width >= 146;
       if (corona.object.visible) corona.update(f, env, shape.uniforms.uFade.value);
     }
     swarm.update(f, env);
@@ -387,6 +420,12 @@ export async function mount(element, initial = {}) {
     if (options.signal?.aborted) destroy();
     else {
       if (options.signal) listen(options.signal, 'abort', destroy);
+      if (options.bands) {
+        // Already in her mood as she is first drawn, never on her way there from none.
+        update({ bands: options.bands });
+        for (let n = 0; n < 60; n++) expr.step(state, 0.1);
+        expr.clear(true);
+      }
       await setBody(options.body ?? 'field', art);
     }
   } catch {

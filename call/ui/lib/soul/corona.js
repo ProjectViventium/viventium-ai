@@ -69,6 +69,8 @@ export function createCorona(THREE) {
         float star = step(0.987,aSeed.w);
         intensity = taper*(0.21+0.15*position.z+0.32*gleam+0.28*star+0.38*ring)*(0.34+0.66*front);
         intensity *= (1.0-uHeart*0.86)*(1.0-uRest*0.44)*uFade;
+        // the ring stays round and in its place: it steps back while the ball hops, sinks or hangs
+        intensity *= 1.0-0.86*min(1.0,1.7*max(uLaugh,max(uEnergized,uSad)));
         vec4 v = modelViewMatrix*vec4(p,1.0);
         gl_Position = projectionMatrix*v;
         gl_PointSize = uPixelRatio*(1.18+0.58*front+gleam*0.8+star*(1.6+gleam*3.0)+ring*1.2);

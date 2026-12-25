@@ -87,10 +87,11 @@ def _earlier() -> list[dict]:
 
 
 def _clock() -> str:
-    """Who keeps the time now: xPerfect ("xperfect"), or Light itself because xPerfect's side is off or away."""
+    """Who keeps the time now: xPerfect ("xperfect"), Light itself because xPerfect's side is away ("light": the page says
+    so), or Light itself as it is set up ("off": nothing is wrong, and the page says nothing)."""
     from core import xclock
     if not xclock.on():
-        return "light"
+        return "off"
     try:
         with xclock._api() as api:
             xclock.destination(api)

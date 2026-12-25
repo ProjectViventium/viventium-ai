@@ -151,14 +151,12 @@ PARTS = {
         "name": "Workers", "region": "Hands", "hint": "Do the work you ask for while you talk.",
         "many": True,
         # (xPerfect's own route for an API key gives a model no files and no shell: it cannot do this Mac's work.)
-        "absent": {"key": "Not for background work. A Worker has to use this Mac: its files, its apps, your browser. "
-                          "On an API key alone it cannot. Use your subscription, or this Mac."},
+        "absent": {"key": "An API key is not enough for Workers."},
         "options": [
             {"id": "claude", "provider": "Anthropic", "model": "Claude Opus 5.5", "mark": "claude", "where": "plan",
              "needs": "claude", "harness": "claude-code", "exact": "claude-opus-5-5", "speed": "slow", "timed": "25 s a small job", "pick": True,
              "smart": "smart", "efforts": ["low", "medium", "high", "xhigh", "max"], "effort": "high"},
-            # (the model vx names for your Codex sign-in, online_models: GPT-6.1 Sol until a bench of ordinary Worker
-            # jobs shows GPT-6.2 Sol at least as good and as fast; 6.2 is in xPerfect's catalog, xperfect-0020)
+            # (the row says the line, and what runs until Codex has named its models: then the newest Sol, models.starts)
             {"id": "codex", "provider": "OpenAI", "model": "GPT-6.1 Sol", "mark": "openai", "where": "plan",
              "needs": "codex", "harness": "codex-cli", "exact": "gpt-6.1-sol", "speed": "ok", "timed": "15 s a small job",
              "smart": "smart", "efforts": ["low", "medium", "high", "xhigh"], "effort": "high"},

@@ -18,16 +18,18 @@ import { useSessionContext } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
 import { Filaments } from '@/components/app/filaments';
 import { watchWork } from '@/hooks/use-soul-work';
+import { nativePair } from '@/lib/native-call';
 import { SOUL_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
 import { type FaceSize, faceSize } from './conversation-state';
+import { onThisMac } from './earlier';
 import './soul.css';
 
 // Keep the original destinations available after the current items.
 const topics = {
   Viventium: [
     ['Soulface', '/settings#soulface'],
-    ['Personality', '/settings#personality'],
+    ['Personality', '/settings#personalities'],
     ['Feelings', '/settings#feelings'],
     ['Voice', '/settings#voice'],
     ['Brain', '/settings#brain'],
@@ -372,11 +374,14 @@ export function ConversationOrbit({
   onSize: (size: FaceSize) => void;
 }) {
   const [report, setReport] = useState<Report>(null);
+  // (their phone's: in the app's toolbar, or beside the face in the phone's own browser, which has neither that nor Settings.
+  // On the Mac the size is chosen in Settings, under Soulface)
+  const phoneBrowser = !nativePair() && !onThisMac();
   const sizeMenu = (
     <label className="vx-thread-size" title="Choose a size to keep while chatting">
       <Scaling aria-hidden size={15} />
       <select
-        aria-label={toolbar || report ? 'Soulface size' : 'Viventium AI size'}
+        aria-label="Soulface size"
         value={size}
         onChange={(e) => onSize(faceSize(e.currentTarget.value))}
       >
@@ -410,17 +415,16 @@ export function ConversationOrbit({
           />
         )}
       </div>
-      {inline
-        ? null
-        : toolbar
-          ? createPortal(
-              <div className="vx-phone-faces" role="group" aria-label="Soulface controls">
-                <PhoneBody />
-                {sizeMenu}
-              </div>,
-              toolbar
-            )
-          : sizeMenu}
+      {!inline &&
+        toolbar &&
+        createPortal(
+          <div className="vx-phone-faces" role="group" aria-label="Soulface controls">
+            <PhoneBody />
+            {sizeMenu}
+          </div>,
+          toolbar
+        )}
+      {phoneBrowser && !hasSettings && sizeMenu}
     </div>
   );
 }

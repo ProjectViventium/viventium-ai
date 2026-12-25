@@ -101,11 +101,17 @@
   padding: 6px 4px;
   border-radius: 12px;
 }
-.vs-pick[data-ready='true'] {
+.vs-pick[data-ready='true'],
+.vs-pick[data-leads='true'],
+.vs-pick[data-leads='true'] .vs-check[aria-disabled='true'] {
   cursor: pointer;
 }
-.vs-pick[data-ready='true'][data-on='false']:hover {
+.vs-pick:is([data-ready='true'], [data-leads='true'])[data-on='false']:hover {
   background-color: var(--inner-2);
+}
+/* (one that waits for a key, a sign-in or a download is pale, as in Voice; its company's first row says what for) */
+.vs-pick[data-ready='false'][data-on='false'] :is(.vs-disc, .vs-name) {
+  opacity: 0.55;
 }
 .vs-pick-what {
   display: grid;
@@ -180,6 +186,9 @@
 }
 .vs-ai-grp > .vs-grp-head {
   margin: 4px 4px 2px;
+}
+.vs-ai-list > .vs-ai-grp:first-child {
+  margin-top: 6px;
 }
 .vs-ai-absent {
   max-width: 62ch;

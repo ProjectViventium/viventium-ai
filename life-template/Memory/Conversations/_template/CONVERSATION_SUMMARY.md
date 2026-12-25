@@ -13,7 +13,7 @@ confidence: unreviewed
 supersedes: null
 ---
 
-# Conversation — Short Descriptive Title
+# Conversation: Short Descriptive Title
 
 ## Participants
 

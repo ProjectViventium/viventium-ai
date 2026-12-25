@@ -11,7 +11,7 @@
  * settle); three kinds of motion are layered: continuous (breath, drift), cyclic (thinking, scanning),
  * one-off (gestures).
  */
-import { LOVE, clamp, clearOfTan, mixKeep, rotateLab, soulColour } from './palette.js';
+import { LOVE, OWN, clamp, clearOfTan, mixKeep, rotateLab, soulColour } from './palette.js';
 import { FEELINGS, PARTICIPATION } from './state.js';
 
 /** name: [min, max, default, settling time in seconds] */
@@ -260,6 +260,8 @@ export const MOMENTS = {
     cooldown: 12,
     peak: (b) => (b.energy ?? 50) >= 94,
   },
+  // a breath let go: a small sadness on every body, and on the points a breath in and a long one out
+  sigh: { expression: 'sad', duration: 6.4, cooldown: 0, peak: null },
   // Use only the feeling system's structured bands. No interpretation of chat or audio.
   sad: {
     expression: 'sad',
@@ -521,7 +523,9 @@ export function targetsFor(state, t = 0) {
     curiosity: f.curiosity,
     care: f.care,
     tension: f.tension,
-    love: T.love,
+    // Closeness lasts for hours. Its red takes the whole face only where she is fully expressive too (a moment of love,
+    // or a nature that rests there); otherwise a few kind words would leave her red, which reads as anger.
+    love: T.love * clamp((f.openness - 0.8) / 0.04),
   });
   const muted = 1 - rest * 0.35;
   [T.colL, T.colA, T.colB] = clearOfTan([L, A * muted, B * muted]);
@@ -705,6 +709,9 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
     feel(kind, size = 2, body) {
       if (!MOMENTS[kind]?.expression || !SIZES[size]) return false;
       const [strength, share] = SIZES[size];
+      // (a sadness that shows is already more than a sigh: the sound in it never cuts it short)
+      if (kind === 'sigh' && (posed ?? (moments[0]?.felt && moments[0]))?.kind === 'sad')
+        return false;
       if (reduced) {
         posed = { kind, strength };
         return true;
@@ -767,6 +774,8 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
           )
         : state.bands;
       const T = targetsFor({ ...state, bands: felt }, now);
+      const own = state.body === 'field' && OWN[(sample ?? shows)?.kind];
+      if (own) [T.colL, T.colA, T.colB] = own;
       // Keep activity and colour current in a still pose. Repainting the same state must not
       // advance a breath, a turn, or a queued surprise when Reduce Motion is enabled.
       if (reduced) Object.assign(base, T, { breathDepth: 0 });
@@ -797,10 +806,10 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
       // colour changes as one colour: round the hue circle at its own chroma, never straight through the grey middle,
       // where a change from aqua to gold passed as beige (#c6c19e)
       {
-        const kc = 1 - Math.exp(-d / (CHANNELS.colA[3] * style.tau));
+        const kc = 1 - Math.exp(-d / ((own ? 0.2 : CHANNELS.colA[3]) * style.tau));
         // the hue turns quickly and the intensity follows at its own pace, so in-between hues (lime on the way from
         // aqua to gold) flash past instead of lingering
-        const kh = 1 - Math.exp(-d / (0.32 * style.tau));
+        const kh = 1 - Math.exp(-d / ((own ? 0.1 : 0.32) * style.tau));
         const c0 = Math.hypot(base.colA, base.colB);
         const c1 = Math.hypot(T.colA, T.colB);
         if (c0 < 0.02 || c1 < 0.02) {
@@ -956,7 +965,11 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
         sample ?? (quiet ? undefined : posed) ?? still ?? playing ?? (quiet ? undefined : lasting);
       const held = act && act === lasting && !reduced;
       // A reaction of the kind that lasts anyway (a sigh in a low hour) rises out of that look and falls back into it.
-      const same = !held && !reduced && act && act.kind === lasting?.kind;
+      const same =
+        !held &&
+        !reduced &&
+        lasting &&
+        MOMENTS[act?.kind]?.expression === MOMENTS[lasting.kind].expression;
       if (same) lasting.variant = act.variant;
       // Its performance goes round slowly, so it lives (the leaves fall, a tear runs), and it comes in softly.
       if (lasting)
@@ -972,13 +985,12 @@ export function createExpression({ motion = 'fluid', reduced = false } = {}) {
             : clamp((elapsed ?? now - act.t0) / (act.duration ?? MOMENTS[act.kind].duration))
         : 0;
       frame.phase = phase;
+      const passing = ramp(phase, 0, 0.14) * (1 - ramp(phase, 0.76, 1)) * (act?.strength ?? 1);
       const accent = held
         ? HELD * ramp(act.shown, 0, 1.5)
-        : Math.max(
-            same ? HELD * ramp(lasting.shown, 0, 1.5) : 0,
-            ramp(phase, 0, 0.14) * (1 - ramp(phase, 0.76, 1)) * (act?.strength ?? 1)
-          );
+        : Math.max(same ? HELD * ramp(lasting.shown, 0, 1.5) : 0, passing);
       frame.accent = accent;
+      frame.sigh = act?.kind === 'sigh' ? passing : 0;
       if (frame.expression && !reduced) {
         // A short upbeat and a softer answer carry through even on abstract bodies.
         const alt = frame.variant;

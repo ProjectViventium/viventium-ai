@@ -45,7 +45,7 @@ ACCOUNTS_OUT = "accounts_out"  # (every account her coordinator can run on is ou
 ROOM_OUT = "room_out"  # (her coordinator's turn for it given up for room and put again: said once, starts when there is)
 PROVISIONAL_RESULTS = (STOP_UNCONFIRMED, BACKUP_ON_HOLD, ACCOUNTS_OUT, ROOM_OUT)
 TRIES = 3  # failed tellings on one channel before the job is released to another
-WAIT = 300.0  # s the channel that failed waits before it tries again, doubling each time
+WAIT = 300.0  # s the channel that failed waits before it tries again, doubling each time (her page: at most twice this)
 PLAN_RETIRED = "ChatGPT plan background work ended. Its workspace and receipts were kept."
 # Called with each job id that leaves (told and past FOLLOW_UP, told with no route to keep, or cancelled), after the
 # file is written: what was kept for that job elsewhere goes with it (brain/queen.py adds xPerfect's forget_texts).
@@ -402,9 +402,9 @@ def _call_due() -> bool:
 
 
 def here(channel: str, *, results_only: bool = False, page: bool = False) -> None:
-    """This process can tell results on `channel` now: a call in Talk with him there, a typed chat around his turns,
-    Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his microphone
-    muted, Quiet or Listen: the call's mode says how, call/agent.py result_voice); his moments keep to present().
+    """This process can tell results on `channel` now: a call in Talk or Quiet with him there, a typed chat around his turns,
+    Telegram with its owner's chat. results_only: a call he is connected to that tells his results only (his
+    microphone muted, or Listen: the call's mode says how, call/agent.py result_voice); his moments keep to present().
     page: her page stands open in use here while nobody types (page_open); with no channel ("") that is all it says.
     Said every 20 s; it lapses after FRESH or when this process ends."""
     pid = str(os.getpid())
@@ -438,8 +438,8 @@ def present() -> str:
 
 
 def page_open() -> bool:
-    """Whether her page stands open in use though nobody types there now. It is no channel of his: his results and
-    Telegram go as present() says. A result or a moment nobody else would tell him is told there (core/schedules.where)."""
+    """Whether her page stands open in use though nobody types there now. It is no channel of theirs: their results
+    and Telegram go as present() says. A result or a moment nobody else would tell them is told there (core/schedules.where)."""
     with _locked(_here_file()) as seen:
         return any(v.get("page") and _alive(pid) and time.time() - float(v.get("at", 0)) < FRESH for pid, v in seen.items())
 
@@ -543,9 +543,9 @@ def _ears() -> Path:
 
 
 def ring() -> None:
-    """Every other process listening (listen) hears at once that a job was let go, and looks now rather than at its
-    next look (otherwise a result handed from one channel to the call waits for the call's next look, up to 20 s). A
-    ring nobody hears changes nothing: the look still comes."""
+    """Every other process listening (listen) hears at once that a job was let go, or that a moment came (core/doorbell.py),
+    and looks now rather than at its next look (otherwise a result handed from one channel to the call waits for the
+    call's next look, up to 20 s). A ring nobody hears changes nothing: the look still comes."""
     try:
         ears = [ear for ear in _ears().iterdir() if ear.suffix == ".fifo" and ear.stem != str(os.getpid())]
     except OSError:

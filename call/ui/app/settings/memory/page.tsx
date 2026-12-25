@@ -20,6 +20,7 @@ type Item = {
   source: string;
   date: string;
   text: string; // as Viventium reads it (what you forgot is not in it)
+  whole?: string; // (a line learned from another app, as it stands with its item's number: what a change names)
   mark?: string; // stands for the line as your file has it (never its words): what a change from this page names
 };
 type Standing = {
@@ -94,6 +95,7 @@ type Answer = {
   state?: Memory;
   receipt?: Receipt;
   found?: Item[];
+  still?: Item[]; // (what holds a line just forgotten in other words: looked for after the forget)
   look?: Item[]; // (an older conversation's forget: its messages first, nothing changed yet)
   all?: string; // (and the one reference that names all of them)
 };
@@ -106,11 +108,21 @@ const named = (item: { id: string; mark?: string }) => (item.mark ? { [item.id]:
 // A place forgotten where the page shows no list of where else it is kept (a look's line, a place offered under a
 // forget): none is asked for (finding one asks her helper to read every place found).
 const offered = (item: Item) => ({
-  what: item.text,
+  what: item.whole ?? item.text,
   passages: [item.id],
   shown: named(item),
   still: false,
 });
+// A look, never a change: beside the page's saves, so none of them waits for it.
+const ask = async (body: Record<string, unknown>) => {
+  const reply = await fetch('/api/settings/memory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  }).catch(() => null);
+  return (reply?.ok ? await reply.json() : { ok: false }) as Answer;
+};
+const NO_LOOK = 'The look could not be made just now.';
 // (a line of a summary forgotten: its words are the summary's, so the message it came from is offered too)
 const FROM = 'That line is in the summary’s own words. It may have come from what was said:';
 
@@ -129,7 +141,8 @@ const KEPT = 'Viventium AI goes by this from now on. Your own notes are not chan
 const GONE =
   "Forgotten here: Viventium AI won't bring it up again. Your notes and backups stay as they are, and a Worker you send can still read your notes.";
 
-// One line of memory. Click its words to put them right. Forget applies to this line.
+// One line of memory. Click its words to put them right. Forget applies to this line, and so does Return on a line
+// emptied (leaving it empty any other way brings it back). It dims at the press, until the forget is answered.
 function Line({
   text,
   source,
@@ -139,6 +152,7 @@ function Line({
   forget,
   forgetFrom,
   undo,
+  state,
   onGone,
 }: {
   text: string;
@@ -149,13 +163,16 @@ function Line({
   forget?: () => Promise<Answer>;
   forgetFrom?: (item: Item) => Promise<Answer>; // (a summary's line gone: forget a message it may have come from)
   undo: (id: string) => Promise<Answer>;
+  state?: Memory; // (what the page shows, for a line of it: a forgotten one stays dim until a newer one comes)
   onGone?: (answer: Answer) => void; // (a line of the page's own state leaves it: the page shows it gone, with its undo)
 }) {
   const [editing, setEditing] = useState(false);
   const [shown, setShown] = useState(text);
+  const [taken, setTaken] = useState(false);
   const [done, setDone] = useState<(Receipt & { words: string; warning?: string }) | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
   useEffect(() => setShown(text), [text]);
+  useEffect(() => setTaken(false), [state]);
   useEffect(() => {
     if (!editing || !field.current) return;
     field.current.focus();
@@ -168,6 +185,15 @@ function Line({
     const answer = await change(next.trim());
     if (!answer.ok) return setShown(text);
     if (answer.receipt) setDone({ ...answer.receipt, words: KEPT, warning: answer.warning });
+  };
+  const drop = async () => {
+    if (!forget || taken) return;
+    setTaken(true);
+    const answer = await forget();
+    if (!answer.ok || !onGone) setTaken(false);
+    if (!answer.ok) return;
+    if (onGone) onGone(answer);
+    else if (answer.receipt) setDone({ ...answer.receipt, words: GONE, warning: answer.warning });
   };
   if (done?.words === GONE)
     return (
@@ -205,7 +231,7 @@ function Line({
       </>
     );
   return (
-    <div className="vsm-line" title={title}>
+    <div className="vsm-line" title={title} aria-busy={taken || undefined}>
       <div className="vsm-words">
         {editing ? (
           <textarea
@@ -218,7 +244,9 @@ function Line({
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
+                const emptied = !(e.target as HTMLTextAreaElement).value.trim();
                 (e.target as HTMLTextAreaElement).blur();
+                if (emptied) void drop();
               }
               if (e.key === 'Escape') {
                 (e.target as HTMLTextAreaElement).value = text;
@@ -284,13 +312,8 @@ function Line({
           type="button"
           className="vs-missing vsm-forget"
           data-link="true"
-          onClick={async () => {
-            const answer = await forget();
-            if (!answer.ok) return;
-            if (onGone) onGone(answer);
-            else if (answer.receipt)
-              setDone({ ...answer.receipt, words: GONE, warning: answer.warning });
-          }}
+          disabled={taken}
+          onClick={drop}
         >
           Forget
         </button>
@@ -349,13 +372,8 @@ function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer
   const [looked, setLooked] = useState('');
   const look = async (words = about) => {
     if (!words.trim()) return setFound(null);
-    const reply = await fetch('/api/settings/memory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ look: words.trim() }),
-    }).catch(() => null);
-    const answer = (reply?.ok ? await reply.json() : { ok: false }) as Answer;
-    setWhy(answer.ok ? answer.warning || '' : answer.why || 'The look could not be made just now.');
+    const answer = await ask({ look: words.trim() });
+    setWhy(answer.ok ? answer.warning || '' : answer.why || NO_LOOK);
     setFound(answer.ok ? (answer.found ?? []) : []);
     setLooked(words.trim());
   };
@@ -397,7 +415,12 @@ function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer
                 title={item.path || undefined}
                 change={(next) =>
                   save({
-                    correct: { old: item.text, new: next, passages: [item.id], shown: named(item) },
+                    correct: {
+                      old: item.whole ?? item.text,
+                      new: next,
+                      passages: [item.id],
+                      shown: named(item),
+                    },
                   })
                 }
                 forget={() => save({ forget: { ...offered(item) } })}
@@ -436,14 +459,8 @@ function Talk({
   };
   // Her own summaries are forgotten in one click; an older one shows its messages first (a look: nothing changes).
   const start = async () => {
-    const reply = await fetch('/api/settings/memory', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ older: talk.id }),
-    }).catch(() => null);
-    const found = (reply?.ok ? await reply.json() : null) as Answer | null;
-    if (found?.ok && found.look?.length)
-      return setLook({ items: found.look, all: found.all ?? '' });
+    const found = await ask({ older: talk.id });
+    if (found.ok && found.look?.length) return setLook({ items: found.look, all: found.all ?? '' });
     return forget();
   };
   return (
@@ -833,6 +850,22 @@ export default function MemoryPage() {
       },
       ...had,
     ]);
+  // What still holds it in other words comes after the forget, by itself, one look behind the other: finding it asks her
+  // helper, one ask at a time, to read every place. Its rows push the lines down: a Forget pressed in that moment was meant
+  // for the line that stood there.
+  const looks = useRef(Promise.resolve());
+  const pushed = useRef(-Infinity);
+  const others = (id: string, what: string, passages: string[]) => {
+    looks.current = looks.current.then(async () => {
+      const { ok, still = [], warning } = await ask({ still: { what, passages } });
+      if (still.length || warning || !ok) pushed.current = performance.now();
+      setGone((had) =>
+        had.map((g) =>
+          g.id === id ? { ...g, still, warning: ok ? (warning ?? g.warning) : NO_LOOK } : g
+        )
+      );
+    });
+  };
   const unforget = (id: string) =>
     undo(id).then((answer) => answer.ok && setGone((had) => had.filter((g) => g.id !== id)));
   const sections = (state?.standing ?? []).reduce<Record<string, Standing[]>>((all, line) => {
@@ -880,13 +913,24 @@ export default function MemoryPage() {
                           },
                         })
                       }
-                      forget={() =>
-                        save({
-                          forget: { what: line.text, passages: [line.id], shown: named(line) },
-                        })
+                      forget={async () =>
+                        performance.now() - pushed.current < 700
+                          ? { ok: false }
+                          : save({
+                              forget: {
+                                what: line.text,
+                                passages: [line.id],
+                                shown: named(line),
+                                still: false,
+                              },
+                            })
                       }
                       undo={undo}
-                      onGone={forgot('line', `“${line.now ?? line.text}”`)}
+                      state={state}
+                      onGone={(answer) => {
+                        forgot('line', `“${line.now ?? line.text}”`)(answer);
+                        others(answer.receipt?.id ?? '', line.text, [line.id]);
+                      }}
                     />
                   ))}
                 </div>

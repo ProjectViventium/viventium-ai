@@ -468,7 +468,7 @@ def _takes(item: dict, taker: str | None, here: str | None) -> bool:
     if item.get("routine"):
         return taker in ("telegram", "clock")
     if named := item.get("to"):
-        return taker == named or (taker == "clock" and named == "telegram")
+        return taker == named or (taker == "clock" and (named == "telegram" or here != named))  # (nobody there: this Mac shows it, and it waits)
     if here in ("call", "typed"):  # (without core/jobs' rule a live call is all that is known: either live chat takes it)
         from core import jobs
         return taker == here or (taker in ("call", "typed") and not callable(getattr(jobs, "present", None)))
@@ -647,7 +647,7 @@ def presenting(schedule_id: str, occurrence: str, on: bool = True) -> bool:
 
 
 def unsaid(schedule_id: str, occurrence: str) -> None:
-    """She was woken with this moment and nothing reached the person (her mind did not answer, its work could not start):
+    """She was woken with this moment and nothing whole reached the person (her mind failed, its work could not start):
     the clock shows its own words on this Mac, once (due). She tries again after FIRING_RETRY where the person types or
     talks, or as soon as they do; never by herself on a page nobody types on."""
     nobody = where(page=False) is None
@@ -660,11 +660,11 @@ def unsaid(schedule_id: str, occurrence: str) -> None:
                     e.pop("firing_at", None)
 
 
-TRIES = 3  # a moment whose work could not start is tried this many times, then failed with why
+TRIES = 3  # a moment whose work could not start, or whose telling broke off, is tried this many times, then failed with why
 
 
 def retry(schedule_id: str, occurrence: str, why: str, now: dt.datetime | None = None) -> bool:
-    """A moment whose work could not start (no accepted job): tried again after FIRING_RETRY, at
+    """A moment whose work could not start (no accepted job), or whose telling broke off: tried again after FIRING_RETRY, at
     most TRIES times in all, then failed with why. Whether it will be tried again."""
     with _locked("due") as inbox:
         entry = next((e for e in inbox if e["id"] == schedule_id and same(e["occurrence"], occurrence)), None)

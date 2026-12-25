@@ -66,6 +66,7 @@ ANSWER_WAIT, ANSWER_LATE, ANSWER_RETRY = 300, 30, 5
 ANSWER_INTERRUPT = 6  # the LiveKit handle normally ends within five seconds of a forced interrupt
 INBOX_SPEECH = "_speech"  # the saved reply attempt, or a LiveKit speech id from an older inbox
 INBOX_RETRY = "_retry_batch"
+INBOX_HEARD = "_heard"  # the words of its voice note, once heard whole: an answer that is tried again does not wait for them again
 KEEP_AGAIN = 5.0  # s before a message that could not be kept (a full disk) is tried again, the poll held meanwhile
 TOLD = "_told"  # (on a message kept in the inbox: he has been told of its file that did not arrive, _answer)
 STATUS_EVERY = 4.5  # s between "typing…" signs: Telegram shows one for about 5 s
@@ -322,11 +323,10 @@ def http() -> aiohttp.ClientSession:
     return _http
 
 
-async def transcribe(recording: bytes | Path, seconds: float | None = None) -> str:
-    """A voice note, heard by the same STT as calls: Listening, one for voice notes, recordings and the sound of videos
-    alike (core/attachments.hear, with its time limit; its first `seconds` only). A streaming-only one (AssemblyAI) hears
-    it as a stream, sent as fast as it takes it (a 6 s note: about 2 s)."""
-    return await attachments.hear(recording, seconds)
+async def transcribe(recording: Path) -> str:
+    """A voice note, heard whole by the same STT as calls: Listening, one for voice notes, recordings and the sound of videos
+    alike (core/attachments.hear)."""
+    return await attachments.hear(recording)
 
 
 async def spoken(text: str) -> str:
@@ -1114,7 +1114,8 @@ class Telegram:
                             missed.append((msg, got))
                     if spoken_note := _voice(msg):  # kept first, like any file; then heard as his own words
                         voice = True
-                        started, kept = time.time(), await self._receive(*spoken_note)
+                        before = msg.get(INBOX_HEARD)  # (heard whole at an earlier try: nothing is fetched or heard again)
+                        started, kept = time.time(), before["file"] if before else await self._receive(*spoken_note)
                         if kept.get("error"):  # (one that did not arrive is a file that did not arrive: never his words)
                             texts += [kept, said]
                             silent = False
@@ -1123,16 +1124,14 @@ class Telegram:
                         else:
                             heard.append(kept)
                             heard_at, ours = clock(), False  # (ours: the channel's own words, when none of his were heard)
-                            long = float((msg.get("voice") or msg.get("audio") or {}).get("duration") or 0) \
-                                or await asyncio.to_thread(attachments.duration, Path(kept["path"]))
-                            try:  # (she says so, rather than silence; a long one is heard up to the limit, and says so)
-                                words = await transcribe(Path(kept["path"]), attachments.LISTEN_SECONDS)
+                            try:
+                                words = before["words"] if before else await transcribe(Path(kept["path"]))
+                                if not isinstance(words, attachments.Parts):
+                                    with contextlib.suppress(OSError):
+                                        self._mark_inbox([msg], INBOX_HEARD, {"words": words, "file": kept})
                                 silent = silent and not words.strip()
                                 if not words.strip():
                                     words, ours = "[They sent a voice note, but no words were heard in it]", True
-                                elif long > attachments.LISTEN_SECONDS:
-                                    words += (f" [the rest of this voice note, after {attachments.LISTEN_SECONDS // 60} of its "
-                                              f"{round(long / 60)} minutes, was not heard here; it is kept, and a Worker can transcribe it]")
                             except Exception as e:  # (could not be heard is not silence: she says so, in her own words)
                                 words, silent, ours = f"[They sent a voice note, but it could not be heard: {str(e)[:120]}]", False, True
                             # Hearing it is not his files' time (a minute of it left the next file no
@@ -1201,7 +1200,7 @@ class Telegram:
             spoken_back = as_heard and voice_on()
             # (the runtime acts on his own words only, never on what a file says)
             text = attachments.said(words)
-            await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id,
+            await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id, message=words,
                                      attended=self._owners_own(msgs))
             begun = time.time()
             reply, waited = await self._reply_kept(msgs, "answering", voice=spoken_back, user_input=words, chat_ctx=turn_ctx)
@@ -1266,18 +1265,21 @@ class Telegram:
         nothing of hers came of his turn: he is told so in the shared words, once, as plain text, kept in the record, as
         on a call and on the page (a clean Mac: a first message answered by silence). A silence she chose has no
         such failure and stays silent. True when he was told."""
-        if self._said(reply):
+        broke_off = bq.broke_off(reply)  # (words of hers that a failure broke off are no answer)
+        if self._said(reply) and not broke_off:
             self.mind_streak = 0  # (she answered: a later failure is a first one again)
             return False
         await asyncio.sleep(0.5)  # (LiveKit's verdict on a failure can land just after the reply ends)
         if max(getattr(self, "mind_failed", 0.0), bq.MIND_FAILED["at"]) < begun:
             return False
-        if self._said(reply):
+        if self._said(reply) and not broke_off:
             self.mind_streak = 0
             return False
-        log.warning("reply %s: her mind failed with nothing said; he is told", reply.id)
-        self.mind_streak = getattr(self, "mind_streak", 0) + 1  # (the same words as a call's and the page's, by repetition)
-        words = bq.mind_silent_words(self.mind_streak, speech=reply)
+        log.warning("reply %s: her mind failed with %s said; he is told", reply.id, "half of it" if broke_off else "nothing")
+        # (the same words as a call's and the page's, by repetition)
+        self.mind_streak = 0 if broke_off else getattr(self, "mind_streak", 0) + 1
+        if not (words := bq.mind_silent_words(self.mind_streak, speech=reply, late=True)):
+            return False
         self._enqueue(f"mind-{msgs[-1].get('message_id', time.time_ns())}", None, words, kept=words, plain=True)
         note("mind_silent", channel=CHANNEL)
         return True
@@ -1300,16 +1302,14 @@ class Telegram:
 
     async def _show(self, action, done) -> None:
         """Telegram's sign that she is at work (action()), kept up until done(): only a courtesy, so what it shows
-        never waits for it, and a failed one ends it quietly."""
-        try:
-            while self.chat_id and not done():
+        never waits for it, and one that fails is only left out."""
+        while self.chat_id and not done():
+            with contextlib.suppress(httpx.HTTPError, RuntimeError, ValueError):
                 await self.bot.call("sendChatAction", chat_id=self.chat_id, action=action())
-                for _ in range(max(1, round(STATUS_EVERY / 0.5))):
-                    if done():
-                        return
-                    await asyncio.sleep(min(0.5, STATUS_EVERY))
-        except (httpx.HTTPError, RuntimeError, ValueError):
-            pass  # only a courtesy
+            for _ in range(max(1, round(STATUS_EVERY / 0.5))):
+                if done():
+                    return
+                await asyncio.sleep(min(0.5, STATUS_EVERY))
 
     def _written(self, piece: str) -> None:
         """Her reply as she writes it: each message of it is kept for sending the moment its own words end, at the marker

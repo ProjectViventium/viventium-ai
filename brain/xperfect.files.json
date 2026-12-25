@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "a76d6bd99f64e3b765e635505c23257533440450c2efc19cfe5e9036eb3d1234"
+      "sha256": "29b4d2976957feb3e6048482d9a228e2c10d42ca31f7b25889d45fd34e430749"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -2287,6 +2287,10 @@
     "runtime_phase1/tests/storage_quota/test_xfs_backend.py": {
       "executable": false,
       "sha256": "ec4bf9a0c8b48d309065664943e5753c05a3cbbda02851fa5bec10c1b3c2a854"
+    },
+    "runtime_phase1/tests/test_a_named_account_has_the_owners_browser.py": {
+      "executable": false,
+      "sha256": "33ea3938c80cdb2375ea91508efee6886559f95ad7ec5fddf62769fd69ef4a6e"
     },
     "runtime_phase1/tests/test_a_named_account_has_the_owners_skills.py": {
       "executable": false,
@@ -3098,7 +3102,7 @@
     },
     "runtime_phase1/tests/test_profile_runtime.py": {
       "executable": false,
-      "sha256": "12832de58bae4e568ab70a98fd5559af7b2e65c4bb3f2b865685bfb523637a8d"
+      "sha256": "0d66e26496c809d102e04baf2e3bbda67c66b10e96f0afbeead447b192cc0f60"
     },
     "runtime_phase1/tests/test_provider_account_notice.py": {
       "executable": false,
@@ -3230,7 +3234,7 @@
     },
     "runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py": {
       "executable": false,
-      "sha256": "98b39072ad9d08123f9abe2cf36bb8c2833c311813ff2ddd1589c7dcc8e26b9e"
+      "sha256": "656c39d4d4621e67deb962b2d704e58483ce1b3e95bbcc112698d458638c4cdc"
     },
     "runtime_phase1/tests/test_slow_programs.py": {
       "executable": false,
@@ -3709,6 +3713,9 @@
     },
     "xperfect-0086-a-file-a-worker-wrote-and-names-without-a-link-is-taken-too.patch": {
       "sha256": "10cf1b5d093c5a5943d27189f41874d5bf1762db2536742f74499f9c9430f9b9"
+    },
+    "xperfect-0087-an-added-account-reaches-the-owners-browser.patch": {
+      "sha256": "e68deb6a68d60618261656bdd997d721786625dea9000e7ab05edaf3cc73a44b"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

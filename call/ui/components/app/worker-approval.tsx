@@ -1,7 +1,8 @@
 'use client';
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button } from '@/components/ui/button';
+import { useLate } from '@/hooks/use-late';
 
 export type ApprovalReply = (text: string, code: string) => Promise<unknown>;
 
@@ -9,6 +10,16 @@ export type ApprovalReply = (text: string, code: string) => Promise<unknown>;
 const STILL = 500;
 /** A pointer that has rested this long on a request lets the page follow again, in ms. */
 const RESTED = 5000;
+/** Further below the line before it than this it is held at the edge of the talk (the lines stand 18 px apart). */
+const APART = 24;
+/** That far below the talk's upper end, clear of its fade (conversation.css), in px. */
+const EDGE = 32;
+/** So much of the talk is left free below it, in px: a small talk would be nothing but the request, and there it goes by. */
+const FREE = 100;
+/** Over so many px a line comes out from below it (conversation.css). */
+const FADES = 24;
+/** So long the answer to a request is seen there, in ms. */
+const SEEN = 2000;
 
 /** A sign that shows nothing, only looks like a space or turns the text around. */
 const HIDDEN = /[^\P{C}\n]|[^\P{Z} ]|[\p{DI}\u2800]/gu;
@@ -90,14 +101,17 @@ export function WorkerApproval({
   message,
   structured,
   result,
+  brief,
   onReply,
   onHold,
 }: {
   message: string;
   structured: boolean;
   result?: string;
+  /** The answer stands whole behind it in the talk. */
+  brief?: boolean;
   onReply?: ApprovalReply;
-  /** The pointer moves on this open request (true), or has left it or rests: the page stands still meanwhile. */
+  /** The pointer moves on this open request or its Details stand open (true), or neither: the page stands still meanwhile. */
   onHold?: (held: boolean) => void;
 }) {
   const { text, details, approval } = useMemo(
@@ -106,6 +120,7 @@ export function WorkerApproval({
   );
   const [now, setNow] = useState(Date.now());
   const [sending, setSending] = useState(false);
+  const slow = useLate(sending, 1000); // (its answer is there at once as a rule: no line for that moment)
   const locked = useRef(false);
   // A new request, answer or line moves the page, and a press meant for another line would land on 'Allow' of a
   // request nobody read. So the page stands still while the pointer moves on an open request (onHold), and a press counts
@@ -113,7 +128,9 @@ export function WorkerApproval({
   const row = useRef<HTMLDivElement>(null);
   const place = useRef({ top: NaN, since: 0 });
   const over = useRef(false);
+  const told = useRef(false); // (what onHold was last told)
   const moved = useRef(0);
+  const more = useRef<HTMLDetailsElement>(null);
   const [ready, setReady] = useState(true);
   const look = () => {
     const top = row.current?.getBoundingClientRect().top ?? NaN;
@@ -125,8 +142,11 @@ export function WorkerApproval({
   };
   const hold = (on: boolean) => {
     if (on) moved.current = Date.now();
-    if (over.current === on) return;
+    const was = over.current;
     over.current = on;
+    // (open Details are read: they hold the page until they are closed or answered; a pointer that comes back asks anew)
+    if (on ? was : !told.current || more.current?.open) return;
+    told.current = on;
     onHold?.(on);
   };
   const [error, setError] = useState('');
@@ -146,13 +166,58 @@ export function WorkerApproval({
     const timer = setInterval(look, 50);
     return () => {
       clearInterval(timer);
-      if (over.current) onHold?.(false);
-      over.current = false;
+      if (told.current) onHold?.(false);
+      over.current = told.current = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- (they read refs and set state alone)
   }, [open]);
+  // Newer lines push an open request up to the talk's upper edge and no further (conversation.css); they fade out below it, as
+  // they do at the edge itself, so nothing is seen under it. Answered there it stays for a moment: what the press did is seen,
+  // and nothing takes its place under the hand.
+  const card = useRef<HTMLDivElement>(null);
+  const [answered, setAnswered] = useState(false);
+  const stays = open || answered;
+  useLayoutEffect(() => {
+    const item = card.current?.closest<HTMLElement>('[data-slot="message-scroller-item"]');
+    const view = item?.closest('[data-slot="message-scroller-viewport"]');
+    if (!stays || !item || !view) return;
+    let faded: HTMLElement[] = [];
+    const pin = () => {
+      const over =
+        item.previousElementSibling?.getBoundingClientRect().bottom ??
+        item.parentElement!.getBoundingClientRect().top;
+      // (held once it stays held for a line more: 'Sending…' under the press takes one)
+      const free = item.hasAttribute('data-pinned') ? FREE - 60 : FREE;
+      item.toggleAttribute('data-goes-by', view.clientHeight < EDGE + item.offsetHeight + free);
+      const here = item.getBoundingClientRect();
+      const held = here.top - over > APART;
+      const under = new Map<HTMLElement, number>();
+      const from = view.getBoundingClientRect().top;
+      for (let line = held && item.nextElementSibling; line; line = line.nextElementSibling) {
+        const at = line.getBoundingClientRect();
+        if (at.top > here.bottom + FADES) break;
+        if (at.bottom > from) under.set(line as HTMLElement, Math.round(here.bottom - at.top));
+      }
+      item.toggleAttribute('data-pinned', held);
+      for (const line of faded) if (!under.has(line)) line.style.removeProperty('--under');
+      for (const [line, px] of under) line.style.setProperty('--under', `${px}px`);
+      faded = [...under.keys()];
+    };
+    pin();
+    view.addEventListener('scroll', pin, { passive: true });
+    const timer = open ? setInterval(pin, 250) : setTimeout(() => setAnswered(false), SEEN);
+    return () => {
+      view.removeEventListener('scroll', pin);
+      clearInterval(timer);
+      if (open) setAnswered(item.hasAttribute('data-pinned'));
+      item.removeAttribute('data-pinned');
+      item.removeAttribute('data-goes-by');
+      for (const line of faded) line.style.removeProperty('--under');
+      if (!open) view.dispatchEvent(new Event('scroll')); // (the next one that waits takes the place at once)
+    };
+  }, [stays, open]);
   const settled =
-    result === 'Allowed once.'
+    result === 'Allowed once.' || (brief && result?.startsWith('Allowed'))
       ? 'Allowed'
       : result === 'Denied.'
         ? 'Denied'
@@ -186,13 +251,14 @@ export function WorkerApproval({
   };
   return (
     <div
-      data-worker-approval
+      ref={card}
+      data-worker-approval={open ? 'open' : answered ? 'answered' : ''}
       onPointerMove={() => open && hold(true)}
       onPointerDown={() => open && hold(true)} // (a finger, or a hand that had rested, moves nothing first)
       onPointerLeave={() => hold(false)}
     >
       <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{text}</p>
-      {(settled || expired || result || error || sending) && (
+      {(settled || expired || result || error || slow) && (
         <p role="status" className="mt-2">
           {settled || (expired ? 'This request has run out.' : result || error || 'Sending…')}
         </p>
@@ -231,17 +297,26 @@ export function WorkerApproval({
               disabled={sending}
               onClick={(e) => void choose('deny', e)}
             >
-              Deny
+              No
             </Button>
           )}
         </div>
       )}
       {details.length > 0 && (
         <details
+          ref={more}
           className="text-muted-foreground mt-3"
           onToggle={(e) => {
+            if (open) hold(e.currentTarget.open);
+            if (!e.currentTarget.open) return;
+            // (held at the edge it is let go to be read, back to its own place among the lines: the talk goes there with it)
+            const view = card.current?.closest('[data-slot="message-scroller-viewport"]');
+            const above = view
+              ? card.current!.getBoundingClientRect().top - view.getBoundingClientRect().top - EDGE
+              : 0;
+            if (above < 0) view!.scrollTop += above;
             // (the page may be standing still: what was opened to be read comes into view)
-            if (e.currentTarget.open) e.currentTarget.scrollIntoView({ block: 'nearest' });
+            else e.currentTarget.scrollIntoView({ block: 'nearest' });
           }}
         >
           <summary className="cursor-pointer text-sm">Details</summary>

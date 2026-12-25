@@ -40,6 +40,9 @@ export function useCallMode() {
   const [hasSettings, setHasSettings] = useState(false);
   const { room } = useSessionContext();
   const here = usePathname() === '/';
+  useLayoutEffect(() => {
+    if (window.vivTalks) setMode(window.vivTalks); // (on again in the mode it was on, before the bar takes it up: agent-control-bar.tsx)
+  }, []);
   useEffect(() => {
     if (!here || nativePair()) return;
     // A return from Settings keeps the room. A pending plan check needs a fresh answer. The line looks again by itself
@@ -60,7 +63,9 @@ export function useCallMode() {
       const request = new AbortController();
       const began = (started = Date.now());
       current = request;
-      fetch(pending || amiss ? '/api/settings?fresh=1' : '/api/settings', {
+      // (a first setup's start writes its choice down, which any look sees: no whole new one every four seconds beside it)
+      const afresh = (pending || amiss) && !window.vivStarts;
+      fetch(afresh ? '/api/settings?fresh=1' : '/api/settings', {
         cache: 'no-store',
         signal: request.signal,
       })
@@ -70,11 +75,16 @@ export function useCallMode() {
           if (s?.profiles && !chosenSince(began)) remember('settings', s); // (the same answer Settings draws: opened from here, it shows its values at once)
           delay = 1000;
           const choice = s ? conversationMind(s) : undefined;
-          pending = choice?.state === 'pending';
+          pending = choice?.state === 'pending' || !!choice?.again;
           amiss = choice?.state === 'setup' || choice?.state === 'connection';
           setHasSettings(!!s?.parts?.mind);
           setMind((was) => (JSON.stringify(was) === JSON.stringify(choice) ? was : choice));
-          if (s) retry = window.setTimeout(() => look(true), pending ? 4000 : 60_000);
+          if (s)
+            retry = window.setTimeout(
+              () => look(true),
+              // (a first setup's start chooses it while this page stands)
+              pending || (choice?.state === 'setup' && window.vivStarts) ? 4000 : 60_000
+            );
           if (lineOnly) return;
           if (s?.call_mode && !pageModes.choseSince(began)) setMode(s.call_mode); // (read before the page's own choice)
           if (s?.call_modes?.length) setModes(s.call_modes);
@@ -116,12 +126,12 @@ export function useCallMode() {
   return { mode, setMode, modes, mind, hasSettings };
 }
 
-// While Quiet or Listen is on, each new utterance (a new piece of speech-to-text, or a turn her agent heard
-// and kept quiet: "viv.quiet", the mode and the turn, never the words) brings one short toast at the bottom left, so
-// someone waiting for an answer knows why none comes, shown only when new speech-to-text arrives. The switch follows
-// the mode told; the toast goes by itself, when she speaks, the mode changes to Talk
-// or the microphone goes off. One toast, never two: a new turn only starts its time again. Only while this page is
-// in view: with nobody looking there is nothing to show (and her agent sends none: call/agent.py quiet_heard).
+// While Quiet or Listen is on, a turn her agent heard and kept quiet ("viv.quiet", the mode and the turn, never the words),
+// and in Listen each new piece of speech-to-text, brings one short toast at the bottom left, so someone waiting for an answer
+// knows why none comes. In Quiet the words alone say nothing yet: they may be for her, and she answers those. The switch
+// follows the mode told; the toast goes by itself, when she speaks, the mode changes to Talk or the microphone goes off. One
+// toast, never two: a new turn only starts its time again. Only while this page is in view: with nobody looking there is
+// nothing to show (and her agent sends none: call/agent.py quiet_heard).
 const SHOWN_MS = 4500;
 export const MODE_TOAST: Record<string, string> = {
   listen: "Listen: I'm listening, not talking.",
@@ -161,7 +171,7 @@ export function useModeToast(
   useEffect(() => {
     if (!heard || heard === seen.current) return;
     seen.current = heard;
-    if (talking && MODE_TOAST[mode]) show(mode);
+    if (talking && mode === 'listen') show(mode);
   }, [heard, talking, mode]);
   useEffect(() => {
     if (!toast) return;

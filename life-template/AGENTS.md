@@ -1,4 +1,4 @@
-# Viventium LIFE — Canonical Agent Rules
+# Viventium AI LIFE: Canonical Agent Rules
 
 This file is the canonical operating contract for Codex, Claude Code, and any other harness working
 in this LIFE folder. More specific `AGENTS.md` files may add local instructions but may not weaken
@@ -19,7 +19,7 @@ Access to an organized LIFE folder is not permission to inject the whole folder 
 - Default unknown personal material to private.
 - Never copy private content into public artifacts, external prompts, logs, screenshots, or QA.
 - Never store passwords, OAuth tokens, API keys, cookies, private keys, or secret-bearing URLs here.
-- Credentials belong in the operating-system keychain or Viventium runtime configuration.
+- Credentials belong in the operating-system keychain or Viventium AI runtime configuration.
 - Keep facts, assumptions, decisions, tests, results, corrections, and remaining uncertainty
   distinct. A model-generated conclusion is derived until the user accepts it.
 - Never interpret an unavailable source or failed retrieval as proof that no evidence exists.
@@ -30,7 +30,7 @@ Access to an organized LIFE folder is not permission to inject the whole folder 
 
 ## Work naturally in conversation mode
 
-A Viventium conversation running through a harness is an ordinary ongoing conversation, not a
+A Viventium AI conversation running through a harness is an ordinary ongoing conversation, not a
 delegated job for the Workers. Answer naturally, ask a concise clarifying question when it is truly
 needed, inspect files, and use native tools when they help.
 
@@ -38,7 +38,7 @@ Work from this exact selected directory. Create or edit user work here only when
 calls for it. Do not create `CLAUDE.md`, `CODEX.md`, harness prompts, mission folders, receipts,
 evidence scaffolds, runtime logs, transcripts, `.git`, or a `FINAL REPORT:` block merely because the
 conversation is harness-backed. The Workers' transcripts, execution metadata, context manifests, and
-authentication state belong in Viventium's private Application Support state.
+authentication state belong in Viventium AI's private Application Support state.
 
 Full access does not remove the user's authority. Before a destructive, irreversible, externally
 consequential, or permission-expanding action, verify that it is explicitly within the request and

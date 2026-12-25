@@ -110,6 +110,17 @@ function nextSignIn(a: Account, roles: Uses): Sub | undefined {
   return missing.find((line) => roles[line].length > 0) ?? missing[0];
 }
 
+// A subscription connected for chat whose Workers still ask for a sign-in of their own: its closed row offers that one
+// button whether or not a Worker of it is chosen yet, so nobody has to look for it. Not before its program is here (it comes
+// by itself behind her first line) and has said that nobody is signed in, nor where an account added for them does the jobs:
+// then the row says what it is, connected.
+function jobsNext(a: Account, need?: Sub): 'ask' | 'rest' | undefined {
+  if (need !== 'plan' || a.plan?.needed !== undefined) return; // (Grok's program cannot say: as before)
+  if (!a.plan?.use || !a.mind?.on || !a.mind.use) return;
+  const does = a.plan.accounts.some((x) => x.status === 'ready' && x.use);
+  return a.plan.installed && !a.plan.checking && !does ? 'ask' : 'rest';
+}
+
 type Closed = { word: string; warn?: boolean; act?: Sub | 'add' | 'replace' };
 
 // The names of her voice's two parts, as the page shows them (a use of a key: Talking, Listening).
@@ -138,7 +149,8 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
   const used = (line: Connection) => roles[line].length > 0;
   const fault = keyFaultUsed(a, roles, parts);
   const need = nextSignIn(a, roles);
-  if (need && used(need)) return { word: '', act: need };
+  const jobs = jobsNext(a, need);
+  if (need && used(need) && jobs !== 'rest') return { word: '', act: need };
   if (used('key') && !a.key.on) return { word: '', act: 'add' };
   if (used('key') && fault && (a.key.state === 'refused' || a.key.state === 'sign_in'))
     return { word: '', act: 'replace' };
@@ -164,6 +176,8 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
       added.every((x) => !x.use))
   )
     return { word: 'Off' };
+  // (one you added for its Workers does the jobs already: nothing to ask for)
+  if (jobs === 'ask' && !added.length) return { word: '', act: 'plan' };
   return { word: lines.length + added.length ? 'Connected' : '' };
 }
 
@@ -486,6 +500,7 @@ function Company({
   const next = nextSignIn(account, roles);
   const waiting = !!asked && asked === plan?.id && !plan.on;
   const closed = closedState(account, roles, parts, waiting);
+  const jobs = closed.act === 'plan' && jobsNext(account, next) === 'ask';
   const set = (line: 'plan' | 'key' | 'mind', on: boolean) =>
     save({ account: { id: account.id, line, use: on } }, (s) => ({
       ...s,
@@ -590,7 +605,8 @@ function Company({
           (plan.state === 'refused' ? refusedBy(name) : (FOUND[plan.state] ?? 'Not answering')));
   const address =
     chatgpt?.email ||
-    (plan?.on && plan.plan_name ? `${plan.plan_name} plan` : '') ||
+    (mind?.on && mind.name) ||
+    (plan?.on && (plan.plan_name ? `${plan.plan_name} plan` : plan.email)) ||
     (subOn ? 'Subscription' : 'Not signed in');
   const both = !!(mind && plan);
   // (its tool to install is not a sign-in to ask for: that button says so itself)
@@ -817,16 +833,33 @@ function Company({
           cancel={() => setRemovingOwn(false)}
           remove={async () => {
             setRemovingOwn(false);
-            if (chatgptKept && !(await save({ chatgpt: { action: 'disconnect' } }))) return;
-            if (!(ownListed && plan?.on) || stays) return;
-            save({ remove_account: { id: account.id, account: '' } }, (s) => ({
+            const listed = ownListed && !!plan?.on && !stays;
+            // (the whole row goes at the press; a refusal of either puts it back. While its chat sign-in is being ended,
+            // signing in again starts a new one, and Add account does not offer yet what is about to go)
+            const gone = (s: Settings, ending = false): Settings => ({
               ...s,
               accounts: s.accounts.map((a) =>
-                a.id !== account.id || !a.plan
+                a.id !== account.id
                   ? a
-                  : { ...a, plan: { ...a.plan, removed: true, use: false } }
+                  : {
+                      ...a,
+                      mind:
+                        a.mind && chatgptKept
+                          ? { ...a.mind, on: false, state: 'revoked', reconnect: '' }
+                          : a.mind,
+                      plan:
+                        a.plan && listed
+                          ? { ...a.plan, removed: true, use: false, on: !ending && a.plan.on }
+                          : a.plan,
+                    }
               ),
-            }));
+            });
+            if (
+              chatgptKept &&
+              !(await save({ chatgpt: { action: 'disconnect' } }, (s) => gone(s, true)))
+            )
+              return;
+            if (listed) save({ remove_account: { id: account.id, account: '' } }, (s) => gone(s));
           }}
         />
       )}
@@ -915,9 +948,11 @@ function Company({
                   ? `Add key for ${keyName}`
                   : closed.act === 'replace'
                     ? `Replace key for ${keyName}`
-                    : both
-                      ? `Sign in to ${name} for ${WHICH[closed.act]}`
-                      : `Sign in to ${name}`
+                    : jobs
+                      ? `Sign in for Workers with ${name}`
+                      : both
+                        ? `Sign in to ${name} for ${WHICH[closed.act]}`
+                        : `Sign in to ${name}`
               }
               onClick={go}
             >
@@ -925,7 +960,9 @@ function Company({
                 ? 'Add key'
                 : closed.act === 'replace'
                   ? 'Replace key'
-                  : 'Sign in'}
+                  : jobs
+                    ? 'Sign in for Workers'
+                    : 'Sign in'}
             </button>
           )
         )}

@@ -1,7 +1,8 @@
 // What they send stands in the conversation at once and goes to her by itself: in order, as soon as she is here, and again
 // until she says that it is hers (viv.chat.saved: call/agent.py, core/attachments.py Inbox). Each line has a number of its
-// own, so however often it arrives, in this conversation or after a restart of hers, she takes it once.
-export type Unsent = { key: string; text: string; files: File[]; at: number };
+// own, so however often it arrives, in this conversation or after a restart of hers, she takes it once. While she is at it
+// (a long recording is heard first) she says so (viv.chat.working), and it is not sent again.
+export type Unsent = { key: string; text: string; files: File[]; at: number; working?: boolean };
 
 const TOLD_MS = 20_000; // (her word comes when the line is in her record: she may be busy with the one before)
 const FILE_MS = 150_000; // (with a file she waits up to two minutes for it herself, core/attachments.py)
@@ -37,6 +38,7 @@ export class Outbox {
   private left = new Set<string>(); // (gone out in this stretch, her word not here yet)
   private early = new Set<string>(); // (her word was quicker than the end of the sending)
   private timers = new Set<ReturnType<typeof setTimeout>>();
+  private waits = new Map<string, ReturnType<typeof setTimeout>>(); // (for her word about each line that has left)
   private rests = false;
 
   constructor(lines: Unsent[] = []) {
@@ -59,15 +61,50 @@ export class Outbox {
     this.left.clear();
     this.timers.forEach(clearTimeout);
     this.timers.clear();
+    this.waits.clear();
+    this.lines.forEach((line) => this.mark(line.key, false));
     void this.go();
   }
 
   /** Her word: this line is hers. */
   told(key: string) {
-    if (this.leaving?.key === key) return void this.early.add(key);
+    if (this.leaving?.key === key) {
+      this.early.add(key);
+      return this.mark(key, false);
+    }
     if (!this.lines.some((line) => line.key === key)) return;
     this.lines = this.lines.filter((line) => line.key !== key);
     this.onChange(this.lines, key);
+  }
+
+  /** Her word, said again and again: all of this line is with her, and she is at it. */
+  working(key: string) {
+    if (this.early.has(key)) return;
+    this.mark(key, true);
+    if (this.left.has(key)) this.waitFor(key);
+  }
+
+  private mark(key: string, working: boolean) {
+    if (!this.lines.some((line) => line.key === key && !!line.working !== working)) return;
+    this.lines = this.lines.map((line) => (line.key === key ? { ...line, working } : line));
+    this.onChange(this.lines);
+  }
+
+  /** Her word about a line that has left is waited for, then it goes again. */
+  private waitFor(key: string) {
+    const files = this.lines.find((line) => line.key === key)?.files.length;
+    const before = this.waits.get(key);
+    if (before) {
+      clearTimeout(before);
+      this.timers.delete(before);
+    }
+    this.waits.set(
+      key,
+      this.later(files ? FILE_MS : TOLD_MS, () => {
+        this.left.delete(key);
+        this.mark(key, false);
+      })
+    );
   }
 
   /** A file of theirs is on its way: the line it goes over is not given up for a new one. */
@@ -82,6 +119,7 @@ export class Outbox {
       void this.go();
     }, ms);
     this.timers.add(timer);
+    return timer;
   }
 
   private async go() {
@@ -97,7 +135,7 @@ export class Outbox {
         // (said once; the words and the other files go, and nothing behind them waits)
         const files = line.files.filter((file) => !lost.includes(file));
         const rest: Unsent[] = line.text || files.length ? [{ ...line, files }] : [];
-        this.lines = this.lines.flatMap((one) => (one === line ? rest : one));
+        this.lines = this.lines.flatMap((one) => (one.key === key ? rest : one));
         this.leaving = undefined;
         this.onChange(this.lines, undefined, lost);
         continue;
@@ -119,7 +157,7 @@ export class Outbox {
       } else if (gone) {
         this.left.add(key);
         if (!way.receipts()) this.later(OLDER_MS, () => way.receipts() || this.told(key));
-        else this.later(line.files.length ? FILE_MS : TOLD_MS, () => this.left.delete(key));
+        else this.waitFor(key);
       } else {
         this.rests = true;
         return this.later(AGAIN_MS, () => (this.rests = false));

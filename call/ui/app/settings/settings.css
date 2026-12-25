@@ -1437,6 +1437,33 @@
 .vs-more-btn[aria-expanded='true'] svg {
   rotate: 180deg;
 }
+.vs-more-btn.vs-folded {
+  gap: 9px;
+  margin-top: 16px;
+  white-space: nowrap;
+}
+.vs-folded-marks {
+  display: inline-flex;
+  gap: 4px;
+}
+.vs-folded-marks .vs-disc[data-size] {
+  width: 22px;
+  height: 22px;
+}
+@media (max-width: 480px) {
+  .vs-more-btn.vs-folded {
+    gap: 7px;
+    padding-inline: 12px;
+  }
+  .vs-folded-marks {
+    gap: 2px;
+  }
+}
+@media (max-width: 360px) {
+  .vs-folded-marks {
+    display: none;
+  }
+}
 .vs-fine {
   display: flex;
   flex-direction: column;

@@ -8,6 +8,7 @@ Reading never changes anything, and a change never edits your own notes.
 
     python -m settings.memory show | apply < JSON
 """
+import datetime as dt
 import json
 import re
 import sys
@@ -106,7 +107,7 @@ def show() -> dict:
         with life.one_pass():  # (the change list, the record and the summary folder read once for all of it)
             live = life.in_force()
             return {"life": bool(life.life()), "status": memory.status(), "standing": _standing(live),
-                    "conversations": _conversations(live), "changes": memory.changes(20)}
+                    "conversations": _conversations(live), "changes": _changes()}
     except life.Unreadable as e:
         return {"life": bool(life.life()), "status": memory.status(), "standing": [], "conversations": [],
                 "changes": [], "unreadable": str(e)}
@@ -136,8 +137,50 @@ def _receipt(answer: dict) -> dict:
 
 def _for_page(items: list[dict]) -> list[dict]:
     """Places as the page gets them: a summary by its name alone (its id: its date and a short id), never by its file's
-    place in Life, which came from its title (the page showed it when the pointer rested on a line)."""
-    return [{**i, "path": ""} if life.kind_of(i.get("path", "")) == "summary" else i for i in items]
+    place in Life, which came from its title (the page showed it when the pointer rested on a line). A line she learned
+    from another app: its words, and where it was learned in words (_learned); `whole` is that line as it stands, which a
+    change names."""
+    out = []
+    for item in items:
+        if life.kind_of(item.get("path", "")) == "summary":
+            item = {**item, "path": ""}
+        elif learned := _learned(item.get("text", "")):
+            item = {**item, "text": learned[0], "whole": item["text"], "source": learned[1] or item.get("source", "")}
+        out.append(item)
+    return out
+
+
+def _learned(text: str) -> tuple[str, str] | None:
+    """(its words, where it was learned) of a line Getting to know you wrote (core/life.LEARNED_LINE): its end names the
+    item by its number and its date, for her. "" where the place has no name here. None for any other line."""
+    m = life.LEARNED_LINE.match(f"- {text}")
+    if not m:
+        return None
+    from core import acquaint
+    app = next((s for s in acquaint.SOURCES if s["id"] == m.group(3)), None)
+    place = life.LOCAL_LEARNED.get(m.group(3), "").replace("their ", "your ")
+    if app:
+        name = app["app"].split(" (")[0]
+        place = "your browser history" if app["kind"] == "history" else f"your {name} conversations, not your words"
+    try:
+        day = dt.date.fromisoformat(m.group(4))
+    except ValueError:
+        place = ""
+    return f"{m.group(1)}{m.group(2)}", f"learned from {place}, {day.day} {day:%b %Y}" if place else ""
+
+
+def _changes() -> list[dict]:
+    """The latest changes as the page lists them: a learned line in its words, as it is shown everywhere here."""
+    return [{**c, **{k: found[0] for k in ("said", "words") if (found := _learned(c[k]))}} for c in memory.changes(20)]
+
+
+def _still(what: str, passages: tuple, issues: set[str]) -> list[dict]:
+    """What still holds it in other words, the messages a new conversation picks up included: one click each."""
+    try:
+        return memory.still_kept(what, passages, issues=issues)
+    except life.Unreadable as e:
+        issues.add(str(e))
+        return []
 
 
 def apply(want: dict) -> dict:
@@ -157,6 +200,12 @@ def apply(want: dict) -> dict:
         except life.Unreadable as e:
             return no(f"Nothing can be shown: {e}.")
         return {"ok": True, **(found or {"look": None})}
+    if "still" in want:  # (a look of its own, after the forget: her helper reads every place found, and that takes seconds)
+        change, issues = dict(want["still"] or {}), set()
+        what = str(change.get("what", "")).strip()
+        found = _still(what, tuple(change.get("passages") or ()), issues) if what else []
+        warning = life.search_notice(issues, bool(found))
+        return {"ok": True, "still": _for_page(found), **({"warning": warning} if warning else {})}
     if "correct" in want:
         change = dict(want["correct"] or {})
         new = str(change.get("new", "")).strip()
@@ -168,15 +217,10 @@ def apply(want: dict) -> dict:
         change = dict(want["forget"] or {})
         what, passages = str(change.get("what", "")), tuple(change.get("passages") or ())
         answer = memory.forget(what, passages, by="page", shown=_shown(change))
-        # (what still holds it in other words, the messages a new conversation picks up included: one click each;
-        # never looked for where the page shows no such list, "still": false, since its helper reads them all)
+        # ("still": false, as the page asks: the forget is answered at once, what still holds it is a look of its own)
         if answer.get("ok") and not answer.get("file") and change.get("still", True) is not False:
             issues: set[str] = set()
-            try:
-                answer["still"] = memory.still_kept(what, passages, issues=issues)
-            except life.Unreadable as e:
-                issues.add(str(e))
-                answer["still"] = []
+            answer["still"] = _still(what, passages, issues)
             if warning := life.search_notice(issues, bool(answer["still"])):
                 answer["warning"] = warning
     elif "undo" in want:

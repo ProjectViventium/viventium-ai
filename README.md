@@ -42,9 +42,9 @@
 <table>
   <tr>
     <td width="54%" valign="middle">
-      <b>1. Download it</b> and drag it into Applications. When macOS says
+      <b>1. Download it</b>, open the file and drag Viventium AI into Applications. When macOS says
       <b>Not Opened</b>, choose <b>Done</b>, not Move to Trash. Then go to
-      <b>System Settings › Privacy &amp; Security</b> and click <b>Open Anyway</b>.<br><br>
+      <b>System Settings › Privacy &amp; Security</b>, scroll down and click <b>Open Anyway</b>.<br><br>
       <b>2. Connect the AI accounts</b> you already have, then press <b>Done</b>. One is enough.<br><br>
       <b>3. Say hello.</b> The conversation opens by itself.<br><br>
       <a href="docs/install.md">Each step, with a picture</a>
@@ -109,7 +109,7 @@ The talk never waits for the work.
 **Download.** [`Viventium-AI.dmg`](https://github.com/ProjectViventium/viventium-ai/releases/latest/download/Viventium-AI.dmg).
 Open the disk image, drag **Viventium AI** into **Applications** and open it from there. Apple has not notarized the app
 yet, so the first time macOS says **Not Opened**. Choose **Done**, not Move to Trash. Then go to
-**System Settings › Privacy & Security**, click **Open Anyway** and enter your Mac password if prompted.
+**System Settings › Privacy & Security**, scroll down, click **Open Anyway** and enter your Mac password if prompted.
 Viventium AI uses the tools already on your Mac and downloads what it needs.
 [Each step, with a picture](docs/install.md).
 
@@ -119,8 +119,8 @@ Viventium AI uses the tools already on your Mac and downloads what it needs.
 brew install --cask projectviventium/tap/viventium-ai
 ```
 
-macOS says **Not Opened** the first time here too: choose **Done**, then go to **System Settings › Privacy & Security** and
-click **Open Anyway**.
+macOS says **Not Opened** the first time here too: choose **Done**, then go to **System Settings › Privacy & Security**,
+scroll down and click **Open Anyway**.
 
 ### From the source
 
@@ -201,15 +201,17 @@ of it. Once either is used up, the phone works at home only until the next month
 never contacts it. The [iPhone guide](ios/README.md#away-from-home) says how to use your own relay, or none.
 
 To get to know you, it summarizes your conversations in Claude Code and Codex on this Mac, starting at its first run
-with the newest month. This runs by itself while the Mac has 30 GB of free space, and the app has no switch for it.
-A Claude Worker on your Claude account reads Claude Code's, a Codex Worker reads Codex's; a source with no Worker
-set up is not read. On a new Mac, or where Viventium AI has not got to know you yet, its first look, and only that one,
-also goes through what else macOS lets it read: the folders you allowed at setup, what your other apps keep in
-`~/Library/Application Support`, and your messages and mail. macOS asks you about the folders, but not about most of
-what those apps keep. Every later pass reads only those conversations. What it reads goes to the AI it runs on.
-macOS keeps Messages and Mail closed unless you give Viventium AI Full Disk Access yourself; it never asks for that.
-It is told to leave passwords, keys and sign-ins alone. With nothing stored in Claude Code or Codex, it still takes
-this one look, if a Claude or ChatGPT plan is connected.
+with the newest month. This runs by itself while the Mac has 30 GB of free space, and the app has no switch for it. A
+Claude Worker on your Claude account reads Claude Code's, a Codex Worker reads Codex's; a source with no Worker set up
+is not read. On a new Mac, or where Viventium AI has not got to know you yet, its first look also goes through what else
+macOS lets it read: the folders you allowed at setup, what your other apps keep in `~/Library/Application Support`, and
+your messages and mail. One that breaks off may already have read some of it, and is tried again, three times in all.
+One stopped for a call or a talk, or turned away by your plan before it read anything, does not count. Once one has done
+its work, it does not come again. macOS asks you about the folders, but not about most of what those apps keep. Every
+later pass reads only those conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed
+unless you give Viventium AI Full Disk Access yourself; it never asks for that. It is told to leave passwords, keys and
+sign-ins alone. With nothing stored in Claude Code or Codex, it still takes this first look, once a Claude or ChatGPT
+Worker is signed in.
 
 If Viventium AI runs on your Grok plan and no Claude or ChatGPT plan is connected, or the one connected is out of usage
 in the first 24 hours after you set up, a smaller first look comes first, and only a Mac set up with release 160 or
@@ -225,6 +227,10 @@ messages, your mail, your other apps and your conversations in Claude Code and C
 nothing is read. The same notes can go to both. A Claude or ChatGPT plan that has usage again, or that you connect
 later, can still take its own first look, as described above. That one goes through these folders too, and through your
 messages and mail where macOS lets it. A Mac that was set up with an earlier release reads and sends nothing here.
+
+If you connected ChatGPT for chat alone, the same smaller look goes to one of your ChatGPT plan's models instead, and only
+during setup, while a Viventium AI window is open. Once a Claude or ChatGPT Worker is signed in, it can take its own first
+look as well.
 
 On the Local setup, getting to know you runs fully on this Mac, and only then is your browser history read too. The
 notes it writes are files in your Life folder: a summary of each conversation, and what it learned about you. Your

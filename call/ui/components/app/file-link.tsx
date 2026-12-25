@@ -17,6 +17,7 @@ import {
   RpcError,
 } from 'livekit-client';
 import { useSessionContext } from '@livekit/components-react';
+import { FileText, textOf } from '@/components/app/file-text';
 import {
   ASK,
   NOT_YET,
@@ -33,8 +34,14 @@ import { type ReplyFiles, repeatsDownload } from '@/lib/offered-once';
 // One handler per file's topic, shared by every link to that file. LiveKit allows one per topic and throws on a second,
 // so a reply that showed the same file twice (her retelling a reply that was only its link) took the page down.
 // The bytes go to the link that asked for them.
-// (show: its bytes are for drawing a picture on the page, not a requested download)
-type DownloadRequest = { id: number; reading: boolean; show?: boolean; label?: string };
+// (show: its bytes are for drawing a picture on the page, not a requested download; read: for reading its text here)
+type DownloadRequest = {
+  id: number;
+  reading: boolean;
+  show?: boolean;
+  read?: boolean;
+  label?: string;
+};
 type Waiter = {
   waiting: () => DownloadRequest | undefined;
   receive: (reader: ByteStreamReader, request: DownloadRequest) => Promise<void>;
@@ -152,6 +159,9 @@ export function useOfferedFiles(on: boolean) {
   }, [on, room]);
 }
 
+/** A note or plain text, by its name: one a person reads right here, at a press on its name. */
+const READ_HERE = /\.(md|markdown|txt)$/i;
+
 export const OfferedInReply = createContext<ReplyFiles | 'only' | undefined>(undefined);
 
 /** A reference in the conversation, downloaded through LiveKit, never an arbitrary HTTP file path. A picture she offered
@@ -174,13 +184,17 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   useEffect(() => {
     if (missing && room) healers.get(room)?.unknown(missing); // (her set again: perhaps a word of hers was missed)
   }, [missing, room]);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<false | 'read' | 'save'>(false);
   const [error, setError] = useState('');
   const [shown, setShown] = useState<{ url: string; name: string }>();
   const [undrawn, setUndrawn] = useState(''); // (its bytes are no picture after all: its link alone, as for any other file)
   // A valid old ID can be reused under a different filename. Only the agent's
   // byte stream identifies this file. Never save an alias without showing its name.
   const [actual, setActual] = useState<{ url: string; name: string }>();
+  const [text, setText] = useState<string>(); // (it stands open to be read)
+  const label = typeof children === 'string' ? children.trim() : '';
+  const name = label.replace(/^Download /, '');
+  const readable = !!id && !isPicture && READ_HERE.test(name);
   const pending = useRef<DownloadRequest | undefined>(undefined);
   function save(url: string, name: string, label?: string) {
     if (label !== name && label !== 'Download ' + name) {
@@ -225,6 +239,15 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
             setShown({ url: drawnUrl, name: reader.info.name });
             return;
           }
+          // (read only under its own name: an alias is told as such below, as for any other file)
+          if (request.read && request.label === 'Download ' + reader.info.name) {
+            const words = await textOf(blob);
+            if (abort.signal.aborted || pending.current !== request) return;
+            if (words !== undefined) {
+              setText(words);
+              return;
+            }
+          }
           if (url) URL.revokeObjectURL(url);
           url = URL.createObjectURL(blob);
           save(url, reader.info.name, request.label);
@@ -247,12 +270,15 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
       if (drawnUrl) URL.revokeObjectURL(drawnUrl);
       setShown(undefined);
       setActual(undefined);
+      setText(undefined);
     };
   }, [id, room]);
 
   // Its bytes asked for: a download the user clicked, or a picture to draw (show). Her agent sends them on the file's topic.
-  const fetchBytes = useRef<(show: boolean, label?: string) => Promise<void>>(async () => {});
-  fetchBytes.current = async (show: boolean, label?: string) => {
+  const fetchBytes = useRef<(show: boolean, label?: string, read?: boolean) => Promise<void>>(
+    async () => {}
+  );
+  fetchBytes.current = async (show: boolean, label?: string, read?: boolean) => {
     if (pending.current || !room || !id) return;
     const agent = [...room.remoteParticipants.values()].find(
       (person) => person.kind === ParticipantKind.AGENT
@@ -261,10 +287,10 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
       if (!show) setError('Reconnect to Viventium AI to download this file.');
       return;
     }
-    const request: DownloadRequest = { id: ++nextRequest, reading: false, show, label };
+    const request: DownloadRequest = { id: ++nextRequest, reading: false, show, read, label };
     pending.current = request;
     if (!show) {
-      setBusy(true);
+      setBusy(read ? 'read' : 'save');
       setError('');
     }
     try {
@@ -314,10 +340,17 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   if (how === 'label') return alone ? null : <>{children}</>; // (a file she never offered: her label, plain)
   if (!id)
     return (
-      <a title={title} href={href} target="_blank" rel="noreferrer noopener">
+      <a
+        title={title}
+        href={href}
+        target="_blank"
+        rel="noreferrer noopener"
+        className="[overflow-wrap:anywhere] underline underline-offset-2"
+      >
         {children}
       </a>
     );
+  const opens = readable && !actual;
   return (
     <span ref={holder} className={isPicture ? 'inline-block max-w-full' : undefined}>
       {shown && shown.url !== undrawn && (
@@ -330,23 +363,42 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
         />
       )}
       {actual && <span role="status">{children} (this link points to </span>}
+      {opens && (
+        <>
+          <button
+            type="button"
+            aria-expanded={text !== undefined}
+            aria-busy={busy === 'read'}
+            className="cursor-pointer text-left underline underline-offset-2"
+            onClick={() =>
+              text !== undefined ? setText(undefined) : void fetchBytes.current(false, label, true)
+            }
+          >
+            {busy === 'read' ? 'Opening…' : name}
+          </button>{' '}
+        </>
+      )}
       <a
         title={actual?.name ?? title}
         href={actual?.url ?? href}
         download={actual?.name}
-        aria-disabled={busy}
-        className="underline underline-offset-2"
+        aria-disabled={!!busy}
+        aria-label={opens ? 'Download ' + name : undefined}
+        className={
+          'underline underline-offset-2' + (opens ? ' text-muted-foreground ml-1 text-sm' : '')
+        }
         onClick={async (event) => {
           if (actual) return;
           event.preventDefault();
-          const label = event.currentTarget.textContent?.trim();
-          if (shown) save(shown.url, shown.name, label);
-          else await fetchBytes.current(false, label);
+          const words = opens ? label : event.currentTarget.textContent?.trim();
+          if (shown) save(shown.url, shown.name, words);
+          else await fetchBytes.current(false, words);
         }}
       >
-        {busy ? 'Downloading…' : (actual?.name ?? children)}
+        {busy === 'save' ? 'Downloading…' : (actual?.name ?? (opens ? 'Download' : children))}
       </a>
       {actual && ')'}
+      {opens && text !== undefined && <FileText name={name} text={text} />}
       {error && (
         <span role="status" className="ml-2 text-sm">
           {error}

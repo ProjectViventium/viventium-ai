@@ -13,7 +13,8 @@ const ART = 'viventium.soul.art';
 const NAME = 'viventium.soul.art.name'; // (the Mac's name for that picture; without one it was added before the Mac kept it)
 const STANDS = 'viventium.soul.art.stands'; // (that picture is the face: the iPhone app writes the last face it knows into KEY)
 const SHOWN = 'viventium.soul.shown';
-const PICKED = 'viventium.soul.picked'; // (when a face was last picked by hand on this device)
+const PICKED = 'viventium.soul.picked'; // (when a face was last picked by hand on this device, or its save was over)
+const SENDING = 'viventium.soul.sending'; // (when a face picked by hand set out for the Mac; gone once that save is over)
 const CHANGED = 'viv:soul-body';
 type Choice = { body: SoulBody; art?: string; name?: string; dots?: boolean };
 const initial: Choice = { body: 'field' };
@@ -24,6 +25,7 @@ let taking = ''; // (the picture on its way here)
 let due: string | undefined; // (the picture the Mac last named)
 let given = -Infinity; // (when the picture from before was last handed over)
 let tries = 0;
+let sent = 0; // (the saves of faces picked by hand in this view)
 
 function saved(): Choice {
   try {
@@ -77,9 +79,30 @@ function pick(body: SoulBody) {
   wanted = body;
   choose(body);
 }
+// That save can take as long as the Mac needs: the face picked is held until it is over, and a moment longer, for an answer
+// that was asked for before. One that is never over (the page was closed) holds it for a minute.
+export function holdFace(save: Promise<unknown>) {
+  const mine = ++sent;
+  const over = () => {
+    if (mine !== sent) return; // (a later one is on its way)
+    try {
+      window.localStorage.setItem(PICKED, String(Date.now()));
+      window.localStorage.removeItem(SENDING);
+    } catch {
+      // As in pick.
+    }
+  };
+  try {
+    window.localStorage.setItem(SENDING, String(Date.now()));
+  } catch {
+    // As in pick.
+  }
+  save.then(over, over);
+}
 function picking() {
   try {
-    return Math.abs(Date.now() - Number(window.localStorage.getItem(PICKED))) < 3000;
+    const since = (key: string) => Math.abs(Date.now() - Number(window.localStorage.getItem(key)));
+    return since(PICKED) < 3000 || since(SENDING) < 60000;
   } catch {
     return false;
   }

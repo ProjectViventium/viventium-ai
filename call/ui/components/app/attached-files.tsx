@@ -76,7 +76,6 @@ export function AttachedFiles({
             <button
               type="button"
               aria-label={`Remove ${file.name}`}
-              title="Remove"
               onClick={() => onRemove(index)}
               className="hover:bg-foreground/10 ml-auto shrink-0 rounded-full p-1"
             >

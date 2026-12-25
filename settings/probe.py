@@ -30,7 +30,7 @@ import sys
 from core import accounts
 from core.accounts import codes
 
-NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "SpaceXSI", "chatgpt_plan": "ChatGPT",
+NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "Grok", "chatgpt_plan": "ChatGPT",
          "claude_plan": "Claude"}
 # What a provider's refusal is, in plain words, by its own HTTP status (never its wording); another 4xx is "refused it".
 REFUSED = {401: "{p} refused its key", 403: "{p} does not let its key use this model", 404: "{p} does not have this model",

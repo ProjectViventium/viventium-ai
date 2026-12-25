@@ -11,13 +11,14 @@ export const SAY = {
     'Viventium AI cannot hear you: the microphone is blocked for this page. Allow it (the icon at the left of the address bar), then try again.',
   missing: 'No microphone was found. Connect one, then try again.',
   busy: 'Another app is using the microphone. Close it, then try again.',
-  waiting: 'Viventium AI is joining. You can type while you wait.',
+  waiting: 'You can type already.',
   starting: 'Viventium AI is still getting ready.',
   unpaired: 'Pair again. Copy your draft and remove attachments before clearing it to continue.',
   refused: 'This device could not join yet.',
   full: 'Viventium AI has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
   failed: 'Viventium AI could not be reached yet. Trying again.',
   again: 'Viventium AI could not join. Trying again…',
+  lost: 'Viventium AI could not answer. Try now, or open Settings.',
   updating: 'Viventium AI is updating and comes back by itself.',
 };
 
@@ -30,7 +31,7 @@ export function saidNow(problem: string): string {
 }
 
 // WebKit exposes the same appearance bridge in both Mac windows. They have no browser toolbar.
-function macWindow() {
+export function macWindow() {
   const host = globalThis as typeof globalThis & {
     webkit?: { messageHandlers?: { appearance?: { postMessage?: unknown } } };
   };

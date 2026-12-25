@@ -50,6 +50,7 @@ PLAN_WORKER = {"claude": "claude", "codex": "codex", "grok": "grok-build"}
 PLAN_HARNESS = {"claude": "claude-code", "codex": "codex-cli", "grok": "grok-build"}
 PLAN_PROVIDER = {"claude": "claude", "codex": "codex", "grok": "grok"}
 PLAN_OF_HARNESS = {h: p for p, h in PLAN_HARNESS.items()}
+TALKS_LAST = "grok_mind"  # the plan setup gives her chat only where no other plan can carry it (she hears and speaks on it all the same)
 
 
 def _connected_items() -> list[dict]:
@@ -289,13 +290,29 @@ def needs(part: str, option: dict, env: dict) -> str:
     return ""
 
 
+def _works(option: dict, env: dict) -> bool:
+    """Whether this Worker can do jobs, on an account you added too. A start needs one with a sign-in of this Mac's own
+    before it, and so does the one that manages (vx sign_in): needs."""
+    need = needs("hands", option, env)
+    return not need or option.get("needs") in PLAN_HARNESS and bool(_added_on(PLAN_HARNESS[option["needs"]], {*turned_off(), *removed()}))
+
+
+def runs_on(option: dict) -> str:
+    """Where a hearing or a voice runs and on whose account: the words of a row the catalogue gives none."""
+    if option["where"] == "mac":
+        return "Comes with your Mac"
+    return f"Online, on your {sign_in_name(option['needs'])} {option['where']}"  # (a plan or a key)
+
+
 def describe(part: str, option: dict, env: dict) -> dict:
+    if part in ("listen", "talk") and not option.get("words"):
+        option = {**option, "words": [runs_on(option)]}
     out = {k: option[k] for k in ("id", "provider", "model", "title", "detail", "mark", "where", "words", "speed", "smart",
                                   "timed", "efforts", "effort", "sample", "backup", "pick", "instead", "more", "unlisted") if k in option}
     out["tried"] = option.get("tried", True)
     if part == "mind":  # (it decides itself when work goes to a Worker, or a quick check beside it does: brain/queen)
         out["decides"] = bool(option.get("decides"))
-    out["needs"] = needs(part, option, env)
+    out["needs"] = "" if part == "hands" and _works(option, env) else needs(part, option, env)
     if out["needs"] == "model":  # not on this Mac yet: one click gets it (settings/install.py)
         out["install"] = install.status(option.get("local_media") or option["local_model"])
     if need := option.get("needs", ""):
@@ -324,6 +341,9 @@ def describe(part: str, option: dict, env: dict) -> dict:
         if not through and grok_voices.gone(out["voice"], saved):
             out["words"] = [f"Grok no longer has {grok_voices.name(out['voice'])}"]
         out["voices"] = grok_voices.choices(out["voice"], through)
+        out.setdefault("sample", grok_voices.EVE)  # (Eve's recording comes with the page: heard before anything is connected)
+    elif part == "talk" and "sample" not in out:  # ("mac": this Mac's own voice, whichever it is, says it as it is played)
+        out["sample"] = "mac" if option["env"]["TTS"] == "mac_say" else option["env"]["TTS_VOICE"]
     if not out["tried"] and (route := plan_route(part, option)):  # (a plan may keep this for itself: shown as working
         said = plans.last(route, part)  # once it has answered this account here)
         out["tried"] = said == 200
@@ -583,6 +603,8 @@ def accounts(env: dict) -> list[dict]:
                         row["plan"]["job_plan_name"] = named
             named_plans += [(reported["accounts"].get(str(a.get("account_id") or "")) or {}).get("plan") for a in added
                             if a.get("provider") == PLAN_PROVIDER.get(plan) and a.get("status") == "ready"]
+            if not row["plan"]["on"] and runtime.sign_in_unavailable(plan):  # (no answer yet: that is not signed out)
+                row["plan"]["checking"] = True
             if not row["plan"]["installed"]:  # its own tool is not on this Mac yet: one click gets it
                 row["plan"]["install"] = install.status(plan)
             if not row["plan"]["on"] and runtime.signing_in(plan):  # (its own sign-in, started here, under way)
@@ -716,8 +738,10 @@ def _keep_plan(status):
         return False
 
 
-def setup_connect(name: str) -> str:
-    """On Connect, check only the chosen Viventium sign-in again. Approval can arrive after the window's last look."""
+def setup_connect(name: str, another: bool = False) -> str:
+    """On Connect, check only the chosen Viventium sign-in again. Approval can arrive after the window's last look.
+    `another`: pressed on a row that is signed in and cannot chat on that plan. It opens a new sign-in, as Settings' "Use
+    another account" does; a Connect never does that by itself."""
     option = next((o for o in PARTS["mind"]["options"] if o["where"] == "plan" and o["needs"] == name), None)
     if (not option or name not in catalog.OWN_SIGN_INS or runtime.OFFLINE
             or name in os.environ.get("KEYS_OFF", "").split() or runtime.own_is_off(name)):
@@ -726,12 +750,13 @@ def setup_connect(name: str) -> str:
     if status.get("pending") or status.get("setup"):
         return "busy"
     if status.get("checking"):
-        return "unavailable"
+        return "failed" if another else "unavailable"
     if not setup_plan_issue(status, option):
         return "connected" if _keep_plan(status) else "unavailable"
     state = status.get("state", "connected" if status.get("on") else "signed_out")
-    if state not in ("signed_out", "account_changed", "session_expired", "scope_missing", "sign_in", "unauthorized", "refused",
-                     "revoked", "revocation_unconfirmed"):
+    another = another and bool(status.get("on"))
+    if not another and state not in ("signed_out", "account_changed", "session_expired", "scope_missing", "sign_in",
+                                     "unauthorized", "refused", "revoked", "revocation_unconfirmed"):
         return "unavailable"
 
     from core import accounts, chatgpt_sign_in, grok_sign_in
@@ -739,7 +764,7 @@ def setup_connect(name: str) -> str:
     if name == chatgpt_sign_in.NEEDS:
         try:
             # Only Settings knows which registration can be reused. Never pass identity hints to the browser.
-            chatgpt_sign_in.browser_login(status.get("reconnect") or None, consent=state == "scope_missing",
+            chatgpt_sign_in.browser_login(None if another else status.get("reconnect") or None, consent=state == "scope_missing",
                                          consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") or None)
             current = chatgpt_sign_in.connection.status()
         except chatgpt_sign_in.BrowserError as error:
@@ -777,6 +802,7 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
     muted = set(env.get("KEYS_OFF", "").split())
     carries = {o["needs"]: o for o in models.WHOLE["mind"] if o["where"] == "plan"}  # (a sign-in her mind can run on)
     signed_in = set()  # (the programs behind the sign-ins found: their lists are asked for while she sets up)
+    chosen = "" if chat_only or (runtime.LOGS / ".first-ready").exists() else store.read(runtime.LOGS / ".first-key").partition("\n")[0].strip()
 
     def resolve(row: dict) -> dict:
         connect = row["connect"]
@@ -803,6 +829,7 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
             **row, "installed": own or runtime.installed(connect), "signedIn": signed and not needs_login,
             "needsLogin": needs_login, "carriesMind": connect in carries and not issue,
             "keySaved": not chat_only and bool(row["key"]) and runtime.has_key(row["key"], env),
+            **({"keyChosen": True} if chosen and chosen == row["key"] else {}),  # (typed or pressed in this setup: setup_mind)
             "signingIn": (not signed and runtime.signing_in(connect)) if entry else bool(status.get("setup") or status.get("pending")),
             "outcome": status.get("last") or ("disconnected" if _ended_chat(status) else ""),
             **({"unavailable": role or issue} if chat_only and issue and not needs_login else {}),
@@ -826,7 +853,7 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
                 and PLAN_HARNESS.get(id_) not in off and (id_ not in catalog.OWN_SIGN_INS or not runtime.own_is_off(id_))]
     found = runtime.side_by_side(*[lambda row=row: resolve(row) for row in rows]) if rows else []
     if any(not (offered.programs().get(program) or {}).get("signed_in") for program in signed_in):
-        offered.refresh_soon(20)  # (behind this answer, so the first start knows what each program puts first: starts_on)
+        offered.refresh_soon(20)  # (behind this answer, so the first start knows what each program offers: starts_on)
     return found
 
 
@@ -837,6 +864,12 @@ def _revision(path) -> list[int]:
     except FileNotFoundError:
         return []
     return [held.st_dev, held.st_ino, held.st_size, held.st_mtime_ns]
+
+
+def _same_file(noted, now: list[int]) -> bool:
+    """Whether a kept identity (_revision) is still this file's. macOS numbers its disks anew at every start, so the disk's
+    number says nothing in a note that outlives one."""
+    return isinstance(noted, list) and len(noted) == len(now) and noted[1:] == now[1:]
 
 
 # -- Where nobody chose a model: what its program puts first, written down once under its exact name --
@@ -869,14 +902,15 @@ def decided(names) -> None:
 
 
 def starts_on(option: dict, have: list | None = None, named: list | None = None) -> dict:
-    """The row this subscription starts chat on: what its program puts first, where the sign-in has it too (have: the models
-    it names, None for none named); else what the account itself puts first (named, named_by); else, and until one of the two
-    has said so, catalog.py's own (option)."""
+    """The row this subscription starts chat on: the newest of its line in its program (models.starts), where the sign-in has
+    it too (have: the models it names, None for none named); else the first of that line the account itself names (named,
+    named_by), or the first with a row where it names none of it; else, and until one of the two has said so, catalog.py's
+    own (option)."""
     row = models.starts("mind", option)
     if row and (have is None or models.exact("mind", row) in have):
         return row
     rows = {models.exact("mind", o): o for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan" and o["needs"] == option["needs"]}
-    return next((rows[name] for name in named or () if name in rows), option)
+    return rows.get(models.of_line((name for name in named or () if name in rows), models.exact("mind", option)), option)
 
 
 def named_by(status: dict) -> list | None:
@@ -933,10 +967,10 @@ def look_again() -> None:
 
 def keep_models() -> bool:
     """At a start, before anything runs: the model a subscription runs where no line names one is written down by its exact
-    name, so nothing moves it later. That is the row you have ticked; on a new Mac, where nobody chose, what the program
-    puts first. A program that has not answered yet is not waited for: catalog.py's row runs, and the next start looks
-    again, whether you have talked or not: a row nobody pressed is nobody's choice. A save under way is not waited for
-    either: it writes what it read, and the next start looks. Whether a line was written."""
+    name, so nothing moves it later. That is the row you have ticked; on a new Mac, where nobody chose, the newest
+    of the row's line there (models.starts). A program that has not answered yet is not waited for: catalog.py's row runs,
+    and the next start looks again, whether you have talked or not: a row nobody pressed is nobody's choice. A save under
+    way is not waited for either: it writes what it read, and the next start looks. Whether a line was written."""
     look_again()
     if undecided():
         offered.refresh_soon(60)
@@ -945,42 +979,72 @@ def keep_models() -> bool:
 
 
 def _keep_models(new: set[str]) -> bool:
-    moved, wrote = {}, False
+    moved, wrote = {}, False  # ({whose: {the row it was: the row it is now}})
     active = os.environ.get("PROFILE") or runtime.profile_now()
+    chose = _chose_workers(models.renamed(store.remembered()), active)
     for profile in [p["id"] for p in profiles(active)]:
-        block = store.block(profile)
+        block, free = store.block(profile), _nobodys_models(profile, chose)
         if (opened := _opened(profile, block)) != block:
             _save_setup(profile, block := opened)
             wrote = True
         env, found = store.values(profile, KEYS), {}
         for row in (o for o in OWN if "harness" in o and env.get("WORKERS") != "local"):
-            name, take = catalog.HARNESS_ENV[row["harness"]], models.starts("hands", row) if row["harness"] in new else row
-            if take and not env.get(f"WORKER_MODEL_{name}"):
+            name, starts, one = catalog.HARNESS_ENV[row["harness"]], models.starts("hands", row), row["harness"]
+            take = starts if one in new else starts or row if one in free else row
+            now = env.get(f"WORKER_MODEL_{name}")
+            if take and (not now or one in free and starts and models.moves_on(one, now, take["exact"])):
                 found |= {f"WORKER_MODEL_{name}": take["exact"], **_level(f"WORKER_EFFORT_{name}", "hands", row, take, env)}
-                moved[row["harness"]] = row["id"], take["id"]
+                moved.setdefault(one, {})[models.running(row, env)["id"]] = take["id"]
         for row in (o for o in OWN if "env" in o and o["env"]["QUEEN"] in new):
             provider, model = row["env"]["QUEEN"], models.exact("mind", row)
             status = runtime.chatgpt_status() if row["needs"] == "chatgpt_mind" else {}
             if not (models.starts("mind", row) or named_by(status)):
                 continue
             take = starts_on(row, status.get("models"), named_by(status))
-            if (block.get("QUEEN"), block.get("QUEEN_MODEL")) == (provider, model):  # (setup's own, before the answer)
-                found |= {"QUEEN_MODEL": models.exact("mind", take), **_level("QUEEN_EFFORT", "mind", row, take, env)}
-                moved[provider] = row["id"], take["id"]
+            now, to = block.get("QUEEN") == provider and block.get("QUEEN_MODEL"), models.exact("mind", take)
+            fast = now not in (model, to) and models.fast_on("mind", models.chosen_mind(provider, block), env)
+            if now and not fast and (now in (model, to) or models.moves_on(offered.PROGRAM[provider], now, to)):  # (setup's own: named once.
+                # Not one with faster replies turned on: that was pressed for it)
+                found |= {"QUEEN_MODEL": to, **_level("QUEEN_EFFORT", "mind", row, take, env)}
+                moved.setdefault(provider, {})[models.chosen_mind(provider, block)["id"]] = take["id"]
             elif profile == active and env.get("QUEEN") != provider and not env.get(models.mind_line(provider)):
                 if take is not row:  # (chat goes on with this one when hers cannot answer: settings/minds.py)
                     store.save_block(store.files("local")[1], {**store.machine_block(), models.mind_line(provider): models.exact("mind", take)})
                     wrote = True
-                moved.setdefault(provider, (row["id"], take["id"]))
+                moved.setdefault(provider, {row["id"]: take["id"]})
         if block.get("QUEEN") in models.MINDS and not block.get("QUEEN_MODEL"):  # (an earlier version left it to the profile)
             found.setdefault("QUEEN_MODEL", env["QUEEN_MODEL"])
         if any(block.get(k) != v for k, v in found.items()):
             _save_setup(profile, {**block, **found})
             wrote = True
-    if new and moved:
-        store.remember(lambda saved: _follow(saved, dict(moved.values())))
-        decided(moved)
+    if steps := {was: now for rows in moved.values() for was, now in rows.items() if was != now}:
+        store.remember(lambda saved: _follow(saved, steps))
+    decided(new.intersection(moved))
+    (runtime.LOGS / ".workers-newer").unlink(missing_ok=True)
     return wrote
+
+
+def _nobodys_models(profile: str, chose: bool) -> set[str]:
+    """The Worker programs whose model nobody chose: every one while the list is setup's own (chose: _chose_workers), else
+    those that joined by themselves since. Not one with faster replies turned on (that is said of its model), nor one a line
+    of your own names."""
+    free = {row["harness"] for row in OWN if "harness" in row}
+    if chose:
+        free &= set(_worker_marks(store.remembered())["joined"])
+    if not free or runtime.BENCH:
+        return set()
+    env, lines_of = store.values(profile, KEYS), {h: f"WORKER_MODEL_{catalog.HARNESS_ENV[h]}" for h in free}
+    mine = store.assigned(profile, list(lines_of.values())) | set(store.machine_block())
+    return {row["harness"] for row in OWN if row.get("harness") in free and lines_of[row["harness"]] not in mine
+            and not models.fast_on("hands", models.running(row, env), env)}
+
+
+def _newer_models(profile: str) -> bool:
+    """Whether a Worker's model that nobody chose has a newer one of its line in its program: a start then moves it before
+    anything runs (vx keep_models), so what Settings shows is what runs."""
+    env, free = store.values(profile, KEYS), _nobodys_models(profile, _chose_workers(models.renamed(store.remembered()), profile))
+    return any((take := models.starts("hands", row)) and (now := env.get(f"WORKER_MODEL_{catalog.HARNESS_ENV[row['harness']]}"))
+               and models.moves_on(row["harness"], now, take["exact"]) for row in OWN if row.get("harness") in free)
 
 
 def _level(line: str, part: str, row: dict, take: dict, env: dict) -> dict:
@@ -996,7 +1060,7 @@ def _save_setup(profile: str, block: dict) -> None:
         note = {} if receipt.is_symlink() else json.loads(store.read(receipt))
     except (OSError, ValueError):
         note = {}
-    ours = note.get("profile") == profile and note.get("file") == _revision(path)
+    ours = note.get("profile") == profile and _same_file(note.get("file"), _revision(path))
     store.save_block(path, block)
     if ours:
         store.write(receipt, json.dumps({**note, "file": _revision(path)}))
@@ -1015,74 +1079,263 @@ def _follow(saved: dict, ids: dict) -> None:
             saved["last"][part]["cloud"] = models.to_keep(part, now)
 
 
-def _first_workers(env, statuses, block, failed, nobody=None):
-    """Keep the profile's priority, but only for enabled subscription accounts available at setup (nobody: said for none)."""
+WHERE_WORKERS = ["WORKERS", "WORKER_PROFILE", "WORKER_FALLBACK", "WORKERS_LOCAL", "MANAGER_PROFILE"]
+CAN = ("ready", "limited", "unsure", "later", "off", "out")  # (what a sign-in can do for her Workers, the best first)
+
+
+def _for_jobs(env: dict, statuses: dict, failed: str = "") -> dict[str, str]:
+    """What each subscription can do for her Workers now, by its route: "ready"; "limited" (at its plan's limit: it works
+    again by itself); "unsure" (its program gave no answer); "later" (signed in, and its sign-in or its plan was refused);
+    "off" (you turned it off or removed it); "out" (nobody is signed in: a key is no subscription). This Mac's own sign-in, or
+    an account you added for it, whichever can do more. statuses: her chat's own sign-ins where they are known already."""
     from core import accounts as found
-
-    if env.get("WORKERS") != "signed-in" or runtime.BENCH or runtime.OFFLINE:
-        return {}
-    keys = ["WORKERS", "WORKER_PROFILE", "WORKER_FALLBACK", "WORKERS_LOCAL", "MANAGER_PROFILE"]
-    if set(keys).intersection(block) or set(keys).intersection(store.machine_block()) or store.assigned(env["PROFILE"], keys):
-        return {}  # Explicit choices, including empty values, always win.
     options = {o["needs"]: o for o in models.WHOLE["mind"] if o["where"] == "plan"}
-    muted = set(env.get("KEYS_OFF", "").split())
-    off = set(turned_off()) | set(removed())
+    muted, off = set(env.get("KEYS_OFF", "").split()), {*turned_off(), *removed()}
 
-    def ready(account):
-        plan = account["plan"]
-        route = PLAN_HARNESS[plan]
-        name = account.get("mind") or plan
-        if (route in off or name in muted or plan in muted or found.resting(route)
-                or options[name]["env"]["QUEEN"] == failed):
-            return ""
-        if name in catalog.OWN_SIGN_INS:
-            status = statuses.get(name) or runtime.own_sign_in(name)
-            if runtime.own_is_off(name) or setup_plan_issue(status, options[name]):
-                return ""
-            if plan == "codex" and status.get("transport") != "codex":
-                return ""  # A separate ChatGPT chat grant cannot authorize Codex.
-            if plan == "grok":
-                return route  # Managed Grok Build uses this same grant, never a CLI credential.
-        return route if runtime.signed_in(plan, setup=True) and not runtime.sign_in_unavailable(plan) else ""
+    def rests(route: str) -> str:
+        # (read after its program's own answer, which ends an older "sign in" mark: found_in. Only a limit ends by time.)
+        last = found.states().get(found.route(route)) or {}
+        if last.get("state") in ("sign_in", "refused"):
+            return "later"
+        return "limited" if time.time() < found.rest_end(last) else "ready"
 
-    available = runtime.side_by_side(*(lambda a=a: ready(a) for a in catalog.ACCOUNTS if a.get("plan")))
-    order = [env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(","), *available]
-    picked = [route for route in dict.fromkeys(order) if route and route in available]
-    if not picked:
-        if nobody is not None:
-            return nobody
+    def own(plan: str, name: str) -> str:
+        status = (statuses.get(name) or runtime.own_sign_in(name)) if name in catalog.OWN_SIGN_INS else {}
+        if PLAN_HARNESS[plan] in off or status and runtime.own_is_off(name):
+            return "off"
+        if options[name]["env"]["QUEEN"] == failed:
+            return "later"
+        # (Grok Build runs on her chat's own sign-in, never on a CLI's; ChatGPT's in a browser is for chat alone, while the
+        # one Codex holds is the Workers' too)
+        shared = plan == "grok" or bool(status.get("on")) and status.get("transport") == "codex"
+        state = status.get("state") or "connected"
+        if shared:
+            if status.get("checking"):
+                return "unsure"
+            if not status.get("on"):
+                return "out"
+            if state not in ("connected", "limited") or setup_plan_issue({**status, "state": "connected"}, options[name]):
+                return "later"
+        if plan != "grok":
+            signed = runtime.signed_in(plan, setup=True)
+            if runtime.sign_in_unavailable(plan):
+                return "unsure"
+            if not signed or plan == "codex" and not shared and not runtime.codex_on_a_plan():
+                return "out"
+        return "limited" if shared and state == "limited" else rests(PLAN_HARNESS[plan])
+
+    def look(account: dict) -> str:
+        plan, name = account["plan"], account.get("mind") or account["plan"]
+        if name in muted or plan in muted:
+            return "off"
+        return min([own(plan, name), *map(rests, _added_on(PLAN_HARNESS[plan], off))], key=CAN.index)
+    plans = [a for a in catalog.ACCOUNTS if a.get("plan")]
+    return {PLAN_HARNESS[a["plan"]]: can for a, can in zip(plans, runtime.side_by_side(*(lambda a=a: look(a) for a in plans)))}
+
+
+def _in_order(can: dict, env: dict) -> list[str]:
+    """The Workers in the profile's order."""
+    return [h for h in dict.fromkeys([env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(","), *can]) if h in can]
+
+
+def _in_line(can: dict, env: dict) -> list[str]:
+    """Those that can do jobs, in the profile's order; one at its plan's limit behind the ready ones."""
+    return [h for state in ("ready", "limited") for h in _in_order(can, env) if can[h] == state]
+
+
+def _first_workers(env, statuses, block, failed) -> tuple[dict, list]:
+    """Keep the profile's priority, but only for enabled subscription accounts found at setup (join_workers adds the later
+    ones). (the lines, those whose program was too slow to say: _worker_marks)"""
+    if env.get("WORKERS") != "signed-in" or runtime.BENCH or runtime.OFFLINE:
+        return {}, []
+    if set(WHERE_WORKERS).intersection(block) or _workers_by_hand(env["PROFILE"]):
+        return {}, []  # Explicit choices, including empty values, always win.
+    can = _for_jobs(env, statuses, failed)
+    if not (picked := _in_line(can, env)):
         optional = env.get("WORKERS_OPTIONAL") == "1" or env["PROFILE"] == "hybrid"
-        return _nobody_yet(env, off, muted) if optional else {}
+        return _nobody_yet(env, {*turned_off(), *removed()}, set(env.get("KEYS_OFF", "").split())) if optional else {}, []
     # An empty manager inherits the first Worker in vx and in Settings.
-    return {"WORKER_PROFILE": picked[0], "WORKER_FALLBACK": ",".join(picked[1:]), "MANAGER_PROFILE": "", "WORKERS_LISTED_ONLY": "1"}
+    return ({"WORKER_PROFILE": picked[0], "WORKER_FALLBACK": ",".join(picked[1:]), "MANAGER_PROFILE": "", "WORKERS_LISTED_ONLY": "1"},
+            [h for h in can if can[h] == "unsure"])
 
 
-def join_workers() -> bool:
-    """An account connected on the accounts step after setup had listed her Workers joins them, behind the ones that are
-    there; where nobody could do her jobs yet, the list is written now, as setup would have. Only setup's own list, and only
-    in setup (the window can ask as it opens her page: ten minutes from then). Whether a line was written."""
-    profile = os.environ.get("PROFILE") or runtime.profile_now()
-    try:
-        setting_up = time.time() - (runtime.LOGS / ".first-ready").stat().st_mtime < 600
-    except OSError:
-        setting_up = (runtime.LOGS / ".first-conversation-pending").exists()
-    if not setting_up:
-        return False
-    with runtime.locked("settings-save", wait=False) as editing:
-        block = store.block(profile)
-        if (editing is None or block.get("QUEEN") not in models.MINDS or (store.remembered().get("last") or {}).get("hands")
-                or set(WORKER_LIST).intersection(block) and block.get("WORKERS_LISTED_ONLY") != "1"):
-            return False
-        env = {**store.values(profile, KEYS, blocks=False), "PROFILE": profile, "KEYS_OFF": store.values(profile, KEYS).get("KEYS_OFF", "")}
-        found = _first_workers(env, {}, {k: v for k, v in block.items() if k not in WORKER_LIST}, "", nobody={})
-        listed, can = ([h for h in (lines.get("WORKER_PROFILE", ""), *lines.get("WORKER_FALLBACK", "").split(",")) if h] for lines in (block, found))
-        new = [h for h in can if h not in listed]
-        if new:
-            every = listed + new
-            _save_setup(profile, {**block, **found, "WORKER_PROFILE": every[0], "WORKER_FALLBACK": ",".join(every[1:])})
+def _workers_by_hand(profile: str) -> bool:
+    """Whether your own lines (never the page's) say who her Workers are."""
+    return bool(set(WHERE_WORKERS).intersection(store.machine_block()) or store.assigned(profile, WHERE_WORKERS))
+
+
+def _worker_marks(saved: dict) -> dict:
+    """What is kept of who joins her Workers ("workers" in state/settings.json): chosen, the list is yours; out, the ones you
+    unticked; before, those signed in and not ticked when this rule came to a list you had chosen, and unsure, those that
+    could not be asked then: all of these stay out. slow: those that could not be asked when setup's own list was written; each
+    takes the profile's place when it answers. joined: in the list by themselves since, their model not yet chosen."""
+    kept = saved.get("workers") if isinstance(saved.get("workers"), dict) else {}
+    return {"chosen": kept.get("chosen") is True,
+            **{k: [str(h) for h in kept.get(k) or ()] for k in ("out", "before", "unsure", "slow", "joined")}}
+
+
+def _chose_workers(saved: dict, profile: str) -> bool:
+    """Whether the Worker list is one you chose, in any place. A Mac from before this was kept has only its traces: a list kept
+    from a save (last), the Worker on this Mac beside online ones or once managing (setup lists neither), a list without
+    setup's mark, or lines of your own."""
+    if isinstance(saved.get("workers"), dict):
+        return _worker_marks(saved)["chosen"]
+    last, places = saved.get("last") or {}, [p["id"] for p in profiles(profile)]
+    return bool(last.get("hands") or (last.get("manager") or {}).get("mac") or any(
+        block.get("WORKERS_LOCAL") or set(WORKER_LIST).intersection(block) and block.get("WORKERS_LISTED_ONLY") != "1"
+        for block in map(store.block, places)) or any(map(_workers_by_hand, places)))
+
+
+def _listed(env: dict) -> list[str]:
+    return [h for h in (env.get("WORKER_PROFILE", ""), *env.get("WORKER_FALLBACK", "").split(",")) if h]
+
+
+def _unlisted(saved: dict, profile: str, block: dict) -> bool:
+    """Whether nobody has said yet who her Workers are, neither setup (_nobody_yet) nor you: what the profile names then is no
+    list, though Settings shows it ticked."""
+    return not set(WORKER_LIST).intersection(block) and not _chose_workers(saved, profile)
+
+
+def _joining(profile: str, can: dict) -> tuple[dict, dict, dict, list] | None:
+    """(the settings, the page's block with the list as it is after this look, the marks after it, who joins now). None
+    where the Workers run on this Mac alone, or your own lines say who they are."""
+    env, block, saved = store.values(profile, KEYS), store.block(profile), models.renamed(store.remembered())
+    if env.get("WORKERS") != "signed-in" or _workers_by_hand(profile):
+        return None
+    listed, marks = [] if _unlisted(saved, profile, block) else _listed(env), _worker_marks(saved)
+    if not isinstance(saved.get("workers"), dict):  # (the first look on this Mac: a list you chose is left as it is)
+        marks["chosen"] = _chose_workers(saved, profile)
+        if marks["chosen"]:
+            # (not Grok where the list has no mark: her chat's sign-in does jobs behind that one, so it is ticked: vx sign_in)
+            others = [h for h in can if h not in listed and (h != "grok-build" or block.get("WORKERS_LISTED_ONLY") == "1")]
+            marks["before"] = [h for h in others if can[h] not in ("out", "unsure")]
+            marks["unsure"] = [h for h in others if can[h] == "unsure"]
+    for h in [h for h in marks["unsure"] if can.get(h, "unsure") != "unsure"]:
+        marks["unsure"].remove(h)
+        marks["before"] += [h] if can[h] != "out" else []
+    left, off = {*marks["out"], *marks["before"], *marks["unsure"]}, {*turned_off(), *removed()}
+    new = [h for h in _in_line(can, env) if h not in listed and h not in left and (h not in off or _added_on(h, off))]
+    every, order = list(listed), _in_order(can, store.shell_values([store.read(store.files(profile)[0])], KEYS))
+    for h in new:
+        own = h in marks["slow"] and can[h] == "ready" and not marks["chosen"]
+        after = [n for n, one in enumerate(every) if own and one in order and order.index(one) > order.index(h)]
+        every.insert(after[0] if after else len(every), h)
+    marks["slow"] = [h for h in (can if new and not listed else marks["slow"]) if can.get(h) == "unsure"]
     if new:
+        block = {**block, "WORKER_PROFILE": every[0], "WORKER_FALLBACK": ",".join(every[1:]), "WORKERS_LISTED_ONLY": "1",
+                 **({} if marks["chosen"] else {"MANAGER_PROFILE": block.get("MANAGER_PROFILE", "")})}
+    return env, block, marks, new
+
+
+def _added_on(harness: str, off: set) -> list[str]:
+    """The accounts you added for this Worker's provider and left on, as routes."""
+    from core import accounts as found
+    routes = [f"{harness}@{a['id']}" for a in found.added(PLAN_PROVIDER[PLAN_OF_HARNESS[harness]])]
+    return [route for route in routes if route not in off]
+
+
+def _set_up() -> bool:
+    """Whether first setup is over (vx setup_over)."""
+    here = {name for name in (".first-ready", ".setup-done", ".first-run", ".first-conversation-pending") if (runtime.LOGS / name).exists()}
+    return ".first-ready" in here or here == {".setup-done"}
+
+
+def join_workers(up: bool = False, wait: bool = False) -> bool:
+    """Every subscription that can do jobs is one of her Workers by itself, once: connected at setup or any time later, here
+    or in its own program. It goes behind the ones that are there, on the newest model of its line, and the one that manages
+    stays; one at its plan's limit joins too, and its turn comes when it answers again (XPerfect.routes). What you unticked,
+    turned off or removed stays out (_worker_marks). Where nobody could do jobs yet, the list is written now, as setup would
+    have. up: she runs already, and takes it on at her next start (workers_later asks for one, when it is quiet). wait:
+    nobody waits for this look, so it waits for a save under way. Whether a line was written."""
+    profile = runtime.applying().get("profile") or os.environ.get("PROFILE") or runtime.profile_now()
+    over = _set_up()
+    if runtime.BENCH or runtime.OFFLINE or not over and store.block(profile).get("QUEEN") not in models.MINDS:
+        return False
+    env = store.values(profile, KEYS)
+    if env.get("WORKERS") != "signed-in" or _workers_by_hand(profile):
+        return False
+    can = _for_jobs(env, {})  # (asked, and its models heard, before the lock: no save waits for a program)
+    rows = {row["harness"]: row for row in models.WHOLE["hands"] if row["where"] == "plan"}
+    if up and (first := _joining(profile, can)):
+        if quiet := [h for h in first[3] if models.exact("hands", rows[h]) and not models.starts("hands", rows[h])]:
+            offered.hear(quiet, 6)
+    with runtime.locked("settings-save", wait=wait) as editing:
+        if editing is None or not (now := _joining(profile, can)):
+            return False
+        env, block, marks, new = now
+        if new:
+            _save_setup(profile, block)
+            marks["joined"] += [h for h in new if h not in marks["joined"]]
+        kept = {k: v for k, v in marks.items() if v or k == "chosen"}
+        if kept != store.remembered().get("workers"):
+            store.remember(lambda saved: _join(saved, kept, [models.running(rows[h], env)["id"] for h in new]))
+        if new and up:
+            _keep_models(undecided())
+            store.write(runtime.LOGS / ".workers-wait", f"{time.time()}\n")  # (each its own: vx load_profile)
+    if new and not up and not over:
         hear_first(new)  # (and its model is written down with it: vx named_meanwhile)
     return bool(new)
+
+
+def _join(saved: dict, marks: dict, ids: list) -> None:
+    """The marks, and the ones that joined in the list a change of profile puts back (last), where one is kept."""
+    saved["workers"] = marks
+    kept = models.renamed({"last": {"hands": (saved.get("last") or {}).get("hands") or {}}})["last"]["hands"].get("cloud")
+    if kept and (ids := [i for i in ids if models.program(i) not in {models.program(one) for one in kept["use"]}]):
+        saved["last"]["hands"]["cloud"] = models.to_keep("hands", {**kept, "use": [*kept["use"], *ids]})
+
+
+def look_for_workers() -> bool:
+    """Once, at the first start under this rule (vx keep_models, before anything runs): who was signed in all along joins now,
+    so she starts with them. Every later one is found by workers_later. Whether a line was written."""
+    looked = runtime.LOGS / ".workers-looked"
+    if looked.exists() or not _set_up():
+        return False
+    store.write(looked, "\n")
+    return join_workers()
+
+
+def workers_later(quiet: bool = False) -> None:
+    """Behind a look at Settings, and by itself while she runs: who can join, joins. She takes it on when nobody has talked
+    with her for a while (quiet: vx workers_later), never before a first conversation, and never once you quit. A newer
+    model of the same line, chosen by nobody, moves before her next start (vx keep_models) and never restarts her."""
+    if runtime.BENCH or runtime.OFFLINE or not _set_up() or runtime.quit_by_you():
+        return
+    waits = runtime.LOGS / ".workers-wait"
+    if quiet and waits.exists() and runtime.busy("work"):  # (a job or a call with no word for a while: its end is no quiet time)
+        return
+    join_workers(up=True, wait=True)
+    profile = runtime.applying().get("profile") or runtime.profile_now()
+    if _newer_models(profile):
+        store.write(runtime.LOGS / ".workers-newer", "\n")
+    said = store.state_file().parent / "core" / "conversation.jsonl"
+    if quiet and waits.exists() and said.exists() and said.stat().st_size:
+        with runtime.locked("settings-save"):  # (with no save under way: the place she is in is the one just read)
+            waits.unlink(missing_ok=True)
+            runtime.apply_when_idle(runtime.applying().get("profile") or runtime.profile_now(), *runtime.UNASKED, apart=True)
+
+
+def may_join(page: dict) -> list[str]:
+    """Who this look at Settings found connected and not among her Workers, and nobody left out: a helper looks closer
+    (runtime.join_soon). It reads what the page has, and asks nothing."""
+    if runtime.BENCH or runtime.OFFLINE or not _set_up():
+        return []
+    rows = [catalog.option("hands", i) or {} for i in page["choices"]["hands"]["use"]]
+    if not any(row.get("where") == "plan" for row in rows):
+        return []  # (every Worker on this Mac)
+    saved = models.renamed(store.remembered())
+    marks = _worker_marks(saved)
+    left = {*marks["out"], *marks["before"]}
+    if not _unlisted(saved, page["profile"], store.block(page["profile"])):
+        left |= {row.get("harness") for row in rows if row.get("where") == "plan"}
+
+    def can(row: dict) -> bool:
+        plan, mind = row["plan"], row.get("mind") or {}
+        own = mind.get("on") and mind.get("use") if plan["id"] == "grok" else plan.get("on") and (plan["id"] != "codex" or plan.get("email"))
+        return bool(own and plan["use"] and not plan.get("removed") and plan.get("state") not in ("sign_in", "refused")
+                    or any(a.get("status") == "ready" and a.get("use") for a in plan.get("accounts") or ()))
+    new = [h for row in page["accounts"] if row.get("plan") and (h := PLAN_HARNESS[row["plan"]["id"]]) not in left and can(row)]
+    return [] if new and _workers_by_hand(page["profile"]) else new
 
 
 WORKER_LIST = ("WORKER_PROFILE", "WORKER_FALLBACK", "MANAGER_PROFILE", "WORKERS_LISTED_ONLY")
@@ -1120,7 +1373,9 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
     first answer one note holds what the person last finished in the setup window (.first-key: the name of a key typed or
     pressed again, or of a plan whose sign-in completed, with the key typed before it on a second line). A key named first
     is the only account used, once no sign-in is open; a plan goes first, and no key follows it by itself: a press takes
-    the one typed here. One cancelled, refused or expired leaves the note as it is."""
+    the one typed here. One cancelled, refused or expired leaves the note as it is. Connecting a plan is not choosing who
+    talks: until setup is over any other plan that is on goes before Grok, whichever was connected first, unless it did not
+    answer here."""
     profile = env["PROFILE"]
     fields = ["QUEEN", "QUEEN_MODEL", "QUEEN_URL", "QUEEN_EFFORT"]
     receipt = runtime.LOGS / ".first-plan"
@@ -1138,7 +1393,7 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
     revision = _revision(path) if first else []
     block = store.block(profile)
     current, failed, automatic_backup = "", False, False
-    statuses = {}
+    statuses, tried = {}, set()  # (tried: the plans that did not answer in this setup)
     if store.assigned(profile, fields):
         return env.get("QUEEN") not in ("", "ollama")
     if set(fields).intersection(block):
@@ -1149,17 +1404,22 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
             saved = None
         verdict = store.read(answer).splitlines() if not answer.is_symlink() else []
         silent = verdict[1:2] == [profile] and verdict[0].partition(" ")[0] in ("refused", "failed", "silent")
-        if saved is None and first and silent and (runtime.LOGS / ".first-run").is_file() and not (store.remembered().get("last") or {}).get("mind"):
-            # She had answered on it, and no longer does, while setup's window still stands: its own choice is open again.
+        named = {o["needs"]: o["env"]["QUEEN"] for o in options if o["where"] == "plan"}
+        better = block.get("QUEEN") == named[TALKS_LAST] and wanted in named and wanted != TALKS_LAST
+        if (saved is None and first and (silent or better) and (runtime.LOGS / ".first-run").is_file()
+                and not (store.remembered().get("last") or {}).get("mind")):
+            # She had answered on it, and no longer does or a plan that goes before it was connected, while setup's window
+            # still stands: its own choice is open again.
             saved = dict(profile=profile, file=revision, backup="QUEEN_FALLBACK" in block, workers=block.get("WORKERS_LISTED_ONLY") == "1")
-        if not isinstance(saved, dict) or saved.get("profile") != profile or saved.get("file") != revision:
+        if not isinstance(saved, dict) or saved.get("profile") != profile or not _same_file(saved.get("file"), revision):
             return env.get("QUEEN") not in ("", "ollama")
         current = block.get("QUEEN", "")
         automatic_backup = saved.get("backup") is True
         if saved.get("workers") is True:
             for field in WORKER_LIST:
                 block.pop(field, None)
-        failed = silent and saved.get("answer") != _revision(answer)
+        failed = silent and not _same_file(saved.get("answer"), _revision(answer))
+        tried = {*(saved.get("tried") or []), *([current] if failed else [])}
     # Native approval may open or finish while a plan is being checked.
     with runtime.locked("setup-approval", wait=False) as approval:
         held = approval is None
@@ -1167,8 +1427,10 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
 
     def order(option):
         # After a failed first answer try another approved plan before the same one. Never move to a paid key.
-        same = option["env"].get("QUEEN") == current
-        return option["where"] != "plan", option.get("needs") != wanted or (failed and same), bool(current) and (same if failed else not same)
+        mind, name = option["env"].get("QUEEN"), option.get("needs")
+        same = mind == current
+        return (option["where"] != "plan", failed and same, mind in tried and name != wanted, name == TALKS_LAST,
+                name != wanted, bool(current) and not same)
 
     # The one key setup may take: chosen, or typed here and pressed again, else the one it took before any choice.
     took = next((o["needs"] for o in options if o["where"] == "key" and o["env"].get("QUEEN") == current
@@ -1188,6 +1450,8 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
             if name in env.get("KEYS_OFF", "").split() or runtime.own_is_off(name):
                 continue
             status = statuses[name] = _setup_sign_in(name, env, option, native_row=True)  # (as the window's own row)
+            if status.get("on") and status.get("checking") and not only:  # (signed in when last heard: only the look was slow)
+                status = statuses[name] = runtime.own_sign_in(name, patient=True)
             # Keep automatic fallback to a paid key on hold while a plan tool could still arrive.
             if status.get("pending") or status.get("setup"):
                 held = True
@@ -1208,6 +1472,8 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
             if name in env.get("KEYS_OFF", "").split() or PLAN_HARNESS.get(name) in turned_off():
                 continue
             signed = runtime.signed_in(name, setup=True)
+            if signed and not only and runtime.sign_in_unavailable(name):  # (the same)
+                signed = runtime.signed_in(name, setup=True, patient=True)
             if plans is None and not held and not signed and not runtime.signing_in(name) and not runtime.sign_in_unavailable(name):
                 # A cached negative can predate the end of browser approval. Keep known plans through slow checks.
                 runtime.recheck(name)
@@ -1222,10 +1488,10 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
         if profile == "hybrid":
             block.setdefault("WORKERS_OPTIONAL", "1")
         key = option["where"] == "key"
-        workers = {}
+        workers, slow = {}, []
         if option["where"] == "plan" and (first or ((runtime.LOGS / ".first-run").is_file()
                                                     and not (runtime.LOGS / ".first-ready").exists())):
-            workers = _first_workers(env, statuses, block, current if failed else "")
+            workers, slow = _first_workers(env, statuses, block, current if failed else "")
         own = status if option["where"] == "plan" and name in catalog.OWN_SIGN_INS else {}
         if option["where"] == "plan":
             hear_first([*([] if named_by(own) else [option["env"]["QUEEN"]]), *filter(None, [
@@ -1236,7 +1502,9 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
         with runtime.locked("setup-approval", wait=False) if key else nullcontext() as approval:
             if key and (approval is None or os.fstat(approval.fileno()).st_mtime_ns != observed):
                 return False
-            with runtime.locked("settings-save", wait=False) if first else nullcontext() as editing:
+            # (a tap in her window or a switch in setup's may be saved at this very moment: without it the connected account
+            # would be passed over)
+            with runtime.locked("settings-save", wait=20) if first else nullcontext() as editing:
                 if first and (editing is None or _revision(path) != revision or store.assigned(profile, fields)
                               or (runtime.LOGS / ".first-ready").exists()):
                     return False
@@ -1248,7 +1516,8 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
                     return False
                 if name in catalog.OWN_SIGN_INS and (runtime.own_is_off(name) or not _keep_plan(status)):
                     return False
-                if key and paid_retry or not key and failed and wanted and name != wanted:  # (the note follows the plan taken)
+                if key and paid_retry or not key and (failed or wanted == TALKS_LAST) and wanted and name != wanted:
+                    # (the note follows the plan taken)
                     store.write(runtime.LOGS / ".first-key", name if key or not typed else f"{name}\n{typed}")
                 if current and picked.get("QUEEN") == current:
                     return True
@@ -1260,12 +1529,16 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
                 if "QUEEN_FALLBACK" in block or store.assigned(profile, ["QUEEN_FALLBACK"]):
                     picked.pop("QUEEN_FALLBACK", None)
                 store.save_block(path, {**block, **picked, **workers})
+                if workers and (slow or _worker_marks(store.remembered())["slow"]):
+                    store.remember(lambda saved: saved.update(workers={"chosen": False, **(saved.get("workers") or {}), "slow": slow}))
                 if models.starts("mind", option):
                     decided([picked["QUEEN"]])
                 if first:
                     note = dict(profile=profile, file=_revision(path), answer=_revision(answer), backup="QUEEN_FALLBACK" in picked)
                     if workers:
                         note["workers"] = True
+                    if tried := tried - {picked["QUEEN"]}:  # (the one taken now is asked anew)
+                        note["tried"] = sorted(tried)
                     store.write(receipt, json.dumps(note))
         return True
     return False
@@ -1628,11 +1901,11 @@ def add_account(want: dict) -> str:
         try:
             made = runtime.xperfect("POST", "/v1/provider-accounts", {"provider": provider, "label": f"{entry['product']} {len(accounts) + 2}",
                                                                       "auth_method": "subscription", "platform_support": "supported"})
+            runtime.bound_sign_in(str(made["account_id"]))  # (before it is asked for: one that begins although its answer is late ends too)
             runtime.xperfect("POST", f"/v1/provider-accounts/{made['account_id']}/setup")
         except (RuntimeError, KeyError) as e:  # (xPerfect's own words go to her settings log, never to the page)
             runtime.logged(f"adding a {provider} account", f"{type(e).__name__}: {e}")
             return f"Another {entry['product']} account could not be added. Try again in a moment."
-    runtime.bound_sign_in(str(made["account_id"]))
     recheck(want)
     return ""
 
@@ -1827,8 +2100,12 @@ def profiles(active: str) -> list[dict]:
 
 def available_option(part: str, option: dict, env: dict) -> bool:
     if part == "mind" and option.get("needs") == "chatgpt_mind" and not runtime.OFFLINE:
-        model = option["env"]["QUEEN_MODEL"]
-        return model in (runtime.chatgpt_status().get("models") or []) or bool(runtime.chatgpt_instead(model))
+        model, status = option["env"]["QUEEN_MODEL"], runtime.chatgpt_status()
+        named = status.get("models")
+        # (signed out it names no models, and a new sign-in's list comes a moment behind it: the rows that stood and asked for
+        # the login, as every other company's do, stand until then too)
+        return (not status["on"] or named is None and (models.reviewed(part, option) or not option.get("more"))
+                or model in (named or ()) or bool(runtime.chatgpt_instead(model)))
     if not env.get("SMALL_MAC_TIER"):
         return True
     if option.get("local_model"):
@@ -1840,7 +2117,7 @@ def available_option(part: str, option: dict, env: dict) -> bool:
 
 # Models nobody is offered until they ask for them, by a word of their name. A saved `models_left_out` takes its place, an
 # empty one too.
-LEFT_OUT = ["haiku"]
+LEFT_OUT = ["haiku", "sonnet"]
 
 
 def is_left_out(part: str, option: dict, words: list) -> bool:
@@ -1872,6 +2149,8 @@ def show() -> dict:
     with runtime.look():
         page = _show()
     offered.refresh_soon()  # (the list as it is now is on the page; a newer one is asked for behind it, and the page follows)
+    if new := may_join(page):
+        runtime.join_soon(new)
     connected = {o["account"] for o in page["parts"]["talk"]["options"] if "voices" in o and not o["needs"]}
     if openrouter.ID in connected:  # (Grok's voices too, from whoever is connected for them)
         openrouter.refresh_soon()
@@ -1912,7 +2191,8 @@ def _page(profile, places, env, defaults, now, saved, hers, later, applying) -> 
         "mix": any(place(part, now[part]) != place(part, defaults[profile][part]) for part in PARTS),
         "choices": now,
         "parts": {part: {"name": spec["name"], "region": spec["region"], "many": spec.get("many", False),
-                         "absent": spec.get("absent", {}),
+                         # (the manager's empty group is left out: a way that is not there yet is no choice)
+                         "absent": {} if part == "manager" else spec.get("absent", {}),
                          # (Workers on this Mac beside online ones: the manager you choose manages the online work)
                          "hint": catalog.MANAGER_BESIDE if part == "manager" and place("hands", now["hands"]) == "both" else spec["hint"],
                          "options": [describe(part, o, env) for o in models.in_order(part, spec["options"])
@@ -2228,7 +2508,8 @@ def menu_apply(want: dict) -> dict:
         elif set(made) != {"accounts_off"}:
             why = "Change this in Settings once Viventium AI is on."
         else:
-            done = apply({"account": asked})
+            with runtime.saving():  # (and not refused while she starts, as in apply: this switch stands beside that start)
+                done = _apply({"account": asked})
             why = "" if done.get("ok") else done.get("why", "")
     else:
         why = "That is not something the menu bar can change."
@@ -2262,13 +2543,14 @@ def check(part: str, choice: dict, env: dict, away: bool = False) -> str:
     if part == "hands" and len({models.program(i) for i in ids}) != len(ids):
         twice = next(i for i in ids if sum(models.program(i) == models.program(o) for o in ids) > 1)
         return f"Your Workers run one {sign_in_name(catalog.option('hands', twice)['needs'])} model at a time. Choose one of them."
+    ready = part == "hands" and any(o and not needs(part, o, env) for o in (catalog.option(part, i) for i in ids))
     for option_id in ids:
         option = catalog.option(part, option_id)
         if option is None:
             return "That choice does not exist."
         if why := cannot(option, env):
             return f"{option['provider']} cannot run here: {why[0].lower()}{why[1:]}."
-        need = needs(part, option, env)
+        need = "" if ready and _works(option, env) else needs(part, option, env)
         signed_out = away and need.startswith("signin:")
         if not signed_out and not available_option(part, option, env):  # (signed out, ChatGPT names no models to be found in)
             if option.get("local_model"):
@@ -2305,8 +2587,45 @@ def remember_choice(saved: dict, part: str, choice: dict) -> None:
         saved.setdefault("last", {}).setdefault(part, {})[where] = models.to_keep(part, choice)
 
 
+def with_joined(hands: dict, had: list, now: dict, env: dict) -> tuple[dict, list]:
+    """The Worker list a page sent, with those that joined since that page was drawn (had: what it showed): it could not know
+    them, so their absence is no untick. One gives way to a model of its own program that was picked there. (list, them)"""
+    use = hands.get("use")
+    if not isinstance(use, list) or not all(isinstance(i, str) for i in [*use, *had]):
+        return hands, []
+    seen = {models.program(i) for i in [*had, *use]}
+    unseen = [i for i in now["use"] if models.program(i) not in seen]
+    keep = [i for i in unseen if (o := catalog.option("hands", i)) and _works(o, env)]
+    level = {i: now["effort"][i] for i in keep if i in now["effort"]}
+    return {**hands, "use": [*use, *keep], "effort": {**level, **(hands.get("effort") or {})}}, unseen
+
+
+def ticked_workers(saved: dict, chose: bool, was: list, use: list, unseen: list, touched: set) -> dict | None:
+    """Who joins her Workers by themselves, after a save of the list (_worker_marks): one you unticked stays out until you
+    tick it, and the model of one you left untouched is still nobody's choice. None before this Mac's first look at a list
+    you had chosen: that look marks who is left out."""
+    def programs(ids: list) -> list[str]:
+        return [o["harness"] for i in ids if (o := catalog.option("hands", i)) and o["where"] == "plan"]
+    if chose and not isinstance(saved.get("workers"), dict):
+        return None
+    marks, on, hidden = _worker_marks(saved), programs(use), programs(unseen)
+    marks["out"] = [h for h in dict.fromkeys([*marks["out"], *programs(was)]) if h not in on and (h in marks["out"] or h not in hidden)]
+    marks["before"], marks["unsure"] = ([h for h in marks[k] if h not in on] for k in ("before", "unsure"))
+    marks["joined"] = [h for h in (marks["joined"] if chose else on) if h in on and h not in touched]
+    return {k: v for k, v in {**marks, "chosen": True}.items() if v}
+
+
+def first_start_runs() -> bool:
+    """The app's first setup is starting her behind her window. What she runs on is chosen in there (vx app_first_choice), so
+    a part changed before that would be written for a place she does not go to."""
+    return ((runtime.LOGS / ".first-conversation-pending").exists() and not (runtime.LOGS / ".first-ready").exists()
+            and runtime.alive(runtime.LOGS / "up.lock/pid"))
+
+
 def apply(want: dict) -> dict:
     """One change from the page, one save at a time (runtime.saving: a second quick click sees the first one's)."""
+    if first_start_runs() and {"profile", "telegram", "telegram_token", "phone", "fast", "account", *PARTS} & set(want):
+        return no("Viventium AI is still getting ready. Try again in a moment.")
     with runtime.saving():
         return _apply(want)
 
@@ -2318,6 +2637,10 @@ def _apply(want: dict) -> dict:
         return no("Viventium AI is being tested right now. Try again when it ends.")
     profile, env = now["profile"], store.values(now["profile"], KEYS)
     saved = models.renamed(store.remembered())
+    had, unseen = want.get("had"), []
+    want = {k: v for k, v in want.items() if k != "had"}
+    if isinstance(had, list) and isinstance(want.get("hands"), dict):
+        want["hands"], unseen = with_joined(want["hands"], had, now["choices"]["hands"], env)
 
     # At once, no restart: these are hers, or this Mac's.
     if "models_left_out" in want:
@@ -2372,7 +2695,8 @@ def _apply(want: dict) -> dict:
         # (she took her keys when she started: one her voice or her hearing can run on is hers at her next calm moment, also
         # before its row is chosen, and also a new one in the place of one that was refused)
         if stood_in(key, now, env) or key in VOICE_KEYS:
-            runtime.apply_when_idle(profile, f"key {key}")
+            # (kept while her first start goes on: that start chooses the place she goes to)
+            runtime.apply_when_idle("" if first_start_runs() else profile, f"key {key}")
         return {"ok": True, "state": show()}
     if "chatgpt" in want:
         from core import accounts, chatgpt_sign_in as sign_in
@@ -2412,7 +2736,7 @@ def _apply(want: dict) -> dict:
         return {"ok": True, "state": show()}
     if "install" in want:  # something not on this Mac yet: a quiet helper gets it, and the page shows how far it is
         if want["install"] == "soulface":
-            return no("Soulface is built in. Use the switch in Personality.")
+            return no("Soulface is built in. Its switch is beside its name.")
         why = install.start(str(want["install"]))
         return no(why) if why else {"ok": True, "state": show()}
     if "workers_note" in want:
@@ -2654,9 +2978,13 @@ def _apply(want: dict) -> dict:
 
     # What you press is your choice, also while its program has not said what it puts first (keep_models).
     level, was = chosen["hands"].get("effort", {}), now["choices"]["hands"]
-    pressed = {o["harness"] for i in chosen["hands"]["use"] if "hands" in want and (o := catalog.option("hands", i)) and o["where"] == "plan"
-               and (i not in was["use"] or env.get(f"WORKER_MODEL_{catalog.HARNESS_ENV[o['harness']]}")
-                    or level.get(i, was["effort"].get(i)) != was["effort"].get(i))}
+    on = {i: o["harness"] for i in chosen["hands"]["use"] if "hands" in want and i not in unseen and (o := catalog.option("hands", i)) and o["where"] == "plan"}
+    touched = {h for i, h in on.items() if i not in was["use"] or level.get(i, was["effort"].get(i)) != was["effort"].get(i)}
+    pressed = touched | {h for h in on.values() if env.get(f"WORKER_MODEL_{catalog.HARNESS_ENV[h]}")}
+    chose = _chose_workers(saved, profile)
+    ticks = ticked_workers(saved, chose, was["use"], chosen["hands"]["use"], unseen, touched) if "hands" in want else None
+    if ticks is None and not chose and not isinstance(saved.get("workers"), dict):
+        ticks = {"chosen": False}  # (said before another place is kept as if it had been chosen: remember_choice)
     if "mind" in want and on_plan(chosen["mind"]):
         pressed.add(catalog.option("mind", chosen["mind"]["id"])["env"]["QUEEN"])
 
@@ -2664,6 +2992,8 @@ def _apply(want: dict) -> dict:
     # Rebuilding this profile for another setting must not reopen its Worker list or require a Worker for chat.
     previous = store.block(target)
     block |= {k: "1" for k in ("WORKERS_LISTED_ONLY", "WORKERS_OPTIONAL") if previous.get(k) == "1"}
+    if "hands" in want or any("grok-build" in _worker_marks(saved)[k] for k in ("out", "before", "unsure")):
+        block["WORKERS_LISTED_ONLY"] = "1"  # (her chat's Grok sign-in alone never brings an unticked Grok back: vx sign_in)
     # What a subscription runs stays under its name until you press another (keep_models): a program you only untick keeps
     # its model and level, for the manager, a card or a routine that runs on it (the Worker on this Mac runs on such a
     # program too, and says nothing about its subscription); chat's model is named also where the profile comes with it.
@@ -2836,5 +3166,6 @@ def _apply(want: dict) -> dict:
     if not managed:
         chosen["manager"] = {**chosen["manager"], "follows": True}
     store.remember(lambda s: [remember_choice(s, "mind", ran)]
-                   + [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want and part not in stands_in_for])
+                   + [remember_choice(s, part, chosen[part]) for part in PARTS if part in want or "profile" in want and part not in stands_in_for]
+                   + [s.__setitem__("workers", ticks)] * bool(ticks))
     return {"ok": True, "state": show()}

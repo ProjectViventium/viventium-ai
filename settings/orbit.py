@@ -13,8 +13,9 @@ STATES = {"starting": "Starting", "admitted": "Accepted", "queued": "Queued", "r
 def _work(active: bool) -> list[dict]:
     now, items, count = time.time(), [], 0
     for job in jobs.peek(strict=True).values():
-        # Respect a delayed, held, private-channel or explicitly quiet delivery.
-        if (job.get("dest") == "telegram" or job.get("held") or now < float(job.get("not_before") or 0)
+        # Respect a delayed, held, private-channel or explicitly quiet delivery. A question they pressed Stop on stays open.
+        asks = job.get("held") == "stopped" and job.get("state") == "needs_input"
+        if (job.get("dest") == "telegram" or (job.get("held") and not asks) or now < float(job.get("not_before") or 0)
                 or (job.get("quiet") and not jobs.weighed_tell(job))):
             continue
         state = job.get("state")

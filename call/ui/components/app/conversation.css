@@ -103,6 +103,10 @@
   inset: 0;
   overflow: hidden;
 }
+/* (on its way to its other size her face is larger than its place: hooks/use-moves.ts) */
+.vx-conversation[data-moves] .vx-tile {
+  overflow: visible;
+}
 .vx-soul {
   width: var(--face-side);
   aspect-ratio: 1;
@@ -271,6 +275,11 @@
   line-height: 1.52;
   color: var(--chat-ink);
 }
+/* One line of hers, with its border: 'Thinking...' is as high, and her line is before its first word is drawn. */
+.vx-thread .vx-thinking,
+.vx-thread [data-slot='bubble'][data-align='start'] [data-slot='bubble-content'] {
+  min-height: calc(17px * 1.52 + 2px);
+}
 .vx-thread [data-slot='bubble'][data-align='end'] {
   max-width: 84%;
 }
@@ -279,10 +288,95 @@
   border-radius: 20px 20px 5px 20px;
   padding: 11px 17px;
 }
+/* A request that waits for them is pushed up by newer lines to the talk's upper edge, clear of its fade, and no further: it can
+   be pressed whatever comes behind it. Of several it is the oldest. Open Details are read in their own place, and where the
+   talk is so small that nothing else would be seen it goes by (components/app/worker-approval.tsx). */
+.vx-thread
+  [data-slot='message-scroller-item']:has(
+    [data-worker-approval='open'],
+    [data-worker-approval='answered']
+  ):not(:has(details[open])):not([data-goes-by]) {
+  position: sticky;
+  top: 32px;
+  z-index: 11; /* (a drawing's own buttons lie on 10) */
+  content-visibility: visible;
+}
+.vx-thread
+  [data-slot='message-scroller-item']:has(
+    [data-worker-approval='open'],
+    [data-worker-approval='answered']
+  ):not(:has(details[open])):not([data-goes-by])
+  ~ [data-slot='message-scroller-item']:has([data-worker-approval]) {
+  position: static;
+}
+.vx-thread [data-slot='message-scroller-content'] > [style*='--under'] {
+  mask-image: linear-gradient(
+    transparent calc(var(--under) + var(--clear-from)),
+    black calc(var(--under) + var(--clear-over))
+  );
+}
 .vx-thread [data-slot='message-scroller-viewport'] {
   /* The transcript already owns follow mode and preserves a reader on prepend. */
   overflow-anchor: none;
-  mask-image: linear-gradient(transparent, black 12px, black calc(100% - 9px), transparent);
+  mask-image: linear-gradient(
+    transparent var(--fade-from),
+    black var(--fade-over),
+    black calc(100% - var(--fade-under)),
+    transparent
+  );
+  transition:
+    --fade-from 0.15s,
+    --fade-over 0.15s,
+    --fade-under 0.15s,
+    --clear-from 0.15s,
+    --clear-over 0.15s;
+}
+/* (the same below a request that is held at the upper edge) */
+@property --clear-from {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 0px;
+}
+@property --clear-over {
+  syntax: '<length>';
+  inherits: true;
+  initial-value: 24px;
+}
+.vx-thread [data-slot='message-scroller-viewport'][data-whole]:has([data-pinned]) {
+  --clear-from: max(0px, var(--whole) - 6px);
+  --clear-over: max(1px, var(--whole));
+}
+/* Where the talk goes on beyond an edge it fades out over more than a line: over less, that line was cut through its letters.
+   At its first and its last line nothing fades, nor under her words as they come. (The scroller itself says where it goes on.) */
+@property --fade-from {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+@property --fade-over {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 12px;
+}
+@property --fade-under {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 9px;
+}
+.vx-thread [data-slot='message-scroller-viewport'][data-scrollable~='start'] {
+  --fade-over: 32px;
+}
+/* (standing still, it ends above the first whole line: components/agents-ui/agent-chat-transcript.tsx) */
+.vx-thread
+  [data-slot='message-scroller-viewport'][data-whole][data-scrollable~='start']:not(
+    :has([data-pinned])
+  ) {
+  --fade-from: max(0px, var(--whole) - 6px);
+  --fade-over: max(1px, var(--whole));
+}
+.vx-thread
+  [data-slot='message-scroller-viewport'][data-scrollable~='end']:not([data-autoscrolling]) {
+  --fade-under: 32px;
 }
 /* While the page follows her words the bar is not seen but keeps its place: gone, every line gets wider and wraps anew, and
    what you are about to press moves away under the pointer (with a mouse, where a bar takes room). */
@@ -406,26 +500,13 @@
 .vx-mode-choices button:hover:not(:disabled) {
   color: var(--chat-ink);
 }
-/* (over the choice's own margin: a start never moves a word or the bar) */
-.vx-mode-choices button {
-  position: relative;
-}
-.vx-mode-choices button svg {
-  position: absolute;
-  top: calc(50% - 3.5px);
-  left: 2px;
-  width: 7px;
-  height: 7px;
-}
-/* (the mode is simply on at the tap; that she is still on her way is shown only once it has taken two seconds) */
-.vx-mode-choices button svg,
+/* (that she is still on her way is shown only once it has taken two seconds) */
 .vx-phone-modes button[aria-busy='true'] svg {
   animation:
     vx-wait-in 180ms ease-out 2s backwards,
     spin 1s linear infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .vx-mode-choices button svg,
   .vx-phone-modes button[aria-busy='true'] svg {
     animation: vx-wait-in 180ms ease-out 2s backwards;
   }
@@ -592,23 +673,6 @@
   }
 }
 
-.vx-starter {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 44px;
-  margin: 0 auto 7px;
-  padding-inline: 13px;
-  border-radius: 999px;
-  cursor: pointer;
-  color: var(--chat-soft);
-  font-size: 15px;
-  font-weight: 475;
-}
-.vx-starter:hover {
-  color: var(--chat-ink);
-  background: var(--chat-hover);
-}
 .vx-mind[data-state='pending']::before {
   background: var(--chat-soft);
   box-shadow: none;
@@ -621,11 +685,6 @@
   background: var(--destructive);
   box-shadow: none;
 }
-@media (max-height: 540px) {
-  .vx-starter {
-    display: none;
-  }
-}
 
 .vx-connect {
   display: flex;
@@ -637,6 +696,31 @@
   font-size: 15px;
   min-height: 44px;
   margin-bottom: 7px;
+}
+/* The line that says what is going on has its room from the start: as it comes and goes, her face keeps its size and the talk
+   its place. (On the phone the page is too short for an empty line.) */
+html:not([data-viv-phone]) .vx-told {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  min-height: 32px;
+}
+/* (both kinds of news stand alike there) */
+html:not([data-viv-phone]) .vx-told > :is(p, .vx-connect:is([data-problem], [data-late])) {
+  min-height: 32px;
+  margin: 0;
+  padding-block: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 15px;
+  line-height: 20px;
+}
+html:not([data-viv-phone]) .vx-connect button {
+  padding-block: 5px;
+}
+html:not([data-viv-phone]) .vx-thread [data-slot='message-scroller-content'] {
+  padding-bottom: 12px;
 }
 html[data-viv-phone] .vx-connect p::before {
   content: '';
@@ -984,7 +1068,7 @@ html[data-viv-call]
   :is(.vx-thread-size, .vx-soul-label, .vx-active-work, .vx-compact-touch) {
   visibility: hidden;
 }
-html[data-viv-phone] .vx-chat[data-on-call] :is(.vx-call-controls, .vx-starter) {
+html[data-viv-phone] .vx-chat[data-on-call] .vx-call-controls {
   display: none;
 }
 html[data-viv-phone] .vx-chat[data-on-call] .vx-phone-tools,

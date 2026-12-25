@@ -10,7 +10,8 @@ Using Terminal? [Install from source](#install-from-source).
 
 Open the downloaded disk image and drag **Viventium AI** into **Applications**. Apple has not notarized the app yet,
 so the first time you open it macOS says **Not Opened**. Choose **Done**, not Move to Trash. Then go to
-**System Settings › Privacy & Security**, click **Open Anyway** and enter your Mac password if prompted. macOS asks this once.
+**System Settings › Privacy & Security**, scroll down, click **Open Anyway** and enter your Mac password if prompted.
+macOS asks this once.
 
 <img src="images/install-1-download.png" alt="Drag Viventium AI from the left to Applications on the right, along a ribbon of glass. Under it, the Open Anyway step." width="524">
 
@@ -53,7 +54,7 @@ If setup says **Optional**, you can skip sign-in.
 
 To add an account, click **Connect** beside it.
 A desktop app can be signed in while the browser still needs your approval.
-If you see **Getting ready** or **Connecting…**, wait.
+If you see **Opens in browser**, its page opens by itself.
 If you see **Finish in browser**, switch to your browser. It may recognize your account.
 Check the account shown, sign in or get a plan if asked, and approve access. Grok may show **Grok Build**.
 Return to Viventium AI when you finish. If sign-in fails, click **Retry** when it appears.
@@ -90,10 +91,12 @@ If a browser shows **Turn on sound**, click it to hear the greeting. If you mute
 
 While setup runs, Viventium AI looks for context for your first conversation. macOS may ask about your calendar and
 folders. You can decline and still chat. A folder you decline stays closed to Viventium AI, but declining does not stop
-the first look described below. Viventium AI saves what it learns in your Life folder, `~/Documents/Viventium/Life`, so
-it needs your Documents folder for that. Said no and changed your mind? Open Settings, press Allow under This Mac, and
-macOS asks you again. Your chosen AI uses the name on your Mac or connected account to ask a first question. What it
-learned from your notes can help it later in the conversation.
+the first look described below. Viventium AI keeps its notes about you in a folder of its own in Documents, your Life
+folder (`~/Documents/Viventium/Life`). macOS asks about Documents and about your calendar separately. Allow Documents if
+Viventium AI may look at your own files there. Allow both if it may also keep a note of your coming days. Said no and
+changed your mind? Open Settings, press Allow under This
+Mac, and macOS asks you again. Your chosen AI uses the name on your Mac or connected account to ask a first question.
+What it learned from your notes can help it later in the conversation.
 
 On Macs with a local memory model, that model reads parts of a few recent notes, documents and message exports in
 the Documents, Desktop and Downloads folders you allow. It does this at setup, and after an update from a version
@@ -102,12 +105,14 @@ date, can reach the AI you connected; from this check, the files and their names
 check is unavailable.
 
 When connected, a Claude Worker handles Claude Code history and a Codex Worker handles Codex history. Each uses its own
-account. On a new Mac, or where Viventium AI has not got to know you yet, the Worker's first look, and only that one,
-also goes through the folders you allowed, what your other apps keep in `~/Library/Application Support`, and your
-messages and mail if macOS lets it. macOS does not ask you about most of what those apps keep. Every later pass reads
-only the stored conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed unless you
+account. On a new Mac, or where Viventium AI has not got to know you yet, the Worker's first look also goes through the
+folders you allowed, what your other apps keep in `~/Library/Application Support`, and your messages and mail if macOS
+lets it. One that breaks off may already have read some of it, and is tried again, three times in all. One stopped for
+a call or a talk, or turned away by your plan before it read anything, does not count. Once one has done its work, it
+does not come again. macOS does not ask you about most of what those apps keep. Every later pass reads only the stored
+conversations. What it reads goes to the AI it runs on. macOS keeps Messages and Mail closed unless you
 give Viventium AI Full Disk Access yourself in System Settings; it never asks for that. The first look needs 30 GB of
-free space and a connected Claude or ChatGPT plan, or the Local setup, where all of it stays on this Mac. If Viventium
+free space and a signed-in Claude or ChatGPT Worker, or the Local setup, where all of it stays on this Mac. If Viventium
 AI runs on your Grok plan and no Claude or ChatGPT plan is connected, or the one connected is out of usage in the first
 24 hours after you set up, a smaller first look comes first, only on a Mac set up with release 160 or later. It reads
 each folder you allow once, at setup or when the first notes appear there: the beginning of up to 12 recent notes,
@@ -119,8 +124,9 @@ can still take its own first look, as described above. That one goes through the
 messages and mail where macOS lets it. A note Grok refuses to read is left out; the others go again in smaller parts. A
 file is skipped where the part it reads seems to hold a password, a key or a card number. A Mac that was set up with an
 earlier release reads and sends nothing here. This look leaves messages, mail, other apps and your Claude Code and
-Codex conversations unread. Browser history stays on this Mac and is read only when Viventium AI runs fully on this
-Mac.
+Codex conversations unread. If you connected ChatGPT for chat alone, the same smaller look goes to one of your ChatGPT
+plan's models instead, and only during setup, while a Viventium AI window is open. Browser history stays on this Mac
+and is read only when Viventium AI runs fully on this Mac.
 
 ## Install from source
 
@@ -178,17 +184,17 @@ Ask for a file or some research. You can keep talking while a Worker handles the
 The result appears in your conversation.
 
 If a Worker asks permission, read the request. Open **Details** if you need more information.
-Choose **Deny** if you are unsure. This may be the only choice if the change is unclear.
+Choose **No** if you are unsure. This may be the only choice if the change is unclear.
 
 **Allow** gives permission for one action. Some requests also offer
-**Allow commands and file edits for this job**. Choose it only if you want the Worker to
+**Allow everything for this job**. Choose it only if you want the Worker to
 run commands and edit files for the rest of this job without asking again.
-A command can change files too.
+A command can change or delete files too. A web page may still be asked for by itself.
 
-A request you can allow waits up to seven days, one you can only deny about a minute. Then
+A request you can allow waits up to seven days, one with only **No** about a minute. Then
 Viventium AI refuses it, and the job may stop before it finishes.
 
-When the file is ready, select **Download** beside its name in the conversation. Choose where to save it.
+When the file is ready, select its name in the conversation to read a note there, or **Download** to save a copy.
 
 ## Settings
 

@@ -12,10 +12,19 @@ import {
   Gauge,
   Star,
 } from 'lucide-react';
+import { Tip } from '@/components/ui/tooltip';
 import { type Many, type One, type Option, type Settings, type Where, program } from '../lib/api';
-import { type Role, chosenIds, chosenOptions, needed, ready, refusedKey } from '../lib/needed';
+import {
+  type Role,
+  asking,
+  chosenIds,
+  chosenOptions,
+  needed,
+  ready,
+  refusedKey,
+} from '../lib/needed';
 import './brain.css';
-import { Bench, Missing, type Save } from './choices';
+import { Bench, Missing, type Save, askFor, toItsAccount } from './choices';
 import {
   Check,
   Disc,
@@ -152,16 +161,19 @@ const Said = ({ option }: { option?: Option }) =>
   option?.said ? <p className="vs-hint vs-ai-said">{option.said}</p> : null;
 
 // One AI in a line's list: its mark, its name, where it runs, and its tick (round where one is chosen, square where
-// several may be). The whole row chooses it; one that cannot run yet says what it needs and points at Accounts.
+// several may be). The whole row chooses it; one that cannot run yet leads to its company in Accounts, and the first of
+// that company's says what it needs (asks).
 function Choice({
   role,
   option,
+  asks,
   settings,
   save,
   bench,
 }: {
   role: Role;
   option: Option;
+  asks: boolean;
   settings: Settings;
   save: Save;
   bench: boolean;
@@ -169,11 +181,13 @@ function Choice({
   const { mind, manager, hands } = settings.choices;
   const ok = ready(option, settings);
   const refused = refusedKey(option, settings);
+  const lead = ok ? undefined : toItsAccount(option, refused);
   // (the same model in two places of one part, e.g. Grok on a key and on your subscription: its place is in its name)
   const twin = settings.parts[role].options.some((o) => o.id !== option.id && sameModel(o, option));
   const label = `${option.provider} ${option.model} as ${lineName(role, settings)}${
     twin ? ` (${settings.where[option.where].name})` : ''
   }`;
+  const waits = `${label}: not ready${lead ? `, ${askFor(option, refused).toLowerCase()}` : ''}`;
   const what = (
     <span className="vs-pick-what">
       <b className="vs-name">{option.model}</b>
@@ -189,7 +203,10 @@ function Choice({
     const effort = hands.effort[option.id] ?? option.effort ?? '';
     const set = (next: Many) => {
       const both = together(settings, { hands: next });
-      return save({ hands: next }, (s) => ({ ...s, choices: { ...s.choices, ...both } }));
+      return save({ hands: next, had: hands.use }, (s) => ({
+        ...s,
+        choices: { ...s.choices, ...both },
+      }));
     };
     // Any of them together: the Worker on this Mac beside online ones too (each job runs where its Worker lives).
     const toggle = () => {
@@ -209,36 +226,43 @@ function Choice({
     };
     return (
       <div className="vs-pick-one" data-on={on}>
-        <div className="vs-pick" data-on={on} data-ready={ok} onClick={() => ok && toggle()}>
+        <div
+          className="vs-pick"
+          data-on={on}
+          data-ready={ok}
+          data-leads={!!lead || undefined}
+          onClick={ok ? toggle : lead}
+        >
           <Disc mark={option.mark} />
           {what}
           <span className="vs-pick-end">
             {on && many && (
-              <button
-                type="button"
-                className="vs-star"
-                aria-pressed={first}
-                aria-label={`${option.provider} ${option.model} preferred`}
-                title={first ? 'Preferred' : 'Make this one preferred'}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  if (!first)
-                    set({
-                      ...hands,
-                      use: [option.id, ...hands.use.filter((id) => id !== option.id)],
-                    });
-                }}
-              >
-                <Star fill={first ? 'currentColor' : 'none'} />
-                {first && <span>Preferred</span>}
-              </button>
+              <Tip text={first ? 'Preferred' : 'Make this one preferred'}>
+                <button
+                  type="button"
+                  className="vs-star"
+                  aria-pressed={first}
+                  aria-label={`${option.provider} ${option.model} preferred`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!first)
+                      set({
+                        ...hands,
+                        use: [option.id, ...hands.use.filter((id) => id !== option.id)],
+                      });
+                  }}
+                >
+                  <Star fill={first ? 'currentColor' : 'none'} />
+                  {first && <span>Preferred</span>}
+                </button>
+              </Tip>
             )}
-            <Missing option={option} refused={refused} />
+            {asks && <Missing option={option} refused={refused} />}
             <Check
               on={on}
               disabled={!ok && !on}
-              label={ok || on ? label : `${label}: not ready`}
-              onChange={toggle}
+              label={ok || (on && many) ? label : waits}
+              onChange={(on && many) || !lead ? toggle : lead} // (one of several is taken out, ready or not)
             />
           </span>
         </div>
@@ -275,17 +299,23 @@ function Choice({
       }));
   };
   return (
-    <div className="vs-pick" data-on={on} data-ready={ok} onClick={choose}>
+    <div
+      className="vs-pick"
+      data-on={on}
+      data-ready={ok}
+      data-leads={!!lead || undefined}
+      onClick={ok ? choose : lead}
+    >
       <Disc mark={option.mark} />
       {what}
       <span className="vs-pick-end">
-        <Missing option={option} refused={refused} />
+        {asks && <Missing option={option} refused={refused} />}
         <Check
           role="radio"
           on={on}
           disabled={!ok && !on}
-          label={ok || on ? label : `${label}: not ready`}
-          onChange={choose}
+          label={ok ? label : waits}
+          onChange={lead ?? choose}
         />
       </span>
     </div>
@@ -330,6 +360,7 @@ function Line({
     options: part.options.filter((o) => o.where === where && !o.unlisted && !list.includes(o)),
     why: part.absent?.[where],
   })).filter((g) => g.options.length || g.why);
+  const asks = asking([...list, ...rest.flatMap((g) => g.options)], settings);
   const one = role !== 'hands';
   const effortOf = one ? settings.choices[role as 'mind' | 'manager'] : undefined;
   const choice = (option: Option) => (
@@ -337,6 +368,7 @@ function Line({
       key={option.id}
       role={role}
       option={option}
+      asks={asks.includes(option)}
       settings={settings}
       save={save}
       bench={bench}
@@ -381,7 +413,12 @@ function Line({
             ref={one ? keys.ref : undefined}
             onKeyDown={one ? keys.onKeyDown : undefined}
           >
-            {list.map(choice)}
+            {STEPS.filter((where) => list.some((o) => o.where === where)).map((where) => (
+              <div key={where} className="vs-ai-grp">
+                <GroupHead where={where} place={settings.where[where]} />
+                {list.filter((o) => o.where === where).map(choice)}
+              </div>
+            ))}
           </div>
           {(one && (lead?.efforts?.length || lead?.fast)) || rest.length ? (
             <div className="vs-ai-foot">
@@ -432,7 +469,14 @@ function Line({
             >
               {rest.map((g) => (
                 <div key={g.where} className="vs-ai-grp">
-                  <GroupHead where={g.where} place={settings.where[g.where]} />
+                  <GroupHead
+                    where={g.where}
+                    place={{
+                      ...settings.where[g.where],
+                      // (what it means stands above already, where some of it is ready)
+                      ...(list.some((o) => o.where === g.where) && { facts: [] }),
+                    }}
+                  />
                   {g.options.length ? (
                     g.options.map(choice)
                   ) : (
@@ -484,6 +528,19 @@ const mindName = (settings: Settings) =>
   settings.parts.mind.options.find((o) => o.id === settings.choices.mind.id)?.model ??
   'The one you talk to';
 
+// What gave the last reply, by the name a person reads (Grok 4.7, never grok-4.7), and only when it is another than the
+// one chosen: that one's name stands right above.
+const bare = (name = '') => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+function lastReply(settings: Settings) {
+  const { provider, model } = settings.last_mind ?? {};
+  if (!provider) return '';
+  const name = settings.parts.mind.options
+    .map((o) => o.model)
+    .filter((m) => bare(m) && bare(model).includes(bare(m)))
+    .sort((a, b) => b.length - a.length)[0]; // (the longest: Grok 4 is in grok-4.7 too)
+  return name === chosenOptions('mind', settings)[0]?.model ? '' : (name ?? provider);
+}
+
 export function Brain({ settings, save }: { settings: Settings; save: Save }) {
   const [bench, setBench] = useState(false);
   const [open, setOpen] = useState<Role>();
@@ -510,9 +567,12 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
       <p className="vs-hint vs-backup">Backup: {settings.backup}.</p>
     )
   ) : null;
-  const lastMind = settings.last_mind?.provider && (
+  // (never right behind a new choice: that reply was from before it)
+  const [chosen] = useState(settings.choices.mind.id);
+  const last = chosen === settings.choices.mind.id ? lastReply(settings) : '';
+  const lastMind = last && (
     <p className="vs-hint vs-backup" role="status">
-      Last reply: {settings.last_mind.provider} ({settings.last_mind.model}).
+      Last reply: {last}.
     </p>
   );
   return (
@@ -573,7 +633,7 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
             </span>
             <span>
               <span className="vs-h3">Memory</span>
-              <span className="vs-hint">What it remembers, and putting it right.</span>
+              <span className="vs-hint">See what it remembers, and correct it.</span>
             </span>
             <ChevronRight />
           </Link>
@@ -583,7 +643,7 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
             </span>
             <span>
               <span className="vs-h3">Prompts</span>
-              <span className="vs-hint">Every text it is given.</span>
+              <span className="vs-hint">Read and change the instructions it gets.</span>
             </span>
             <ChevronRight />
           </Link>

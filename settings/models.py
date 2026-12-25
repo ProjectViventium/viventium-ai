@@ -11,6 +11,7 @@ from core import offered
 from settings import catalog
 
 MEASURED = ("timed", "pick", "decides", "speed", "smart")  # (found out for the row's own model, never said of another)
+PASSED_ON = ("smart", "pick")  # (only these, and only to the newest model of the row's own line: _later)
 # Ids saved by version 0.5.3's first builds, whose rows for this model were written by hand.
 RENAMED = {"claude-56": "claude:claude-opus-5-6", "claude-plan-56": "claude-plan:claude-opus-5-6",
            "claude-opus-56": "claude-opus:claude-opus-5-6"}
@@ -22,9 +23,20 @@ WHOLE["manager"] = tuple({**row, **{k: v for o in WHOLE["hands"] if o["id"] == r
                          for row in catalog.PARTS["manager"]["options"])
 
 
+# The model chat starts on where nobody chose one, on a subscription whose program puts first a model made for long work: the
+# one that begins to answer soonest there, and no worse (measured on a new person's first lines). Chat asks the provider with
+# this app's own sign-in, so its row stands whether that program names the model or not.
+TALKS = {"xai_plan": "grok-4.5"}
+
+
 def exact(part: str, row: dict) -> str:
     """The provider's own id of a row's model."""
     return (row["env"]["QUEEN_MODEL"] if part == "mind" else row.get("exact")) or ""
+
+
+def _runs(part: str, row: dict) -> str:
+    """The id of the model this row runs: its own, and for a row that names none (Grok's Worker) what workers() has there."""
+    return exact(part, row) or (workers()[row["harness"]] if row["where"] == "plan" else "")
 
 
 def _program(part: str, row: dict) -> str:
@@ -77,12 +89,15 @@ def _said_of(found: dict) -> dict:
 
 def _own(part: str, row: dict) -> dict:
     """catalog.py's row under its program's name for the model, in the place its program gives it for the person signed in to
-    it: one that does not stand at once (_stands) is `more`. A row that names no model (Grok's Worker) says the one its program
-    puts first. Where no one is signed in the place stays; where the program does not name the model, the row stays as it is,
+    it: one that does not stand at once (_stands) is `more`. A row that names no model (Grok's Worker) says the one it runs
+    (_runs). Where no one is signed in the place stays; where the program does not name the model, the row stays as it is,
     but for a program that alone says what its Workers run: there only what it names is offered."""
     kept = offered.programs().get(_program(part, row)) or {}
     signed_in = row["where"] == "plan" and kept.get("signed_in") and bool(kept.get("models"))
-    model = exact(part, row) or (_first(kept) if signed_in else "")
+    model = _runs(part, row)
+    row = {**row, "model": NAMES.get(model, row["model"])}
+    if signed_in and _later(kept, model):  # (that one stands at once, and is the one recommended)
+        row.pop("pick", None)
     found = next((m for m in [*(kept.get("models") or ()), *_gone(kept)] if m["id"] == model), None)
     if found is None or row["where"] == "mac":  # (this Mac's server says a file's name: catalog.py's is the one to read)
         return {**row, "unlisted": True} if signed_in and _tells(_program(part, row)) else row
@@ -90,6 +105,14 @@ def _own(part: str, row: dict) -> dict:
     if not signed_in or found["id"] in _stands(kept):
         return row
     return {**row, "more": True, **_said_of(found)}
+
+
+def _later(kept: dict, model_id: str) -> str:
+    """The newest model of this one's line, where that is a later one than it ("" where it is not)."""
+    def number(i: str) -> list:
+        return [int(n) for n in re.findall(r"\d+", i)]
+    newest = _newest(kept, model_id)
+    return newest if number(newest) > number(model_id) else ""
 
 
 def _tells(program: str) -> bool:
@@ -113,13 +136,18 @@ def _rows(part: str) -> list[dict]:
         same = [r for r in whole if _program(part, r) == program and r.get("needs") == row.get("needs")]
         if not program or row is not same[-1]:
             continue
-        kept, named = offered.programs().get(program) or {}, {exact(part, r) for r in same}
-        whose = "" in named  # (a row that names no model runs the one its program puts first)
+        kept, named = offered.programs().get(program) or {}, {_runs(part, r) for r in same}
+        heirs = {_later(kept, exact(part, r)): {k: r[k] for k in PASSED_ON if k in r} for r in same}
         first = _first(kept) if row["where"] != "mac" else ""  # (the local server puts none first)
-        for found in [*(kept.get("models") or ()), *_gone(kept)]:
-            if found["id"] in named or (found["id"] == first and whose) or (row["where"] == "key" and found["id"] != first):
+        # (it stands at once in every part, so all three lists of a subscription stay one)
+        talks = next((m for p, m in TALKS.items() if offered.PROGRAM[p] == program), "") if row["where"] == "plan" else ""
+        offers = [*(kept.get("models") or ()), *_gone(kept)]
+        if part == "mind" and talks and talks not in {m["id"] for m in kept.get("models") or ()}:
+            offers = [{"id": talks, "name": talks}, *(m for m in offers if m["id"] != talks)]
+        for found in offers:
+            if found["id"] in named or (row["where"] == "key" and found["id"] != first):
                 continue  # (an API key's own offer is not the program's to tell: there only the model it puts first)
-            new = {k: v for k, v in same[0].items() if k not in (*MEASURED, "local_model")}
+            new = {k: v for k, v in same[0].items() if k not in (*MEASURED, "local_model")} | heirs.get(found["id"], {})
             new.update(id=f"{same[0]['id']}:{found['id']}", model=_name(found["id"], found.get("name", ""), row["where"]), tried=False)
             levels = [e for e in found.get("efforts") or () if e in (new.get("efforts") or () if part == "mind" else catalog.EFFORT)]
             if levels:  # (chat keeps to the levels its row has; a Worker has every one its program names)
@@ -136,8 +164,10 @@ def _rows(part: str) -> list[dict]:
                 # of the row it names, never beside it (WORKER_MODEL_<HARNESS>; the manager's own is MANAGER_MODEL_<HARNESS>);
                 # wherever only the program counts (a card, a routine), that row stands for both.
                 new.update(instead=same[0]["id"], exact=found["id"])
-            if row["where"] != "plan" or not kept.get("signed_in") or found["id"] not in _stands(kept) or _said_of(found):
+            if _said_of(found) or found["id"] != talks and (
+                    row["where"] != "plan" or not kept.get("signed_in") or found["id"] not in _stands(kept)):
                 new["more"] = True
+                new.pop("pick", None)
             new.update(_said_of(found), **({"alias": found["alias"]} if found.get("alias") else {}))
             out.append(new)
     return out
@@ -158,7 +188,7 @@ def in_order(part: str, rows: list[dict]) -> list[dict]:
     def place(row: dict) -> tuple:
         kept = offered.programs().get(_program(part, row)) or {}
         order = {m["id"]: at for at, m in enumerate(kept.get("models") or ())}
-        return programs.index(_program(part, row)), order.get(exact(part, row) or _first(kept), -1)
+        return programs.index(_program(part, row)), order.get(_runs(part, row), -1)
     plans = iter(sorted((row for row in rows if row["where"] == "plan"), key=place))
     return [next(plans) if row["where"] == "plan" else row for row in rows]
 
@@ -300,14 +330,47 @@ def workers() -> dict:
     return out
 
 
+def _newest(kept: dict, model_id: str) -> str:
+    """The first model of this one's line in the order its program names them ("" where it names none of that line)."""
+    return next((m["id"] for m in kept.get("models") or () if _line(m["id"]) == _line(model_id)
+                 and not (_said_of(m) or m.get("earlier") or m.get("aside"))), "")
+
+
+def _talks(provider: str) -> dict | None:
+    """The row of the model chat starts on there (TALKS); None where none is named, or its maker has put another in its place."""
+    return next((o for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan" and o["env"]["QUEEN"] == provider
+                 and exact("mind", o) == TALKS.get(provider) and not o.get("unlisted")), None)
+
+
 def starts(part: str, row: dict) -> dict | None:
     """The row chat or a Worker starts on where nobody chose a model, for this subscription (row: catalog.py's own): the
-    model its program puts first for the person signed in to it. None while the program has not said so: then the row's own."""
+    newest of the row's own line there (a program can put another line first), and what the program puts first only where it
+    has none of that line. Chat on a subscription named in TALKS: the one that answers soonest there. None while the program
+    has not said so: then the row's own."""
+    if part == "mind" and row["where"] == "plan" and (talks := _talks(row["env"]["QUEEN"])):
+        return talks
     kept = offered.programs().get(_program(part, row)) or {}
     if row["where"] != "plan" or not kept.get("signed_in") or not (first := _first(kept)):
         return None
+    first = _newest(kept, exact(part, row)) or first
     return next((o for o in catalog.PARTS[part]["options"] if exact(part, o) == first and o["where"] == "plan"
                  and o.get("needs") == row.get("needs")), None)
+
+
+def of_line(names, model_id: str) -> str:
+    """The first of these names that is of this model's line, else the first of them ("" for none)."""
+    names = list(names)
+    return next((name for name in names if _line(name) == _line(model_id)), names[0] if names else "")
+
+
+def moves_on(harness: str, now: str, to: str) -> bool:
+    """Whether a model that nobody chose gives way to this one: its program names it further down, or it is of another
+    line, or it is certain that it is gone. Where the program does not know it (an older one, another sign-in), nothing moves."""
+    kept = offered.programs().get(harness) or {}
+    listed = [m["id"] for m in kept.get("models") or ()]
+    if now in listed and to in listed:
+        return now != to and (_line(now) != _line(to) or listed.index(to) < listed.index(now))
+    return (kept.get("gone") or {}).get(now, {}).get("sure") is True
 
 
 def first_mind(provider: str) -> str:
@@ -322,10 +385,11 @@ def mind_levels(provider: str, model_id: str) -> tuple:
 
 
 def chosen_mind(provider: str, env) -> dict | None:
-    """The row chat goes on with on this subscription: the model you chose last there, else its first row."""
+    """The row chat goes on with on this subscription: the model you chose last there, else the one it starts on (TALKS), else
+    its first row."""
     rows = [o for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan" and o["env"]["QUEEN"] == provider]
     last = env.get("QUEEN_MODEL", "") if env.get("QUEEN") == provider else env.get(mind_line(provider), "")
-    return next((o for o in rows if last and o["env"]["QUEEN_MODEL"] == last), rows[0] if rows else None)
+    return next((o for o in rows if last and o["env"]["QUEEN_MODEL"] == last), _talks(provider) or (rows[0] if rows else None))
 
 
 def running(option: dict, env) -> dict:

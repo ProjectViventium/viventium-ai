@@ -19,13 +19,16 @@ import { isAway } from '@/lib/put-away';
 
 // The page's side of what the menu bar changes on this conversation (lib/live.ts): her agent's messages on the room's
 // "viv.live" text stream, each done by the page's own controls.
-export function useLive(onMode: (id: string) => void) {
+// shown: the mode the page shows.
+export function useLive(onMode: (id: string) => void, shown?: string) {
   const { room } = useSessionContext();
   const mode = useRef(onMode);
   const hearing = useHearing();
   const blocked = useRef(hearing);
   blocked.current = hearing;
   mode.current = onMode;
+  const showing = useRef(shown);
+  showing.current = shown;
   const { message, files, isSending } = useConversationDraft();
   const draft = useRef(false); // (they are typing: words or files not sent yet)
   draft.current = Boolean(message || files.length || isSending);
@@ -73,6 +76,7 @@ export function useLive(onMode: (id: string) => void) {
     room.registerRpcMethod('viv.hello', () =>
       answerAloud({
         free: () =>
+          showing.current === 'talk' &&
           !me.isMicrophoneEnabled &&
           !choseMicrophone(me) &&
           !draft.current &&
@@ -81,12 +85,16 @@ export function useLive(onMode: (id: string) => void) {
           !window.vivSheet,
         hearing: hears,
         loads: () => hears() === HEARING_COMES,
-        front: () => inFront(window),
+        front: (still, wait) => inFront(window, still, wait),
         on: async () => {
           wishMicrophone(me, true);
-          cameOnByItself(me);
-          await me.setMicrophoneEnabled(true);
-          cameOnByItself(me, Date.now(), true);
+          try {
+            cameOnByItself(me);
+            await me.setMicrophoneEnabled(true);
+            cameOnByItself(me, Date.now(), true);
+          } finally {
+            if (!me.isMicrophoneEnabled) wishMicrophone(me, false); // (it did not go on: not kept as on)
+          }
           return me.isMicrophoneEnabled;
         },
       })

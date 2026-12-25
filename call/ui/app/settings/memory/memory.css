@@ -24,6 +24,9 @@
   background-size: 100% 1px;
   background-repeat: no-repeat;
 }
+.vsm-line[aria-busy='true'] {
+  opacity: 0.5;
+}
 .vsm-line[data-gone='true'] {
   align-items: center;
   min-height: var(--target);

@@ -1,7 +1,7 @@
 'use client';
 
 import * as React from 'react';
-import { Tooltip as TooltipPrimitive } from 'radix-ui';
+import { Slot, Tooltip as TooltipPrimitive } from 'radix-ui';
 import { cn } from '@/lib/shadcn/utils';
 
 function TooltipProvider({
@@ -49,4 +49,28 @@ function TooltipContent({
   );
 }
 
-export { Tooltip, TooltipTrigger, TooltipContent, TooltipProvider };
+/* What a button is, said at once where the pointer rests on it, and gone as it leaves or presses: the browser's own
+   tip comes late, in macOS's grey. (Not on focus: a window that closes gives the focus back, and its tip would stay.) */
+function Bare(props: React.ComponentProps<typeof Slot.Root>) {
+  const own: Record<string, unknown> = { ...props }; // (a button's look hangs on its own state, never on the tip's)
+  delete own['data-state'];
+  delete own['data-slot'];
+  return <Slot.Root {...own} />;
+}
+function Tip({ text, children }: { text?: string; children: React.ReactElement }) {
+  if (!text) return children;
+  return (
+    <TooltipProvider delayDuration={80} skipDelayDuration={300} disableHoverableContent>
+      <Tooltip>
+        <TooltipTrigger asChild onFocus={(event) => event.preventDefault()}>
+          <Bare>{children}</Bare>
+        </TooltipTrigger>
+        <TooltipContent sideOffset={7} collisionPadding={8} className="pointer-events-none">
+          {text}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  );
+}
+
+export { Tip, Tooltip, TooltipTrigger, TooltipContent, TooltipProvider };

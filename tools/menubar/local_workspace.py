@@ -60,7 +60,7 @@ def build(opts):
                 CFBundleIdentifier=bundle, CFBundlePackageType="APPL", CFBundleIconFile="V",
                 CFBundleVersion="5", CFBundleShortVersionString="0.5", LSMinimumSystemVersion="14.0",
                 NSPrincipalClass="NSApplication", NSHighResolutionCapable=True,
-                NSMicrophoneUsageDescription="Viventium AI listens when you turn on voice in a conversation.",
+                NSMicrophoneUsageDescription="So you can talk with Viventium AI. It listens while Talk, Quiet or Listen is on.",
                 ViventiumRoot=str(ROOT), ViventiumLocalUI=f"http://localhost:{opts.port}/",
                 ViventiumLocalStart=str(Path(launcher).resolve()),
             ), stream)

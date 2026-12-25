@@ -57,6 +57,7 @@ CALLBACK = "/auth/callback"
 TERMINAL_REFRESH = frozenset(("invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
                                "refresh_token_invalidated", "refresh_token_reused"))
 WAIT = 8.0
+CUT = 30.0  # s: how long the steps behind the approval are asked again while OpenAI cannot be reached (_Attempt._through)
 PAUSE_FIRST, PAUSE_MOST = 60, 1800  # (seconds the plan rests after its limit, with no retry time of its own: Connection.pause)
 USAGE_CODE = "subscription_sharing_usage_limit_exceeded"  # (the provider's documented usage-limit code)
 USAGE_LONG = 900  # s: a retry time this long or longer is a usage limit too, not a brief rate limit
@@ -162,6 +163,10 @@ class Unavailable(SignInError):
     """The provider or Keychain is temporarily unavailable."""
 
 
+class Unopened(Unavailable):
+    """No connection came about, so nothing was sent: a code that counts once may be sent again."""
+
+
 class Limited(Unavailable):
     """The selected plan route is paused."""
 
@@ -192,6 +197,8 @@ def _post(url, form):
         with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
             reply = client.post(url, data=form)
         return reply.status_code, _body(reply)
+    except (httpx.ConnectError, httpx.ConnectTimeout):
+        raise Unopened("OpenAI sign-in could not be reached") from None
     except httpx.HTTPError:
         raise Unavailable("OpenAI sign-in could not be reached") from None
 
@@ -210,9 +217,12 @@ def _identity(token, audience, nonce):
     import httpx
     import jwt
     try:
-        with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
-            reply = client.get(JWKS)
-            reply.raise_for_status()
+        try:
+            with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
+                reply = client.get(JWKS)
+                reply.raise_for_status()
+        except httpx.HTTPError:  # (nothing is wrong with the identity: its keys are asked for again)
+            raise Unavailable("OpenAI sign-in could not be reached") from None
         keys = jwt.PyJWKSet.from_dict(reply.json())
         header = jwt.get_unverified_header(token)
         key = keys[header["kid"]]
@@ -223,7 +233,7 @@ def _identity(token, audience, nonce):
             isinstance(identity["aud"], str) or identity["aud"] == [audience] or identity.get("azp") == audience
         ):
             return identity
-    except (KeyError, ValueError, TypeError, httpx.HTTPError, jwt.PyJWTError):
+    except (KeyError, ValueError, TypeError, jwt.PyJWTError):
         pass
     raise SignInError("OpenAI signed identity could not be verified")
 
@@ -959,6 +969,19 @@ class _Attempt:
     def url(self):
         return f"{AUTHORIZE}?{urlencode(self.query)}"
 
+    def _through(self, ask, until, cut=Unavailable):
+        """A step behind the approval, asked again while the line is cut, until then: the approval is spent by now, and a cut of
+        a second threw it away (Grok's sign-in asks again, core/grok_sign_in.py). Never past a Cancel or the end."""
+        while True:
+            try:
+                return ask()
+            except cut:
+                if self.connection._read().get("pending") != self.state:
+                    raise BrowserError("cancelled", "ChatGPT sign-in was cancelled") from None
+                if time.monotonic() >= min(until, self.until):
+                    raise
+            time.sleep(1)
+
     def complete(self, query):
         values = parse_qs(query, keep_blank_values=True, max_num_fields=20)
         if any(len(v) != 1 for v in values.values()):
@@ -982,14 +1005,15 @@ class _Attempt:
         ):
             raise SignInError("ChatGPT did not return the expected registration")
         _redact(code)
-        status, reply = _post(TOKEN, {"grant_type": "authorization_code", "client_id": client, "code": code,
-                                     "code_verifier": self.verifier, "redirect_uri": self.query["redirect_uri"],
-                                     "resource": API})
+        until = time.monotonic() + CUT
+        status, reply = self._through(lambda: _post(TOKEN, {
+            "grant_type": "authorization_code", "client_id": client, "code": code, "code_verifier": self.verifier,
+            "redirect_uri": self.query["redirect_uri"], "resource": API}), until, Unopened)  # (its code counts once)
         _redact(*(reply.get(key) for key in ("id_token", "access_token", "refresh_token")))
         if status != 200 or not isinstance(reply.get("id_token"), str):
             raise SignInError(f"ChatGPT code exchange returned HTTP {status}" if status != 200
                               else "ChatGPT code exchange did not return an ID token")
-        identity = _identity(reply["id_token"], client, self.query["nonce"])
+        identity = self._through(lambda: _identity(reply["id_token"], client, self.query["nonce"]), until)
         subject = identity["sub"]
         if self.account and subject != self.known["subject"]:
             raise SignInError("ChatGPT returned a different account")

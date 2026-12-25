@@ -11,7 +11,7 @@ import { type InlineMode, NATIVE_AUDIO } from '@/lib/native-call';
 import { allowed, arrivedAt, fromPhone, onBackup } from '../settings/carry';
 import { mindDown, mindSays } from './mind';
 import { paired, phoneTag, renewed, roundMark } from './pairing';
-import { claim, hearing, heldUp, hers, ready, rooms, taken } from './ready';
+import { claim, hearing, heldUp, hers, ready, rooms, settingUp, taken } from './ready';
 import { currentReplies } from './replies';
 
 type ConnectionDetails = {
@@ -176,7 +176,9 @@ export async function GET(req: Request) {
   const up = await ready();
   const waits = up && who === 'mac' && !!req.headers.get(JOINS) && !!(await inMenuBar());
   const kept = waits || (up && !!(await back(req, who, req.headers.get(PASS))));
-  const why = await mindSays();
+  // (in the app's first setup the app's own window says why she does not start, and of which account)
+  const setup = await settingUp();
+  const why = setup ? '' : await mindSays();
   return NextResponse.json(
     {
       ready: up,
@@ -185,7 +187,7 @@ export async function GET(req: Request) {
       held: await heldUp(),
       ...(waits ? { waits } : {}), // (told only to a page that joins: its pass from before is another room's)
       ...(kept ? { kept } : up && (await taken()) ? { full: true } : {}), // (her room is still open, or they talk from the menu bar; or every one is taken)
-      ...((await mindDown()) ? { mind: 'down' } : {}),
+      ...(!setup && (await mindDown()) ? { mind: 'down' } : {}),
       ...(why ? { why } : {}), // (her provider's refusal, as the start says it)
       ...(fresh ? { renewed: true, ...fresh, door: phoneDoor(req) } : {}),
       ...(who === 'phone' && onBackup(req) ? { backup: true } : {}), // (the home address, with calling from away on)

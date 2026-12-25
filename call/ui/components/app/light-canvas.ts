@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useSyncExternalStore } from 'react';
 
+const REDUCED = '(prefers-reduced-motion: reduce)';
+function follow(told: () => void) {
+  const media = matchMedia(REDUCED);
+  media.addEventListener('change', told);
+  return () => media.removeEventListener('change', told);
+}
+// Known as a page is first drawn, not one picture later; undefined only while a page the server drew wakes up.
 export function useStill() {
-  const [still, setStill] = useState<boolean>();
-  useEffect(() => {
-    const media = matchMedia('(prefers-reduced-motion: reduce)');
-    const change = (event: MediaQueryListEvent) => setStill(event.matches);
-    setStill(media.matches);
-    media.addEventListener('change', change);
-    return () => media.removeEventListener('change', change);
-  }, []);
-  return still;
+  return useSyncExternalStore<boolean | undefined>(
+    follow,
+    () => matchMedia(REDUCED).matches,
+    () => undefined
+  );
 }
 
 type Light = {
@@ -35,7 +38,7 @@ export function lightCanvas(
     depth: false,
     powerPreference: 'low-power',
   });
-  if (!context) return;
+  if (!context || context.isContextLost()) return;
   const gl = context;
   function prepare(context: WebGL2RenderingContext) {
     const program = context.createProgram();
@@ -79,6 +82,10 @@ export function lightCanvas(
     targetY = y,
     target = 0,
     near = 0;
+  function paint(dt: number) {
+    layer!.draw(dt, x, y, near);
+    if (!canvas.dataset.lit) canvas.dataset.lit = 'yes';
+  }
   function frame(ms: number) {
     raf = 0;
     if (!seen || document.hidden || !layer || !canvas.width || !canvas.height) return;
@@ -91,8 +98,7 @@ export function lightCanvas(
     x += (targetX - x) * ease;
     y += (targetY - y) * ease;
     near += (target - near) * (1 - Math.exp(-dt * 7));
-    layer.draw(dt, x, y, near);
-    if (!canvas.dataset.lit) canvas.dataset.lit = 'yes';
+    paint(dt);
   }
   function refresh() {
     cancelAnimationFrame(raf);
@@ -115,6 +121,7 @@ export function lightCanvas(
     }
     gl.viewport(0, 0, width, height);
     layer?.resize?.(w, h);
+    if (layer) paint(0); // (with the page around it, never one picture later)
     refresh();
   }
   function move(event: PointerEvent) {
@@ -187,8 +194,11 @@ export function lightCanvas(
     layer?.dispose();
     layer = undefined;
     // Theme and motion changes reuse the canvas. On removal, return its context
-    // before another trip to Settings can evict the live conversation.
-    if (!canvas.isConnected && !gl.isContextLost())
-      gl.getExtension('WEBGL_lose_context')?.loseContext();
+    // before another trip to Settings can evict the live conversation. (Asked a
+    // moment later: as a layout effect ends, its canvas still stands in the page.)
+    queueMicrotask(() => {
+      if (!canvas.isConnected && !gl.isContextLost())
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+    });
   };
 }

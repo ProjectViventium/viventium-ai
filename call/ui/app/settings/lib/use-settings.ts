@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
 import { type Change, type Settings, look, save as post, show } from './api';
-import { keepHere, recall, recallHere, remember, sending } from './last';
+import { chosenSince, keepHere, recall, recallHere, remember, sending } from './last';
 
 const BUSY = 2000; // ms between looks while something is under way (a change applied, an install, a sign-in)
 const CALM = 8000; // ms between the server's cheap answers otherwise, only while this tab is seen
@@ -31,6 +31,15 @@ export function useSettings(phone = false, offline = false) {
   const painted = useRef(0);
   const read = useRef(false); // (a good answer since this page opened)
   const noticeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const here = useRef(true); // (this page is open)
+  const again = useRef<ReturnType<typeof setTimeout> | null>(null); // (the one look behind a choice on its way)
+  useEffect(() => {
+    here.current = true;
+    return () => {
+      here.current = false;
+      if (again.current) clearTimeout(again.current);
+    };
+  }, []);
   useLayoutEffect(() => {
     if (phone) setSettings((had) => had ?? recallHere<Settings>()); // (before the first picture is drawn)
   }, [phone]);
@@ -49,9 +58,16 @@ export function useSettings(phone = false, offline = false) {
     async (fresh = true) => {
       if (pending.current) return; // never paint an older answer over a choice still being saved
       const mine = ++asked.current;
+      const at = Date.now();
       try {
         const answer = await look(fresh, phone);
         read.current = true;
+        if (chosenSince(at)) {
+          // (a choice of theirs was on its way meanwhile, also one from before this page was left and opened again)
+          if (again.current) clearTimeout(again.current);
+          if (here.current) again.current = setTimeout(() => void refresh(fresh), 1000);
+          return undefined;
+        }
         if (!pending.current && mine > painted.current) {
           painted.current = mine;
           setSettings(answer.settings);

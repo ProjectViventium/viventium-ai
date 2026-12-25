@@ -121,9 +121,12 @@ def brief(place: str | None = None, worker: str = "") -> str:
             chosen.append(f"{kind}: {options[0]['provider']} {options[0]['model']}")
     gone = " and ".join(missed(place, worker)) if place else ""
     if not tools:
+        from settings.install import short_of_memory
         return ("Nothing here makes pictures or videos yet." + (f" Their choice, {gone}, is not ready here." if gone else "") +
-                " If they ask for one, say so in a sentence: Z-Image Turbo, which makes pictures on this Mac, installs with "
-                "one click in Settings, under Photos and videos.")
+                " If they ask for one, say so in a sentence: " +
+                ("the picture makers that run on a Mac need more memory than this one has; a ChatGPT plan makes pictures "
+                 "online, connected in Settings, under Accounts." if short_of_memory("z-image-turbo") else  # (no such click there)
+                 "Z-Image Turbo, which makes pictures on this Mac, installs with one click in Settings, under Photos and videos."))
     out = "Pictures and videos: make them for real, as files, with these" + (" (the user's choice, " + "; ".join(chosen) + ")"
                                                                             if chosen else "") + ":\n- " + "\n- ".join(tools)
     if any("tools/media/make" in line for line in tools):

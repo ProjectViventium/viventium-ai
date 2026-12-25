@@ -67,7 +67,7 @@ TEXT_SUFFIXES = {".css", ".csv", ".env", ".example", ".json", ".lock", ".md", ".
 BINARY = re.compile(
     r"call/ui/(?:lib/soul/bodies/(?:colin27\.glb|brie-coat\.webp)|app/icon\.png|fonts/(?:CommitMono-(?:400|700)-(?:Italic|Regular)\.otf|"
     r"InterTight-Variable\.woff2|PublicSans-Variable\.ttf)|public/(?:"
-    r"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:chatterbox|eve|phonon)\.wav))|"
+    r"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:alloy|chatterbox|eve|phonon)\.wav))|"
     r"speech/sounds/(?:chatterbox-turbo-8bit-default|xai-eve)/(?:chuckle|gasp|laugh|sigh)-[1-6]\.wav|"
     r"ios/Light/Sources/(?:Fonts/InterTight-Variable\.woff2|Assets\.xcassets/(?:"
     r"AppIcon\.appiconset/AppIcon-1024|Glass\.imageset/Glass|Mark\.imageset/Mark)\.png)|"

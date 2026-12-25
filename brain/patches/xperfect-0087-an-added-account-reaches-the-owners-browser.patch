@@ -1,0 +1,111 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 5e283a0..b1a7e04 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -18097,12 +18097,6 @@ class HostClaudeCodeRuntime(HostNativeCliMixin, ClaudeCodeRuntime):
+         ):
+             command = _with_owner_setup(command)
+             _owner_setup_environment(env)
+-        home, folder = os.environ.get("HOME"), env.get("CLAUDE_CONFIG_DIR")
+-        if "--chrome" in command and folder and env.get("HOME") == home and Path(folder) != Path(
+-                os.environ.get("CLAUDE_CONFIG_DIR") or f"{home}/.claude"):
+-            # With --chrome Claude Code writes the browsers' link to itself into the owner's home at every start, and it
+-            # would lead into this Worker's folder, in place of the owner's own.
+-            command[command.index("--chrome")] = "--no-chrome"
+         return command, env
+ 
+     def _owner_setup_allowed(self, worker: dict, *, restricted: bool, read_only: bool, native_web_locked: bool,
+diff --git a/runtime_phase1/tests/test_a_named_account_has_the_owners_browser.py b/runtime_phase1/tests/test_a_named_account_has_the_owners_browser.py
+new file mode 100644
+index 0000000..ed1433b
+--- /dev/null
++++ b/runtime_phase1/tests/test_a_named_account_has_the_owners_browser.py
+@@ -0,0 +1,42 @@
++"""A Worker on a named Claude account has Claude Code's own Claude in Chrome, as every other Worker of the owner has.
++
++Claude Code finds the extension by the account both are signed in to, over its makers' relay, never by a file on this
++Mac: a settings folder of its own takes nothing away. Whether the extension is on that account is said by Claude Code,
++to the Worker that asks for it. Stand-ins only, as in the file beside."""
++import pytest
++from test_local_macos_claude_account_worker import mac, worker_env  # noqa: F401
++
++
++@pytest.fixture
++def named(mac, tmp_path, monkeypatch):  # noqa: F811
++    monkeypatch.delenv("GLASSHIVE_HOST_CLAUDE_CONFIG", raising=False)
++    folder = mac.folder("acct_named")
++    mac.sign_in(folder, "named")
++
++    def start(name="wrk_named"):
++        command, given, _, _ = worker_env(mac, tmp_path, folder, monkeypatch, name=name)
++        assert given["HOME"] == str(mac.owner) and given["CLAUDE_CONFIG_DIR"] == str(folder)
++        return command
++
++    return start
++
++
++def test_it_is_on_beside_the_workers_own_servers(named):
++    command = named()
++    assert command.count("--chrome") == 1 and "--no-chrome" not in command
++    assert "--strict-mcp-config" in command  # (Claude Code keeps its own browser server beside these)
++
++
++def test_two_at_once_both_have_it(named):
++    assert all("--chrome" in named(name) for name in ("wrk_first", "wrk_second"))
++
++
++def test_turned_off_by_the_operator_it_stays_off(named, monkeypatch):
++    monkeypatch.setenv("WPR_CLAUDE_CODE_ENABLE_CHROME", "0")
++    assert "--chrome" not in named()
++
++
++def test_a_worker_kept_off_the_web_has_none(named, monkeypatch):
++    monkeypatch.setenv("WPR_HOST_NATIVE_WEB_ACCESS", "disabled")
++    command = named()
++    assert "--no-chrome" in command and "--chrome" not in command
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 165517f..96527a3 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -12202,7 +12202,7 @@ def test_host_claude_private_config_reaches_subscription_auth_without_copying_us
+     assert not [name for name in env if name.startswith("CLAUDE_CODE_OAUTH")]
+     assert env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == ""
+     assert env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "private-state"))
+-    assert "--chrome" not in command and ("--no-chrome" in command) == (chrome_enabled == "1"), "not from this Worker's folder"
++    assert ("--chrome" in command) == (chrome_enabled == "1") and "--no-chrome" not in command
+     assert "--strict-mcp-config" in command
+     assert json.loads(command[command.index("--settings") + 1])["autoMemoryEnabled"] is False
+     assert not (life / ".claude").exists()
+@@ -12572,7 +12572,7 @@ def test_host_claude_uses_the_owners_sign_in_where_it_is_kept(
+     assert "CLAUDE_CODE_OAUTH_SCOPES" not in env
+     assert "CLAUDE_CODE_OAUTH_REFRESH_TOKEN" not in env
+     assert "--setting-sources" not in command  # (its settings folder is its own)
+-    assert "--no-chrome" in command and "--chrome" not in command  # (the browsers' link would lead into that folder)
++    assert "--chrome" in command
+     assert "--strict-mcp-config" in command
+     assert command[command.index("--mcp-config") + 1] == (
+         str(mcp_path) if mcp_present else '{"mcpServers":{}}'
+diff --git a/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py b/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py
+index 5d1a1ad..cc29327 100644
+--- a/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py
++++ b/runtime_phase1/tests/test_sign_ins_stay_with_their_programs.py
+@@ -78,7 +78,7 @@ def test_the_service_never_asks_the_keychain_and_the_run_is_signed_in(mac, asked
+     assert env["HOME"] == str(mac.owner) and env["CLAUDE_SECURESTORAGE_CONFIG_DIR"] == (str(folder) if added else "")
+     assert env["CLAUDE_CONFIG_DIR"] == str(folder) if added else env["CLAUDE_CONFIG_DIR"].startswith(str(tmp_path / "runtime"))
+     assert "--setting-sources" not in command, "the folder's own settings and skills count; the owner's are not in this Worker's folder"
+-    assert "--chrome" not in command and "--no-chrome" in command, "the browsers' link would lead into this Worker's folder"
++    assert "--chrome" in command and "--no-chrome" not in command, "the owner's browser is reached by the account, from any folder"
+     ran = mac.claude(env)
+     assert ("answered on " + ("named" if added else "own")) in ran.stdout, ran.stdout
+     assert mac.runs()[-1]["how"] == ("stored" if fresh else "renewed")
+@@ -137,8 +137,8 @@ def test_no_answer_in_time_is_not_signed_out(mac, asked, tmp_path, monkeypatch):
+     HostClaudeCodeRuntime(base_dir=str(tmp_path / "again"))._inject_private_subscription_auth(mac.env())
+ 
+ 
+-def test_the_browsers_link_is_for_the_owners_own_folder(mac, asked, tmp_path, monkeypatch):  # noqa: F811
+-    """A run with the owner's own Claude Code setup keeps their browser; no other writes into their browsers' folders."""
++def test_a_run_with_the_owners_own_setup_has_their_browser(mac, asked, tmp_path, monkeypatch):  # noqa: F811
++    """Started as Claude Code starts by itself, with the owner's own folder, it has their browser as every full run has."""
+     own_sign_in(mac)
+     monkeypatch.setenv("WPR_CLAUDE_CODE_OWNER_SETUP", "1")
+     monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)

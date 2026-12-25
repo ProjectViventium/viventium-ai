@@ -724,8 +724,7 @@ export default function LivePage() {
                 ? 'Inspecting a recorded step'
                 : playback === 'complete'
                   ? 'Replay complete'
-                  : 'Replaying a turn'}{' '}
-            · long gaps compressed
+                  : 'Replaying a turn'}
           </span>
           {pathLabel && (
             <span
@@ -745,9 +744,7 @@ export default function LivePage() {
             </span>
           )}
         </div>
-        <p className="vlx-lede">
-          Choose a region or a step to inspect it. Nothing here is simulated. Paths are inferred.
-        </p>
+        <p className="vlx-lede">Choose a region or a step to inspect it.</p>
       </header>
 
       <div className="vlx-body">

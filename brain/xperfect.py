@@ -633,7 +633,7 @@ def approval_sentence(call: dict, complete: bool, workspace: str = "") -> str:
 def approval_ask(call: dict, complete: bool, workspace: str = "") -> str:
     """The same as the person reads it, on this Mac or on a phone: she asks, for they asked her and have never met a Worker.
     A command names nothing a person knows, so what its Worker said it is for stands behind it."""
-    wish = _approval_wish(call, complete, workspace)
+    wish = _approval_wish(call, complete, workspace, asked=True)
     why = _command_reason(call) if complete else ""
     return f"I'd like to {_ASKED.get(wish, wish)}{f': {why}' if why else ''}{'' if why.endswith(('.', '!', '?', '…')) else '.'}"
 
@@ -676,7 +676,7 @@ def _command_reason(call: dict) -> str:
 
 
 _ASKED = {"run a command on this Mac": "run a command on your Mac", "use a tool whose effect cannot be shown":
-          "use a tool, but I can't show you what it would do, so it can only be denied"}
+          "use a tool, but I can't show you what it would do, so the only answer is No"}
 
 
 def _stands_there(paths: list, workspace: str) -> str:
@@ -688,9 +688,27 @@ def _stands_there(paths: list, workspace: str) -> str:
     return ""
 
 
-def _approval_wish(call: dict, complete: bool, workspace: str = "") -> str:
+def _said_name(path: str, workspace: str) -> str:
+    """A document by its name as a person says it ("Lake weekend packing list"), without its ending and the signs between
+    its words: only where two words or more are all there is to it. One word can be a file a program obeys (CLAUDE.md,
+    requirements.txt), one with a dot or a quote mark within could pass for another file (setup.command.pdf), and one in a
+    hidden folder is a program's: each is said by its whole name. Details have every name and place whole."""
+    place = Path(path)
+    with contextlib.suppress(ValueError):  # (the Worker's own folder may lie in a hidden one)
+        place = place.relative_to(workspace)
+    words = place.stem.replace("_", " ").split()
+    plain = len(words) > 1 and re.fullmatch(r"[\w '’-]+", place.stem) and not any(part.startswith(".") for part in place.parts)
+    return f"“{' '.join(words)}”" if plain and place.suffix.lower() in _DOCUMENTS else place.name
+
+
+# (never .key: a slide show's, and a secret key's)
+_DOCUMENTS = (".md", ".markdown", ".txt", ".rtf", ".pdf", ".doc", ".docx", ".pages", ".csv", ".xls", ".xlsx", ".numbers",
+              ".ppt", ".pptx")
+
+
+def _approval_wish(call: dict, complete: bool, workspace: str = "", asked: bool = False) -> str:
     """What a request would do, from typed fields only; private contents stay in Details. A file that is there already is
-    replaced, and how much goes is said: the request itself does not tell."""
+    replaced, and how much goes is said: the request itself does not tell. asked: as the person reads it (_said_name)."""
     if not complete:
         return "use a tool whose effect cannot be shown"
     meta = (call.get("_meta") or {}).get("x.ai/tool") or {}
@@ -705,13 +723,15 @@ def _approval_wish(call: dict, complete: bool, workspace: str = "") -> str:
     names = list(dict.fromkeys(Path(path).name for path in paths if isinstance(path, str)))
     # A long or control-bearing native filename is still available whole in Details.
     target = names[0] if len(names) == 1 and 0 < len(names[0]) <= 60 and names[0].isprintable() else "a file"
+    if asked and target != "a file":
+        said = {_said_name(path, workspace) for path in paths if isinstance(path, str)}
+        target = said.pop() if len(said) == 1 else target
     if len(names) > 1:
         target = f"{len(names)} files"
     content = args.get("content")
     if operation in ("write", "edit") and isinstance(content, str):
-        lines = len(content.splitlines())
         there = _stands_there(paths, workspace)
-        return f"{f'replace {target} ({there})' if there else f'save {target}'} with {lines} {'line' if lines == 1 else 'lines'}"
+        return f"replace {target} ({there}) with a new version ({attachments._size(len(content.encode('utf-8', 'surrogatepass')))})" if there else f"save {target}"
     action = "read" if operation in ("read", "read_file") else "change"
     return f"{action} {target}"
 

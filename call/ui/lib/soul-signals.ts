@@ -38,7 +38,7 @@ export function liveBands(packet: string): Record<string, number> | undefined {
 }
 
 // One reaction of hers, as call/soul.py says it. A later kind this page does not know does nothing.
-const REACTIONS = ['surprise', 'angry', 'sad', 'stressed', 'laugh', 'heart', 'spark'];
+const REACTIONS = ['surprise', 'angry', 'sad', 'sigh', 'stressed', 'laugh', 'heart', 'spark'];
 export function reaction(packet: string): [kind: string, size: number] | undefined {
   const [word, kind, size, ...more] = packet.split(':');
   if (word === 'feel' && REACTIONS.includes(kind) && /^[123]$/.test(size) && !more.length)

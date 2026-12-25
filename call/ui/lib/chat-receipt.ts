@@ -10,15 +10,17 @@ export function givesReceipts(room: Pick<Room, 'remoteParticipants'>): boolean {
   );
 }
 
-/** A line that waits (outbox.ts), as the transcript shows it: theirs, with its files, from the moment it was sent. */
+/** A line that waits (outbox.ts), as the transcript shows it: theirs, with its files, from the moment it was sent. One
+ * with files that she is at (a long recording) stands as hers does, and she thinks. */
 export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
+  const working = line.working && line.files.length > 0;
   return {
     id: line.key,
     type: 'chatMessage',
     timestamp: line.at,
     message: line.text,
     from: me,
-    attributes: { 'viv.turn': line.key, 'viv.unsent': '1' },
+    attributes: { 'viv.turn': line.key, [working ? 'viv.working' : 'viv.unsent']: '1' },
     attachedFiles: line.files,
   } as unknown as ReceivedMessage;
 }

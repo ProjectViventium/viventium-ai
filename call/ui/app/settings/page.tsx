@@ -121,7 +121,9 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
                 type="button"
                 key={name}
                 onClick={() =>
-                  document.getElementById(name.toLowerCase())?.scrollIntoView({ block: 'start' })
+                  document
+                    .getElementById(name === 'Soulface' ? 'personality' : name.toLowerCase())
+                    ?.scrollIntoView({ block: 'start' })
                 }
               >
                 {name}
@@ -193,7 +195,7 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
           <>
             <Character settings={settings} current={current} save={save} />
             {!phone && <Channels settings={settings} save={save} />}
-            <Voice settings={settings} save={save} />
+            <Voice settings={settings} current={current} save={save} />
             <div className="vs-media" id="media">
               <button
                 type="button"

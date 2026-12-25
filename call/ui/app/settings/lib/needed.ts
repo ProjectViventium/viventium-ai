@@ -16,6 +16,18 @@ export function refusedKey(option: Option, settings: Settings) {
 export const ready = (option: Option, settings: Settings) =>
   !option.needs && !refusedKey(option, settings);
 
+// The rows of one list that say what they still need: each company's sign-in and each company's key is asked for once,
+// on the first of its rows (what installs here is each row's own).
+export const asking = (list: Option[], settings: Settings) =>
+  list.filter(
+    (o, at) =>
+      o.needs === 'model' ||
+      (!ready(o, settings) &&
+        !list
+          .slice(0, at)
+          .some((b) => b.account === o.account && b.where === o.where && !ready(b, settings)))
+  );
+
 export const chosenIds = (role: Role, settings: Settings) =>
   role === 'hands' ? settings.choices.hands.use : [settings.choices[role].id];
 export const chosenOptions = (role: Role, settings: Settings) =>

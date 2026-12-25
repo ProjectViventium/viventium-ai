@@ -1,11 +1,11 @@
 'use client';
 
-import { useId, useState } from 'react';
-import { Clapperboard, Image as ImageIcon } from 'lucide-react';
+import { type ReactNode, useId, useRef, useState } from 'react';
+import { ChevronDown, Clapperboard, Image as ImageIcon } from 'lucide-react';
 import type { Account, Change, Option, Settings, Where } from '../lib/api';
 import { refusedKey } from '../lib/needed';
 import { AddCredit, Connect, outOfCredit } from './connect';
-import { Check, Disc, GroupHead, Play, Segmented, useChoiceKeys } from './glass';
+import { Check, Disc, Expand, GroupHead, Play, Segmented, useChoiceKeys } from './glass';
 import { Install } from './install';
 import { VoiceName, Voices, voiceOf } from './voices';
 
@@ -90,14 +90,18 @@ export function Bench({ option, settings }: { option: Option; settings: Settings
 // Where a part of the page rests: its place in the layout, which no scale or other transform moves. (scrollIntoView
 // reads the part as it is drawn. When Settings is opened at a part, the column may still be coming in, scaled
 // (settings.css vs-together), and a jump read then came to rest some pixels above the window.)
-export function restsAt(el: HTMLElement) {
+const topOf = (el: HTMLElement) => {
   let top = 0;
   for (let at: HTMLElement | null = el; at; at = at.offsetParent as HTMLElement | null)
     top += at.offsetTop;
+  return top;
+};
+export function restsAt(el: HTMLElement) {
   const bar = document.querySelector('.vx-toolbar')?.getBoundingClientRect().height ?? 0;
-  if (el.id !== 'soulface') return Math.max(0, top - bar - 12);
-  // Centre the whole picker. Leave room to scroll on, even in a tall window.
-  const middle = (window.innerHeight - el.offsetHeight) / 2;
+  if (el.id !== 'soulface') return Math.max(0, topOf(el) - bar - 12);
+  // Centre the whole picker with its card's title and switch. Leave room to scroll on, even in a tall window.
+  const top = topOf(el.closest<HTMLElement>('.vs-pane') ?? el);
+  const middle = (window.innerHeight - (topOf(el) + el.offsetHeight - top)) / 2;
   const end = document.documentElement.scrollHeight - window.innerHeight;
   return Math.max(0, Math.min(top - Math.max(bar + 12, middle), end - bar - 12));
 }
@@ -168,6 +172,17 @@ function land(id?: string, route?: string, arriving = false, off = false) {
   }, 2400);
 }
 
+// Where a press on an AI that cannot run yet leads (nowhere for one that installs right there, or on a phone).
+export function toItsAccount(option: Option, refused?: boolean, off = false) {
+  if ((!option.needs && !refused) || option.companion || option.needs === 'model') return;
+  const need = option.needs.slice(option.needs.indexOf(':') + 1);
+  return () => goToAccount(option.account, option.where === 'key' ? 'key' : need, false, off);
+}
+
+// What it needs, in the words of its press; a tick's name says it too where only its company's first row shows the press.
+export const askFor = (option: Option, refused?: boolean) =>
+  refused ? 'Review key' : option.needs.startsWith('key') ? 'Needs your key' : 'Needs your login';
+
 // account: its company's, where the row may say that what it needs is there and only turned off, or that you are signed
 // in there for chat and this asks for one more.
 export function Missing({
@@ -196,18 +211,14 @@ export function Missing({
       data-long={(more && !off) || undefined}
       onClick={(e) => {
         e.stopPropagation();
-        goToAccount(option.account, option.where === 'key' ? 'key' : need, false, off);
+        toItsAccount(option, refused, off)?.();
       }}
     >
-      {refused
-        ? 'Review key'
-        : off
-          ? 'Off in Accounts'
-          : option.needs.startsWith('key')
-            ? 'Needs your key'
-            : more
-              ? `One more ${account!.product || account!.name} sign-in`
-              : 'Needs your login'}
+      {!refused && off
+        ? 'Off in Accounts'
+        : !refused && more && !option.needs.startsWith('key')
+          ? `One more ${account!.product || account!.name} sign-in`
+          : askFor(option, refused)}
     </button>
   );
 }
@@ -245,6 +256,7 @@ export function OptionTile({
   const ready = !option.needs && !option.cannot;
   const account = settings.accounts.find((a) => a.id === option.account);
   const [few, setFew] = useState<string[] | null>(null); // (Grok's row: its voices open in it, the few shown first)
+  const [silent, setSilent] = useState(false); // (its recording was pressed and nothing came)
   const others = useId();
   const voice = voiceOf(option);
   const model = voice?.name ?? option.model;
@@ -274,7 +286,10 @@ export function OptionTile({
           ) : (
             <span className="vs-name">{name}</span>
           )}
-          {option.title && <span className="vs-sub">{option.detail}</span>}
+          {/* (one of this Mac's own is its name alone: which version of it says nothing to a person) */}
+          {option.title && option.where !== 'mac' && (
+            <span className="vs-sub">{option.detail}</span>
+          )}
         </span>
         {bench ? (
           <Bench option={option} settings={settings} />
@@ -293,6 +308,11 @@ export function OptionTile({
             ].join(' · ')}
           </span>
         )}
+        {silent && (
+          <small className="vs-warn" role="status">
+            {name} could not be played just now.
+          </small>
+        )}
       </span>
       <span className="vs-opt-side">
         {option.sample && (
@@ -301,6 +321,7 @@ export function OptionTile({
             sample={voice?.sample ?? option.sample}
             by={voice && option.id}
             name={voice?.name ?? option.title ?? option.model}
+            onSilent={setSilent}
           />
         )}
         {refused &&
@@ -334,58 +355,130 @@ export function OptionTile({
   );
 }
 
+// What works now, or is one click away on this Mac, stands in sight, and so does the one chosen and a key that was
+// refused. The rest needs a key or a sign-in first.
+const inSight = (o: Option, chosen: string, settings: Settings) =>
+  !o.needs || o.where === 'mac' || o.id === chosen || refusedKey(o, settings);
+
+// What needs a key or a sign-in first: one line that shows whose they are, and opens in place.
+function Folded({
+  label,
+  options,
+  settings,
+  children,
+}: {
+  label: string;
+  options: Option[];
+  settings: Settings;
+  children: ReactNode;
+}) {
+  const inside = useId();
+  const marks = [...new Set(options.map((o) => o.mark))];
+  const whose = [...new Set(options.map((o) => o.provider))].join(', ');
+  // (a sign-in waiting for its answer in the browser stays in sight when the page is opened again)
+  const waits = options.some(
+    (o) => settings.accounts.find((a) => a.id === o.account)?.key.browser?.url
+  );
+  const [open, setOpen] = useState(waits);
+  return (
+    <>
+      <button
+        type="button"
+        className="vs-more-btn vs-folded"
+        aria-label={`${label}: ${whose}`}
+        aria-expanded={open}
+        aria-controls={open ? inside : undefined}
+        onClick={() => setOpen(!open)}
+      >
+        <span className="vs-folded-marks" aria-hidden="true">
+          {marks.map((mark) => (
+            <Mark key={mark} mark={mark} size="sm" />
+          ))}
+        </span>
+        {label}
+        <ChevronDown aria-hidden="true" />
+      </button>
+      <Expand open={open}>
+        <div id={inside}>{children}</div>
+      </Expand>
+    </>
+  );
+}
+
 // Two lists side by side, each its own column (Listening and Talking; Photos and Videos), cut down the middle by one
-// thin line. Each column has its own groups and rows.
+// thin line. Each column has its own groups and rows. folds: what needs a key or a sign-in first goes behind this line.
 export function Pair({
   left,
   right,
   settings,
   bench,
+  folds,
+  current,
 }: {
   left: Column;
   right: Column;
   settings: Settings;
   bench?: boolean;
+  folds?: string;
+  current?: boolean; // (these settings are of now, not a view kept from an earlier visit)
 }) {
-  const shown = new Set(left.options.map((o) => o.where)); // (a group's facts are said once: in the left column)
+  // A row once in sight stays there for this visit, also when its account is turned off below or another is chosen:
+  // nothing moves away under the finger.
+  const met = useRef(new Set<string>());
+  const near = (c: Column) => {
+    if (!folds) return c.options;
+    const seen = c.options.filter((o) => met.current.has(o.id) || inSight(o, c.chosen, settings));
+    if (current) seen.forEach((o) => met.current.add(o.id));
+    if (!seen.length) return c.options; // (nothing works yet: nothing to put first)
+    return [...seen.filter((o) => !o.cannot), ...seen.filter((o) => o.cannot)];
+  };
+  const shown = new Set(near(left).map((o) => o.where)); // (a group's facts are said once: in the left column)
   const keys = { left: useChoiceKeys<HTMLDivElement>(), right: useChoiceKeys<HTMLDivElement>() };
-  const column = (c: Column, side: 'left' | 'right') => (
-    <div
-      className="vs-pair-col"
-      role="radiogroup"
-      aria-label={c.name}
-      ref={keys[side].ref}
-      onKeyDown={keys[side].onKeyDown}
-    >
-      <div className="vs-col-head">
-        <span className="vs-h3">{c.name}</span>
-        <span className="vs-hint">{c.hint}</span>
-      </div>
-      {ORDER.filter((where) => c.options.some((o) => o.where === where)).map((where) => (
-        <div key={where} className="vs-grp">
-          <GroupHead
-            where={where}
-            place={settings.where[where]}
-            said={side === 'right' && shown.has(where)}
-          />
-          <div className="vs-pair-cell">
-            {c.options
-              .filter((o) => o.where === where)
-              .map((option) => (
-                <OptionTile
-                  key={option.id}
-                  option={option}
-                  on={option.id === c.chosen}
-                  bench={bench}
-                  settings={settings}
-                  onChoose={(voice) => c.choose(option, voice)}
-                />
-              ))}
-          </div>
+  const groups = (c: Column, options: Option[], said: (where: Where) => boolean) =>
+    ORDER.filter((where) => options.some((o) => o.where === where)).map((where) => (
+      <div key={where} className="vs-grp">
+        <GroupHead where={where} place={settings.where[where]} said={said(where)} />
+        <div className="vs-pair-cell">
+          {options
+            .filter((o) => o.where === where)
+            .map((option) => (
+              <OptionTile
+                key={option.id}
+                option={option}
+                on={option.id === c.chosen}
+                bench={bench}
+                settings={settings}
+                onChoose={(voice) => c.choose(option, voice)}
+              />
+            ))}
         </div>
-      ))}
-    </div>
-  );
+      </div>
+    ));
+  const column = (c: Column, side: 'left' | 'right') => {
+    const seen = near(c);
+    const rest = c.options.filter((o) => !seen.includes(o));
+    const above = (where: Where) => side === 'right' && shown.has(where);
+    return (
+      <div
+        className="vs-pair-col"
+        role="radiogroup"
+        aria-label={c.name}
+        ref={keys[side].ref}
+        onKeyDown={keys[side].onKeyDown}
+      >
+        <div className="vs-col-head">
+          <span className="vs-h3">{c.name}</span>
+          <span className="vs-hint">{c.hint}</span>
+        </div>
+        {groups(c, seen, above)}
+        {folds && rest.length > 0 && (
+          <Folded label={folds} options={rest} settings={settings}>
+            {groups(c, rest, (where) => above(where) || seen.some((o) => o.where === where))}
+          </Folded>
+        )}
+      </div>
+    );
+  };
   return (
     <div className="vs-pair">
       {column(left, 'left')}

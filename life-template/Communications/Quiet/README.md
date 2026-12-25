@@ -1,4 +1,4 @@
-# Wing Mode
+# Quiet
 
 Communication view over user-approved in-the-moment assistance. Link to the canonical ambient or
 transcript evidence and the relevant mission/workspace outcome. Preserve what was suggested

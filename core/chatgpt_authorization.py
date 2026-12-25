@@ -18,6 +18,7 @@ class Purpose(StrEnum):
     LIVE_GREETING = "live_greeting"
     CHECK_IN = "check_in"
     OWN_JOB = "own_job"
+    FIRST_LOOK = "first_look"
     GREETING = "greeting"
     ROUNDS = "rounds"
     HELPERS = "helpers"
@@ -27,8 +28,9 @@ class Purpose(StrEnum):
 
 # (and the heartbeat's check-in: her own turn at a moment nobody asked for, which the person allowed the plan to take as
 # it takes their own turns, core/routines.beat; and her telling of a job they asked for in their own attended turn,
-# own_job. Every other unattended purpose stays refused.)
-ATTENDED = (Purpose.TURN, Purpose.FIRST_GREETING, Purpose.LIVE_GREETING, Purpose.CHECK_IN, Purpose.OWN_JOB)
+# own_job; and the first look at a few of their notes, while they sit at setup's window: brain/first_look. Every other
+# unattended purpose stays refused.)
+ATTENDED = (Purpose.TURN, Purpose.FIRST_GREETING, Purpose.LIVE_GREETING, Purpose.CHECK_IN, Purpose.OWN_JOB, Purpose.FIRST_LOOK)
 
 
 @dataclass(frozen=True)

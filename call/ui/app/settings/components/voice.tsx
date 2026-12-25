@@ -1,6 +1,6 @@
 'use client';
 
-import type { Settings } from '../lib/api';
+import type { Option, Settings } from '../lib/api';
 import { Pair, type Save } from './choices';
 import { Pane, Segmented } from './glass';
 
@@ -14,8 +14,29 @@ const MODE_SAYS: Record<string, string> = {
     'Viventium AI hears and remembers, and never speaks. It stops at once if it is talking. Finished work waits until you switch back.',
 };
 
-// Ears and voice, side by side, sharing their groups; a recording to hear a voice first; and the call mode.
-export function Voice({ settings, save }: { settings: Settings; save: Save }) {
+// A plan's row has the name its account has in Accounts (Grok), never the company behind it.
+function named(option: Option, settings: Settings): Option {
+  const product =
+    option.where === 'plan' && settings.accounts.find((a) => a.id === option.account)?.product;
+  if (!product || product === option.provider) return option;
+  return {
+    ...option,
+    provider: product,
+    title: option.title === option.provider ? product : option.title,
+  };
+}
+
+// Ears and voice, side by side, sharing their groups: what works now first, the rest one click away; a recording to
+// hear a voice first; and the call mode.
+export function Voice({
+  settings,
+  current,
+  save,
+}: {
+  settings: Settings;
+  current: boolean;
+  save: Save;
+}) {
   const mode = settings.call_modes.find((m) => m.id === settings.call_mode);
   const tips = Object.fromEntries(
     settings.call_modes
@@ -32,7 +53,7 @@ export function Voice({ settings, save }: { settings: Settings; save: Save }) {
   const column = (part: 'listen' | 'talk') => ({
     name: settings.parts[part].name,
     hint: settings.parts[part].hint,
-    options: settings.parts[part].options,
+    options: settings.parts[part].options.map((o) => named(o, settings)),
     chosen: settings.choices[part].id,
     // (voice: one of Grok's, picked in its row. It is the same on each row of Grok's.)
     choose: (option: { id: string }, voice?: string) =>
@@ -52,7 +73,13 @@ export function Voice({ settings, save }: { settings: Settings; save: Save }) {
   });
   return (
     <Pane title="Voice" id="voice">
-      <Pair left={column('listen')} right={column('talk')} settings={settings} />
+      <Pair
+        left={column('listen')}
+        right={column('talk')}
+        settings={settings}
+        folds="More with a key or sign-in"
+        current={current}
+      />
       <div className="vs-foot">
         <span className="vs-kv">
           <span className="vs-h3">On a call</span>

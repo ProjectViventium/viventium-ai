@@ -5,6 +5,7 @@ export type ConversationMind = {
   detail: string;
   state: 'selected' | 'paused' | 'backup' | 'setup' | 'pending' | 'connection';
   accounts?: true; // (what helps stands in Accounts, not in Brain)
+  again?: true; // (its sign-in, on as last known, has not answered yet: looked at again soon)
 };
 
 // A plan its provider refused, by how it was last found (core/accounts.py kind): no fault of the connection.
@@ -66,11 +67,14 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
       state: 'backup',
     };
   }
+  let again = {};
   if (mind.where === 'plan' && !mind.needs && account) {
     // Chat and background work can share a provider but use different subscriptions.
     const row = mind.connection ? account[mind.connection] : (account.mind ?? account.plan);
     if (row && 'checking' in row && row.checking) {
-      return { label: 'Checking plan…', detail: configured, state: 'pending' };
+      if (!row.on) return { label: 'Checking plan…', detail: configured, state: 'pending' };
+      // (on as last known: it keeps its name while it is asked again, never a word that comes and goes in a talk)
+      again = { again: true };
     }
     if (row && (!row.on || !row.use || (row.state && row.state !== 'connected'))) {
       return {
@@ -78,6 +82,7 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
         detail: configured,
         state: 'connection',
         ...(PLAN_TROUBLE[row.state ?? ''] ? { accounts: true } : {}),
+        ...again,
       };
     }
   }
@@ -94,15 +99,18 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
       .join(' · '),
     detail: configured,
     state: mind.needs ? 'setup' : 'selected',
+    ...again,
   };
 }
 
-// Only Auto follows the conversation. A manual size belongs to the window, never a turn.
+// Only Auto follows the conversation. A size somebody chose stays, whatever is said. On the Mac it is chosen in Settings,
+// under Soulface; a tap on the small face keeps it large.
 export type FaceSize = 'auto' | 'large' | 'small';
 export function faceSize(value: string | null): FaceSize {
   return value === 'large' || value === 'small' ? value : 'auto';
 }
 const sizeKey = 'viventium.conversation.size';
+const sizeSaid = 'viventium:face-size';
 export function readFaceSize(): FaceSize {
   try {
     return faceSize(window.localStorage.getItem(sizeKey));
@@ -116,23 +124,53 @@ export function saveFaceSize(size: FaceSize) {
   } catch {
     // If storage is disabled the current window still keeps the selection.
   }
+  if (typeof window !== 'undefined')
+    window.dispatchEvent?.(new CustomEvent(sizeSaid, { detail: size }));
+}
+
+/** Chosen in Settings while the conversation stays on behind it, or in another window of this Mac: it takes it at once. */
+export function followFaceSize(set: (size: FaceSize) => void): () => void {
+  const said = (event: Event) => set(faceSize((event as CustomEvent<string>).detail));
+  const other = (event: StorageEvent) => {
+    if (event.key === sizeKey) set(faceSize(event.newValue));
+  };
+  window.addEventListener(sizeSaid, said);
+  window.addEventListener('storage', other);
+  return () => {
+    window.removeEventListener(sizeSaid, said);
+    window.removeEventListener('storage', other);
+  };
 }
 
 // History is always on screen. An incoming request for approval, active call, or new
-// conversation gets the larger transcript. A single welcome can sit under the full face.
+// conversation gets the larger transcript. A single welcome can sit under the full face, and
+// a welcome still on its way changes nothing: the face is one size from the start.
 export function preferThread(
   messages: ReadonlyArray<{ from?: { isLocal: boolean }; attributes?: Record<string, string> }>,
   talking: boolean,
-  thinking: boolean,
   size: FaceSize = 'auto'
 ): boolean {
   if (size !== 'auto') return size === 'small';
   return (
     talking ||
-    thinking ||
     messages.length > 1 ||
     messages.some((message) => message.from?.isLocal || !!message.attributes?.['viv.approval'])
   );
+}
+
+// Whether a conversation goes on aloud and needs the room for its words. Talk that comes on behind her hello, with nothing
+// else said yet, moves nothing: the first thing somebody says does.
+export function aloud(talking: boolean, onCall: boolean, shown: ReadonlyArray<unknown>): boolean {
+  return onCall || (talking && shown.length > 1);
+}
+
+// Whether she thinks about something somebody said here: in this window, or as the last word of what was there before it
+// opened. Without that the page has no word for it: what comes is her own hello.
+export function someoneAsked(
+  turns: ReadonlyArray<{ from?: { isLocal: boolean } }>,
+  shown: ReadonlyArray<{ from?: { isLocal: boolean } }>
+): boolean {
+  return turns.some((line) => line.from?.isLocal) || !!shown.at(-1)?.from?.isLocal;
 }
 
 // The toolbar may only mute. The track itself remains the source of truth for its indicator.
@@ -147,16 +185,4 @@ export function listenForMute(
   };
   target.addEventListener('viv:mute', mute);
   return () => target.removeEventListener('viv:mute', mute);
-}
-
-// Catching up needs something to catch up on: words of theirs from before this page opened.
-export function talkedBefore(earlier?: ReadonlyArray<{ from?: { isLocal: boolean } }>) {
-  return !!earlier?.some((line) => line.from?.isLocal);
-}
-
-// A suggestion only fills an empty draft. Sending still goes through the user's normal action.
-export function catchUpSuggestion(message: string, fileCount: number, sending: boolean) {
-  return !message && !fileCount && !sending
-    ? 'What did I finish today, and what’s still open?'
-    : undefined;
 }

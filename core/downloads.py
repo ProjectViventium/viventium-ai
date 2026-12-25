@@ -436,6 +436,26 @@ def snapshot(key, *, check=False, report=False):
     return folder
 
 
+TURN_MODELS = "VX_TURN_MODELS"  # (the answer of the process that checked, for the processes started from it)
+
+
+def turn_models():
+    """Whether both turn models are whole, checked once in a start of her voice. macOS starts LiveKit's inference process
+    and her conversation processes by spawn, and each runs call/agent.py again from the top: each of them would hash
+    the same 480 MB again on the way to 'registered'. The first process checks and leaves its answer in its environment;
+    the processes started from it take that answer, so all of them agree."""
+    if (known := os.environ.get(TURN_MODELS)) in ("0", "1"):
+        return known == "1"
+    try:
+        snapshot("turn-en", check=True)
+        snapshot("turn-multilingual", check=True)
+    except (OSError, ValueError):
+        os.environ[TURN_MODELS] = "0"
+        return False
+    os.environ[TURN_MODELS] = "1"
+    return True
+
+
 def unpack(archive, destination):
     with tarfile.open(archive) as package:
         # Works with Apple's bootstrap Python too. No links, devices, parent paths or special permission bits.

@@ -408,6 +408,13 @@ def _apply(root: Path, folder: Path) -> None:
         _sync(target.parent)
     # What comes back was chosen: a model its files do not name is the one Settings showed (settings/service.undecided).
     _path(_base(root, "logs"), ".models-first").unlink(missing_ok=True)
+    unseen(root)
+
+
+def unseen(root: Path) -> None:
+    """Her window's picture of the conversation goes with the conversation it shows (tools/menubar/main.swift LastSeen)."""
+    for name in ("last-seen", "last-seen.part"):
+        (_base(root, "window") / name).unlink(missing_ok=True)
 
 
 def _roots(root: Path) -> dict:
@@ -596,6 +603,9 @@ def restore_update(root: Path, folder: Path) -> None:
                 continue
             if path.is_file() and not path.is_symlink() and rel not in record['files']:
                 mutate('unlink', path)
+    for name in ('last-seen', 'last-seen.part'):  # (her window's picture of the conversation goes with it: unseen)
+        if (root / 'window' / name).is_file():
+            mutate('unlink', root / 'window' / name)
     for rel in record['files']:
         if Path(rel).name in LOG_INS:
             continue

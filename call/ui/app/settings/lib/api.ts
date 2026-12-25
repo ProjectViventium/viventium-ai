@@ -118,6 +118,7 @@ export type Account = {
     name: string;
     on: boolean;
     installed: boolean;
+    checking?: boolean; // its program has not answered yet whether it is signed in
     // only where its program cannot say whether it is signed in (Grok): whether her Workers need that sign-in and do not
     // have it (settings/service.own_sign_in_needed); there, on is never true
     needed?: boolean;
@@ -147,6 +148,7 @@ export type Account = {
     checking?: boolean; // the Keychain has not said yet (the page never waits on it; it shows what it last knew)
     account?: string;
     email?: string;
+    name?: string; // whose it is, as its provider said at the sign-in (Grok)
     pending?: boolean;
     usage?: string;
     transport?: string;
@@ -315,6 +317,7 @@ export type Change = Partial<{
   mind: One;
   manager: One;
   hands: Many;
+  had: string[]; // the Workers this page showed when they were pressed: one that has joined since is not an untick
   fast: { part: 'mind' | 'hands'; id: string; on: boolean }; // faster replies on that model's plan, where it has them
   media: { kind: MediaKind; id: string };
   telegram: boolean;

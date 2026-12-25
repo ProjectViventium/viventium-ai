@@ -5,7 +5,7 @@ her voice's sounds ([laugh], [sigh]), shown when that word is really played (Pla
 Smart: what her Feelings commit about their words (felt), and her levels, the lasting state. No model, no words, no
 waiting: whatever goes wrong here, her answer never knows. What a word looks like is the page's (call/ui/lib/soul).
 
-    kinds    surprise angry sad stressed laugh heart spark, in size 1 small, 2 clear, 3 strong
+    kinds    surprise angry sad sigh stressed laugh heart spark, in size 1 small, 2 clear, 3 strong
     on the wire   "feel:<kind>:<size>" on the room's topic viv.soul (call/agent.py RoomActivity)
 """
 import contextlib
@@ -16,12 +16,12 @@ from livekit.agents.voice import io
 
 from speech import delivery
 
-KINDS = ("surprise", "angry", "sad", "stressed", "laugh", "heart", "spark")
+KINDS = ("surprise", "angry", "sad", "sigh", "stressed", "laugh", "heart", "spark")
 
 # The marks her voices document (brain/prompts/feelings: xAI's tags, Chatterbox's tokens) that are a feeling. The others
 # are breath, timing and manner; a groan too: she gives it to a pun. Never a word she says, and never a word of theirs.
 MARKS = {"[laugh]": ("laugh", 2), "[giggle]": ("laugh", 2), "[chuckle]": ("laugh", 1), "[cry]": ("sad", 3),
-         "[sigh]": ("sad", 1), "[sniff]": ("sad", 1), "[gasp]": ("surprise", 2)}
+         "[sigh]": ("sigh", 1), "[sniff]": ("sad", 1), "[gasp]": ("surprise", 2)}
 
 # Her own expression, the closed set her instructions name: only for her face, never a sound. Taken out of what is shown,
 # said and kept as every mark is (brain/queen.py CONTROLS).

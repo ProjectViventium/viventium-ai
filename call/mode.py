@@ -11,6 +11,8 @@ from settings import catalog, service, store
 
 MODES = {m["name"].lower(): m for m in catalog.CALL_MODES}
 A_TAP = "Their microphone is off here and stays off. A tap on {name} beside Mode, on this page, turns it on: say so."
+OFF = ("Nothing changed, and their microphone is off here. If they asked to talk or to be heard, say that a tap on {name} beside "
+       "Mode, on this page, turns it on. If they asked for nothing, call no_reply.")
 DEAF = ("Nothing changed, and their microphone stays off: {why} Say so, and that a tap on {name} beside Mode turns it on "
         "once this Mac can hear.")
 OPENS = 20.0  # s: the longest wait for their microphone to be on after the page was asked (macOS may ask them first)
@@ -53,6 +55,9 @@ def switch_mode(room: str, change, *, voiced, hears, in_front):
         if not voiced():
             raise ToolError("There is no voice on this Mac now, so this conversation stays typed.")
         ears = not hears()
+        # (the check named what was on: a call for just that changes nothing, nor what they have tapped since)
+        if (then := queen.rechecks(speech)) and chosen["id"] in (then, queen.call_mode) and not microphone:
+            return ToolResult(OFF.format(name=chosen["name"]) if ears else "Nothing changed.", reply_required=ears)
         # (their microphone goes on by her only behind words typed on this Mac's own page, still in front, and before
         # anything else was read in this reply: no page, file or Worker can bring her to it)
         if ears and not (microphone and queen.typed_page == room and in_front()
@@ -90,5 +95,5 @@ def switch_mode(room: str, change, *, voiced, hears, in_front):
             moving.add(task)
             task.add_done_callback(moving.discard)
         speech.add_done_callback(ended)
-        return ToolResult(f"{chosen['name']} comes on as this reply ends.", reply_required=not await _spoke(ctx))
+        return ToolResult(f"{chosen['name']} comes on as this reply ends.", reply_required=not (await _spoke(ctx) or queen.rechecks(speech)))
     return switch_mode

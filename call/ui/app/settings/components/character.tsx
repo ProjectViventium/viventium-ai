@@ -20,7 +20,7 @@ import { followSoul } from '@/lib/soul-choice';
 import type { Band, Nature, Settings } from '../lib/api';
 import type { Save } from './choices';
 import { Expand, Pane, Segmented, Switch, Words, useChoiceKeys } from './glass';
-import { SoulChoice } from './soul-choice';
+import { SoulChoice, SoulSize } from './soul-choice';
 
 // Character: a personality (where the nine feelings rest), and the feelings themselves. Each feeling is a tube of
 // light: how full it is, is the feeling now (it moves by itself as you talk); the dashed line is where it rests,
@@ -594,6 +594,7 @@ export function Character({
     if (own && !settings.companion) save(own);
   }, [current, chosen, face, art, save, settings.companion]);
   const one = c.bands.find((b) => b.id === picked) ?? c.bands[0];
+  const faces = settings.presence.soulface.can !== false;
   const own: Nature = {
     id: 'custom',
     name: 'Custom',
@@ -601,12 +602,11 @@ export function Character({
     rests: c.bands.map((b) => b.rest),
   };
   return (
-    <Pane title="Personality" id="personality">
-      {settings.presence.soulface.can !== false && (
-        <div className="vs-foot vs-soulface" id="soulface">
-          <span className="vs-kv">
-            <span className="vs-h3">Soulface</span>
-          </span>
+    <Pane
+      title={faces ? 'Soulface' : 'Personality'}
+      id="personality"
+      aside={
+        faces && (
           <Switch
             label="Soulface"
             on={settings.presence.chosen === 'soulface'}
@@ -615,9 +615,15 @@ export function Character({
               save({ presence: id }, (s) => ({ ...s, presence: { ...s.presence, chosen: id } }));
             }}
           />
+        )
+      }
+    >
+      {faces && (
+        <div className="vs-foot vs-soulface" id="soulface">
           {settings.presence.chosen === 'soulface' && (
             <SoulChoice settings={settings} save={save} />
           )}
+          {!settings.companion && <SoulSize />}
         </div>
       )}
 
@@ -634,7 +640,7 @@ export function Character({
         </p>
       )}
 
-      <div className="vs-col-head vs-part" style={{ marginBottom: 16 }}>
+      <div className="vs-col-head vs-part" id="personalities" style={{ marginBottom: 16 }}>
         <span className="vs-h3">Choose a personality</span>
         <span className="vs-hint">
           {c.nature === 'custom'

@@ -80,6 +80,17 @@ function MessageScrollerItem({
   );
 }
 
+// The wheel over the button scrolls the talk under it, and the talk hears it as a reader's own.
+function wheelThrough(event: React.WheelEvent<HTMLElement>) {
+  const view = event.currentTarget
+    .closest('[data-slot="message-scroller"]')
+    ?.querySelector('[data-slot="message-scroller-viewport"]');
+  if (!view || event.ctrlKey) return; // (with ctrl it is a zoom)
+  const unit = [1, 16, view.clientHeight][event.deltaMode] ?? 1; // (pixels, lines or pages)
+  view.dispatchEvent(new WheelEvent('wheel', event.nativeEvent));
+  view.scrollBy({ top: event.deltaY * unit, behavior: 'instant' });
+}
+
 function MessageScrollerButton({
   direction = 'end',
   className,
@@ -102,6 +113,7 @@ function MessageScrollerButton({
         className
       )}
       render={render ?? <Button variant={variant} size={size} />}
+      onWheel={wheelThrough}
       {...props}
     >
       {children ?? (

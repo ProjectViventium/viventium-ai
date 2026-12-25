@@ -81,7 +81,7 @@
   background: var(--tone);
   border-radius: 24px;
 }
-.vs .vs-companion :is(#voice, #brain, #soulface, #accounts) {
+.vs .vs-companion :is(#personality, #voice, #brain, #soulface, #accounts) {
   scroll-margin-top: 50px;
 }
 .vs .vs-companion #soulface {

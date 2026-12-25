@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef } from 'react';
+import { useLayoutEffect, useRef } from 'react';
 import { useTheme } from 'next-themes';
 import { lightCanvas, useStill } from './light-canvas';
 
@@ -162,7 +162,7 @@ export function Filaments({
   const canvas = useRef<HTMLCanvasElement>(null);
   const still = useStill();
   const elapsed = useRef(0);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const c = canvas.current;
     if (!c || still === undefined) return;
     return lightCanvas(

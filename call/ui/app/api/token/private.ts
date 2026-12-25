@@ -16,7 +16,7 @@ export const STATE = dataPath('state', ROOT);
 // exact file VX_ROOT/core/state.py loaded by its path, with only what it needs in its environment: the home folder, PATH (for
 // git), the run's LIFE and the variables the private settings use (profiles/*.local.env). It is asked as soon as this
 // module loads; a call's click never waits for it (wait: false takes its answer only if it is in). No answer within a
-// few seconds, or none at all: refused.
+// few seconds, or none at all: refused, and asked again with the next write (on a busy first start the first look can be too slow).
 const ASK = [
   'import importlib.util, sys',
   'spec = importlib.util.spec_from_file_location("viventium_core_state", sys.argv[1])',
@@ -85,6 +85,7 @@ function askEnv(): NodeJS.ProcessEnv | null {
 
 let answer: string | undefined; // (undefined: not in yet)
 let verdict: Promise<string> | null = null;
+const UNCHECKED = 'its safety could not be checked';
 function unsafe(): Promise<string> {
   verdict ??= new Promise<string>((done) => {
     const env = askEnv();
@@ -95,10 +96,13 @@ function unsafe(): Promise<string> {
       { cwd: ROOT, env, timeout: 5_000 },
       (error, stdout) => {
         const said = String(stdout ?? '').trim();
-        done(error || !said ? 'its safety could not be checked' : said === 'ok' ? '' : said);
+        done(error || !said ? UNCHECKED : said === 'ok' ? '' : said);
       }
     );
-  }).then((said) => (answer = said));
+  }).then((said) => {
+    if (said === UNCHECKED) verdict = null;
+    return (answer = said);
+  });
   return verdict;
 }
 void unsafe();
@@ -109,7 +113,8 @@ export async function privateFolder(folder: string, wait = true): Promise<void> 
   const rel = path.relative(STATE, folder);
   if (rel.startsWith('..') || path.isAbsolute(rel))
     throw new Error(`${folder} is not in her state`);
-  const why = wait ? await unsafe() : (answer ?? 'its safety is not known yet');
+  const asked = unsafe();
+  const why = wait ? await asked : (answer ?? 'its safety is not known yet');
   if (why) throw new Error(`her state is not kept in ${STATE}: ${why}`);
   let at = STATE;
   for (const part of ['', ...rel.split(path.sep).filter((p) => p && p !== '.')]) {

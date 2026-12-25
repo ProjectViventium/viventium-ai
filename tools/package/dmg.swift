@@ -141,7 +141,9 @@ func finderStore(_ alias: Data) throws -> Data {
         try PropertyListSerialization.data(fromPropertyList: dictionary, format: .binary, options: 0)
     }
     entry(".", "bwspblob", try plist([
-        "WindowBounds": "{{340, 220}, {\(width), \(height)}}", "ShowToolbar": false, "ShowSidebar": false,
+        // (counted from the screen's bottom: high up, so that the Applications window, which opens a little below this
+        // one, leaves the site's step on Open Anyway in sight)
+        "WindowBounds": "{{340, 450}, {\(width), \(height)}}", "ShowToolbar": false, "ShowSidebar": false,
         "ContainerShowSidebar": false, "ShowTabView": false, "ShowPathbar": false, "ShowStatusBar": false,
         "SidebarWidth": 0, "PreviewPaneVisibility": false]))
     entry(".", "icvltype", text("icnv"))

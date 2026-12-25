@@ -262,11 +262,18 @@ def _none_ended() -> bool:
     return not _looked() and not _budget().get("last") and not any(r["id"] == ID for r in schedules._load("runs"))
 
 
+def _first_tries() -> int:
+    """How many tries of the first look are gone, listed items or none (TRIES: over, also when it did its work). An
+    earlier build counted only the ones with nothing listed ('alone'): its count goes on, so nobody is looked at twice."""
+    kept = _budget()
+    return int(kept.get("first" if "first" in kept else "alone") or 0)
+
+
 def first_look(items: list[dict]) -> bool:
-    """Whether this pass is the first look on this Mac, whose Worker also looks further by itself (FIRST_PROMPT): none
-    has ended yet, or nothing was ever read here and nothing is listed (_looks_alone). Every other pass reads its list
-    and nothing else (PROMPT)."""
-    return not _looked() and (not items or _none_ended())
+    """Whether this pass is the first look on this Mac, whose Worker also looks further by itself (FIRST_PROMPT): nothing
+    was ever read here, and none has done its work yet; one cut short comes again, TRIES tries in all (_first_tries).
+    Every other pass reads its list and nothing else (PROMPT)."""
+    return not _looked() and (not items or _first_tries() < acquaint.TRIES)
 
 
 FIRST_DURING_GREETING = True  # (False makes the first pass wait too)
@@ -315,7 +322,7 @@ def _looks_alone() -> bool:
     """No pass has done its work yet: a person with nothing stored in another AI app still gets one, with an empty list,
     whose Worker looks for itself (messages, mail, files, other apps). At most TRIES tries, then only what is
     listed starts a pass, as before. Kept with the budget, which never rolls over as the run log does (_finish)."""
-    return not _looked() and int(_budget().get("alone") or 0) < acquaint.TRIES
+    return not _looked() and _first_tries() < acquaint.TRIES
 
 
 def pick(sources: list[dict], now: float | None = None) -> tuple[str, tuple, list[dict], dict]:
@@ -988,7 +995,7 @@ def _left_by_stopped(root: Path, attempt: dict, how: str, named: list, moved: li
 def _finish(attempt: dict) -> str:
     """A pass whose end xPerfect showed, finished as a journal: its outcome was kept first; then, each once and
     resumable after a crash, its line worked out, the cursor, the budget, its receipt and its history line."""
-    from core import life
+    from core import accounts, life
     path = folder() / "attempt.json"
     if "line" not in attempt:
         attempt["line"] = _line_of(attempt)
@@ -1010,8 +1017,12 @@ def _finish(attempt: dict) -> str:
         kept = _budget()
         kept.setdefault("last", {})[attempt["route"]] = time.time()
         kept.get("held", {}).pop(attempt["route"], None)
-        if not attempt["items"]:  # (its look with nothing listed: done for good, or one of its tries)
-            kept["alone"] = acquaint.TRIES if line["how"] == "work" else int(kept.get("alone") or 0) + 1
+        # (of the first look: done for good, or a try less. A refusal is none where its account rests for it, RESTS: a
+        # provider that is down, or a model its plan lacks, rests for nothing and would else be asked without end)
+        why = (attempt.get("outcome") or {}).get("failure_class") or ""
+        rests = line.get("refused") and accounts.kind(why) in accounts.RESTS
+        a_try = line["how"] != "stopped" and not rests
+        kept["first"] = acquaint.TRIES if line["how"] == "work" else _first_tries() + a_try
         _write(acquaint.folder() / "budget.json", kept)
         steps["budget"] = True
         _write(path, attempt)

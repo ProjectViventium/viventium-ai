@@ -1333,7 +1333,6 @@ def per_turn(text: str, limit_chars: int = 700, below: int | None = None) -> tup
     conversation carries (None: as a new one carries it, relationship.carried_from), the newest first."""
     if limit_chars <= 0:
         return "", []
-    top_up()  # (the record's newest messages, for the turns after this one: never waited for)
     work = _turns.submit(_per_turn, text, limit_chars, below)
     try:
         return work.result(timeout=NOTE_WAIT)
@@ -1357,6 +1356,10 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
         heard = frozenset()
     meaning = _pool.submit(nearest, text, 3, life.SEARCH_DIRS, TURN_ASK, False,
                            (3, below, heard) if below > 1 else None)
+    # The record's newest messages, for the turns after this one, never waited for: once this search is done (answered,
+    # failed, or late and finished), so it has her embedding server to itself: a batch sent
+    # beside it holds the answer back.
+    meaning.add_done_callback(lambda _: top_up())
     try:
         words = life.related_hits(text)
         said = said_words(text, below, least=2, most=3) if below > 1 else []

@@ -23,6 +23,16 @@ const itself = new WeakMap<object, number>(); // (when it went on without a pres
 export function wishMicrophone(owner: object, on: boolean): void {
   wishes.set(owner, on);
   itself.delete(owner);
+  // (the Mac's app keeps it as it is chosen, so it is on again however the app ends: tools/menubar/main.swift keepsTalking)
+  const { webkit } = globalThis as typeof globalThis & {
+    webkit?: { messageHandlers?: { appearance?: { postMessage?: (said: string) => void } } };
+  };
+  webkit?.messageHandlers?.appearance?.postMessage?.(on ? 'talks' : 'talks no more');
+}
+
+/** Whether it was last chosen on, whatever has become of it since. */
+export function wishedOn(owner: object): boolean {
+  return wishes.get(owner) === true;
 }
 
 /** Talk goes on by itself, for the answer to her first hello (components/app/live.ts): told as it is turned on, and `again`
@@ -82,7 +92,10 @@ export function sayMicrophoneGone(owner: LocalParticipant, say: () => void): () 
     });
   };
   const muted = ({ audioTrack: mic }: TrackPublication) => {
-    if (gone && mic?.mediaStreamTrack === gone) say(); // (one that took its place would be on it by now)
+    if (gone && mic?.mediaStreamTrack === gone) {
+      wishMicrophone(owner, false); // (it ended dark: not kept as on)
+      say(); // (one that took its place would be on it by now)
+    }
     gone = undefined;
   };
   owner.on('localTrackPublished', published);
@@ -109,14 +122,18 @@ export async function defaultInputInstead(
   error: Error,
   say: (why: Error) => void
 ): Promise<void> {
+  const over = (why: Error) => {
+    wishMicrophone(room.localParticipant, false); // (it ended dark, the default one too: not kept as on)
+    say(why);
+  };
   const wants = room.options?.audioCaptureDefaults?.deviceId;
   const picked = typeof wants === 'object' && 'exact' in wants && wants.exact !== 'default';
   const onDefault = room.getActiveDevice('audioinput') === 'default';
-  if (error.name !== 'OverconstrainedError' || (onDefault && !picked)) return say(error);
+  if (error.name !== 'OverconstrainedError' || (onDefault && !picked)) return over(error);
   try {
     await room.switchActiveDevice('audioinput', 'default', false);
     await room.localParticipant.setMicrophoneEnabled(true);
   } catch (why) {
-    say(why as Error);
+    over(why as Error);
   }
 }

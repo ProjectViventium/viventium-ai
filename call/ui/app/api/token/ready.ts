@@ -72,8 +72,24 @@ async function restarting(): Promise<boolean> {
   }
 }
 
+// The Mac app's first setup is not over (tools/menubar/main.swift recordFirstConversation): her page may stand already, but her
+// very first hello is for a conversation that opens after it (core/live.py first_conversation). One opened before gets none.
+export async function settingUp(): Promise<boolean> {
+  const size = (file: string) =>
+    fs.stat(file).then(
+      (at) => at.size,
+      () => -1
+    );
+  const [begun, over, said] = await Promise.all([
+    size(path.join(LOGS, '.first-conversation-pending')),
+    size(path.join(LOGS, '.first-ready')),
+    size(path.join(STATE, 'core', 'conversation.jsonl')),
+  ]);
+  return begun > 0 && over < 0 && said <= 0;
+}
+
 export async function ready(): Promise<boolean> {
-  if (await restarting()) return false;
+  if ((await restarting()) || (await settingUp())) return false;
   try {
     return (await fetch(HEALTH, { cache: 'no-store', signal: AbortSignal.timeout(1500) })).ok;
   } catch {

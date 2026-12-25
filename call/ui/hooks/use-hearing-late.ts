@@ -6,14 +6,18 @@ import { useSessionContext } from '@livekit/components-react';
 
 // While a sentence waits for its words her agent says "late" on herself in the room, again every few seconds, and
 // takes it back once they are here (call/agent.py hearing_late). A part of hers that ended says nothing more, so a
-// line stands only this long after the last word of it.
+// line stands only this long after the last word of it. With each sentence that is over comes an empty word with its time.
 const STANDS = 10_000;
-const LINES: Record<string, string> = {
+export const LINES: Record<string, string> = {
   late: 'Still working out what you said. You can also type.',
   lost: 'That did not come through. Please type it, or say it again.',
 };
 
-export function watchHearing(room: Room, say: (line: string) => void) {
+export function watchHearing(
+  room: Room,
+  say: (line: string) => void,
+  through: (at: number) => void = () => {}
+) {
   let last = 0; // (when the newest word was said, on her Mac's clock: an older one never comes back)
   let over: number | undefined;
   const look = () => {
@@ -29,6 +33,7 @@ export function watchHearing(room: Room, say: (line: string) => void) {
     if (at < last || !at) return say('');
     last = at;
     say(LINES[word] ?? '');
+    if (word !== 'late') through(at);
     over = window.setTimeout(() => say(''), STANDS);
   };
   const events = [
@@ -45,14 +50,16 @@ export function watchHearing(room: Room, say: (line: string) => void) {
   };
 }
 
-/** What stands beside the microphone while her hearing is late with a sentence, '' otherwise. */
-export function useHearingLate(): string {
+/** What stands beside the microphone while her hearing is late with a sentence, '' otherwise, and when her agent was last
+ * through with one. */
+export function useHearingLate(): [line: string, over: number] {
   const { room } = useSessionContext();
   const [line, setLine] = useState('');
+  const [over, setOver] = useState(0);
   useEffect(() => {
     if (!room) return;
     setLine('');
-    return watchHearing(room, setLine);
+    return watchHearing(room, setLine, setOver);
   }, [room]);
-  return line;
+  return [line, over];
 }

@@ -5,8 +5,8 @@
 A small always-on receiver on this Mac only (127.0.0.1). xPerfect sends a signed `schedule.due` notice
 (Standard Webhooks: an id, a timestamp and an HMAC over both and the body); the doorbell checks who sent it,
 keeps it (core/schedules.arrived) and only then answers 200. So a notice is never lost: xPerfect retries until it
-is taken, and the same occurrence is kept once. It never wakes anyone itself: the always-on channel takes what
-arrived at its next look (core/schedules.due).
+is taken, and the same occurrence is kept once. It never wakes her itself: what it keeps rings the open
+conversation (core/jobs.ring), which looks at once; any other channel takes it at its next look (core/schedules.due).
 
 It also keeps xPerfect's list like Light's (core/xclock.sync), and her own routines on the clock as they are set
 (core/routines.ensure): when it starts, and every few minutes.
@@ -15,6 +15,7 @@ The signing secret is Light's own, made once and kept in the macOS Keychain (nev
 it when the doorbell is first made known there.
 """
 import base64
+import contextlib
 import datetime as dt
 import hashlib
 import hmac
@@ -26,7 +27,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from core import offered, routines, schedules, xclock
+from core import jobs, offered, routines, schedules, xclock
 
 log = logging.getLogger("doorbell")
 ITEM = ("viventium-light", "schedule-doorbell")  # the Keychain item: service, account
@@ -76,6 +77,9 @@ def take(key: str, headers: dict, body: bytes) -> int:
         kept = schedules.arrived(str(data["light"]), dt.datetime.fromisoformat(notice["scheduled_at"]), str(notice.get("occurrence_id", "")))
     except (KeyError, ValueError, TypeError):
         return 400
+    if kept:
+        with contextlib.suppress(Exception):  # (a ring that fails changes nothing: the next look still comes)
+            jobs.ring()
     log.info("due: %s (%s)", data["light"], "kept" if kept else "not ours to keep")  # (never its words)
     return 200
 

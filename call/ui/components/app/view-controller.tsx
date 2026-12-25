@@ -27,7 +27,6 @@ import { asSent, confirmed, inPlace, standing } from '@/lib/chat-receipt';
 import { hisLines } from '@/lib/his-lines';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
 import { wishMicrophone } from '@/lib/microphone-wish';
-import { nativePair } from '@/lib/native-call';
 
 const MotionSessionView = motion.create(AgentSessionView_01);
 
@@ -95,7 +94,7 @@ export function ViewController({
   const { resolvedTheme } = useTheme();
   const { mode, setMode, modes, mind, hasSettings } = useCallMode();
   const chooseMode = useChooseMode(setMode); // (the top bar's Mode: lib/mode-tap.ts)
-  useLive(setMode); // (the menu bar's ears, Quiet and Listen, and eyes, through her agent: live.ts)
+  useLive(setMode, mode); // (the menu bar's ears, Quiet and Listen, and eyes, through her agent: live.ts)
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
   useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
   // One conversation: typing works at once; the microphone, or a tap on a mode in the top bar, makes it a call in the
@@ -149,17 +148,7 @@ export function ViewController({
         mode={mode}
         earlier={earlier}
         messages={messages}
-        preConnectMessage={
-          !isConnected || !agent.isConnected
-            ? 'Viventium AI is joining...'
-            : talking
-              ? waiting[mode]
-              : voiceAvailable
-                ? nativePair()
-                  ? 'Type a message or start a voice call.'
-                  : 'Type, or press the microphone to talk.'
-                : 'Type to Viventium AI.'
-        }
+        preConnectMessage={waiting[mode]}
         supportsAudioInput={voiceAvailable}
         supportsVideoInput={isVideoInputSupported}
         supportsScreenShare={isVideoInputSupported}

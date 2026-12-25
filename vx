@@ -218,6 +218,7 @@ load_profile() {
   unset QUEEN_FALLBACK_MODEL QUEEN_FALLBACK_URL MISSING_KEY
   unset HELPERS HELPERS_OPENAI_URL HELPERS_OPENAI_API_KEY_ITEM
   unset MANAGER_MODEL_CLAUDE_CODE MANAGER_MODEL_CODEX_CLI MANAGER_MODEL_GROK_BUILD
+  WORKERS_READ="$(cat "$LOGS/.workers-wait" 2>/dev/null || true)"  # (who joined before these lines were read: start_agent)
   set -a; source "$ROOT/profiles/$profile.env"
   # A profile's paid backup is a default, never a choice: the user's own files below choose it again, with its mark
   # (settings/store.py NOT_CHOSEN and CHOSEN_ONLY, these lines)
@@ -853,9 +854,14 @@ download_failed() {
 
 life_folder() {  # a Life folder that doesn't exist yet starts from main Viventium's template (never overwrites)
   [ -f "$LIFE/AGENTS.md" ] && return 0
+  local views="$LIFE/Communications" name twice=""
+  for name in Quiet:Wing_Mode Listen:Listen_Only; do  # (there under its older name: that one stays, with no second beside it)
+    if [ -e "$views/${name#*:}" ] && [ ! -e "$views/${name%:*}" ]; then twice="$twice ${name%:*}"; fi
+  done
   # A denied Documents grant cannot prevent the first conversation.
   if mkdir -p "$LIFE" 2>/dev/null && chmod 700 "$LIFE" 2>/dev/null; then
     cp -Rn "$ROOT/life-template/" "$LIFE/" 2>/dev/null || true
+    for name in $twice; do rm -f "$views/$name/README.md"; rmdir "$views/$name" 2>/dev/null || true; done
   fi
   if [ -f "$LIFE/AGENTS.md" ]; then echo "  life: your Life folder is $LIFE (her memory of you; yours to read and add to)"
   else echo "  life: could not start a Life folder at $LIFE; she runs without memory of you"; fi
@@ -1124,7 +1130,7 @@ own_pid() {  # own_pid NAME: the pid vx recorded for NAME, only while that very 
   if [ -f "$LOGS/launched/$pid" ]; then launch_holds "$pid" "$1" || return 1
   elif [ -f "$LOGS/$1.started" ]; then [ "$(started_at "$pid")" = "$(tr -s ' ' <"$LOGS/$1.started" | sed 's/ $//')" ] || return 1
   else  # (no record of any kind: it started within seconds before its pid was written)
-    at=$(date -j -f "%a %b %d %T %Y" "$(started_at "$pid")" +%s 2>/dev/null) || return 1
+    at=$(LC_ALL=C TZ=UTC0 date -j -f "%a %b %d %T %Y" "$(began "$pid")" +%s 2>/dev/null) || return 1
     gap=$(( $(stat -f %m "$LOGS/$1.pid") - at )); [ "$gap" -ge 0 ] && [ "$gap" -le 10 ] || return 1
   fi
   echo "$pid"
@@ -1191,7 +1197,7 @@ start() {  # start NAME PORT COMMAND...  (background, own process group, log + p
   # macOS has no setsid(1); a new session makes "down" stop the whole process tree.
   cd "$ROOT"
   nohup env VX_PROCESS_NOTIFY=1 "$python" "$ROOT/core/processes.py" launch "$LOGS" "$name" "$@" \
-    >>"$LOGS/$name.log" 2>&1 </dev/null &  # (>>: setup may add a line to a running part's log, each stays whole)
+    >>"$LOGS/$name.log" 2>&1 <"${started_from:-/dev/null}" &  # (>>: setup may add a line to a running part's log, each stays whole)
   local pid=$!
   echo "$pid" >"$LOGS/$name.pid"; disown; launched "$pid" "$name" "$@"
   # The child records its session before it can start work. A hint never blocks after its pid ends.
@@ -1319,6 +1325,10 @@ on_port() {  # on_port NAME PORT, for keep: up on its port (this Viventium's), e
 
 wait_port() {  # wait_port NAME PORT SECONDS
   for _ in $(seq 1 "$3"); do nc -z 127.0.0.1 "$2" 2>/dev/null && return 0; sleep 1; done
+  # (the app's first setup, up's `beside`: all of hers loads at once and macOS looks at every file, so one still at work is only slow)
+  if [ -n "${beside:-}" ]; then
+    for _ in $(seq 1 100); do running "$1" || break; nc -z 127.0.0.1 "$2" 2>/dev/null && return 0; sleep 1; done
+  fi
   echo "  $1 did not open port $2; see logs/$1.log"; return 1
 }
 
@@ -1618,12 +1628,12 @@ refused_mind() {  # after first setup, whether the last start found her mind the
 
 greeted() {  # greeted: at the app's first start, whether her chosen online mind has already answered in this start, with her
   # first line (first-greeting keeps it: brain/greeting.write_first). Kept by an earlier start, or by another mind, model or
-  # address than chosen now, it is no answer. Still being written, it is waited for (VX_MIND_WAIT) and nothing is asked
+  # address than chosen now, it is no answer. Still being written, it is waited for (VX_MIND_WAIT, else its writer's own time, brain/greeting.WRITE_WAIT) and nothing is asked
   # beside it; past that its writer is stopped, and her mind is asked as at any start.
   local line now by; line="$(data_path state)/core/first-greeting.json"; now=$SECONDS
   while [ ! -s "$line" ] || [ "$LOGS/first-greeting.how" -nt "$line" ]; do  # (none from this writer yet)
     running first-greeting && ! grep -q '^first greeting: live' "$LOGS/first-greeting.log" || return 1
-    if [ $((SECONDS - now)) -ge "${VX_MIND_WAIT:-25}" ]; then stop first-greeting; return 1; fi
+    if [ $((SECONDS - now)) -ge "${VX_MIND_WAIT:-45}" ]; then stop first-greeting; return 1; fi
     sleep 0.25
   done
   by="\\\"$PROFILE\\\", \\\"$QUEEN\\\", \\\"$QUEEN_MODEL\\\", "  # (as greeting.first_key names them, in the file's own quoting)
@@ -1669,7 +1679,7 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
     fi
     if [ "$QUEEN" != chatgpt_plan ] && [ -n "$backed" ] && key=$(mind_key) && ! have_key "$key"; then
       first=key  # (no key to use: it is not built at all, and its backup answers alone, brain/queen)
-    elif [ -z "$looking" ] && [ "$QUEEN" != chatgpt_plan ] && [ -n "${VX_FROM_APP:-}" ] \
+    elif [ -z "$looking" ] && [ -n "${VX_FROM_APP:-}" ] \
         && [ -s "$LOGS/.first-conversation-pending" ] && [ ! -e "$LOGS/.first-ready" ] && greeted; then
       first=""  # (her first line is that answer: no second question while a person waits)
     else  # (its key reaches this one check, in a subshell of its own: no part started after it inherits it)
@@ -1784,14 +1794,21 @@ mind_answers() {  # mind_answers [check]: before "Ready", one real answer from t
   verdict "$first" "$why"; blocked mind $what_failed
   if [ -n "${VX_FROM_APP:-}" ]; then  # (the app's window: its title, this line and its one way forward)
     # (a plan at its limit: the whole sentence, with the time its provider gave. Not beside another plan that is connected:
-    # Try again moves setup to that one at once, so there is nothing to wait for)
-    if [[ "$first" == "refused 402" || "$first" == "refused 429" ]] && [ -n "$why" ] && [ -z "$second$other" ] && [ "$backed" != openai ]; then
+    # Try again moves setup to that one at once, so there is nothing to wait for. In first setup a plan that refused the
+    # sign-in or the account says its whole sentence too: it names the plan, and what helps)
+    local whole=""
+    case "$first" in
+      "refused 402"|"refused 429") whole=yes ;;
+      "refused 401"|"refused 403") [[ "$QUEEN" != *_plan ]] || setup_over || whole=yes ;;
+    esac
+    if [ -n "$whole" ] && [ -n "$why" ] && [ -z "$second$other" ] && [ "$backed" != openai ]; then
       what=${why%.}
       if ! setup_over; then  # (its accounts and Try again are in this very window, and there is no Settings yet)
         what=${what/ in Settings, Accounts/}; what=${what/: open Settings, Accounts/}; what=${what/: ask again/: try again}
       fi
       [[ "$backed" != local || "${WARMED_11436:-}" != *" beside" ]] || what="$what. This Mac's own model is still being downloaded"
     fi
+    setup_over || what=${what/ (Settings, Accounts)/}
     echo "$what."
   elif [ "$first" = silent ]; then echo "Viventium AI's mind did not answer: $what. ./vx up asks it again."
   elif [ -n "$why" ]; then echo "$why http://localhost:$UI_PORT/settings#accounts"
@@ -1811,7 +1828,8 @@ xperfect_env() {  # xperfect_env ENV PROJECT [FINAL_ROOT]: xPerfect reads files 
   # says it is whole while its packages are out of its reach, or went into this Mac's own Python. So uv first writes what
   # is missing; it takes nothing away, as first-workers may be making it just then)
   [ ! -d "$1" ] || [ -s "$1/pyvenv.cfg" ] || uv venv --allow-existing --project "$2" --quiet "$1" || true
-  UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --compile-bytecode --quiet || return 1
+  # (an hour for that wait, not uv's own five minutes: python_parts)
+  UV_LOCK_TIMEOUT=3600 UV_PROJECT_ENVIRONMENT="$1" uv sync --link-mode clone --project "$2" --frozen --no-dev --compile-bytecode --quiet || return 1
   rm -f "$1.part"
   [ -n "${3:-}" ] || return 0
   "$1/bin/python" - "$ROOT" "$3" <<'EOF'
@@ -2013,7 +2031,7 @@ EOF
 }
 
 keep_models() {  # the model each subscription runs, written down once by its exact name (settings/service.keep_models): on a new
-  # Mac what its program puts first, on any other the row that is ticked. Everything named: nothing to do, nothing asked.
+  # Mac the newest of its line there, on any other the row that is ticked. Everything named: nothing to do, nothing asked.
   # (on Local, Hybrid's own: what is ticked there is named too, before a later version could mean another model by it)
   local own="$PROFILE" page
   if [ "${WORKERS:-}" = local ]; then own=hybrid; fi
@@ -2024,6 +2042,8 @@ keep_models() {  # the model each subscription runs, written down once by its ex
     # or chat on a plan, its model left to the profile by an earlier version)
   elif [ "${WORKERS_LISTED_ONLY:-}" = 1 ] && [ -z "${WORKER_PROFILE:-}${WORKER_FALLBACK:-}" ]; then
     :  # (an earlier setup's empty Worker list: settings/service._opened)
+  elif [ -e "$LOGS/.workers-newer" ] || { setup_over && [ ! -e "$LOGS/.workers-looked" ]; }; then
+    :  # (a Worker's model that nobody chose has a newer one of its line; or the first start that adds who was signed in all along)
   elif [ "${WORKERS:-}" = local ]; then
     if grep -q '^WORKER_MODEL_CODEX_CLI=.' "$own" 2>/dev/null; then return 0; fi
   elif [ -n "${WORKER_MODEL_CLAUDE_CODE:-}" ] && [ -n "${WORKER_MODEL_CODEX_CLI:-}" ]; then return 0; fi
@@ -2043,7 +2063,7 @@ named_meanwhile() {  # the app's first setup, right before she starts: a program
     else rm -f "$LOGS/.local-hearing"; fi
   fi
   if [ "${WORKER_GROK_SIGN_IN:-}" = 1 ]; then grok_at_start; fi
-  if [ "$model" = "${QUEEN_MODEL:-}" ] || [ -z "${1:-}" ] || [ "$QUEEN" = chatgpt_plan ]; then return 0; fi
+  if [ "$model" = "${QUEEN_MODEL:-}" ] || [ -z "${1:-}" ]; then return 0; fi
   stop first-greeting
   draft_first_greeting
 }
@@ -2066,7 +2086,9 @@ first_choice() {  # the first run, no place chosen yet: Hybrid when one of your 
   [ -z "${1:-}" ] && [ "$PROFILE" = local ] && [ ! -e "$LOGS/.first-ready" ] || return 0
   ( load_profile hybrid check >/dev/null; fallback="${WORKER_FALLBACK:-}"
     if have_key grok_mind; then exit 0; fi
-    for harness in $WORKER_PROFILE ${fallback//,/ }; do if signed_in_now "$harness"; then exit 0; fi; done; exit 1 ) || return 0
+    for harness in $WORKER_PROFILE ${fallback//,/ }; do  # (one you switched off is no account to start on)
+      if signed_in_now "$harness" && ! (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings account-off "$harness") >/dev/null 2>&1; then exit 0; fi
+    done; exit 1 ) || return 0
   load_profile hybrid; on_that_account
   [ "${WORKER_GROK_SIGN_IN:-}" = 0 ] || echo "  hybrid: your subscription does the work"
 }
@@ -2114,16 +2136,28 @@ app_first_start() {  # the app's first setup, until her window has opened once
 
 draft_first_greeting() {
   app_first_start || return 0
+  local started_from=/dev/null
+  if [ "${QUEEN:-}" = chatgpt_plan ]; then
+    # This plan is asked only while the person is there, so the setup window's open pipe goes along (settings/probe.live_setup).
+    # Before, her first line was the last thing of all here: asked for once everything else was up, while they waited.
+    [ -z "${VX_KEEPING:-}" ] && [ "${VX_SETUP_WINDOW:-}" = 1 ] && [ -p /dev/fd/0 ] || return 0
+    started_from=/dev/fd/0
+  fi
   mine "$LOGS/first-greeting.log"
   load_keys; start first-greeting - "$ROOT/.venv/bin/python" -m brain.greeting first
   unload_keys  # (hers alone: the parts started after it get none)
 }
 
 start_agent() {  # start_agent [VAR=value ...]: the voice agent (cloud keys go to it only)
+  local ran; ran="$(cat "$LOGS/agent.pid" 2>/dev/null || true)"
   livekit_keys; load_keys  # (LiveKit's key: its name on the command line, so a new key restarts her; its secret never)
   LIVEKIT_API_SECRET="$LK_SECRET" start agent - env HF_HUB_OFFLINE=1 LIVEKIT_API_KEY="$LK_KEY" ${VX_TRACE_CONTEXT:+VX_TRACE_CONTEXT=1} \
     "$@" "$ROOT/.venv/bin/python" call/agent.py start
   unload_keys
+  # (a new one runs with every Worker its lines name, and waits for no other start: settings/service.workers_later. One that
+  # joined since those lines were read waits for the next)
+  if [ "$(cat "$LOGS/agent.pid" 2>/dev/null || true)" != "$ran" ] &&
+      [ "$(cat "$LOGS/.workers-wait" 2>/dev/null || true)" = "${WORKERS_READ:-}" ]; then rm -f "$LOGS/.workers-wait"; fi
 }
 
 first_voice() {  # the voice every Mac has (core/speaking.py; 65 MB), fetched beside everything else from the first moment there
@@ -2147,9 +2181,11 @@ look_at_signin() {  # the app's first setup: what her own Grok picks up of them 
 
 look_at_call_server() {  # the app's first setup: macOS checks a program the first time it runs, and shows a window of its own when that
   # takes a moment. Her call server is run once for its version as soon as it is there, long before her start needs it:
-  # who signed in while her parts still came met that window over hers.
-  app_first_start && tool_ready livekit-server || return 0
-  start call-look - perl -e 'alarm shift; exec @ARGV' 60 livekit-server --version || true
+  # who signed in while her parts still came met that window over hers. Node too, which her page runs on: nothing of
+  # setup waits for its first run then.
+  app_first_start || return 0
+  if tool_ready livekit-server; then start call-look - perl -e 'alarm shift; exec @ARGV' 60 livekit-server --version || true; fi
+  if tool_ready node; then start page-look - perl -e 'alarm shift; exec @ARGV' 120 node --version || true; fi
 }
 
 first_look() {  # the look itself (brain/first_look): it waits for both, then finds out as a start does who does what here
@@ -2169,13 +2205,14 @@ first_look() {  # the look itself (brain/first_look): it waits for both, then fi
 }
 
 first_load() {  # what her start loads, loaded once, nothing of hers started: macOS looks at each new library the first time
-  # (117 s on a busy 16 GB Mac, then 5 to 15), and her start had 120 s to say she is there. First her part,
+  # (117 s on a busy 16 GB Mac, then 5 to 15), and her start had 120 s to say she is there. First the voice she says
+  # hello with (one library, a moment: as the last step macOS's "Verifying" window for it lay over her face), then her part,
   # then what the turn model and a call's own process load after it. One that hangs ends, and the update goes on without.
   local each=(perl -e 'alarm shift; exec @ARGV' 600 env HF_HUB_OFFLINE=1 "$ROOT/.venv/bin/python")
+  "${each[@]}" -c 'import ptts' >/dev/null 2>&1 || true
   "${each[@]}" "$ROOT/call/agent.py" --help >/dev/null 2>&1 || true
   "${each[@]}" -c 'import ctypes, pathlib; from transformers import AutoTokenizer; from livekit import rtc
-ctypes.CDLL(str(pathlib.Path(rtc.__file__).with_name("resources") / "liblivekit_ffi.dylib"))
-import ptts' >/dev/null 2>&1 || true
+ctypes.CDLL(str(pathlib.Path(rtc.__file__).with_name("resources") / "liblivekit_ffi.dylib"))' >/dev/null 2>&1 || true
   # (her call server too, once for its version: macOS's own "Verifying" window for it lay over hers after her sign-in)
   perl -e 'alarm shift; exec @ARGV' 60 livekit-server --version >/dev/null 2>&1 || true
 }
@@ -2505,7 +2542,7 @@ up() {
   # its tools are the first download, so this is the one time the space is asked (before, a small
   # Mac that passed here was asked again after Homebrew had used 3 GB of the same budget, and stopped).
   preflight up
-  if needs_setup; then first_part
+  if needs_setup; then first_part; parts_beside
   elif setup_over; then page_first; fi
   first_voice
   # On a first day what this Mac hears with comes as early: fetched only once setup is over, it would keep the first sentence
@@ -2529,6 +2566,9 @@ up() {
     brewed  # repair missing commands without repeating profile setup
     harnesses "$PROFILE"
   fi
+  # Her page needs nothing but these tools: in the app's first setup it stands from here on, so her window is there at Done.
+  # Her Workers' files are made beside her other parts from here on, not behind them: setup's own look finds them whole.
+  if app_first_start; then page_first; start first-engine - "$ROOT/vx" first-engine "$PROFILE" || true; fi
   # An interrupted first run may already have its tools. Both paths check for a plan once, before the sign-in gates.
   if [ -n "${SMALL_MAC_TIER:-}" ] && [ -f "$LOGS/.first-run" ] && [ ! -e "$LOGS/.first-ready" ] &&
      [ -z "${1:-}${VX_FROM_APP:-}${VX_KEEPING:-}${VX_APP:-}${RELEASE:-}" ] &&
@@ -2569,13 +2609,13 @@ up() {
   life_folder
   local greeting_drafting=""
   if [ "$QUEEN" != ollama ]; then
-    [ "$QUEEN" = chatgpt_plan ] || draft_first_greeting
+    draft_first_greeting
     greeting_drafting=yes
   fi
   ${timed:-:} "Grok's program"
   grok_at_start
-  # Update every existing install before xPerfect can recover saved work (including retired plan jobs).
-  prepare_xperfect
+  # Update every existing install before xPerfect can recover saved work (including retired plan jobs). (setup just did)
+  [ -n "$installing" ] || workers_files || exit $?
   # Switching profile restarts what it changes (a running agent would keep the old profile's models).
   if [ -n "$was" ] && [ "$was" != "$PROFILE" ] && running agent; then
     echo "Switching from $was to $PROFILE"; settle
@@ -2655,13 +2695,16 @@ up() {
   local workers_down_before=""; [ ! -e "$LOGS/workers-down" ] || workers_down_before=yes
   # Keys go to the voice agent only; Workers keep their own Codex / Claude Code sign-ins.
   # Local model files only (no Hugging Face update checks).
-  # In the app's first setup nobody has a page open and no job waits: she loads beside them, not after them (12 to 17 s), and her
-  # page stands before them too: it is what setup's window gives way to.
-  # At any other start a page may come back at once, and she comes when her Workers can answer for its jobs.
+  # In the app's first setup nobody has a page open and no job waits: she and her page come first, "Ready" is said as soon as both and
+  # her mind are there, and setup's window gives way. Her Workers and the small parts below come behind it (behind_her), in this
+  # same start: whatever else would start them waits for it.
+  # At any other start she comes first too, then her Workers: a job asked of her before they are up waits for this start,
+  # which is at work, and is taken once they answer.
   local beside=""
   if app_first_start; then start_agent; page_first; beside=yes; fi
-  workers_up
+  behind_her() {
   [ -n "$beside" ] || start_agent
+  workers_up
   # The doorbell xPerfect's clock rings when a moment has come (core/doorbell.py); it also keeps xPerfect's list
   # like Light's. No key of yours: its own signing secret, in the Keychain.
   start doorbell 8869 "$ROOT/.venv/bin/python" -m core.doorbell
@@ -2692,7 +2735,8 @@ up() {
   # Her memory by meaning: the index of Life's text is brought up to date (only what changed), in the background.
   if [ -n "${LIFE:-}" ] && [ "${MEMORY_EMBED:-}" != off ]; then
     # Local chat can open before the optional model downloads or its server starts.
-    if { [ -n "${VX_FROM_APP:-}" ] && [ ! -f "$LOGS/.first-ready" ]; } ||
+    # (behind her window its mark .first-ready may be there by now: it is the app's first setup all the same)
+    if [ -n "$beside" ] || { [ -n "${VX_FROM_APP:-}" ] && [ ! -f "$LOGS/.first-ready" ]; } ||
        { [ "$PROFILE" = local ] && [ "$QUEEN" = ollama ]; }; then
       start setup-memory - env VX_START_ADMITTED=1 "$ROOT/vx" setup-memory "$PROFILE"
     elif serve_embed; then
@@ -2706,9 +2750,12 @@ up() {
   # Photo and video models already on this Mac and whole, never proved (weights from before proofs were kept):
   # proved now, in the background, read exactly as Install reads them. Nothing is downloaded, removed or chosen.
   start media-check - "$ROOT/vx" settings recognize
+  start workers-later - "$ROOT/vx" workers-later || true
   # What a failed request left in her old log lines, a key among it, is taken out of them: her parts that write there are
   # this release's by now, and write none.
   start old-requests - "$ROOT/.venv/bin/python" -m core.old_requests
+  }
+  if [ -z "$beside" ]; then behind_her; fi
   # The call page: a production build served on this computer only. No dev server, so no Next.js
   # version check; no telemetry; rebuilt only when its source changed.
   local ui="$ROOT/call/ui" next="$ROOT/call/ui/node_modules/.bin/next"
@@ -2730,6 +2777,7 @@ up() {
   # After setup, one its provider refused is there and cannot answer: her window opens all the same, and says why)
   ${timed:-:} "waits for her mind"
   local unanswered=0; mind_answers || unanswered=$?
+  if [ "$unanswered" = 5 ] && [ -n "$beside" ]; then set +e; (set -e; behind_her); set -e; fi  # (she is there; any other verdict ends this start: the next brings them)
   if [ "$unanswered" != 0 ]; then
     rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
     if [ "$unanswered" = 5 ] || refused_mind; then [ "${VX_NO_OPEN:-}" = 1 ] || open_workspace; fi
@@ -2743,6 +2791,9 @@ up() {
   if running chat; then echo "  Telegram: on"; else echo "  Telegram: not connected (./vx telegram)"; fi
   echo "  Its Workers, to watch or steer: http://127.0.0.1:$(xp_ports "$XPERFECT_STATE" ui)"
   [ -z "${XPERFECT_LOCAL_STATE:-}" ] || echo "  The ones on this Mac: http://127.0.0.1:$(xp_ports "$XPERFECT_LOCAL_STATE" ui)"
+  # (the app opens her window at "Ready" and may be gone before this ends: what is said from here on goes to a file)
+  # A part that did not come up ends only this: she is there, and the app's next round brings what is missing (keep).
+  if [ -n "$beside" ]; then mine "$LOGS/behind.log"; set +e; (set -e; behind_her) >"$LOGS/behind.log" 2>&1 </dev/null; set -e; fi
   rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
   [ "${VX_NO_OPEN:-}" = 1 ] || open_workspace
 }
@@ -2754,17 +2805,21 @@ stamp_page() {
 }
 
 page_build_complete() {  # Next can write BUILD_ID before it finishes writing the files next start needs
+  # (Python and not node: a new Mac's setup asks this too, before anything there has run node)
   [ -d "$1/.next/static" ] || return 1
-  (cd "$1" && node - >/dev/null 2>&1 <<'JS'
-  const { readFileSync, statSync } = require('node:fs');
-  const { files } = JSON.parse(readFileSync('.next/required-server-files.json', 'utf8'));
-  if (!Array.isArray(files) || files.length === 0) process.exit(1);
-  for (const file of files) {
-    const stat = statSync(file);
-    if (!stat.isFile() || stat.size === 0) process.exit(1);
-    if (file.endsWith('.json')) JSON.parse(readFileSync(file, 'utf8'));
-  }
-JS
+  (cd "$1" && python3 -IS - >/dev/null 2>&1 <<'PY'
+import json, os, sys
+with open(".next/required-server-files.json", encoding="utf-8") as listed:
+    files = json.load(listed)["files"]
+if not isinstance(files, list) or not files:
+    sys.exit(1)
+for file in files:
+    if not os.path.isfile(file) or not os.path.getsize(file):
+        sys.exit(1)
+    if file.endswith(".json"):
+        with open(file, encoding="utf-8") as kept:
+            json.load(kept)
+PY
   )
 }
 
@@ -3064,13 +3119,28 @@ xp_up() {  # xp_up STATE LOG: start that xPerfect. One whose database a power cu
   done
   return 1
 }
+settings_wait() {  # settings_wait STATE CONFIG: that xPerfect keeps the settings it runs with, and the first quiet time takes the new
+  # ones (settings/service.workers_later). The mark has a time of its own, so the start that writes it leaves it (start_agent)
+  (umask 077; printf '%s\n' "$2" >"$1/config.json.tmp"; date +%s >"$LOGS/.workers-wait")
+  mv -f "$1/config.json.tmp" "$1/config.json"
+}
 workers_up() {  # her Workers started: for up, and for keep when they alone are down. One that fails never keeps her from starting:
   # she talks without it, workers-down marks it, and the keeper tries again (workers_rest); in an update, workers_judged
-  local down=""
+  local down="" had="" had_here=""
   ${timed:-:} "the Workers' settings"
+  # The keeper's own start is one nobody asked for: while a job is at work, or this Mac cannot tell, each engine that runs
+  # keeps the settings it has (settings_wait).
+  if [ -n "${VX_KEEPING:-}" ] &&
+      [ "$(cd "$ROOT" && "$ROOT/.venv/bin/python" -c 'from core import jobs; print(jobs.at_work())' 2>/dev/null)" != False ]; then
+    [ -z "$(xp_supervisor "$XPERFECT_STATE" || true)" ] || had=$(cat "$XPERFECT_STATE/config.json" 2>/dev/null || true)
+    [ -z "${XPERFECT_LOCAL_STATE:-}" ] || [ -z "$(xp_supervisor "$XPERFECT_LOCAL_STATE" || true)" ] ||
+      had_here=$(cat "$XPERFECT_LOCAL_STATE/config.json" 2>/dev/null || true)
+  fi
   # Each job's background Queen is xPerfect's native coordinator, on this profile's Worker harness;
   # a changed WORKER_PROFILE restarts xPerfect so it takes effect.
-  if [ "$(coordinator)" = changed ]; then xp_stop "$XPERFECT_STATE"; fi
+  if [ "$(coordinator)" = changed ]; then
+    if [ -n "$had" ]; then settings_wait "$XPERFECT_STATE" "$had"; else xp_stop "$XPERFECT_STATE"; fi
+  fi
   # First start sets the xPerfect UI unlock password from the private file; later starts ignore it.
   ${timed:-:} "the Workers' engine"
   if xp_up "$XPERFECT_STATE" "$LOGS/xperfect.log"; then
@@ -3078,14 +3148,21 @@ workers_up() {  # her Workers started: for up, and for keep when they alone are 
   else down=yes; echo "  her Workers did not start; see logs/xperfect.log"; fi
   if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then  # (its own settings: never the online Workers' efforts or manager)
     if [ "$(WORKER_EFFORT_CLAUDE_CODE= WORKER_EFFORT_CODEX_CLI= WORKER_EFFORT_GROK_BUILD= MANAGER_PROFILE= MANAGER_EFFORT= \
-        coordinator "$XPERFECT_LOCAL_STATE" "${WORKERS_LOCAL_PROFILE:-claude-code}" local)" = changed ]; then xp_stop "$XPERFECT_LOCAL_STATE"; fi
+        coordinator "$XPERFECT_LOCAL_STATE" "${WORKERS_LOCAL_PROFILE:-claude-code}" local)" = changed ]; then
+      if [ -n "$had_here" ]; then settings_wait "$XPERFECT_LOCAL_STATE" "$had_here"; else xp_stop "$XPERFECT_LOCAL_STATE"; fi
+    fi
     if xp_up "$XPERFECT_LOCAL_STATE" "$LOGS/xperfect-local.log"; then echo "  workers on this Mac: ready"
     else down=yes; echo "  the Workers on this Mac did not start; see logs/xperfect-local.log"; fi
   fi
   ${timed:-:} "the Workers' engine ${down:+not }up"
   # (the mark names the sign-ins this start settled on, sign_in's and grok_at_start's own words: workers_as_started)
   if [ -z "$down" ]; then rm -f "$LOGS/workers-down"
-  else printf '%s\n' "${WORKER_PROFILE:-}" "${WORKER_FALLBACK:-}" "${MANAGER_PROFILE:-}" "${WORKER_GROK_SIGN_IN:-}" >"$LOGS/workers-down" || true; fi
+  else
+    printf '%s\n' "${WORKER_PROFILE:-}" "${WORKER_FALLBACK:-}" "${MANAGER_PROFILE:-}" "${WORKER_GROK_SIGN_IN:-}" >"$LOGS/workers-down" || true
+    # (a start with everything else loading beside it can be too slow for them alone: the keeper's next round tries again,
+    # and only behind a try of its own come the ten minutes of workers_rest)
+    [ -n "${VX_KEEPING:-}" ] || touch -A -001100 "$LOGS/workers-down" 2>/dev/null || true
+  fi
 }
 workers_as_started() {  # for keep, before workers_up: the sign-ins and programs of the start that lost them, never the profile's own order,
   # which may name an account that is not signed in. No sign-in is asked for or looked at here: a look without an answer
@@ -3101,7 +3178,7 @@ workers_judged() {  # workers_judged DOWN_BEFORE: a new release is put back when
   # or an update of a Mac where they were down already, is good without them
   [ ! -e "$LOGS/workers-down" ] || [ -n "$1" ] || [ ! -f "$ROOT-update.json" ]
 }
-workers_rest() {  # workers_rest GONE, for keep: what is down, without her Workers alone while they were tried in the last ten minutes
+workers_rest() {  # workers_rest GONE, for keep: what is down, without her Workers alone while a round of its own tried them in the last ten minutes
   workers_alone "$1" && [ -n "$(find "$LOGS/workers-down" -mmin -10 2>/dev/null)" ] || echo "$1"
 }
 workers_asked() {  # for keep workers: a job was asked for and nothing of her Workers runs to take it. They start now, once, with
@@ -3115,12 +3192,14 @@ workers_asked() {  # for keep workers: a job was asked for and nothing of her Wo
   if [ -n "${XPERFECT_LOCAL_STATE:-}" ]; then xp_on_port workers-on-this-mac "$XPERFECT_LOCAL_STATE"; fi
   [ -n "$gone" ] || return 0
   echo "$(date '+%F %T') a job waits and these are down:$gone; starting them"
+  # (her last start went on without them: a file of theirs may still be missing, so all of their start is made, as in a round of the keeper's)
+  if [ "$(cat "$LOGS/workers-down" 2>/dev/null | wc -l)" -eq 4 ]; then workers_as_started; VX_KEEPING=1 workers_up; return 0; fi
   preferred_tools || true
   case "$gone " in *" workers "*) xp_up "$XPERFECT_STATE" "$LOGS/xperfect.log" || down=yes ;; esac
   case "$gone " in *" workers-on-this-mac "*) xp_up "$XPERFECT_LOCAL_STATE" "$LOGS/xperfect-local.log" || down=yes ;; esac
-  # (still down: a mark counts its ten minutes from here; without one the keeper's next round is a whole start, as before)
+  # (still down: the keeper's next round is a whole start, as before)
   if [ -z "$down" ]; then rm -f "$LOGS/workers-down"; echo "  workers: ready"
-  else [ ! -e "$LOGS/workers-down" ] || touch "$LOGS/workers-down"; echo "  they did not start; see logs/xperfect.log"; fi
+  else echo "  they did not start; see logs/xperfect.log"; fi
 }
 xp_stop() {  # xp_stop STATE_DIR: stop that xPerfect; then end any of its own services its supervisor left behind
   # (the supervisor was gone, "xPerfect is stopped", yet its API still held 8866 and the next start failed), each
@@ -3181,8 +3260,20 @@ down() {  # (VX_KEEP_UI=1: a restart from the settings page keeps the page up, t
   # Quit stopped only the app's own); what it was downloading goes on from there at the next start.
   # Other lifecycle commands cannot overlap: they wait on the same kernel lock.
   rm -rf "$LOGS/up.lock"
+  # Nor does a saved change's restart that waits for a call or a job (settings/runtime.applier): the next start reads what was
+  # saved. A place pressed meanwhile (Local, Hybrid, Cloud) stands in that record alone, looked at when it was pressed: it is
+  # written down here, so the next start takes it. Only while its helper still waits: one that a power cut or a crash left is
+  # no wish of now.
+  local place=""
+  if [ -f "$LOGS/settings-pending.json" ] && own_pid settings-apply >/dev/null; then
+    place=$(python3 -c 'import json, sys
+waits = json.load(open(sys.argv[1]))
+print("" if waits.get("asked") == ["workers"] else waits["profile"])' "$LOGS/settings-pending.json" 2>/dev/null) || place=""
+  fi
+  case "$place" in ''|*[!a-z0-9-]*) ;; *) [ ! -f "$ROOT/profiles/$place.env" ] || echo "$place" >"$LOGS/profile" ;; esac
+  rm -f "$LOGS/settings-pending.json"
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
-  stop hearing-setup; stop setup-later; stop media-check; stop first-load; stop first-workers; stop call-look
+  stop hearing-setup; stop setup-later; stop media-check; stop workers-later; stop first-parts; stop first-load; stop first-engine; stop first-workers; stop call-look; stop page-look
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
   stop hearing-files; stop first-voice; stop first-hearing; stop whisper-try; stop setup-deep-memory; stop first-look
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
@@ -3239,8 +3330,14 @@ status() {
   if running agent; then echo "  agent: up"
     # (up, but a start at work has not written its own verdict yet: not ready until it does, and not "not answering"
     # either; on a clean Mac her parts were up 15 s before the verdict, and the menu bar showed her ready. No start
-    # at work, or one whose run is gone: the last verdict as it stands, and none ever written reads as her parts)
-    if starting && [ ! "$LOGS/mind-answer" -nt "$LOGS/up.lock" ]; then echo "  mind: not asked yet (a start is at work)"
+    # at work, or one whose run is gone: the last verdict as it stands, and none ever written reads as her parts. A
+    # keeper's round that brings back another part is a start at work too: the talk that goes on beside it is with a mind
+    # that has answered, so she stays up, or her sign in the menu bar went pale in the middle of a conversation)
+    if starting && [ ! "$LOGS/mind-answer" -nt "$LOGS/up.lock" ] &&
+        ! { [ -s "$LOGS/agent.pid" ] &&
+            { { [ "$LOGS/mind-answer" -nt "$LOGS/agent.pid" ] && grep -q '^answered' "$LOGS/mind-answer"; } ||
+              [ "$(data_path state)/core/mind-answered" -nt "$LOGS/agent.pid" ]; }; }; then
+      echo "  mind: not asked yet (a start is at work)"
     # (up, but her mind did not answer when last asked: not ready until a verdict says it does, mind_answers)
     elif [ -s "$LOGS/mind-answer" ]; then
       case "$(awk 'NR == 1 {print $1}' "$LOGS/mind-answer")" in
@@ -3398,6 +3495,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
     recover_restore
     [ ! -f "$ROOT-update.json" ] || return 0
     if [ "${1:-}" = workers ]; then workers_asked; return 0; fi  # (a job waits for them: brain/xperfect.bring_back)
+    [ ! -e "$LOGS/.login-later" ] || open_at_login
     if [ -n "$rested" ]; then rm -f "$LOGS/stopped"; echo "$(date '+%F %T') a rest from before this Mac started ends at login"; fi
     # (her mark stays while she rests: it is how you start her again; the app that runs this shows its own)
     [ -n "${VX_FROM_APP:-}" ] || kept || menubar start
@@ -3477,7 +3575,7 @@ keep() {  # what autostart runs: brings back any part of her that stopped, on th
   # Workers that ran and stopped have no mark: a whole start, as before, which also repairs their files; so does a mark
   # that a full disk or a power cut left without its four lines)
   if [ "$(cat "$LOGS/workers-down" 2>/dev/null | wc -l)" -eq 4 ] && workers_alone "$gone"; then
-    echo "$(date '+%F %T') still down:$gone; trying them again"; workers_as_started; workers_up; return 0
+    echo "$(date '+%F %T') still down:$gone; trying them again"; workers_as_started; VX_KEEPING=1 workers_up; return 0
   fi
   echo "$(date '+%F %T') down:$gone; starting $profile"
   VX_NO_OPEN=1 VX_KEEPING=1 up "$profile"
@@ -3508,7 +3606,7 @@ tools_first() {  # her own system tools (user_tools) first on the PATH: only her
   case "$PATH:" in "$TOOLS_HOME/bin:"*) ;; *) export PATH="$TOOLS_HOME/bin:$PATH" ;; esac
 }
 tools_first  # (after every PATH line above, the developer tools' stand-in and a release's own folders too)
-kept() { [ -f "$HOME/Library/LaunchAgents/$KEEPER.plist" ]; }  # launchd runs the app (she starts with this Mac)
+kept() { [ -f "$HOME/Library/LaunchAgents/$KEEPER.plist" ] || [ -e "$LOGS/.login-later" ]; }  # launchd runs the app (she starts with this Mac), or will once her first talk is over: open_at_login
 
 app_path() {  # the PATH the app and launchd give vx: this one, each folder once, only folders that exist and are not
   # one window's or one session's own (a shell's per-window entries, temporary folders, which
@@ -3610,7 +3708,7 @@ helper() {  # the app, built once and again only when its source changed (a new 
   <key>NSBonjourServices</key><array><string>_viventium._tcp</string><string>_viventium._udp</string></array>
   <key>NSCalendarsFullAccessUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
   <key>NSCalendarsUsageDescription</key><string>Viventium AI reads your coming events so it knows your days ahead.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Viventium AI uses your microphone when you turn on voice in a conversation or the menu bar.</string>
+  <key>NSMicrophoneUsageDescription</key><string>So you can talk with Viventium AI. It listens while Talk, Quiet or Listen is on.</string>
 </dict></plist>
 EOF
   codesign "${sign[@]}" "$APP" >>"$LOGS/menubar-build.log" 2>&1 || return 1
@@ -3665,7 +3763,7 @@ autostart() {  # autostart on|off: launchd (yours, in ~/Library/LaunchAgents) ru
   local plist="$HOME/Library/LaunchAgents/$KEEPER.plist" open=""
   # While her app is open, Settings' switch changes the file alone, as open_at_login does: macOS reads it at the next login,
   # and the copy that is open, her window with it, stays. (on, where it is on already, starts the login copy afresh: a repair)
-  case "${1:-}" in on|off) if app_open; then open=yes; fi ;; esac
+  case "${1:-}" in on|off) rm -f "$LOGS/.login-later"; if app_open; then open=yes; fi ;; esac
   case "${1:-}" in
     on) if [ -n "$open" ] && ! kept; then
         rm -f "$LOGS/autostart.off"
@@ -3685,12 +3783,23 @@ autostart() {  # autostart on|off: launchd (yours, in ~/Library/LaunchAgents) ru
       if [ -z "$open" ]; then launchctl bootout "gui/$(id -u)/$KEEPER" 2>/dev/null || true; fi
       rm -f "$plist"; [ -n "$open" ] || menubar start
       echo "Autostart off." ;;
-    plist) cat <<EOF
+    plist)  # (macOS's note about this file says who signed the program it names, and of a file nobody signed its name: so it
+      # names a script with the app's name, which becomes her program at once. With the app gone, in the Bin, it looks for it
+      # for five minutes (a disk comes later, an update takes the app away for a moment) and ends well: launchd starts it
+      # again at every other end. A source checkout names the program itself: its logs may lie in Documents, where launchd
+      # may not read a script, and nobody is asked)
+      local named="$LOGS/Viventium AI" runs="$APP/Contents/MacOS/Viventium"
+      if [ -n "${RELEASE:-}" ] && [[ "$APP" != *[\"\$\`\\]* ]] && { printf '#!/bin/sh\ni=0; while [ ! -x "%s" ] && [ $i -lt 60 ]; do sleep 5; i=$((i+1)); done\n[ -x "%s" ] || exit 0\nexec "%s" "$@"\n' "$runs"{,,} >"$named.new" &&
+          chmod 755 "$named.new"; } 2>/dev/null; then
+        # (the same words again leave the file as it is: macOS may tell about a changed one)
+        if cmp -s "$named.new" "$named" && [ -x "$named" ]; then rm -f "$named.new" || true; else mv -f "$named.new" "$named" 2>/dev/null || named="$runs"; fi
+      else named="$runs"; fi
+      cat <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$KEEPER</string>
-  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/Viventium</string><string>$ROOT</string><string>--keep</string></array>
+  <key>ProgramArguments</key><array><string>$named</string><string>$ROOT</string><string>--keep</string></array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
   <key>ProcessType</key><string>Interactive</string>
@@ -3700,24 +3809,35 @@ autostart() {  # autostart on|off: launchd (yours, in ~/Library/LaunchAgents) ru
 </dict></plist>
 EOF
       ;;
-    *) if [ -f "$plist" ]; then echo "autostart: on"; else echo "autostart: off (./vx autostart on)"; fi ;;
+    *) if kept; then echo "autostart: on"; else echo "autostart: off (./vx autostart on)"; fi ;;
   esac
 }
 
-open_at_login() {  # the app opens at login by itself, set at the end of its first start and of an update, unless you
+open_at_login() {  # open_at_login [now]: the app opens at login by itself, set at the end of its first start and of an update, unless you
   # switched that off (logs/autostart.off; or logs/keep.log: launchd ran her here once, and an older release took its file
   # away). Only the file is written: macOS reads it at the next login, so no second copy of the open app starts now. Until
   # then the open app itself runs ./vx keep (tools/menubar/main.swift keepsMeanwhile).
-  local plist="$HOME/Library/LaunchAgents/$KEEPER.plist" named
+  local plist="$HOME/Library/LaunchAgents/$KEEPER.plist" named script=""
   [ -n "${RELEASE:-}" ] && [ -z "${VX_APP:-}" ] && [ -x "$APP/Contents/MacOS/Viventium" ] || return 0
   if [ -e "$LOGS/autostart.off" ]; then return 0; fi
   # (a file that names a program gone since, a copy opened from its disk image or macOS's temporary one, is written again,
   # whether or not launchd ran her once; keep.log with no file at all is an off chosen in an older release, and stays)
   named="$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$plist" 2>/dev/null)" || named="$plist"
+  [ "$named" != "$LOGS/Viventium AI" ] || script=yes
+  [ -z "$script" ] || named="$(sed -n 's/^exec "\(.*\)" "\$@"$/\1/p' "$named" 2>/dev/null)" || named=""  # (autostart plist)
   if kept; then
-    if [ -e "$named" ]; then return 0; fi
+    if [ -e "$named" ]; then  # (the login file stays; the script it names, as an earlier release wrote it, becomes this release's)
+      if [ -n "$script" ] && [ "$named" = "$APP/Contents/MacOS/Viventium" ]; then autostart plist >/dev/null || true; fi
+      return 0
+    fi
   elif [ -e "$LOGS/keep.log" ]; then return 0
   fi
+  # (macOS lays a note over the corner of the screen as soon as the file is there: in the app's first setup and the quarter of an
+  # hour behind it that was over her first talk. It is written then by the open app's own look, keep, or as she is quit, down)
+  if [ "${1:-}" != now ] && { app_first_start || [ -n "$(find "$LOGS/.first-ready" -mmin -15 2>/dev/null)" ]; }; then
+    touch "$LOGS/.login-later"; return 0
+  fi
+  rm -f "$LOGS/.login-later"
   { mkdir -p "$HOME/Library/LaunchAgents" && autostart plist >"$plist.new" && mv -f "$plist.new" "$plist"; } 2>/dev/null ||
     echo "  Opening at login could not be set (Settings, This Mac sets it)."
 }
@@ -3741,6 +3861,26 @@ nothing_here() {  # certain without her Python: no program of a subscription, no
   done
 }
 
+claude_here() {  # ...and where Claude's program is here, it says itself whether this Mac is signed in to a plan (a key of theirs is none).
+  # Its row is on at once then, as settings will say it; of the others nothing is known yet, and they stay as they stand. (A Mac
+  # that had her before: what was turned off there only settings read)
+  local said
+  [ -f "$LOGS/.first-run" ] && [ -n "$(type -P claude)" ] || return 1
+  said=$(perl -e 'alarm shift; exec @ARGV' "${CLAUDE_SECONDS:-20}" claude auth status </dev/null 2>/dev/null) || return 1
+  [[ "$said" =~ \"loggedIn\":\ *true ]] && [[ "$said" =~ \"authMethod\":\ *\"claude\.ai\" ]] || return 1
+  [ ! -e "$LOGS/.choosing" ] || return 1  # (one was switched meanwhile: it stands as it was put, python_comes)
+  sed -E -e 's/"connect": "[a-z_]+"/&, "checking": true/g' -e 's/("connect": "claude"), "checking": true/\1, "installed": true, "signedIn": true, "signingIn": false, "use": {"id": "anthropic", "line": "plan"}/' \
+    "$APP/Contents/Resources/SetupAccounts.json"
+}
+
+python_comes() {  # a switch or a key of a first setup's first seconds waits for her Python, which is on its way then (first_part)
+  local left=240
+  [ -f "$LOGS/.first-run" ] && [ ! -x "$ROOT/.venv/bin/python" ] || return 0
+  touch "$LOGS/.choosing"
+  until "$ROOT/.venv/bin/python" -c 'import httpx' 2>/dev/null || [ "$left" = 0 ]; do left=$((left - 1)); sleep 0.5; done
+  rm -f "$LOGS/.choosing"
+}
+
 subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the subscriptions this Mac's tools can use, one line each ("claude
   # signed-in", "codex signed-out"; one whose tool is not here is not listed), for the app's sign-in logos; with a name,
   # that provider's own sign-in started (its tool opens the browser; nothing is kept here)
@@ -3751,8 +3891,9 @@ subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the su
     { [ "$1" = claude ] || [ "$1" = codex ]; } && [ -x "$ROOT/.venv/bin/python" ] || return 1
     exec env -u VX_FROM_APP "$ROOT/.venv/bin/python" -IBS "$ROOT/core/downloads.py" "$1" >/dev/null 2>>"$LOGS/setup.log"
   fi
+  # chatgpt_mind|grok_mind --another: with another account than the one that is on, whose plan cannot chat (setup's window)
   # Reject unsupported actions before any sign-in can open.
-  if [ "$#" -gt 1 ]; then
+  if [ "$#" -gt 1 ] && ! { [ "$#" -eq 2 ] && [ "$2" = --another ] && { [ "$1" = chatgpt_mind ] || [ "$1" = grok_mind ]; }; }; then
     [ "$#" -eq 2 ] && [ "$2" = --cancel ] && [ -x "$ROOT/.venv/bin/python" ] || return 1
     case "$1" in
       chatgpt_mind) (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.chatgpt_sign_in cancel) ;;
@@ -3768,7 +3909,7 @@ subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the su
     load_profile "${active:-local}" assess
     mine "$LOGS/sign-in.log"
     if [ "$1" = grok_mind ]; then grok_ahead >/dev/null 2>>"$LOGS/setup.log" & fi
-    (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-connect "$1" 2>>"$LOGS/sign-in.log")
+    (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-connect "$@" 2>>"$LOGS/sign-in.log")
     return
   fi
   if [ -d "$ROOT/tools/harnesses/preferred" ]; then
@@ -4075,9 +4216,28 @@ first_part() {  # the first start of all: what the look for accounts and a sign-
   tool_ready uv || brewed
   progress "Viventium AI's parts"
   # (--inexact: one that goes on after a stop takes away nothing that is already there. Cut in its first moment it stands
-  # without pyvenv.cfg, and uv would refuse it each time, or fill another Python: that is written first, as xperfect_env does)
-  fetching "her Python parts" sh -c 'cd "$1" && { [ ! -d .venv ] || [ -s .venv/pyvenv.cfg ] || uv venv --allow-existing --quiet .venv; } &&
+  # without pyvenv.cfg, and uv would refuse it each time, or fill another Python: that is written first, as xperfect_env does.
+  # All of them on their way already, from a try before: these few are there, and nothing waits for the rest)
+  running first-parts || fetching "her Python parts" sh -c 'cd "$1" && { [ ! -d .venv ] || [ -s .venv/pyvenv.cfg ] || uv venv --allow-existing --quiet .venv; } &&
     uv sync --locked --inexact --only-group sign-in --compile-bytecode --quiet' sh "$ROOT"
+}
+
+python_parts() {  # all of her Python parts (what tests alone use comes with a checkout, never with a release: as an update has it,
+  # update-prepare)
+  # (asked for while another brings them, uv waits for that one: as long as a slow line takes, not the 5 minutes it has by itself)
+  (cd "$ROOT" && UV_LOCK_TIMEOUT=3600 uv sync --locked $([ -n "${RELEASE:-}" ] || echo "--group test") --compile-bytecode --quiet)
+}
+
+parts_beside() {  # the app's first setup: they come beside the system tools, not behind them (uv is all they need), and her
+  # libraries are loaded from the moment they are there (load_libraries). setup asks for the same parts at its own place: uv lets
+  # one at a time work on them, so it finds them whole, waits for the rest, or brings them itself where this did not end well.
+  if app_first_start; then start first-parts - "$ROOT/vx" first-parts "$PROFILE" || true; fi
+}
+
+load_libraries() {  # ...once in a setup (one cut short is no such time): again they would only take the processor from her start
+  if app_first_start && [ ! "$LOGS/.first-loaded" -nt "$LOGS/.first-conversation-pending" ]; then
+    start first-load - "$ROOT/vx" first-load "$PROFILE" || true
+  fi
 }
 
 tools_install() {  # this release's set, installed beside the one she uses, which stays as it is. pixi (one pinned program)
@@ -4246,6 +4406,22 @@ claude_later() {  # Claude's program too, on a small Mac: no start waits for a p
 server_later() {  # The model server too, where only her memory runs on it (a small Mac with her mind and Workers online).
   [ ! -x "$OLLAMA_BIN" ] && [ -n "${SMALL_MAC_TIER:-}" ] && [ "${QUEEN:-}" != ollama ] && [ "${QUEEN_FALLBACK:-}" != local ] &&
     [ "${WORKERS:-}" != local ] && [ -z "${WORKERS_LOCAL:-}" ] && { [ "${MEMORY_EMBED:-}" != off ] || auxiliary_memory; }
+}
+
+workers_later() {  # a subscription connected in its own program while she runs joins her Workers (settings/service.workers_later):
+  # looked for once an hour. She takes on whoever joined, however it was found, when nobody has talked with her for ten
+  # minutes, and never before a first conversation. (At this job's own priority: the start it leads to keeps it.)
+  local said look=0 was; said="$(data_path state/core/conversation.jsonl)"
+  sleep 600
+  while :; do
+    if setup_over && [ -z "$(find "$said" -mmin -10 2>/dev/null)" ] &&
+        { [ "$SECONDS" -ge "$look" ] || { [ -e "$LOGS/.workers-wait" ] && [ -s "$said" ]; }; }; then
+      "$ROOT/vx" settings workers-later quiet || true
+      look=$((SECONDS + 3600))
+    fi
+    was=$SECONDS; sleep 60
+    [ $((SECONDS - was)) -lt 120 ] || sleep 600  # (this Mac slept: whoever opened it may want to talk with her)
+  done
 }
 
 setup_later() {  # What her first reply does not wait for, got in the background once she is up. Each download goes on from
@@ -4518,13 +4694,11 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   # (compiled at install, --compile-bytecode in every uv sync here: vx runs her with PYTHONDONTWRITEBYTECODE=1, so a
   # part never compiled is compiled again by every process at every start, and her call process can then use much of
   # LiveKit's 10 s to start; compiled once here, it costs some disk space and a few seconds of setup)
-  # (what tests alone use comes with a checkout, never with a release: as an update has it, update-prepare)
-  fetching "her Python parts" sh -c 'cd "$1" && shift && uv sync --locked "$@" --compile-bytecode --quiet' sh "$ROOT" \
-    $([ -n "${RELEASE:-}" ] || echo "--group test")
+  fetching "her Python parts" python_parts
   look_at_signin
   # The app's first setup: her start loads these libraries, and macOS checks each one the first time. Done from here on,
   # beside what still downloads: after it all it came with the sign-in, and she loaded for 22 s instead of 9.
-  if app_first_start; then start first-load - "$ROOT/vx" first-load "$PROFILE" || true; fi
+  running first-parts || load_libraries  # (its own next step)
   if [ "${1:-}" != background ] && { [ "${STT:-off}" != off ] || [ "${STT_AUTO:-}" = 1 ]; }; then
     python3 "$ROOT/core/downloads.py" hearing || download_failed "Hearing" "$?"
   fi
@@ -4543,14 +4717,29 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   mkdir -p "$(data_path "call/ui")"
   if [ -f "$(data_path "call/ui/.env.local")" ]; then sed -i '' -e '/^LIVEKIT_API_KEY=devkey$/d' -e '/^LIVEKIT_API_SECRET=secret$/d' "$(data_path "call/ui/.env.local")"; \
   else printf 'LIVEKIT_URL=ws://127.0.0.1:7880\nAGENT_NAME=\n' > "$(data_path "call/ui/.env.local")"; fi
+  if running first-engine; then progress "the Workers' manager"; fi
+  workers_files || exit $?
+  if [ -n "${SMALL_MAC_TIER:-}" ]; then touch "$LOGS/.setup-done.$PROFILE"
+  else touch "$LOGS/.setup-done.local" "$LOGS/.setup-done.hybrid" "$LOGS/.setup-done.cloud"; fi
+  printf 'profiles\n' > "$LOGS/.setup-done"
+  ${timed:-:} "setup done"
+  echo "Setup done."
+}
+
+workers_files() (  # her Workers' files, whole, and the settings of both their places. One at a time: who comes second waits, then
+  # finds them made. A lock ends with its process, and what was cut short is made again.
+  exec 9>>"$LOGS/.workers-files"
+  /usr/bin/perl -MFcntl=:flock -e 'open(my $l, ">&=", 9) or die $!; flock($l, LOCK_EX) or die $!' || exit 1
   prepare_xperfect
+  local kind state part
   for kind in local cloud; do
-    state="$(data_path "brain/state-$kind")"
-    [ -f "$state/config.json" ] && continue
+    state="$(data_path "brain/state-$kind")" part="$(data_path "brain/.state-$kind.part")"
+    [ ! -f "$state/config.json" ] || [ -e "$part" ] || continue
+    { mkdir -p "${part%/*}" && : >"$part"; } || exit 1  # (the doctor's own file is there long before it is whole)
     ${timed:-:} "the Workers' own settings: $kind"
     "$ROOT/brain/xperfect/xperfect" doctor --state-dir "$state" --api-port "$(xp_ports "$state" api)" --ui-port "$(xp_ports "$state" ui)" \
       --mcp-port "$(xp_ports "$state" mcp)" >/dev/null 2>&1 || true
-    ONLINE_MODELS="$(online_models)" python3 - "$state/config.json" "$kind" "$ROOT" "$(data_path brain/codex-home-local)" <<'EOF'
+    ONLINE_MODELS="$(online_models)" python3 - "$state/config.json" "$kind" "$ROOT" "$(data_path brain/codex-home-local)" <<'EOF' || exit 1
 import json, os, sys
 path, kind, root, codex = sys.argv[1:]
 c = json.load(open(path))
@@ -4571,14 +4760,10 @@ with open(path + ".tmp", "w", opener=lambda p, f: os.open(p, f, 0o600)) as h:
     json.dump(c, h, indent=2); h.write("\n")
 os.replace(path + ".tmp", path)
 EOF
-    (umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(18))" > "$state/unlock-password")
+    (umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(18))" > "$state/unlock-password") || exit 1
+    rm -f "$part"
   done
-  if [ -n "${SMALL_MAC_TIER:-}" ]; then touch "$LOGS/.setup-done.$PROFILE"
-  else touch "$LOGS/.setup-done.local" "$LOGS/.setup-done.hybrid" "$LOGS/.setup-done.cloud"; fi
-  printf 'profiles\n' > "$LOGS/.setup-done"
-  ${timed:-:} "setup done"
-  echo "Setup done."
-}
+)
 
 case "${1:-}" in
   update-signals)
@@ -4621,6 +4806,7 @@ case "${1:-}" in
       uv pip install --python "$VX_UPDATE_ENVS/media/bin/python" -r "$ROOT/tools/media/requirements.txt"
       mkdir -p "$ROOT/tools/media"; rm -rf "$ROOT/tools/media/.venv"; ln -s "$VX_UPDATE_ENVS/media" "$ROOT/tools/media/.venv"
     fi
+    node --version >/dev/null  # (her page runs on it: one that cannot run is met here, while the version in use goes on)
     page_parts
     VX_UPDATE_BUILD=1 build_page "$ROOT/call/ui" "$ROOT/call/ui/node_modules/.bin/next"
     for kind in runtime ui; do
@@ -4673,7 +4859,13 @@ case "${1:-}" in
     stop first-hearing  # (somebody may speak from now on: what is still to come, comes at full speed)
     prepare_hearing ;;
   setup-later) load_profile "${2:?}" check running; setup_later ;;
-  first-load) load_profile "${2:?}" assess; first_load ;;
+  workers-later) workers_later ;;
+  first-load) load_profile "${2:?}" assess; first_load; mine "$LOGS/.first-loaded"; touch "$LOGS/.first-loaded" ;;
+  first-parts) load_profile "${2:?}" assess; python_parts && load_libraries ;;
+  first-engine) load_profile "${2:?}" assess  # (beside the app's first setup: it says nothing, and what it cannot do setup does and says)
+    preparing_later=1; download_failed() { exit "${2:-1}"; }; blocked() { :; }
+    if app_first_start; then timed=time_note; fi
+    workers_files ;;
   first-workers) load_profile "${2:?}" assess
     for kind in runtime ui; do
       [ -n "${VX_HOME:-}" ] && [ -n "$RELEASE" ] || break  # (a checkout's Workers make their own at their start)
@@ -4699,7 +4891,9 @@ case "${1:-}" in
   voice-here) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess; small_voice  # (settings/service.voice_available, before her Python is here)
     if [ "$STT" != off ]; then echo "voice: yes"; else echo "voice: no"; fi ;;
   setup-accounts) preferred_tools || exit 1; load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess
-    if [ ! -x "$ROOT/.venv/bin/python" ] && nothing_here; then cat "$APP/Contents/Resources/SetupAccounts.json"; exit $?; fi
+    if [ ! -x "$ROOT/.venv/bin/python" ]; then
+      if nothing_here; then cat "$APP/Contents/Resources/SetupAccounts.json"; else claude_here; fi; exit $?
+    fi
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-accounts) ;;
   setup) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check
     migrate_setup_marker; shared record; trap 'shared check' EXIT; setup ;;
@@ -4708,7 +4902,8 @@ case "${1:-}" in
   # (--session-ends: the app, as this Mac logs out, restarts or shuts down. Her parts stop, but no rest is marked and
   # Telegram is not told she rests: the keeper brings her back at login. Plain ./vx down is a rest you chose: it stays
   # until ./vx up, the app, or the keeper's first look after this Mac starts again, keep.)
-  down) asked "down${2:+ $2}"; if [ "${2:-}" = --session-ends ]; then down; else touch "$LOGS/stopped"; resting; down; fi ;;
+  down) asked "down${2:+ $2}"; [ ! -e "$LOGS/.login-later" ] || open_at_login now
+    if [ "${2:-}" = --session-ends ]; then down; else touch "$LOGS/stopped"; resting; down; fi ;;
   keep) keep "${2:-}" ;;
   autostart) autostart "${2:-}" ;;
   menubar) menubar "${2:-}" ;;
@@ -4752,6 +4947,7 @@ case "${1:-}" in
   agent-again) shift; load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" check  # (tests: her agent restarts as
     stop agent; keep_log "$LOGS/agent.log"; start_agent "$@" ;;                                    # given, and nobody waits for it)
   settings) shift
+    [ "$*" != "menu apply" ] || python_comes
     if restore_pending; then
       (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.backup status)
     else
@@ -4759,7 +4955,7 @@ case "${1:-}" in
       (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings "$@")
     fi ;;
   subscriptions) shift; subscriptions "$@" ;;
-  first-run-key) load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess
+  first-run-key) python_comes; load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)" assess
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings first-run-key "${2:-OPENAI_API_KEY}" ${3:+"$3"}) ;;
   install) "$ROOT/.venv/bin/python" -m settings install "${2:-}" ;;  # one thing this Mac lacks (a photo, video or language model, a provider's tool): settings/install.py
   test) shift; load_profile "$(cat "$LOGS/profile" 2>/dev/null || echo local)"; sound_check; bench_test "$@" ;;

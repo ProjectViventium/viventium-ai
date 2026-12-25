@@ -9,6 +9,7 @@ reply), asked of the Queen once here (turn_words), never by a list of replies ke
 and routines' replies, and the in-place and late replies, had no such list).
 """
 import asyncio
+import contextlib
 import logging
 import os
 
@@ -104,8 +105,18 @@ def his_turn(ctx: RunContext) -> bool:
         return False
 
 
+def stands(ctx: RunContext) -> None:
+    """Called where a tool has really kept or changed something for them: marked on the reply it runs in, so that "Ask
+    again" is never said behind it when her mind fails after it (brain/queen.mind_silent_words). A refusal or a look marks
+    nothing."""
+    with contextlib.suppress(AttributeError):  # (no reply it runs in: a direct call, as the memory page's own)
+        ctx.speech_handle._stands = True
+
+
 def _note(ctx: RunContext, action: str, receipt: dict) -> None:
     """What the turn log keeps of a change: which, and how many places (never the words themselves)."""
+    if receipt.get("ok") or receipt.get("maybe"):
+        stands(ctx)
     queen = getattr(getattr(ctx, "session", None), "current_agent", None)
     record = getattr(queen, "record", None)
     if callable(record):

@@ -11,7 +11,7 @@ import {
   type useVoiceAssistant,
 } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
-import { keepHere } from '@/app/settings/lib/last';
+import { chosenSince, keepHere } from '@/app/settings/lib/last';
 import { usePhonePresence } from '@/hooks/use-phone-presence';
 import { useSoulWork } from '@/hooks/use-soul-work';
 import { useSpeakerOff } from '@/hooks/use-speaker';
@@ -51,17 +51,18 @@ export function usePresence(): Choice {
         const mine = ++turn;
         window.clearTimeout(again);
         if (document.hidden) return;
+        const asked = Date.now();
+        const older = () => soulBodyPreference.picking() || chosenSince(asked);
         try {
           const reply = await fetch('/api/token/settings?presence=1', { cache: 'no-store' });
           if (reply.status === 403) keepHere(null); // (removed on the Mac: its last settings go from this phone too)
           const told = reply.ok ? await reply.json() : {};
-          // (a face just picked in this phone's Settings is still on its way to the Mac: asked again when it is there)
-          if (mine === turn && !soulBodyPreference.picking()) followSoul(told, true);
+          // (a choice just made in this phone's Settings is still on its way to the Mac: asked again when it is there)
+          if (mine === turn && !older()) followSoul(told, true);
         } catch {
           // Away from the Mac, its last choice stays.
         }
-        if (mine === turn)
-          again = window.setTimeout(look, soulBodyPreference.picking() ? 3000 : 60000);
+        if (mine === turn) again = window.setTimeout(look, older() ? 3000 : 60000);
       };
       read();
       const leave = soulBodyPreference.subscribe(read);
@@ -93,6 +94,8 @@ export function usePresence(): Choice {
       if (document.hidden) return;
       const request = (pending = new AbortController());
       const before = latest;
+      const asked = Date.now();
+      const older = () => soulBodyPreference.picking() || chosenSince(asked);
       try {
         const reply = await fetch('/api/settings?presence=1', {
           cache: 'no-store',
@@ -105,14 +108,15 @@ export function usePresence(): Choice {
         if (value.shown === 'soulface' && latest && latest !== before) value.bands = latest;
         else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
         // (the Mac keeps the face its own window had before it kept one; a phone only follows)
-        const own = soulBodyPreference.picking() ? undefined : followSoul(value);
+        // (a choice made in Settings may still be on its way: on or off, and the face, stay as chosen until it is there)
+        const own = older() ? undefined : followSoul(value);
         if (own) void save(own);
-        setChoice(value);
+        setChoice(chosenSince(asked) ? { ...value, shown: soulBodyPreference.shown() } : value);
       } catch {
         if (!request.signal.aborted && latest === before)
           setChoice((old) => ({ ...old, bands: {} }));
       } finally {
-        if (!request.signal.aborted) later(soulBodyPreference.picking() ? 3000 : undefined);
+        if (!request.signal.aborted) later(older() ? 3000 : undefined);
       }
     }
     function levels(event: Event) {

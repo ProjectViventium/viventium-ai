@@ -34,7 +34,8 @@ const vertexShader = /* glsl */ `
 ${UNIFORMS}
 attribute vec4 aSeed;
 attribute vec3 aHeart;
-uniform float uBreathTail;
+uniform float uBreathTail,uSmall,uSigh;
+uniform vec4 uOwn; // how far along each is: laugh, joy, sigh, sadness
 varying float vAlpha;
 varying float vKind;
 varying float vTone;
@@ -53,7 +54,7 @@ void main(){
   d = rotX(d, sin(uFlow * 0.07 + aSeed.y * 6.2831) * 0.05 * (1.0 - uCoherence * 0.6));
   // A breath rolls up through the strands. The outer dust follows the crest a little later.
   float breath = mix(uBreath, uBreathTail, smoothstep(-0.9, 1.1, d.y + d.x * 0.24));
-  float r = 1.0 + breath * 0.088 + uPulse * 0.34 + (uOpenness - 0.55) * 0.42 - uInward * 0.3 * (0.45 + 0.55 * aSeed.x) - uRest * 0.05;
+  float r = 1.0 + breath * 0.088 + uPulse * 0.34 * (1.0 - uLaugh) + (uOpenness - 0.55) * 0.42 - uInward * 0.3 * (0.45 + 0.55 * aSeed.x) - uRest * 0.05;
   float chaos = ((1.0 - uCoherence) * 0.42 + uTension * 0.3) * (1.0 - uHush * 0.55);
   float n = snoise(d * 1.6 + vec3(0.0, uFlow * 0.3, aSeed.y * 3.0));
   vec3 p = d * (r + n * chaos * 0.55);
@@ -85,8 +86,10 @@ void main(){
   p.y *= 1.0 + uYawn * 0.18;
   p.xz *= 1.0 - uYawn * 0.07;
   p.y -= uYawn * 0.06 * (1.0 + d.y);
-  float current = uVariant < 0.5 ? uEnergized : 0.0;
-  float shower = uVariant < 0.5 ? uSurprise : 0.0;
+  // A small face has room for one clear sign: no thin circuits, and a surprise always bursts.
+  float tiny = step(0.35, uSmall);
+  float current = uVariant < 0.5 ? uEnergized * (1.0 - tiny) : 0.0;
+  float shower = uVariant < 0.5 || tiny > 0.5 ? uSurprise : 0.0;
   float lane = 0.0;
   float bolt = 0.0;
   // A few existing strands braid into four circuits. An incandescent head pulls a longer tail.
@@ -127,7 +130,10 @@ void main(){
     float wave = 1.0 - smoothstep(0.0, 0.56, abs(d.y + 1.4 - uPhase * 2.8));
     p += d * (0.26 * wave * uSurprise + 0.13 * uBurst * aSeed.w);
   } else {
-    p += d * uBurst * (0.3 + aSeed.w) * (kind > 1.5 ? 0.55 : 1.0);
+    // It bursts as far as its picture has room: each grain has its own reach and slows down before the edge.
+    float room = max(0.02, 1.12 + 0.46 * fract(aSeed.w * 7.3 + aSeed.x) - length(p));
+    float flung = uBurst * (1.0 - uSmall) * (0.3 + aSeed.w) * (kind > 1.5 ? 0.55 : 1.0);
+    p += d * room * (1.0 - exp(-flung / room));
   }
   // the heart: a third of its strands gather into a little heart at its core and beat slowly with light from within,
   // while the rest of it draws closer and turns round it; then the heart spirals back out into the body
@@ -135,7 +141,7 @@ void main(){
   vLove = 0.0;
   if (uHeart > 0.001) {
     float core = 1.0 - clamp(length(aHeart.xy - vec2(0.0, -0.04)) / 0.5, 0.0, 1.0);
-    vec3 h = aHeart * (0.46 * (1.0 + uBeat * 0.07)) + vec3(0.0, -0.02, 0.2);
+    vec3 h = aHeart * (0.46 * (1.0 + uSmall) * (1.0 + uBeat * 0.07)) + vec3(0.0, -0.02, 0.2);
     h.xy = rot2(h.xy, uSpiral * 3.6 * (0.65 + core * 0.5));
     vec3 circling = rotY(p * (1.0 - uHeart * 0.14), uHeart * 0.7 + uSpiral * 1.8);
     p = mix(circling, h, uHeart * joins);
@@ -144,6 +150,53 @@ void main(){
   // joy at its peak: a few gold motes drift up and away
   float gilt = step(0.86, fract(aSeed.x * 53.3 + aSeed.y * 7.7)) * uGleam;
   p.y += gilt * fract(aSeed.w * 3.1 + uTime * 0.45) * 0.7;
+  float faint = 0.0;
+  float chance = fract(aSeed.x * 53.3 + aSeed.y * 7.7);
+  if (uLaugh > 0.001) {
+    // a laugh: quick hops, squashed at each landing, thrown to one side and then the other, dying down
+    float beat = sin(uOwn.x * 28.2743);
+    float hop = abs(beat);
+    float land = 1.0 - smoothstep(0.0, 0.5, hop);
+    float ha = uLaugh * (1.0 - 0.45 * uOwn.x);
+    p.xy *= vec2(1.0 + ha * (0.27 * land - 0.08 * hop), 1.0 + ha * (0.13 * hop - 0.36 * land));
+    p.xy = rot2(p.xy, ha * 0.3 * beat);
+    p.y += ha * (0.58 * hop - 0.34);
+  }
+  if (uEnergized > 0.001 && kind < 1.5) {
+    // joy: it rises, and one point in four streams up from it like sparks from a fire
+    float fly = fract(aSeed.w * 3.1 + aSeed.x * 7.0 + uOwn.y * 3.0);
+    float mote = step(0.74, chance) * uEnergized;
+    float high = 0.35 + 0.65 * fract(aSeed.x * 91.3 + aSeed.y * 17.1); // (each spark has a height of its own)
+    float wide = d.x * (0.42 + fly * (0.85 - 0.5 * high)) + 0.07 * sin(fly * 7.0 + aSeed.y * 40.0);
+    vec3 up = vec3(wide, 0.35 - 0.3 * d.x * d.x + 1.2 * high * fly, d.z * 0.3);
+    p *= 1.0 - uEnergized * 0.24;
+    p.y -= uEnergized * 0.42;
+    p = mix(p, up, smoothstep(0.0, 0.5, mote));
+    faint = mote * smoothstep(0.55, 1.0, fly);
+  }
+  float sigh = min(1.0, uSigh * 1.7);
+  if (sigh > 0.001) {
+    // a sigh: one deep breath in, then a long one out: it sinks flat and low
+    float full = smoothstep(0.0, 0.26, uOwn.z) * (1.0 - smoothstep(0.3, 0.56, uOwn.z));
+    float empty = smoothstep(0.32, 0.62, uOwn.z);
+    p *= 1.0 + sigh * (0.3 * full - 0.1 * empty);
+    p.y = p.y * (1.0 - 0.36 * sigh * empty) + sigh * (0.14 * full - 0.5 * empty);
+  }
+  float grief = max(0.0, uSad - uSigh);
+  if (grief > 0.001) {
+    // sadness: it hangs like a drop, narrow above and heavy below, and tears fall from it one after another
+    p.xz *= 1.0 - grief * 0.42 * smoothstep(-0.35, 1.0, d.y);
+    p *= 1.0 - 0.2 * grief;
+    p.y -= grief * 0.2 * smoothstep(0.6, -1.0, d.y);
+    if (kind < 1.5 && chance > 0.88) {
+      float third = floor(fract(chance * 91.7) * 3.0);
+      float fall = fract(uOwn.w * 3.0 + third * 0.37);
+      vec3 tear = vec3((third - 1.0) * 0.42, -0.8 - 0.55 * fall * fall, 0.3) + d * vec3(0.075, 0.13, 0.075);
+      float formed = smoothstep(0.0, 0.4, grief);
+      p = mix(p, tear, formed);
+      faint = formed * smoothstep(0.75, 1.0, fall);
+    }
+  }
   // the hand parts the material: stars and dust give most, strands hold together a little more
   p += handForce(p, kind > 0.5 ? 1.15 : 0.9);
   // limited: one side dims, the same sign on every body
@@ -166,7 +219,7 @@ void main(){
   vGlow = band * uInner * 0.9 + crackle * 1.25 + uBeat * vLove * (1.0 - clamp(length(aHeart.xy) / 0.5, 0.0, 1.0)) * 1.1;
   float glint = smoothstep(0.89, 1.0, crest) * (0.17 + breath * 0.15);
   vGlow += (glint + max(0.0, voice * 0.44 + ear * 0.22)) * (1.0 - vLove) * (1.0 - uRest * 0.6) * (1.0 - step(0.5, kind));
-  vAlpha *= 1.0 - vLove * 0.35 - uHeart * (1.0 - joins) * 0.25;
+  vAlpha *= (1.0 - vLove * 0.35 - uHeart * (1.0 - joins) * 0.25) * (1.0 - min(1.0, faint));
   vAlpha *= 1.0 - 0.47 * current - 0.09 * lane + bolt * 0.23;
   vCharge = bolt;
   vGold = gilt;
@@ -241,7 +294,9 @@ export function create(THREE, { count = 9000 } = {}) {
   geometry.setAttribute('aSeed', new THREE.BufferAttribute(seeds, 4));
   geometry.setAttribute('aHeart', new THREE.BufferAttribute(heartSamples(count, 9), 3));
   const uniforms = makeUniforms(THREE);
-  uniforms.uBreathTail = { value: 0 };
+  for (const name of ['uBreathTail', 'uSmall', 'uSigh']) uniforms[name] = { value: 0 };
+  uniforms.uOwn = { value: new THREE.Vector4() };
+  const eased = { uLaugh: 0, uEnergized: 0, uSigh: 0, uSad: 0 };
   const material = new THREE.ShaderMaterial({
     uniforms,
     vertexShader,
@@ -258,6 +313,17 @@ export function create(THREE, { count = 9000 } = {}) {
     uniforms,
     update(frame, env) {
       applyParticles(uniforms, frame, env);
+      uniforms.uSmall.value =
+        1 - Math.min(1, (env.viewH ?? 300 * env.pixelRatio) / (300 * env.pixelRatio));
+      uniforms.uSigh.value = frame.sigh ?? 0;
+      // One reaction gives way to the next within a few frames: the old one keeps its place while it goes.
+      Object.keys(eased).forEach((name, i) => {
+        const now = uniforms[name].value;
+        const mine = name === 'uSad' ? now > uniforms.uSigh.value : now > 0;
+        if (mine) uniforms.uOwn.value.setComponent(i, uniforms.uPhase.value);
+        eased[name] += (now - eased[name]) * (env.reduced ? 1 : 1 - Math.exp(-env.dt / 0.08));
+      });
+      for (const name in eased) uniforms[name].value = eased[name];
       const tail = uniforms.uBreathTail;
       tail.value += (frame.breath - tail.value) * (env.reduced ? 1 : 1 - Math.exp(-env.dt / 0.46));
       material.blending = env.dark ? THREE.AdditiveBlending : THREE.NormalBlending;

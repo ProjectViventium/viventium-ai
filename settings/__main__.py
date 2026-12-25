@@ -24,9 +24,9 @@ elif action == "first-run-key":  # the native window, before the page is running
 elif action == "setup-accounts":
     print(json.dumps(service.setup_accounts(os.environ)))
 elif action == "setup-connect":
-    if len(sys.argv) != 3:
+    if sys.argv[3:] not in ([], ["--another"]) or len(sys.argv) < 3:
         sys.exit(1)
-    state = service.setup_connect(sys.argv[2])
+    state = service.setup_connect(sys.argv[2], another=bool(sys.argv[3:]))
     if sys.argv[2] == "chatgpt_mind":
         print(json.dumps({"state": state}))
     else:
@@ -48,10 +48,14 @@ elif action == "keep-models":  # (vx, before a start: 0 when it wrote a line thi
     late = sys.argv[2:3] == ["late"]  # (the first setup, right before she starts)
     if late:
         service.hear_late()
-    joined = late and service.join_workers()
+    joined = service.join_workers() if late else service.look_for_workers()
     sys.exit(0 if service.keep_models() or joined else 1)
 elif action == "join-workers":  # (the first setup's window, she being ready: an account connected meanwhile)
-    service.join_workers()
+    service.join_workers(up=True)
+elif action == "workers-later":  # (one connected since: behind a look at Settings, and by itself in a quiet hour)
+    service.workers_later(sys.argv[2:3] == ["quiet"])
+elif action == "account-off":  # (vx first_choice: 0 when this Mac's own sign-in is switched off in Accounts)
+    sys.exit(0 if sys.argv[2] in service.turned_off() else 1)
 elif action == "setup-mind":
     sys.exit(0 if service.setup_mind(os.environ) else 1)
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)

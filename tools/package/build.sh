@@ -102,7 +102,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>NSDocumentsFolderUsageDescription</key><string>Viventium AI keeps what it learns about you here, in a folder called Life. What it reads here can go to the AI you connect, so it gets to know you.</string>
   <key>NSDesktopFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent work on your Desktop, to help you pick up where you left off. What it reads here can go to the AI you connect.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent notes and files, to know what you are working on. What it reads here can go to the AI you connect.</string>
-  <key>NSMicrophoneUsageDescription</key><string>Viventium AI uses your microphone when you turn on voice in a conversation or the menu bar.</string>
+  <key>NSMicrophoneUsageDescription</key><string>So you can talk with Viventium AI. It listens while Talk, Quiet or Listen is on.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>

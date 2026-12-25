@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTheme } from 'next-themes';
 import {
   AudioLines,
@@ -18,15 +18,20 @@ import {
   Sun,
   Zap,
 } from 'lucide-react';
+import { type FaceSize, readFaceSize, saveFaceSize } from '@/components/app/conversation-state';
 import { prepareArt } from '@/lib/soul-art';
-import { SOUL_BODIES, type SoulBody, takeAway, useSoulBody } from '@/lib/soul-choice';
+import { SOUL_BODIES, type SoulBody, holdFace, takeAway, useSoulBody } from '@/lib/soul-choice';
 import { soulView } from '@/lib/soul-signals';
 import { isSheet } from '@/lib/soul/art-format.js';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
 import type { Settings } from '../lib/api';
 import type { Save } from './choices';
+import { Segmented } from './glass';
 import './soul-choice.css';
 
+type Standing = HTMLCanvasElement & {
+  portrait?: (into: HTMLCanvasElement, body: SoulBody, art?: string) => boolean;
+};
 type Preview = Awaited<ReturnType<typeof import('@/lib/soul/presence').mount>>;
 const feelings = [
   ['love', 'Love', Heart],
@@ -112,6 +117,30 @@ function Shape({ body }: { body: SoulBody }) {
   );
 }
 
+// How much of the conversation's window the face takes. This window keeps it, as the conversation's own page does.
+export function SoulSize() {
+  const [size, setSize] = useState<FaceSize>(readFaceSize);
+  return (
+    <div className="vs-soul-size">
+      <span>Size in the conversation</span>
+      <Segmented<FaceSize>
+        label="Size in the conversation"
+        size="sm"
+        value={size}
+        options={[
+          { id: 'auto', name: 'Auto' },
+          { id: 'large', name: 'Large' },
+          { id: 'small', name: 'Small' },
+        ]}
+        onChange={(next) => {
+          setSize(next);
+          saveFaceSize(next);
+        }}
+      />
+    </div>
+  );
+}
+
 export function SoulChoice({ settings, save }: { settings: Settings; save: Save }) {
   const [body, choose, art] = useSoulBody();
   const picker = useRef<HTMLInputElement>(null);
@@ -152,8 +181,15 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
   const [failed, setFailed] = useState(false);
   const [take, play] = useState<{ id: Sample }>();
   const playing = take?.id;
-  const latest = useRef({ body, theme, art });
-  latest.current = { body, theme, art };
+  const latest = useRef({ body, theme, art, bands: soulView(settings).bands });
+  latest.current = { body, theme, art, bands: soulView(settings).bands };
+  const still = useRef<HTMLCanvasElement>(null);
+  // Her picture at once, as she stands in the conversation behind this page. Her own face here takes its place.
+  useLayoutEffect(() => {
+    const { body, art } = latest.current;
+    const talk = document.querySelector<Standing>('.vx-room canvas[data-body]');
+    if (talk?.portrait?.(still.current!, body, art)) still.current!.dataset.there = '';
+  }, []);
 
   useEffect(() => {
     if (failed) return;
@@ -231,7 +267,11 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
         }
         ref={host}
       >
-        {failed && 'Preview unavailable.'}
+        {failed ? (
+          'Preview unavailable.'
+        ) : (
+          <canvas ref={still} className="vs-soul-still" aria-hidden />
+        )}
       </div>
       <div className="vs-soul-controls">
         <input
@@ -255,11 +295,14 @@ export function SoulChoice({ settings, save }: { settings: Settings; save: Save 
                   checked={id === body}
                   onChange={() => {
                     setError('');
+                    delete still.current?.dataset.there; // (another face was chosen: the picture of the old one goes)
                     choose(id);
-                    save({ face: id }, (s) => ({
-                      ...s,
-                      presence: { ...s.presence, face: id },
-                    }));
+                    holdFace(
+                      save({ face: id }, (s) => ({
+                        ...s,
+                        presence: { ...s.presence, face: id },
+                      }))
+                    );
                     setFailed(false);
                   }}
                 />

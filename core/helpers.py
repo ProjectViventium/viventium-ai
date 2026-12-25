@@ -28,7 +28,7 @@ openai: the OpenAI mind's Responses endpoint and key, when you chose that key fo
     explicit helper endpoint; a key saved and chosen for nothing is never asked ("not_chosen").
 chatgpt_plan: Light's selected ChatGPT grant, inside an attended turn. With ChatGPT alone nothing else is asked of anyone:
     her feelings after a turn and the summary of a talk wait for another subscription (available() is False).
-xai_plan: Light's own Grok sign-in.
+xai_plan: Light's own Grok sign-in. A quick check asks there the model her chat runs on, so it is no slower than her words.
 mac: this Mac's helper server.
 """
 import asyncio
@@ -343,6 +343,8 @@ def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = 
     deadline = time.monotonic() + wait
     from core import accounts
     chain = routes(fast) if only is None else [route for route in routes(fast) if route in only]
+    if fast and not think and not effort and os.environ.get("QUEEN") == "xai_plan" and (hers := os.environ.get("QUEEN_MODEL")):
+        chain = [(kind, hers if kind == "xai_plan" else model) for kind, model in chain]
     sign_ins = accounts.during_question(_sign_ins, default=[""]) if any(_uses_sign_ins(k) for k, _ in chain) else [""]
     order = _steps(chain, sign_ins)
     for kind, model, account, end in _timed_steps(order, deadline, reserve_mac=True):
@@ -511,13 +513,14 @@ def _chatgpt_sync(model, messages, max_tokens, wait, json_out, think, _fast, eff
     return asyncio.run(_chatgpt(model, messages, max_tokens, wait, json_out, think, effort))
 
 
-async def _chatgpt(model, messages, max_tokens, wait, json_out, think, effort):
+async def _chatgpt(model, messages, max_tokens, wait, json_out, think, effort, purpose="helpers"):
+    """purpose: whose admission this ask goes under: their turn's (a helper), or one of its own (brain/first_look)."""
     from core import chatgpt_authorization as auth, chatgpt_responses
     from livekit.agents import APIError
 
     values = _openai_request(model, messages, max_tokens, json_out, think, effort)
     try:
-        async with asyncio.timeout(wait), chatgpt_responses.client(purpose=auth.Purpose.HELPERS) as client:
+        async with asyncio.timeout(wait), chatgpt_responses.client(purpose=auth.Purpose(purpose)) as client:
             stream = await client.responses.create(**values, timeout=wait)
             async with stream:
                 parts = [event.delta async for event in stream if event.type == "response.output_text.delta"]
@@ -560,10 +563,9 @@ async def _grok(model, messages, max_tokens, wait, json_out, think, effort="", t
               "reasoning": {"effort": "low" if effort in QUICK else effort or "low"}}
 
     async def nothing_if_off() -> None:
-        try:
-            off = await asyncio.wait_for(asyncio.to_thread(turned_off, sign_in.NEEDS), 2.0)
-        except asyncio.TimeoutError:
-            off = True  # (not read in time: nothing is sent)
+        off = await asyncio.to_thread(turned_off, sign_in.NEEDS, timeout=wait, late=None)
+        if off is None:  # (nothing is sent, and it is late: never a sign-in that is gone)
+            raise Unavailable("timeout")
         if off:
             raise Unavailable("auth", lasting=True)
 

@@ -1,21 +1,30 @@
 import { useState } from 'react';
+import { EARS_MS } from '@/lib/native-call';
 import { SAY } from '@/lib/start-call';
 import { useLate } from './use-late';
 
-// Her parts change in about a minute (an update, a restart), and she is back in this page by herself.
-const AWAY_MS = 90_000;
 const FIRST_MS = 10_000;
-const BY_ITSELF: string[] = [SAY.waiting, SAY.starting, SAY.failed, SAY.again, SAY.updating];
+const BY_ITSELF: string[] = ['', SAY.waiting, SAY.starting, SAY.failed, SAY.again, SAY.updating];
 
-/** What is seen while she is not here: `late`, that it takes long, and `quiet`, that what the page would say needs nobody
- * and is not said yet. The conversation stands and what is typed goes to her by itself, so a page that was with her before
- * speaks only once she has been away longer than that. `keeps`, as it was while she was here: not so while they talk, for
- * the microphone goes off with the room, and why is said as soon as at a first opening. `away`: behind a closed window,
- * where nobody waits. A window that opens with a start of hers behind it (vivStarts) is as one that was with her: the last of
- * the conversation stands in it already. */
-export function useJoining(ready: boolean, away: boolean, problem = '', keeps = true) {
-  const [been, setBeen] = useState(() => typeof window !== 'undefined' && !!window.vivStarts);
-  if (ready && been !== keeps) setBeen(keeps);
-  const late = useLate(!ready && !away, been ? AWAY_MS : FIRST_MS);
-  return { late, quiet: been && !late && BY_ITSELF.includes(problem) };
+/** What is seen while she is not here. She comes to the page by herself, and what is typed or said meanwhile goes to her, so
+ * nothing is said of it (`quiet`) and there is nothing to press: for as long as a tap on Talk waits for her (EARS_MS), and as
+ * long as the app says that a start of hers is at work (vivStarts). After that, `says` tells it, with the one thing to do where its button
+ * is there (`button`; a problem has to be known for it too). `keeps`: not so on a phone, nor where a talk loses its microphone with
+ * the room. `away`: behind a closed window, where nobody waits. */
+export function useJoining(
+  ready: boolean,
+  away: boolean,
+  problem = '',
+  keeps = true,
+  button = true
+) {
+  const [kept, setKept] = useState(keeps);
+  if (ready && kept !== keeps) setKept(keeps);
+  const late = useLate(!ready && !away, kept ? EARS_MS : FIRST_MS);
+  const comes = BY_ITSELF.includes(problem);
+  const starts = typeof window !== 'undefined' && !!window.vivStarts;
+  const quiet = kept && comes && (!late || starts);
+  const gone = kept && comes && button && !!problem && problem !== SAY.updating;
+  const known = problem && problem !== SAY.waiting;
+  return { late: late && !quiet, quiet, says: gone ? SAY.lost : known ? problem : SAY.failed };
 }

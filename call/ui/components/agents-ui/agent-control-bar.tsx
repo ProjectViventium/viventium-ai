@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
-import { Track } from 'livekit-client';
+import { type LocalAudioTrack, Track } from 'livekit-client';
 import {
   ArrowUp,
   Loader,
@@ -36,6 +36,7 @@ import { useConversationDraft } from '@/components/app/conversation-draft';
 import { HEARING_COMES, cannotHear, useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
+import { Tip } from '@/components/ui/tooltip';
 import {
   type UseInputControlsProps,
   useInputControls,
@@ -44,10 +45,9 @@ import {
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { type FirstWords, firstWords } from '@/lib/first-words';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
-import { meantOn, wishMicrophone } from '@/lib/microphone-wish';
+import { cameOnByItself, meantOn, wishMicrophone, wishedOn } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
-  EARS_MS,
   type InlineDial,
   KEPT_MS,
   TOO_LATE,
@@ -56,11 +56,12 @@ import {
   inlineCalls,
   nativeCall,
   noVoice,
+  stands,
   whenHere,
 } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
-import { StartProblem } from '@/lib/start-call';
+import { StartProblem, macWindow } from '@/lib/start-call';
 
 // Their phone's own bar (a narrow row): the same three modes, the third one short.
 const PHONE_MODES = [
@@ -106,7 +107,7 @@ const MOTION_PROPS: MotionProps = {
       opacity: 1,
     },
   },
-  initial: 'hidden',
+  initial: false, // (a page that opens shows the box whole: her face is being made, and a movement would stand still half way)
   transition: {
     duration: 0.3,
     ease: 'easeOut',
@@ -119,7 +120,7 @@ interface AgentChatInputProps {
   waiting?: boolean;
   /** This page can no longer reach their Mac by itself (its pairing was removed): nothing is sent from it. */
   closed?: boolean;
-  /** She is thinking or answering: with nothing typed, the send button is Stop. */
+  /** She is thinking or answering: Stop takes Send's place, and stands left of it once there is a draft. */
   busy?: boolean;
   /** Stop her turn now. */
   onStop?: () => void;
@@ -143,9 +144,13 @@ function AgentChatInput({
   const { message, setMessage, files, setFiles, notice, setNotice, outbox, caret, inputRef } =
     useConversationDraft();
   const isDisabled = closed || (message.trim().length === 0 && files.length === 0);
-  // While she thinks or answers and nothing is typed, the same button stops her (words typed meanwhile still send:
-  // a new message takes her turn as before).
-  const stops = busy && !!onStop && !waiting && message.trim().length === 0 && files.length === 0;
+  // While she thinks or answers she can be stopped, with a draft or without; a draft can be sent meanwhile too.
+  const stops = busy && !!onStop && !waiting;
+  const drafted = message.trim().length > 0 || files.length > 0;
+  // Once Stop has stood beside a draft its place stays free until the draft is gone, so the words do not wrap anew.
+  const [besides, setBesides] = useState(false);
+  const beside = drafted && (stops || besides);
+  if (besides !== beside) setBesides(beside);
   // Only a deliberate tap may bring up the phone keyboard.
   useEffect(() => {
     if (!here) return;
@@ -222,8 +227,13 @@ function AgentChatInput({
     caret.current = null;
   };
 
+  // (behind a full stop and a space a phone's keyboard is about to write a capital, and says Shift with Return though nobody
+  // pressed it: on a touch screen only a Shift key that went down makes a new line)
+  const shift = useRef(false);
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Shift') shift.current = true;
+    const newLine = e.shiftKey && (shift.current || !touchScreen());
+    if (e.key === 'Enter' && !newLine && !e.nativeEvent.isComposing) {
       e.preventDefault();
       handleSend();
     }
@@ -261,18 +271,19 @@ function AgentChatInput({
             e.target.value = ''; // (the same file can be chosen again)
           }}
         />
-        <Button
-          size="icon"
-          type="button"
-          variant="ghost"
-          disabled={!chatOpen}
-          aria-label="Attach files"
-          title="Attach files (or drop them anywhere)"
-          onClick={() => pickerRef.current?.click()}
-          className="self-end disabled:cursor-not-allowed"
-        >
-          <Paperclip />
-        </Button>
+        <Tip text="Attach files, or drop them anywhere">
+          <Button
+            size="icon"
+            type="button"
+            variant="ghost"
+            disabled={!chatOpen}
+            aria-label="Attach files"
+            onClick={() => pickerRef.current?.click()}
+            className="self-end disabled:cursor-not-allowed"
+          >
+            <Paperclip />
+          </Button>
+        </Tip>
         <textarea
           ref={inputRef}
           aria-label="What’s on your mind?"
@@ -280,6 +291,9 @@ function AgentChatInput({
           disabled={!chatOpen}
           placeholder="What’s on your mind?"
           onKeyDown={handleKeyDown}
+          onKeyUp={(e) => {
+            if (e.key === 'Shift') shift.current = false;
+          }}
           onSelect={(e) => {
             const { selectionStart, selectionEnd } = e.currentTarget;
             caret.current = { start: selectionStart, end: selectionEnd };
@@ -292,25 +306,25 @@ function AgentChatInput({
           }}
           className="field-sizing-content max-h-16 min-h-8 flex-1 resize-none [scrollbar-width:thin] py-2 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 supports-[-webkit-touch-callout:none]:text-base"
         />
-        {stops ? (
+        {/* (no native title on either: such a tip stays on the screen when its button goes) */}
+        {(stops || beside) && (
           <Button
             size="icon"
             type="button"
             variant="default"
-            title="Stop"
             aria-label="Stop"
             onClick={onStop}
-            className="self-end"
+            className={cn('self-end', !stops && 'invisible transition-none')}
           >
             <Square className="fill-current" />
           </Button>
-        ) : (
+        )}
+        {(drafted || !stops) && (
           <Button
             size="icon"
             type="button"
             disabled={isDisabled}
             variant={isDisabled ? 'secondary' : 'default'}
-            title="Send"
             aria-label="Send"
             onClick={handleSend}
             className="self-end disabled:cursor-not-allowed"
@@ -402,7 +416,7 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   waiting?: boolean;
   /** This page can no longer reach their Mac by itself: nothing is sent from it. */
   closed?: boolean;
-  /** She is thinking or answering: the chat's send button is Stop while nothing is typed. */
+  /** She is thinking or answering: she can be stopped from the message box. */
   busy?: boolean;
   /**
    * What the leave button says (a typed chat is not a call).
@@ -418,6 +432,8 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   onDeviceError?: (error: { source: Track.Source; error: Error }) => void;
   /** Voice was asked for: what an earlier try could not do is over. */
   onAsked?: () => void;
+  /** The microphone that keeps what is said until she is here; nothing once it is thrown away. */
+  onKept?: (track?: LocalAudioTrack) => void;
   /** How she is on the call now (Talk, Quiet, Listen): handed to their phone's app with the call. */
   callMode?: string;
   /** Her voice modes as her settings name them (their hints). */
@@ -464,6 +480,7 @@ export function AgentControlBar({
   onDisconnect,
   onDeviceError,
   onAsked,
+  onKept,
   onIsChatOpenChange,
   callMode = 'talk',
   modes,
@@ -536,14 +553,17 @@ export function AgentControlBar({
   // what they say meanwhile is kept too (words, below), and a tap on the lit mode takes it back. Read at that moment,
   // never at the tap.
   const now = useRef({ here: false, hearing, mode: callMode });
+  const met = useRef(false); // (she has been here on this page)
   useEffect(() => {
+    if (!waiting) met.current = true;
     now.current = { here: !waiting && !hearing, hearing: waiting ? '' : hearing, mode: callMode };
   }, [waiting, hearing, callMode]);
   const kept = useRef<AbortController | null>(null);
   const until = useRef(0); // (20 s from the last tap on the bar; longer while her ears are on their way, or what they say is kept)
   const early = useRef(false); // (a tap ended before her ears were there)
   const told = useRef(0); // (the line that says they are there now goes by itself)
-  const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap, with the small turning mark)
+  const back = useRef(false); // (it was on, and nobody turned it off: on again by itself, below)
+  const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap)
   // Her voice in this Mac's menu bar has the microphone: lit here too, and turned off here (lib/menu-voice.ts).
   const others = useRemoteParticipants({ room });
   const menu = menuVoice(room.localParticipant.identity, others);
@@ -570,13 +590,13 @@ export function AgentControlBar({
   );
   useEffect(() => {
     if (!keeps || now.current.here || !kept.current) return;
-    const mine = (words.current = firstWords(room.localParticipant));
+    const mine = (words.current = firstWords(room.localParticipant, onKept));
     return () => {
       if (words.current !== mine) return; // (on its way to her)
       words.current = null;
       mine.drop();
     };
-  }, [keeps, room, picks]);
+  }, [keeps, room, picks, onKept]);
   useEffect(() => {
     const drop = () => {
       kept.current?.abort();
@@ -596,11 +616,17 @@ export function AgentControlBar({
   const away = useAway();
   useEffect(() => {
     // (she cannot hear here, and the status line says so; or his window is closed: the tap is over)
-    if ((!deaf && !away) || !kept.current) return;
+    if (!deaf && !away) return;
+    // (over, so it is not kept as on either; what was on before she went comes back once she hears here again)
+    if (away ? back.current || kept.current : kept.current && !back.current) {
+      back.current = false;
+      wishMicrophone(room.localParticipant, false);
+    }
+    if (!kept.current) return;
     kept.current.abort();
     kept.current = null;
     setComing(false);
-  }, [deaf, away]);
+  }, [deaf, away, room]);
   useEffect(() => {
     if (hearing || waiting || !early.current) return;
     early.current = false;
@@ -615,6 +641,7 @@ export function AgentControlBar({
     async (on: boolean) => {
       if (!on && meantOn(room.localParticipant)) return; // (it was on its way as Talk lit by itself)
       if (on && deaf) return;
+      if (!on) back.current = false;
       wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
       const waited = kept.current;
       waited?.abort();
@@ -635,15 +662,18 @@ export function AgentControlBar({
         const came = await whenHere(
           () => now.current.here,
           mine.signal,
-          () => {
-            if (words.current?.open() || now.current.hearing === HEARING_COMES)
-              until.current = Math.max(until.current, tapped + EARS_MS);
-            return until.current;
-          }
+          () =>
+            (until.current = stands(
+              until.current,
+              tapped,
+              Date.now(),
+              !!words.current?.open() || now.current.hearing === HEARING_COMES,
+              back.current || (!!window.vivStarts && !met.current) // (only until she has been here once: later that page is as any other)
+            ))
         );
         if (kept.current !== mine) return;
         // (tapped before she was in the room: she hears the mode before the microphone opens)
-        const voice = came && !noVoice(room);
+        const voice = came && !noVoice(room) && !(back.current && there.current); // (never a second microphone)
         if (voice)
           await room.localParticipant
             .sendText(now.current.mode, { topic: 'viv.mode' })
@@ -656,6 +686,9 @@ export function AgentControlBar({
         kept.current = null;
         if (!voice) {
           setComing(false);
+          if (came || !back.current) wishMicrophone(room.localParticipant, false); // (it ends dark: not kept as on)
+          back.current &&= !came;
+          if (back.current) return; // (she takes longer still: it stays on its way, below)
           // (still loading her hearing: the status line says so already, and says too when it is there)
           early.current = !came && now.current.hearing === HEARING_COMES;
           if (!came && !now.current.hearing)
@@ -666,6 +699,7 @@ export function AgentControlBar({
           return;
         }
       }
+      back.current = false;
       if (!bridge) return microphoneToggle.toggle(true).finally(() => setComing(false));
       setComing(false);
       const page = { room: room.name, identity: room.localParticipant.identity };
@@ -680,6 +714,26 @@ export function AgentControlBar({
     },
     [bridge, microphoneToggle, room, onDeviceError, onAsked, deaf]
   );
+  // Talk, Quiet or Listen was on as the Mac's app ended (window.vivTalks), or as her room went from under this window (an
+  // update, a crash of hers): on again by itself in the same mode, lit at once, as a press would do it. Nobody has to press
+  // it a second time. What they turned off stays off.
+  useEffect(() => {
+    if (!isConnected && macWindow() && wishedOn(room.localParticipant)) back.current = true;
+  }, [isConnected, room]);
+  useEffect(() => {
+    const lights = !!window.vivTalks;
+    if (lights && !away) {
+      delete window.vivTalks;
+      back.current = true;
+    }
+    if (!back.current || coming || deaf || away) return;
+    if (menu || (isConnected && microphoneToggle.enabled)) {
+      back.current = false;
+      return;
+    }
+    void toggleMicrophone(true);
+    if (lights) cameOnByItself(room.localParticipant); // (a press on its way to it in this moment does not turn it off)
+  });
 
   const openChat = useCallback(() => {
     if (!onIsChatOpenChange) setIsChatOpenUncontrolled(true);
@@ -709,30 +763,33 @@ export function AgentControlBar({
         <div className="vx-mode" role="group" aria-label="Mode">
           <span aria-hidden>Mode</span>
           <div className="vx-mode-choices">
-            {MODES.map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                aria-pressed={on && id === callMode}
-                aria-busy={onItsWay && id === callMode}
-                title={modes?.find((m) => m.id === id)?.hint}
-                disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled && !menu)}
-                onClick={() =>
-                  void tapMode(on, callMode, id, {
-                    choose: (mode) => {
-                      until.current = Date.now() + KEPT_MS;
-                      onMode(mode);
-                    },
-                    microphone: toggleMicrophone,
-                  })
-                }
-              >
-                {onItsWay && id === callMode && (
-                  <Loader aria-hidden className="motion-safe:animate-spin" />
-                )}
-                {label}
-              </button>
-            ))}
+            {MODES.map(([id, label]) => {
+              const hint = modes?.find((m) => m.id === id)?.hint;
+              const still =
+                microphoneToggle.pending || (deaf && !microphoneToggle.enabled && !menu);
+              return (
+                <Tip key={id} text={hint}>
+                  <button
+                    type="button"
+                    aria-pressed={on && id === callMode}
+                    aria-busy={onItsWay && id === callMode}
+                    disabled={still}
+                    title={still ? hint : undefined} // (a button that takes no press gets no tip of ours)
+                    onClick={() =>
+                      void tapMode(on, callMode, id, {
+                        choose: (mode) => {
+                          until.current = Date.now() + KEPT_MS;
+                          onMode(mode);
+                        },
+                        microphone: toggleMicrophone,
+                      })
+                    }
+                  >
+                    {label}
+                  </button>
+                </Tip>
+              );
+            })}
           </div>
         </div>
       )}
@@ -860,29 +917,34 @@ export function AgentControlBar({
 
       {/* Sound on this device. Muting playback leaves speech recognition and the transcript alone. */}
       {visibleControls.microphone && (
-        <Toggle
-          variant={variant === 'outline' ? 'outline' : 'default'}
-          pressed={!speakerOff}
-          aria-label={speakerOff ? "Turn Viventium AI's sound on" : "Turn Viventium AI's sound off"}
-          title={
+        <Tip
+          text={
             speakerOff
               ? "Viventium AI's sound is off here. Its words are in the transcript."
               : "Viventium AI's sound"
           }
-          onPressedChange={(on) => {
-            setSpeakerOff(!on);
-            if (!on && !(isChatOpen || isChatOpenUncontrolled)) {
-              if (!onIsChatOpenChange) setIsChatOpenUncontrolled(true);
-              else onIsChatOpenChange(true);
-            }
-          }}
-          className={agentTrackToggleVariants({
-            variant: variant === 'outline' ? 'outline' : 'default',
-            className: cn(variant === 'livekit' && [LK_TOGGLE_VARIANT_1, 'rounded-full']),
-          })}
         >
-          {speakerOff ? <VolumeX /> : <Volume2 />}
-        </Toggle>
+          <Toggle
+            variant={variant === 'outline' ? 'outline' : 'default'}
+            pressed={!speakerOff}
+            aria-label={
+              speakerOff ? "Turn Viventium AI's sound on" : "Turn Viventium AI's sound off"
+            }
+            onPressedChange={(on) => {
+              setSpeakerOff(!on);
+              if (!on && !(isChatOpen || isChatOpenUncontrolled)) {
+                if (!onIsChatOpenChange) setIsChatOpenUncontrolled(true);
+                else onIsChatOpenChange(true);
+              }
+            }}
+            className={agentTrackToggleVariants({
+              variant: variant === 'outline' ? 'outline' : 'default',
+              className: cn(variant === 'livekit' && [LK_TOGGLE_VARIANT_1, 'rounded-full']),
+            })}
+          >
+            {speakerOff ? <VolumeX /> : <Volume2 />}
+          </Toggle>
+        </Tip>
       )}
       {bridge && typeof window.vivPhoneSettings === 'function' && (
         <button

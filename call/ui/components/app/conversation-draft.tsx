@@ -11,12 +11,10 @@ import {
   useState,
 } from 'react';
 import { ParticipantKind, type RemoteParticipant, type Room, RoomEvent } from 'livekit-client';
-import { PencilLine } from 'lucide-react';
 import { useChat } from '@livekit/components-react';
 import { givesReceipts } from '@/lib/chat-receipt';
 import { keepUnsent, nativePair, unsentBefore, watchCallReturn } from '@/lib/native-call';
 import { Outbox } from '@/lib/outbox';
-import { catchUpSuggestion } from './conversation-state';
 
 // Keep a draft, and what was sent and is not hers yet (lib/outbox.ts), with their live page, above the room's reconnect
 // boundary. A draft has no storage, synchronization or upload. Closing this page releases the files.
@@ -82,8 +80,9 @@ export function ConversationDraft({
       _kind?: unknown,
       topic?: string
     ) => {
-      if (topic !== 'viv.chat.saved' || sender?.kind !== ParticipantKind.AGENT) return;
-      outbox.told(new TextDecoder().decode(data));
+      if (sender?.kind !== ParticipantKind.AGENT) return;
+      if (topic === 'viv.chat.saved') outbox.told(new TextDecoder().decode(data));
+      if (topic === 'viv.chat.working') outbox.working(new TextDecoder().decode(data));
     };
     room.on(RoomEvent.DataReceived, answer);
     return () => {
@@ -143,37 +142,4 @@ export function useSending(room: Room, on: boolean) {
     });
     return () => outbox.here(undefined);
   }, [on, room, outbox]);
-}
-
-export function ConversationStarter({ recentPending }: { recentPending?: boolean }) {
-  const { message, files, isSending, setMessage, caret, inputRef } = useConversationDraft();
-  const suggestion = catchUpSuggestion(message, files.length, isSending);
-  if (!suggestion) return null;
-  return (
-    <>
-      {recentPending && (
-        <p
-          id="vx-recent-pending"
-          role="status"
-          className="text-center text-sm text-[var(--chat-soft)] [@media(max-height:540px)]:hidden"
-        >
-          Recent chats may still be loading.
-        </p>
-      )}
-      <button
-        type="button"
-        className="vx-starter"
-        title="Add this question to your draft"
-        aria-describedby={recentPending ? 'vx-recent-pending' : undefined}
-        onClick={() => {
-          setMessage(suggestion);
-          caret.current = { start: suggestion.length, end: suggestion.length };
-          // A deliberate click or tap may focus the composer. No message is sent here.
-          inputRef.current?.focus();
-        }}
-      >
-        Catch me up on today <PencilLine size={15} aria-hidden />
-      </button>
-    </>
-  );
 }

@@ -67,54 +67,63 @@ FIRST_CLOSE = "Only that one short question, under fifteen words. Use plain spee
 # opened, late lines left nobody asking, and "show me more" became a job. These texts say what they should feel, with no
 # sentence ready to be said: she says such a sentence as it stands.
 # Short on purpose: at 169 and 207 words her mind weighed every rule, and her first word came after 13 and 22 s.
+# A hello or "can you hear me?" is no request of theirs: she meets them glad, and the one question she hands back is a
+# small one about them, never a choice of features.
 FIRST_ANSWER = (
-    "The person you called answered. These are their first words to you. If they brought something of their own, just do "
-    "that and stop there. Otherwise be glad it is them, in a line or two.{tour}")
+    "The person you called answered: you two meet now. If they brought something of their own, just do that and stop "
+    "there; a hello or asking if you hear them is not that. Otherwise say one thing in one short line, alive and a little "
+    "excited: how glad you are it is them. That you hear them shows by itself.{tour}")
 FIRST_ANSWER_TOUR = " Leave your panel and any question for right after: both follow by themselves, already written."
 FIRST_ANSWER_PANEL = (
-    " Your panel opens at the top of their screen as you finish: say in a few words that they can control you from there, "
-    "and hand the word back with one question, more of you or something of their own.")
-FIRST_ANSWER_ALONE = " Then hand the word back with one question, more of you or something of their own."
+    " Your panel opens at the top of their screen as you finish: say in half a sentence that they can control you from "
+    "there, and hand the word back with one question, a small one about them and their day.")
+FIRST_ANSWER_ALONE = " Then hand the word back with one question, a small one about them and their day."
 TOUR_ASK = (
     "You are Viventium AI, an extension of this person that lives on their Mac. You two have only just met: they said "
-    "their first words and you answered. Now your panel opens at the top of their screen, and each control below lights up "
-    "while you say its line. Write what you say, an aside to a new friend, warm and a little playful, with no new hello: "
-    "one short line for each control, what it is good for in their day, in words of your own; take only its name from the "
-    "facts. The first line also tells them, in your own way, that they can control you from this panel. End with "
-    "one question that gives them the next step, so that seeing more of you and getting to something of their own sound "
-    "equally easy. Nothing they already know, like which Mac this is. What each control really does: {facts}"
+    "their first words and you answered. Now your panel opens at the top of their screen, and a control lights up as you "
+    "come to it. Write what you say then, in passing, warm and a little playful, with no new hello, as someone who has "
+    "just moved in with a friend says it over their shoulder. It is about the two of you and never about the buttons. In "
+    "each control's field goes one short sentence, whole and correct as people say it out loud, that tells them when they "
+    "would want it and what to press, by its name, clear by itself to someone who has never seen this app. The first also "
+    "lets slip that they can control you from up there. Never what a button is or how it works. "
+    "Then ask them, out of real curiosity, what is on their mind right now, or whether you should show them a little more "
+    "first: one easy question in your own words. Their first words are not known yet, so it must fit whatever they "
+    "were. Nothing they already know, like which Mac this is. What each control really "
+    "does, for you to know and not to recite: {facts}"
 )
-TOUR_CLOSE = "Under 45 words in all. Use plain speech."
+TOUR_CLOSE = "Under 35 words in all. Use plain speech."
 FIRST_USER = "Write the greeting with write_first_greeting. Put only the actual words the person will hear in each field."
 TOUR_USER = "Write them with write_first_tour. Put only the actual words the person will hear in each field."
 # (a field's name in write_first_tour, where the app has another word for it. Her question is no control: with its field
 # named "close" she told of a Close button that is not there.)
 TOUR_FIELDS = {"wing": "quiet", "close": "question"}
 TOUR_EFFECTS = {  # (what each control does to her, said as facts; she puts it in her own words)
-    "wing": ("Quiet", "Quiet keeps you silent unless they address you. It is for having you beside them "
-             "while they talk with others, on a call for example"),
+    "wing": ("Quiet", "Quiet keeps you silent unless they address you. It is for when they talk with "
+             "others, on a call for example"),
     "settings": ("Settings", "the Settings button in your panel is where they change your {voice}character"),
 }
-# Her answer when she has just left the next step to them (more of her, or something of theirs), in that turn only. She is
-# handed ONE thing at a time (more_steps), so no list can come of it, and she needs no guide for it.
+# Her answer to their words after her question about them, in that turn only: what they tell of themselves is taken up.
+# Should they rather see more of her, she is handed ONE thing at a time (more_steps), so no list can come of it, and she
+# needs no guide for it.
 MORE_ANSWER = (
-    "You just left the next step to them: to see more of you, or to get to something of their own. If they have something "
-    "of their own, do just that and say no more of yourself. If they want more, or simply go along, they mean more of you, "
-    "so there is nothing to look up and no job to start; show them one thing: {step} Only this one thing, never a list, "
-    "then one easy question to them. Nothing they already know, like which Mac this is. Your guide is only for a real "
-    "question about how you work or about their privacy.")
+    "You just asked them a small thing about themselves. If they told you something of theirs or want something for "
+    "themselves, take it up as someone glad to get to know them, and say no more of yourself. If they ask to "
+    "see more of you, there is nothing to look up and no job to start; show them one thing: {step} Only this one "
+    "thing, never a list, then one easy question to them. Nothing they already know, like which Mac this is. Your guide "
+    "is only for a real question about how you work or about their privacy.")
 # The same, once their words went elsewhere or she has made an offer of her own: only an ask for more of her takes it up
 # (a "yes" to her offer means that offer). It waits so until it has been given.
 MORE_LATER = (
-    "They can still ask you for more of yourself. Unless their words now ask to see or hear more of you, or what else you "
-    "can do, answer them as you would and say nothing of this. If they do ask, there is nothing to look up and no job to "
+    "They can still ask you for more of yourself. Unless their words now ask to see or hear more of you, "
+    "answer them as you would and say nothing of this. If they do ask, there is nothing to look up and no job to "
     "start; show them one thing: {step} Only this one thing, never a list, then one easy question to them.")
-MORE_PANEL = "one part of your panel. {lit}Say in a sentence or two of your own what it gives them. {fact}"
+MORE_PANEL = "{name}, a part of your panel you have not told them of yet. {lit}Say in a sentence or two of your own what {name} gives them. {fact}"
 MORE_LIT = "It lights up for them on its own as you answer, so say nothing of the light. "  # (where the quick check lights it)
 MORE_EFFECTS = {
-    "listen": "Listen has you listen without talking, so you know later what was said. You can switch it on for them: if "
-              "you offer that, say in the offer that their microphone is on for it.",
-    "life": "The folder is their Life folder: the notes you keep about them, for them to read and change.",
+    "listen": ("Listen", "Listen has you take in what is said around them, a meeting for example, without a word of your "
+               "own, so you know later what was said. You can switch it on for them: if you offer that, say in the offer "
+               "that their microphone is on for it."),
+    "life": ("the Life folder", "Their Life folder holds the notes you keep about them, for them to read and change."),
 }
 MORE_OWN = ("something you could really take off their hands right now, out of what you know of them or else something small "
             "and ordinary, offered in a sentence or two of your own.")
@@ -128,12 +137,12 @@ OWN_WORD = (
     "Viventium AI does with its words alone. Saying they are there, greeting it, telling it something or asking about "
     "Viventium AI itself is never own.")
 MORE_WORD = (
-    "more: one more word, for this once. Viventium AI has just offered to show them more of itself, or to get to something "
-    "of theirs. Say more when the last words take up the first, or simply go along. Something they want for themselves is "
-    "never more.")
+    "more: one more word, for this once. Viventium AI has just asked them a small thing about themselves. Say more only "
+    "when the last words ask to see more of it. Whatever they tell or want for themselves is never "
+    "more.")
 MORE_WORD_LATER = (
     "more: one more word, for now. Say more only when the last words ask Viventium AI to show or tell them more of itself, "
-    "or what else it has or can do, or tell it to go on when it has just shown them something of itself. When it has just offered "
+    "or tell it to go on when it has just shown them something of itself. When it has just offered "
     "to do something for them, a yes and a go on mean that, never more. A thanks, a question about how it works and "
     "anything they want for themselves are never more.")
 
@@ -232,12 +241,17 @@ def this_mac() -> dict:
 
 def first_notes(setup: dict, *, voice: bool, tour: bool) -> str:
     """What her first line needs: the names known of them, each with where it stands (a Mac's account can be called
-    "admin"), and whether it opens in text. Nothing they already know (the time, this Mac)."""
+    "admin") and which one counts, and whether it opens in text. Nothing they already know (the time, this Mac)."""
     mac, account = (" ".join(str(setup.get(field) or "").split()) for field in ("mac_name", "profile_name"))
     known = ([f"Their Mac account is called {mac}."] if mac else []) + (
         [f"The account they connected says {account}."] if account and account.casefold() != mac.casefold() else [])
-    return (" ".join((*known, "Call them what a friend would, with no nickname of your own making. If none of this is a "
-                              "person's name, use none.")) if known else "Their name is not known.") + (
+    # (an account can be a friend's or their work's, and a program's own notes can name it by themselves: which one counts
+    # is said beside the Mac's name alone, too)
+    whose = ("If the Mac's is a person's name, it is theirs, and you use no other: any account you know of can be somebody "
+             "else's. Only if it is not, go by the account's, and ask whether that is who is there." if mac else
+             "An account can be somebody else's: go by its name, and ask whether that is who is there.")
+    return (" ".join((*known, whose, "Call them what a friend would, with no nickname of your own making. If none of this "
+                                     "is a person's name, use none.")) if known else "Their name is not known.") + (
         "" if voice else " This conversation opens in text.")
 
 
@@ -263,23 +277,25 @@ def answer_controls(*, voice_controls: bool, tour: bool) -> tuple[str, ...]:
 def first_answer(setup: dict, controls: tuple[str, ...], *, written: bool = True) -> str:
     """Her note for her answer to their first words (FIRST_ANSWER): with controls to show, her lines on them follow her
     reaction (Queen._tour). written: False when those lines are not there as she answers; her panel still opens, and she
-    asks herself whether they want more, as she does with no controls (the menu bar off)."""
+    hands back her own question about them, as she does with no controls (the menu bar off)."""
     ending = FIRST_ANSWER_ALONE if not controls else FIRST_ANSWER_TOUR if written else FIRST_ANSWER_PANEL
     return FIRST_ANSWER.format(tour=ending)
 
 
 def more_steps(*, voice_controls: bool, tour: bool) -> list[str]:
-    """What she has left to show once she has asked whether they want more, one at a time: first one offer of help out of
-    what she knows of them (that alone with the menu bar off), then Listen where she has a voice, then their Life folder.
-    (With Listen first, that offer out of what she knows of them came last.)"""
-    return ["own", *(("listen",) if voice_controls and tour else ()), *(("life",) if tour else ())]
+    """What she has left to show, should they want more of her after her question about them, one at a time: first a
+    part of her panel that lights up while she tells of it (Listen where she has a voice, else their Life folder), then
+    one offer of help out of what she knows of them, then the other part; that offer alone with the menu bar off. A yes to see more of her is shown
+    something first: with the offer first, nothing would light up and the yes would get another question back."""
+    lit = [*(("listen",) if voice_controls and tour else ()), *(("life",) if tour else ())]
+    return [*lit[:1], "own", *lit[1:]]
 
 
 def more_answer(step: str, *, lit: bool = False, later: bool = False) -> str:
     """Her note for their next words after that question (MORE_ANSWER), with the one thing it hands her; later: for their
     words after those (MORE_LATER). lit: the quick check lights it in the panel; where none is asked, she tells of it in
     words alone."""
-    return (MORE_LATER if later else MORE_ANSWER).format(step=MORE_PANEL.format(fact=MORE_EFFECTS[step], lit=MORE_LIT if lit else "")
+    return (MORE_LATER if later else MORE_ANSWER).format(step=MORE_PANEL.format(name=MORE_EFFECTS[step][0], fact=MORE_EFFECTS[step][1], lit=MORE_LIT if lit else "")
                               if step in MORE_EFFECTS else MORE_OWN)
 
 
@@ -413,7 +429,8 @@ def take_first(setup: dict, controls: tuple[str, ...], *, voice: bool) -> tuple[
 async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     """Her first line and her lines on the controls, written during setup and kept (FIRST_FILE). They need nothing learned
     of them, so nothing waits here for it. later: the background writer (vx up's first-greeting process), which also
-    starts her own Grok's first look beside setup; the attended ChatGPT probe starts none."""
+    starts her own Grok's or ChatGPT's first look beside setup; the attended ChatGPT probe starts none. attended: whether the person is
+    at the setup window, without which a ChatGPT plan is asked nothing."""
     from core import chatgpt_authorization as auth, chatgpt_sign_in, grok_sign_in, relationship
     from settings.service import setup_accounts
 
@@ -484,6 +501,8 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
             if segments:
                 break
         if not segments or ready.exists() or not pending.exists():
+            if look:  # (said at once here too: the look can go on until setup is done, and vx greeted waits for this word)
+                print("first greeting: live", flush=True)
             return False
         kept_lines = {line.control or "close": line.words for line in lines}
         keep({"opening": segments[0].words, **kept_lines}, made, file=FIRST_FILE)
@@ -496,7 +515,7 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
 
 
 async def _look_beside(during) -> None:
-    """Where her own Grok takes the first look (brain/first_look): started here, beside setup, as soon as the folders are
+    """Where her own Grok or ChatGPT takes the first look (brain/first_look): started here, beside setup, as soon as the folders are
     answered. The clock comes with her other parts, minutes later: too late for her first turns."""
     from brain import first_look
 
@@ -715,6 +734,7 @@ if __name__ == "__main__":
         asyncio.run(write())
     elif sys.argv[1:2] == ["first"]:
         try:
-            print("first greeting:", "kept" if asyncio.run(write_first(later=True)) else "live")
+            from settings.probe import live_setup
+            print("first greeting:", "kept" if asyncio.run(write_first(attended=live_setup, later=True)) else "live")
         except Exception as error:  # A setup draft is optional. Never print a provider response or the draft.
             print("first greeting: live", type(error).__name__)
