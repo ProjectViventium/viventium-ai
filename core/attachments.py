@@ -21,6 +21,7 @@ HTML), a link of hers is a file only when it names one she offered (offered, sho
 """
 import asyncio
 import base64
+import bisect
 import contextlib
 import hashlib
 import io
@@ -64,8 +65,10 @@ PDF_PAGES = 50  # pages of a PDF read here (the rest stays in the kept file, and
 PICTURE_EDGE = 1280  # px, the long side of the copy of a picture her mind sees (the original is kept as sent)
 FRAME_EDGE = 768  # px, of a video's frames
 FRAMES = 6  # at most, of one video
+SHEETS = 6  # at most, of one paper without text: the photo they sent before it stays open beside it (KEEP_PICTURES)
 # What of a file she has before her:
-OPEN = {"picture": "its picture", "seen": "its picture", "text": "its text", "start": "the beginning of its text"}
+OPEN = {"picture": "its picture", "seen": "its picture", "pages": "pictures of its pages",
+        "part": "pictures of its first pages", "text": "its text", "start": "the beginning of its text"}
 KEEP_TURNS = 6  # a reply carries the pictures and file texts from at most this many recent user messages...
 KEEP_MESSAGES = 4  # ...at most this many of them with pictures...
 KEEP_PICTURES = 8  # ...and at most this many pictures; older ones keep their line (what, where), not the content
@@ -457,18 +460,54 @@ def _probe(path: Path) -> dict:
     return {"seconds": seconds, "video": video and seconds > 0, "audio": audio} if seconds > 0 and (video or audio) else {}
 
 
-def _frames(path: Path, seconds: float, most: int) -> list[tuple[float, bytes]]:
-    """A few frames across a video, evenly spaced (at most `most`)."""
-    count = min(most, 1 if seconds < 2 else min(FRAMES, max(2, math.ceil(seconds / 5))))
-    out = []
-    for i in range(count):
-        at = seconds * (i + 0.5) / count
-        _, data = _run(["ffmpeg", "-v", "error", "-ss", f"{at:.2f}", *SAFE, "-i", str(path), "-frames:v", "1", "-vf",
+def _starts(path: Path) -> tuple[list[float], list[tuple[float, float]]]:
+    """(when each picture of a video comes on; for each one it can be read from alone, when that comes on and where it stands in
+    the file's order), in seconds from the video's beginning, as the file itself lists them (nothing is decoded)."""
+    _, raw = _run(["ffprobe", "-v", "error", *SAFE, "-select_streams", "V:0", "-show_entries",
+                   "format=start_time:packet=pts_time,dts_time,flags", "-of", "json", str(path)], timeout=30)
+    try:
+        found = json.loads(raw or b"{}")
+    except ValueError:
+        return [], []
+    begin, starts, whole = float((found.get("format") or {}).get("start_time") or 0), set(), []
+    for one in found.get("packets") or []:
+        at, order = (float(v) - begin if v else None for v in (one.get("pts_time"), one.get("dts_time")))
+        at = order if at is None else at
+        if at is None:
+            continue
+        if at >= 0 and "D" not in one.get("flags", ""):  # (cut away by an edit)
+            starts.add(at)
+        if "K" in one.get("flags", ""):
+            whole.append((at, at if order is None else order))
+    return sorted(starts), whole
+
+
+def _frames(path: Path, seconds: float, most: int) -> tuple[list[tuple[str, bytes]], list[str]]:
+    """(a few pictures across a video, its first and its last among them, each with when it is on; when those are on that could
+    not be taken): at most `most`. What a moment shows is the last picture that came on by then: a screen that stands still has
+    no new one for minutes, and the next one would be a later moment's."""
+    starts, whole = _starts(path) if most > 0 else ([], [])
+    if not starts:
+        return [], []
+    count = min(most, FRAMES, max(2, math.ceil(max(seconds, starts[-1]) / 5)))  # (a file can call itself shorter than it is)
+    parts = [i / (count - 1) for i in range(count)] if count > 1 else [0.5]
+    chosen = sorted({bisect.bisect_right(starts, starts[0] + (starts[-1] - starts[0]) * part + 1e-6) - 1 for part in parts})
+    taken, missed = [], []
+    for i in chosen:
+        at, till = starts[i], starts[i + 1] if i + 1 < len(starts) else seconds
+        clock, end = _clock(int(at + 0.001)), _clock(int(till + 0.001))  # (as a player counts: 0:05 until it is 0:06)
+        when = f"at {clock}" if till - at < 1 else f"from {clock} to {end}"  # (it stood that long)
+        # ffmpeg jumps by the file's order, where a picture can stand seconds before it comes on: never as far as a later one it
+        # could begin with. And only the picture of this very time is taken: another one would stand under a wrong time.
+        jump = max(0.0, min([at, *(order for on, order in whole if on > at)]) - 0.0005)
+        near = min([0.02, *(abs(starts[j] - at) / 2 for j in (i - 1, i + 1) if 0 <= j < len(starts))])
+        _, data = _run(["ffmpeg", "-v", "error", "-ss", f"{jump:.4f}", "-t", f"{at - jump + 1:.4f}", *SAFE, "-i", str(path),
+                        "-map", "0:V:0", "-frames:v", "1", "-vf",
+                        f"select='between(t,{at - jump - near:.4f},{at - jump + near:.4f})',"
                         f"scale='min({FRAME_EDGE},iw)':'min({FRAME_EDGE},ih)':force_original_aspect_ratio=decrease",
                         "-f", "image2pipe", "-c:v", "mjpeg", "-q:v", "4", "pipe:1"], timeout=30)
-        if data:
-            out.append((at, data))
-    return out
+        taken.append((when, data)) if data else missed.append(when)
+    return taken, missed
 
 
 # macOS's own PDF reader (PDFKit), through its own script runner: how many pages there are, then the text of the first.
@@ -480,6 +519,35 @@ function run([path, most]) {
   for (let i = 0; i < Math.min(pages, Number(most)); i++) text.push(ObjC.unwrap(pdf.pageAtIndex(i).string) || '')
   return pages + '\\n' + text.join('\\f')
 }"""
+
+
+# The same reader draws a paper's first pages, one picture a page, for one that has no text in it.
+PDF_PAGES_SCRIPT = """ObjC.import('PDFKit')
+ObjC.import('AppKit')
+function run([path, most, edge, box]) {
+  const pdf = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(path))
+  if (pdf.isNil() || pdf.isLocked) throw new Error('it does not open')
+  const pages = Number(pdf.pageCount), size = $.NSMakeSize(Number(edge), Number(edge))
+  for (let i = 0; i < Math.min(pages, Number(most)); i++) {
+    const page = pdf.pageAtIndex(i).thumbnailOfSizeForBox(size, 1)  // (as a reader shows it: its crop box)
+    const drawn = $.NSBitmapImageRep.imageRepWithData(page.TIFFRepresentation)  // (in the colours of this Mac's screen)
+    drawn.bitmapImageRepByConvertingToColorSpaceRenderingIntent($.NSColorSpace.sRGBColorSpace, 0)
+      .representationUsingTypeProperties(3, $({NSImageCompressionFactor: 0.95}))  // (3: JPEG)
+      .writeToFileAtomically(`${box}/${i}.jpg`, true)
+  }
+  return pages
+}"""
+
+
+def _pages(path: Path, most: int) -> tuple[int, list[tuple[str, bytes]]]:
+    """(how many pages a PDF has, its first `most` as pictures, each the copy a photo of it would be); (0, []) when they could not
+    be drawn here."""
+    with tempfile.TemporaryDirectory() as box:
+        ok, said = _run(["osascript", "-l", "JavaScript", "-e", PDF_PAGES_SCRIPT, str(path), str(most), str(PICTURE_EDGE), box],
+                        timeout=60)
+        pages = int(said) if ok and said.strip().isdigit() else 0
+        drawn = [_picture(Path(box, f"{i}.jpg")) for i in range(min(pages, most))]
+    return (pages, drawn) if drawn and all(drawn) else (0, [])
 
 
 def _pdf(path: Path) -> tuple[str, str]:
@@ -755,10 +823,11 @@ async def _heard(ref: dict, path: Path, mark: str) -> tuple[str, str]:
     return "", _closed(f"Heard in {_shown(ref['name'])}", words, mark)
 
 
-async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list) -> list[tuple[str, object]]:
+async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list, after: int = 0) -> list[tuple[str, object]]:
     """One file of his, for her mind, as parts: ("line", neutral line), ("picture", its line while it is attached and the neutral
-    one for later), ("seen", which frames are attached), ("image", ImageContent) and ("text", closed text from the file; "start"
-    where only its beginning is). `room` is [file text left in this message]; `pictures` the pictures so far."""
+    one for later), ("pages", the same for a paper's pages; "part" where only its first are), ("seen", which frame of a video comes next), ("image", ImageContent)
+    and ("text", closed text from the file; "start" where only its beginning is). `room` is [file text left in this message];
+    `pictures` the pictures so far; `after`: how many the files behind this one need at least (a long paper leaves them those)."""
     name = _shown(ref.get("name") or "a file")
     if ref.get("error"):  # (what it was, when the channel knows: a voice note that did not arrive is not the user's words)
         return [("line", f"[{name}: {ref['what'] + ' that' if ref.get('what') else 'it'} did not arrive: {ref['error']}"
@@ -796,8 +865,24 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
             why = "no PDF reader on this Mac" if read == "missing" else "the reader failed"
             return [("line", line(ref, what, note=f"Its text could not be read here ({why}); a Worker can open it"))]
         if not text.strip():
-            return [("line", line(ref, what, note="It has no text in it" + (" (it may be scanned pages; a Worker can read "
-                                                                           "them)" if what == "a PDF" else "")))]
+            neutral = line(ref, what, note="It has no text in it" + (" (it may be scanned pages; a Worker can read them)"
+                                                                     if what == "a PDF" else ""))
+            most = MESSAGE_PICTURES - len(pictures)
+            if what != "a PDF" or not see:
+                return [("line", neutral)]
+            if most <= 0:
+                return [("line", line(ref, what, note="It has no text in it, and pictures of its pages are not attached: this "
+                                                      f"message already carries {MESSAGE_PICTURES}; a Worker can read them"))]
+            pages, drawn = await asyncio.to_thread(_pages, path, min(SHEETS, max(1, most - after)))
+            if not drawn:
+                return [("line", neutral)]
+            first = len(pictures) + 1
+            pictures.extend([name] * len(drawn))
+            numbers = f"picture {first}" if len(drawn) == 1 else f"pictures {first} to {len(pictures)}"
+            whole = len(drawn) == pages
+            which = ("its page" if pages == 1 else f"its {pages} pages") if whole else f"of its {pages} pages the first {len(drawn)}"
+            here = line(ref, f"a PDF without text, {which} attached here as {numbers}", note="" if whole else "A Worker can read the rest")
+            return [("pages" if whole else "part", (here, neutral)), *(("image", _image_content(*page)) for page in drawn)]
         if room[0] <= 0:
             return [("line", line(ref, what, note="Its text is not included here (this message's room for file text is "
                                                    "used); read_file or a Worker can read it"))]
@@ -816,16 +901,17 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
         facts = []
         if media["video"] and see:
             most = MESSAGE_PICTURES - len(pictures)
-            frames = await asyncio.to_thread(_frames, path, media["seconds"], most) if most > 0 else []
-            if frames:
-                first = len(pictures) + 1
-                pictures.extend([name] * len(frames))
-                numbers = f"picture {first}" if len(frames) == 1 else f"pictures {first} to {len(pictures)}"
-                parts.append(("seen", f"({numbers} attached: frames of {name} at "
-                                      + ", ".join(_clock(at) for at, _ in frames) + ")"))
-                parts.extend(("image", _image_content("image/jpeg", data)) for _, data in frames)
-            elif most <= 0:
+            frames, missed = await asyncio.to_thread(_frames, path, media["seconds"], most)
+            for when, data in frames:  # (each picture right behind its own line: which one it is, and when it is on)
+                pictures.append(name)
+                parts.append(("seen", f"(picture {len(pictures)} attached: {name} {when})"))
+                parts.append(("image", _image_content("image/jpeg", data)))
+            if missed:
+                facts.append(f"What it shows {', '.join(missed)} could not be taken here; a Worker can look at it")
+            if most <= 0:
                 facts.append(f"Its frames are not attached: this message already carries {MESSAGE_PICTURES} pictures")
+            elif not frames and not missed:
+                facts.append("Its pictures could not be read here; a Worker can look at it")
         elif media["video"]:
             facts.append("Your model cannot see pictures, so its frames are not shown; a Worker can look at it")
         if not media["audio"]:
@@ -848,6 +934,12 @@ def _ref_of(part: dict) -> dict:
     return {k: part[k] for k in ("id", "name", "path", "type", "bytes", "sha256", "sent_as") if k in part}
 
 
+def _needs(part) -> int:
+    """How many pictures a file needs at least to be seen at all: a video its first and its last."""
+    kind = "" if isinstance(part, str) or part.get("error") else str(part.get("type", ""))
+    return 2 if kind.startswith("video/") else int(kind.startswith("image/") or kind == "application/pdf")
+
+
 async def message(parts: list, see: bool | None = None, heard: list[dict] | None = None):
     """One message of his, for her mind: his words exactly as written and his files (keep()'s references, or an
     {"name", "error"} for one that did not arrive), in the order he sent them. `heard`: files the channel already took
@@ -859,14 +951,16 @@ async def message(parts: list, see: bool | None = None, heard: list[dict] | None
         see = await asyncio.to_thread(sees)
     mark, room, pictures = secrets.token_hex(3), [MESSAGE_TEXT], []
     content, said, files, seen, texts, missing, of, plain = [], [], [], [], [], [], {}, {}
+    after = sum(map(_needs, parts))
     for part in parts:
         if isinstance(part, str):
             if part:
                 content.append(part)
                 said.append(part)
             continue
-        for kind, value in await understand(part, bool(see), mark, room, pictures):
-            if kind == "picture":
+        after -= _needs(part)
+        for kind, value in await understand(part, bool(see), mark, room, pictures, after):
+            if kind in ("picture", "pages", "part"):
                 value, neutral = value
                 plain[value] = neutral
             content.append(value)
@@ -898,6 +992,17 @@ async def message(parts: list, see: bool | None = None, heard: list[dict] | None
     return ChatMessage(role="user", content=content or [""], extra=extra)
 
 
+COMING = ("(A picture or file they sent with this is still on its way here and comes as a message of its own. Asked about it "
+          "now, say so: an earlier one is not it.)")
+
+
+def joined(spoken, came) -> None:
+    """A spoken message with the files that lay in their box: one message, as if both had been sent together."""
+    words = said(spoken)
+    spoken.content.extend(part for part in came.content if part != "")
+    spoken.extra = {**(getattr(spoken, "extra", None) or {}), **{k: v for k, v in came.extra.items() if k != "stream"}, "said": words}
+
+
 def said(item) -> str:
     """What he himself said in a message (never what a file says): the runtime acts on this. A message made without
     message() is all his words."""
@@ -927,6 +1032,18 @@ def from_files(chat_ctx, path: str) -> bool:
         return False
     return any(path in text for item in getattr(chat_ctx, "items", []) if getattr(item, "type", "") == "message"
                and getattr(item, "role", "") == "user" for text in (getattr(item, "extra", None) or {}).get("fold") or [])
+
+
+def passed_on(chat_ctx, path: str) -> bool:
+    """Whether a path was named only in words he passed on (forwarded, quoted): it stands in a message of his as she reads
+    it, but nowhere among his own words (said). Not the place of a file he sent (INBOX: its line names it), and not what
+    was only heard around him."""
+    path = (path or "").strip().strip("'\"")
+    if not path or path in his_paths(chat_ctx) or path.startswith(f"{INBOX}/"):
+        return False
+    return any(path in (getattr(item, "text_content", None) or "") for item in getattr(chat_ctx, "items", [])
+               if getattr(item, "type", "") == "message" and getattr(item, "role", "") == "user"
+               and not (getattr(item, "extra", None) or {}).get("heard"))
 
 
 def at_hand(chat_ctx, message=None) -> list[str]:
@@ -995,6 +1112,33 @@ def settle(chat_ctx, keep_turns: int = KEEP_TURNS, keep_messages: int = KEEP_MES
         chat_ctx.items[i] = item.model_copy(update={"content": kept or [""]})
 
 
+async def reopened(chat_ctx) -> dict[str, tuple]:
+    """Their last few messages with the files open again, behind a new start of hers: what came back from the record is the
+    words and each file's neutral line. Made by message() from the kept files, as the first time, for as many messages as settle()
+    leaves open; one that is gone since says so in its line. A recording or a video keeps its neutral line: it would have to be
+    heard anew at every start. {item id: (the message as it stands, the message with its files open)}; nothing is changed here."""
+    made, turns, see = {}, 0, None
+    for item in reversed(chat_ctx.items):
+        if item.type != "message" or item.role != "user":
+            continue
+        turns += 1
+        if turns > KEEP_TURNS:
+            break
+        extra = getattr(item, "extra", None) or {}
+        files = [ref for ref in extra.get("files") or [] if ref.get("path")]
+        heard = [ref for ref in files if str(ref.get("type", "")).startswith(("audio/", "video/"))]
+        if extra.get("of") or len(heard) == len(files):  # (open already, or nothing to open)
+            continue
+        if see is None:
+            see = await asyncio.to_thread(sees)
+        words = (item.text_content or "").removesuffix("\n".join(lines(files))).rstrip("\n")  # (all that stands there, whoever's
+        # words they are: extra["said"] goes on saying which are theirs)
+        now = await message([words, *(ref for ref in files if ref not in heard)], see=see)
+        made[item.id] = item, item.model_copy(update={"content": [*now.content, *lines(heard)], "extra": {
+            **extra, **{k: now.extra[k] for k in ("fold", "plain", "of") if k in now.extra}}})
+    return made
+
+
 def line_id(info) -> str:
     """The item id of a typed line its page gave a number (`viv.turn`), "" for one without: her record keeps it with the
     line's row (core/relationship.append), so the same line is known again in any later conversation."""
@@ -1007,6 +1151,7 @@ def line_key(item: str) -> str:
     return item[5:] if re.fullmatch("item_[0-9a-f]{32}", item or "") else ""
 
 
+HEARD_BESIDE = 4.0  # s words said aloud wait for a recording or a video beside them to be heard: silence, for the person
 ASIDE = 10.0  # s a message may take to be made out (a recording is heard first) before those behind it pass
 AT_WORK = (1.0, 15.0)  # s until a page is told that its line is here and being worked on, and between that word and the next
 BROKEN = ("it did not arrive whole", "it did not arrive")  # (a file cut off on its way, not one that is refused)
@@ -1026,7 +1171,9 @@ class Inbox:
         written. An upload still unfinished when its message gives up is stopped and closed.
       - Once: a page sends a line it numbered (line_id) again until it is told that the line is hers: after a lost
         connection, a page made anew, a restart of hers. It is taken once: one on its way here is not taken twice, and one
-        that `recorded` finds in her record is only told so again (saved)."""
+        that `recorded` finds in her record is only told so again (saved).
+      - Beside: files that lay unsent in their box as they spoke come as a line that names the spoken turn, and are joined
+        to it there (beside, joined), never a turn of their own; too late for it, that line is one like any other."""
 
     def __init__(self, room, channel: str = "typed", owner=None, wait: float = 120.0, on_message=None, recorded=None,
                  aside=None, quiet=None) -> None:
@@ -1039,9 +1186,12 @@ class Inbox:
         self.aside, self.quiet = aside, quiet or (lambda: asyncio.sleep(0))
         self.lines: dict[str, list] = {}  # (the numbered lines taken here: who sent each, whether it is hers, its later copies,
                                           # the files it waits for)
+        self.besides: dict[str, asyncio.Future] = {}  # (a spoken turn that waits for the files in their box)
+        self.still_come: set[str] = set()  # (each spoken turn answered with COMING: its files have not come yet)
         self.broken_wait = 20.0  # (for a file that broke to come once more: a page finds its way back in a few seconds)
         self.order = asyncio.Lock()  # (FIFO: for a caller that takes files itself)
         self._places, self._next, self._turn = 0, 0, asyncio.Condition()
+        self.came = 0.0  # (when a message of theirs last began to arrive, a press on a card too)
         room.register_byte_stream_handler(TOPIC, self._opened)
         if on_message is not None:  # (her session's own text input is off: the messages come here, in order)
             room.register_text_stream_handler(TOPIC, self._message_opened)
@@ -1138,9 +1288,15 @@ class Inbox:
         files = await self.take(ev.info.attachments if ev.info else [], ev.participant.identity if ev.participant else "")
         return await message([ev.text, *files])
 
+    @property
+    def coming(self) -> bool:
+        """A message of theirs is on its way here, its files too, or being taken."""
+        return self._next < self._places
+
     def _message_opened(self, reader, identity: str) -> None:
         place, began = self._places, time.time()  # (original order and time: when the message began to arrive)
         self._places += 1
+        self.came = began
         task = asyncio.get_running_loop().create_task(self._message(reader, identity, place, began))
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
@@ -1175,6 +1331,35 @@ class Inbox:
                 return
             async with self._turn:
                 await self._turn.wait_for(lambda: self._next == self._places)
+
+    async def _behind_her(self, place: int) -> None:
+        """Her pause, for a message that may wait for it: until something of theirs comes after it, which waits for nothing
+        of hers (a word typed, a press on a card)."""
+        resting = asyncio.ensure_future(self.quiet())
+        try:
+            while not resting.done() and self._places == place + 1:
+                await asyncio.wait({resting}, timeout=0.2)
+            if resting.done():
+                resting.result()
+        finally:
+            resting.cancel()
+
+    async def beside(self, turn: str, ask, wait: float = 15.0):
+        """What lay in their box as they said this turn, as one message; None: nothing did, by their page's own word. Not here
+        in time, or no answer of a page that had told of it: that one fact in its place (COMING), so she never speaks about
+        an earlier picture as if it were this one. `ask`: has their page send it, and says whether there was any."""
+        from livekit.agents.llm import ChatMessage
+        self.besides[turn] = here = asyncio.get_running_loop().create_future()
+        try:
+            async with asyncio.timeout(wait):
+                return await here if await ask(turn) else None
+        except Exception:  # noqa: BLE001 (a page that is gone, or slow: the words are answered, the files come as a line)
+            pass
+        finally:
+            self.besides.pop(turn, None)
+            here.cancel()  # (one that comes after this is a line of its own, never laid beside a turn that is gone)
+        self.still_come.add(turn)
+        return ChatMessage(role="user", content=[COMING])
 
     def saved(self, item: str) -> None:
         """This line is hers now, in her record (a press on a card and an empty line go to none): its page is told, and
@@ -1226,6 +1411,7 @@ class Inbox:
 
     async def _message(self, reader, identity: str, place: int, began: float) -> None:
         words, item, at_work = None, line_id(reader.info), None
+        turn = (getattr(reader.info, "attributes", None) or {}).get("viv.beside", "")
         try:
             if self._allowed(identity) and not (item and await self._again(item, identity, reader)):
                 text = await reader.read_all()
@@ -1247,6 +1433,15 @@ class Inbox:
                 self.tasks.add(making)
                 making.add_done_callback(self.tasks.discard)
                 sent = 0.0
+                if spoken := self.besides.get(turn):  # (their spoken words wait for it, so far; then it is a line like any other)
+                    # (a recording is heard first, which can take long: they are told that it still comes, and it is a line then)
+                    long = any(str(f.get("type", "")).startswith(("audio/", "video/")) for f in files)
+                    done, _ = await asyncio.wait({making, spoken}, return_when=asyncio.FIRST_COMPLETED,
+                                                 timeout=HEARD_BESIDE if long else None)
+                    if not done:
+                        self.still_come.add(turn)
+                        from livekit.agents.llm import ChatMessage
+                        spoken.set_result(ChatMessage(role="user", content=[COMING]))
                 if not (await asyncio.wait({making}, timeout=ASIDE))[0] and await self._passed(place, making, began):
                     sent = began
                     try:
@@ -1256,6 +1451,9 @@ class Inbox:
                         place, began = self._places, time.time()
                         self._places += 1
                 words = await making
+                if turn in self.still_come and not sent:  # (she is saying that it still comes: it cuts none of that off)
+                    await self._behind_her(place)
+                self.still_come.discard(turn)
                 words.created_at = began
                 if sent:
                     words.content.append(f"(They sent this at {time.strftime('%H:%M', time.localtime(sent))}, before what they "
@@ -1264,6 +1462,10 @@ class Inbox:
                 words.extra["stream"] = reader.info.stream_id
                 if item:
                     words.id = item
+                if spoken and not spoken.done():
+                    spoken.set_result(words)
+                    words = None
+                    self.saved(item)
             else:
                 await self._close(reader)
         except Exception:  # noqa: BLE001 (a message that broke on the way is skipped; the next keeps its place)
@@ -1325,7 +1527,8 @@ def worker_reference(file: dict, job: str, version: str) -> dict:
     identity = json.dumps([job, version, digest]).encode()
     return {"id": hashlib.sha256(identity).hexdigest()[:32], "path": str(Path(root) / relative),
             "sha256": digest, "worker_result": [job, version], "workspace": root,
-            "workspace_identity": file["workspace_identity"]}
+            "workspace_identity": file["workspace_identity"],
+            **({"source": file["source"]} if file.get("source") else {})}  # (where it lies for them too: opened there)
 
 
 def worker_file(ref: dict) -> bytes:
@@ -1441,6 +1644,33 @@ def offered_file(identifier: str, *, visible: bool = False) -> tuple[dict, bytes
     raise ValueError("That file reference is not available.")
 
 
+def offer(identifier: str) -> dict:
+    """An offer as the record has it, whether or not its bytes are still there."""
+    for _, ref in _offers():
+        if ref.get("id") == identifier:
+            return ref
+    raise ValueError("That file reference is not available.")
+
+
+OPENER = "/usr/bin/open"
+# What a press opens in its own app: papers, pictures, sound and film. Whatever else it is may be something that runs (a
+# script, an app, a package, a paper with macros, a web page with scripts of its own): it is shown in the Finder and never started.
+OPENS = frozenset((".txt .md .markdown .csv .tsv .rtf .pdf .docx .odt .pages .xlsx .ods .numbers .pptx .odp .key .epub "
+                   ".png .jpg .jpeg .gif .webp .heic .heif .tif .tiff .bmp .mp3 .m4a .aac .wav .aiff .flac .mp4 .m4v .mov").split())
+
+
+def open_there(place: str) -> str:
+    """Open a file of theirs on this Mac: "opened" in its own app, "shown" in the Finder, "" where neither went."""
+    file = os.path.realpath(place)  # (what a link leads to is what would be opened, whatever the link is called)
+    for how, way in (("opened", []), ("shown", ["-R"])):
+        if how == "opened" and Path(file).suffix.lower() not in OPENS:
+            continue
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            if subprocess.run([OPENER, *way, file], stdin=subprocess.DEVNULL, capture_output=True, timeout=20, check=False).returncode == 0:
+                return how
+    return ""
+
+
 def resolve(identifier: str) -> Path:
     ref, _ = offered_file(identifier)
     return Path(ref["path"])
@@ -1532,6 +1762,25 @@ ARTIFACT_LINK = re.compile(
     r"""(?:\s+(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\)))?\s*\)"""
     r"|<artifact_sha256:([a-f0-9]{64})>|(?<![\w:])artifact_sha256:([a-f0-9]{64})(?![\w])"
 )
+
+_LABEL = r"\[((?:\\.|[^\\\[\]\r\n])*)"
+_INLINE_LINK = re.compile(_LABEL + r"\]\([^\r\n)]*\)")
+_OPEN_LINK = re.compile(_LABEL + r"(?:\\?|\](?:\(([^\r\n)]*))?)\Z")
+
+
+async def link_labels(text):
+    """Read links by label before voice tags take their brackets. Hold only a possible link at the end."""
+    def label(match):
+        return match[1].replace(r"\[", "").replace(r"\]", "")
+
+    pending = None
+    async for piece in text:
+        words = pending[0] + piece if pending else piece
+        pending = _OPEN_LINK.search(words)
+        if out := words[:pending.start()] if pending else words:
+            yield _INLINE_LINK.sub(label, out)
+    if pending:
+        yield label(pending) if (pending[2] or "").startswith(FILE_MARK) else pending[0]
 
 
 def app_line(row: dict) -> bool:

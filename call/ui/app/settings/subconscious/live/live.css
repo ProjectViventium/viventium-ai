@@ -83,6 +83,16 @@ html:has(.vx-toolbar) .vlx-back {
   color: var(--vlx-soft);
   transition: color var(--respond) var(--ease);
 }
+.vlx-back[data-phone] {
+  position: sticky;
+  top: 0;
+  z-index: 9;
+  min-height: 44px;
+  width: auto;
+  margin-inline: calc(-1 * clamp(16px, 2.5vw, 38px));
+  padding-inline: clamp(16px, 2.5vw, 38px);
+  background: var(--vlx-bg);
+}
 .vlx-back:hover {
   color: var(--vlx-text);
 }

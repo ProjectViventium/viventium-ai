@@ -9,8 +9,8 @@ const BY_ITSELF: string[] = ['', SAY.waiting, SAY.starting, SAY.failed, SAY.agai
 /** What is seen while she is not here. She comes to the page by herself, and what is typed or said meanwhile goes to her, so
  * nothing is said of it (`quiet`) and there is nothing to press: for as long as a tap on Talk waits for her (EARS_MS), and as
  * long as the app says that a start of hers is at work (vivStarts). After that, `says` tells it, with the one thing to do where its button
- * is there (`button`; a problem has to be known for it too). `keeps`: not so on a phone, nor where a talk loses its microphone with
- * the room. `away`: behind a closed window, where nobody waits. */
+ * is there (`button`; a problem has to be known for it too). `keeps`: not so in a phone's call, nor where a talk loses its microphone
+ * with the room. `away`: behind a closed window, where nobody waits. */
 export function useJoining(
   ready: boolean,
   away: boolean,

@@ -184,6 +184,9 @@
 .vs-ai-grp {
   margin-top: 12px;
 }
+.vs-ai-rest .vs-pick {
+  scroll-margin-block: 72px 24px;
+}
 .vs-ai-grp > .vs-grp-head {
   margin: 4px 4px 2px;
 }

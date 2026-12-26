@@ -24,28 +24,20 @@
   min-height: 44px;
   cursor: pointer;
 }
-.vs-account-status {
-  margin: 12px 0;
-}
-.vs-account-status > div {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 0;
-  gap: 12px;
-  border-bottom: 1px solid var(--tone);
-}
-.vs-account-status > div > span:last-child {
-  margin-left: auto;
-  font-size: 0.86em;
-  color: var(--soft);
-}
 .vs .vs-companion .vs-hint + .vs-hint {
   margin-top: 8px;
 }
 .vs .vs-companion {
   padding-top: 0;
   padding-bottom: calc(32px + env(safe-area-inset-bottom));
+}
+/* (nothing there takes a press yet: shown only once that lasts longer than an ordinary opening) */
+.vs .vs-companion[inert] {
+  opacity: 0.55;
+  transition: opacity 0.2s 0.8s;
+}
+.vs .vs-companion:not(.vs-desktop) {
+  --tone: color-mix(in srgb, var(--text) 6%, transparent);
 }
 .vs .vs-companion .vs-top {
   padding-top: 16px;
@@ -74,16 +66,69 @@
   font-size: clamp(12px, 3.4vw, 15px);
   font-weight: 550;
   min-height: 44px;
-  flex: 1;
+  flex: 1 1 auto; /* as wide as its word, and the room that is left shared alike */
   color: var(--text);
+}
+.vs .vs-phone-jump[data-back='true'] {
+  justify-content: flex-start;
+}
+.vs-phone-jump[data-back='true'] button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding-inline: 8px 16px;
 }
 .vs-phone-jump button:active {
   background: var(--tone);
   border-radius: 24px;
 }
-.vs .vs-companion :is(#personality, #voice, #brain, #soulface, #accounts) {
+.vs
+  .vs-companion
+  :is(#personality, #personalities, #channels, #voice, #brain, #soulface, #accounts) {
   scroll-margin-top: 50px;
 }
 .vs .vs-companion #soulface {
   scroll-margin-top: 66px;
+}
+/* Written in and pressed with a finger. (iOS enlarges the page at a field whose letters are smaller than 16px) */
+.vs .vs-companion :is(input, textarea, select, .vsm-edit) {
+  font-size: 16px;
+}
+.vs .vs-companion :is(.vsm-forget, .vsx-open > button, .vs-seg[data-size='sm'] button) {
+  min-height: 40px;
+}
+.vs .vs-companion .vs-co-handle {
+  width: 44px;
+  min-height: 44px;
+}
+.vs .vs-companion .vs-scale-handle::before {
+  inset: -19px -11px;
+}
+.vs .vs-companion .vs-editor {
+  padding: 16px 14px;
+}
+.vs .vs-companion :is(.vsm-changes td, .vsm-said, .vsm-text, .vsx-pre) {
+  overflow-wrap: anywhere;
+}
+/* (how a night stands right now is hidden beside its name on a small screen: here on a line of its own) */
+.vs .vs-companion .vsx-card-head .vsx-tools:has(> .vsx-next[data-now]) {
+  display: contents;
+}
+.vs .vs-companion .vsx-card-head .vsx-next[data-now] {
+  display: block;
+  grid-column: 1 / -1;
+  grid-row: 3;
+}
+.vs .vs-companion .vsx-card-head .vsx-next[data-now] ~ :last-child {
+  grid-column: 3;
+  grid-row: 1;
+}
+/* (a finger leaves its hover behind: a closed tile would look open) */
+@media (hover: none) {
+  .vs .vs-companion .vs-tile:not([aria-expanded='true']):hover {
+    background-color: var(--layer);
+    background-image: none;
+    transform: none;
+  }
 }

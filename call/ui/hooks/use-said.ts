@@ -7,13 +7,14 @@ import { Said, pitch } from '@/lib/said';
 const EVERY = 50; // ms between two looks at the microphone's sound
 
 /** 'late' while a sentence said here has waited a moment too long for its words, 'lost' once nothing came of it, ''
- * otherwise (lib/said.ts). `words`: what changes when words of theirs come. `over`: when her agent was last through with a sentence, words or none.
+ * otherwise (lib/said.ts). `words`: what changes when words of theirs come. `typed`: the newest line they typed. `over`: when her agent was last through with a sentence, words or none.
  * `kept`: she is not here yet, and this page keeps what is said for her. */
 export function useSaid(
   track: Track | undefined,
   on: boolean,
   sheSpeaks: boolean,
   words: string,
+  typed: string | undefined,
   over: number,
   kept: boolean
 ) {
@@ -65,6 +66,7 @@ export function useSaid(
     };
   }, [track, on]);
   useEffect(() => said.current?.answered(performance.now()), [words]);
+  useEffect(() => said.current?.typed(performance.now()), [typed]);
   useEffect(() => said.current?.answered(performance.now(), true), [over]);
   return state;
 }

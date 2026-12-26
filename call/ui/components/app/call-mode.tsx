@@ -6,7 +6,7 @@ import { RoomEvent } from 'livekit-client';
 import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
 import type { Settings } from '@/app/settings/lib/api';
-import { chosenSince, remember } from '@/app/settings/lib/last';
+import { chosenSince, remember, sending } from '@/app/settings/lib/last';
 import { LOOK_AGAIN } from '@/lib/live';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
@@ -36,7 +36,7 @@ const MODES: Mode[] = [
 export function useCallMode() {
   const [mode, setMode] = useState('talk');
   const [modes, setModes] = useState(MODES);
-  const [mind, setMind] = useState<ConversationMind>();
+  const [mind, setMind] = useState<ConversationMind | null>();
   const [hasSettings, setHasSettings] = useState(false);
   const { room } = useSessionContext();
   const here = usePathname() === '/';
@@ -64,7 +64,8 @@ export function useCallMode() {
       const began = (started = Date.now());
       current = request;
       // (a first setup's start writes its choice down, which any look sees: no whole new one every four seconds beside it)
-      const afresh = (pending || amiss) && !window.vivStarts;
+      const starting = !!window.vivStarts;
+      const afresh = (pending || amiss) && !starting;
       fetch(afresh ? '/api/settings?fresh=1' : '/api/settings', {
         cache: 'no-store',
         signal: request.signal,
@@ -72,10 +73,12 @@ export function useCallMode() {
         .then(conversationSettings)
         .then((s: Settings | null) => {
           if (request.signal.aborted) return;
-          if (s?.profiles && !chosenSince(began)) remember('settings', s); // (the same answer Settings draws: opened from here, it shows its values at once)
+          // A look begun during setup can come back after it has chosen. Take the next look instead.
+          const choosing = starting || !!window.vivStarts;
+          if (!choosing && s?.profiles && !chosenSince(began)) remember('settings', s); // (the same answer Settings draws: opened from here, it shows its values at once)
           delay = 1000;
-          const choice = s ? conversationMind(s) : undefined;
-          pending = choice?.state === 'pending' || !!choice?.again;
+          const choice = s ? conversationMind(s, choosing) : undefined;
+          pending = choosing || choice?.state === 'pending' || !!choice?.again;
           amiss = choice?.state === 'setup' || choice?.state === 'connection';
           setHasSettings(!!s?.parts?.mind);
           setMind((was) => (JSON.stringify(was) === JSON.stringify(choice) ? was : choice));
@@ -83,10 +86,12 @@ export function useCallMode() {
             retry = window.setTimeout(
               () => look(true),
               // (a first setup's start chooses it while this page stands)
-              pending || (choice?.state === 'setup' && window.vivStarts) ? 4000 : 60_000
+              pending ? 4000 : 60_000
             );
           if (lineOnly) return;
-          if (s?.call_mode && !pageModes.choseSince(began)) setMode(s.call_mode); // (read before the page's own choice)
+          // (not where it was read before the page's own choice was kept: it says the mode as it was)
+          if (s?.call_mode && !chosenSince(began) && !pageModes.choseSince(began))
+            setMode(s.call_mode);
           if (s?.call_modes?.length) setModes(s.call_modes);
         })
         .catch(() => {
@@ -277,11 +282,14 @@ export function useSeen() {
 // are: one mode everywhere. It carries when it was made, so a save that arrives after a later choice from the menu bar's
 // panel is not kept and never undoes it (settings/service.py set_call_mode).
 export function saveMode(id: string, at: number) {
+  const kept = sending(); // (until it is kept, a settings read says the mode before it)
   fetch('/api/settings', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ call_mode: id, call_mode_at: at }),
-  }).catch(() => undefined);
+  })
+    .catch(() => undefined)
+    .finally(kept);
 }
 
 // A choice made on the top bar's Mode (lib/mode-tap.ts): shown at once, told to her agent on this call, and saved for

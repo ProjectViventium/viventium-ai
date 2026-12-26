@@ -74,7 +74,9 @@ ADDONS = {"soulface": {"name": "Soulface", "bytes": 1.1e6, "package": "VX_SOULFA
 TOOLS = {
     "claude": {"name": "Claude Code", "run": ["python3", "{code}/core/downloads.py", "claude"]},
     "codex": {"name": "Codex", "run": ["python3", "{code}/core/downloads.py", "codex"]},
-    "grok": {"name": "Grok Build", "run": ["/bin/bash", "-c", 'source "$1/vx" >/dev/null; WORKER_GROK_SIGN_IN=1; grok_harness', "sh", "{code}"]},
+    # (grok_ahead: one that fails here is said on its row, and leaves no word of a stopped start in logs/)
+    # (vx is named as itself, the way its last line reads it: under another name it ends right there, before grok_ahead)
+    "grok": {"name": "Grok Build", "run": ["/bin/bash", "-c", 'cd "$1" && source ./vx >/dev/null; grok_ahead', "{code}/vx", "{code}"]},
 }
 
 

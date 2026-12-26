@@ -11,7 +11,7 @@ export function givesReceipts(room: Pick<Room, 'remoteParticipants'>): boolean {
 }
 
 /** A line that waits (outbox.ts), as the transcript shows it: theirs, with its files, from the moment it was sent. One
- * with files that she is at (a long recording) stands as hers does, and she thinks. */
+ * with files that she is at (a long recording) stands as hers does, and she thinks, unless they pressed Stop. */
 export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
   const working = line.working && line.files.length > 0;
   return {
@@ -20,7 +20,11 @@ export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
     timestamp: line.at,
     message: line.text,
     from: me,
-    attributes: { 'viv.turn': line.key, [working ? 'viv.working' : 'viv.unsent']: '1' },
+    attributes: {
+      'viv.turn': line.key,
+      [working ? (line.stopped ? 'viv.stopped' : 'viv.working') : 'viv.unsent']: '1',
+      ...(line.later && { 'viv.later': '1' }), // (she is not at it, and nothing she says now is about it)
+    },
     attachedFiles: line.files,
   } as unknown as ReceivedMessage;
 }
@@ -47,6 +51,7 @@ export function confirmed(
 export function standing(behind: Map<string, string>, last: string | undefined, unsent: Unsent[]) {
   if (!last) return;
   for (const { key } of unsent) {
+    behind.delete(key); // (inPlace goes by the order they were set in: the one that goes first, first)
     behind.set(key, last);
     last = key;
   }

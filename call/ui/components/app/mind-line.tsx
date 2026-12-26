@@ -137,13 +137,13 @@ export function MindLine({ down, why, phone, backup }: CallStatus) {
           <>Viventium AI&apos;s mind is not answering. </>
         )}
         {why || !down ? null : phone ? (
-          'On your Mac, choose another Conscious mind in Settings, Brain.'
+          'On your Mac, choose another AI for Chat in Settings, Brain.'
         ) : (
           <Link
             href="/settings#brain"
             className="text-foreground pointer-events-auto underline-offset-4 hover:underline"
           >
-            Choose another Conscious mind in Settings, Brain.
+            Choose another AI for Chat in Settings, Brain.
           </Link>
         )}
       </p>

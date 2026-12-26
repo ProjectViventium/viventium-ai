@@ -6,10 +6,14 @@ import { type LocalAudioTrack, type Room, RpcError } from 'livekit-client';
 import {
   type ReceivedMessage,
   useAgent,
+  useIsSpeaking,
   useLocalParticipant,
   useSessionContext,
 } from '@livekit/components-react';
-import { AgentChatTranscript } from '@/components/agents-ui/agent-chat-transcript';
+import {
+  AgentChatTranscript,
+  withWhatWasAsked,
+} from '@/components/agents-ui/agent-chat-transcript';
 import {
   AgentControlBar,
   type AgentControlBarControls,
@@ -31,16 +35,17 @@ import { ConversationToolbar } from '@/components/app/conversation-toolbar';
 import { useHearing } from '@/components/app/mind-line';
 import { usePresence } from '@/components/app/presence';
 import { Tip } from '@/components/ui/tooltip';
-import { LINES, useHearingLate } from '@/hooks/use-hearing-late';
+import { LINES, LOST_DARK, useHearingLate } from '@/hooks/use-hearing-late';
 import { useJoining } from '@/hooks/use-joining';
 import { useMoves } from '@/hooks/use-moves';
 import { useSaid } from '@/hooks/use-said';
-import { useThought } from '@/hooks/use-thought';
+import { usePaused, useThought } from '@/hooks/use-thought';
 import { KEEPS } from '@/lib/first-words';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { TOO_LATE, nativePair } from '@/lib/native-call';
-import { offeredOnce, shownInHistory } from '@/lib/offered-once';
-import { isSpoken, oneBubble } from '@/lib/one-bubble';
+import { amongst, elsewhere, offeredOnce, shownInHistory } from '@/lib/offered-once';
+import { isSpoken, isWhole, oneBubble } from '@/lib/one-bubble';
+import { atNow } from '@/lib/outbox';
 import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
 import { useAway } from '@/lib/put-away';
@@ -114,6 +119,18 @@ function useDraftLink(room: Room, hasDraft: boolean, identity?: string) {
   return !identity || missing !== identity;
 }
 
+// Her word that a line is hers comes a moment before her own state says that she thinks about it: Stop stays in between.
+function useStays(on: boolean, state: string) {
+  const [stays, setStays] = useState(false);
+  useEffect(() => {
+    if (on) return setStays(true);
+    if (state === 'thinking' || state === 'speaking') return setStays(false);
+    const end = window.setTimeout(() => setStays(false), 1200);
+    return () => window.clearTimeout(end);
+  }, [on, state]);
+  return [on || stays, setStays] as const;
+}
+
 export interface AgentSessionView_01Props {
   /**
    * Message shown above the controls before the first chat message is sent.
@@ -150,10 +167,12 @@ export interface AgentSessionView_01Props {
   /** Her voice modes as her settings name them (their hints), and a tap on one in the top bar (lib/mode-tap.ts). */
   modes?: ReadonlyArray<{ id: string; hint: string }>;
   onMode?: (id: string) => void;
-  mind?: ConversationMind;
+  mind?: ConversationMind | null;
   hasSettings?: boolean;
   /** Messages from before this session (the one conversation, from any channel), shown above its own. */
   earlier?: ReceivedMessage[];
+  /** Said in another window or on Telegram while this one is open, shown among its own by their times. */
+  beside?: ReceivedMessage[];
   messages: ReceivedMessage[];
 
   /** Selects the visualizer style rendered in the main tile area. */
@@ -193,6 +212,7 @@ export function AgentSessionView_01({
   mind,
   hasSettings = false,
   earlier,
+  beside,
   messages,
   audioVisualizerType,
   audioVisualizerColor,
@@ -217,7 +237,7 @@ export function AgentSessionView_01({
   const paired = !!nativePair();
   const joined =
     (paired ? session.connectionState === 'connected' : session.isConnected) && agent.isConnected;
-  const { message, files, unsent } = useConversationDraft();
+  const { message, files, unsent, outbox } = useConversationDraft();
   const keepingDraft = paired && Boolean(message || files.length || unsent.length);
   const reachable = useDraftLink(
     session.room,
@@ -226,7 +246,8 @@ export function AgentSessionView_01({
   );
   const ready = joined && reachable;
   const away = useAway(); // (behind a closed window nobody waits for her)
-  // (in the Mac's own window a talk goes on by itself, and what is said until then is kept, but in Quiet: agent-control-bar.tsx)
+  // (in the Mac's own window a talk goes on by itself, and what is said until then is kept, but in Quiet: agent-control-bar.tsx;
+  // a paired phone keeps what is typed, and in a call it is told how the line stands)
   const {
     late: joinsLate,
     quiet,
@@ -235,21 +256,36 @@ export function AgentSessionView_01({
     ready,
     away,
     problem,
-    !paired && (!talking || (KEEPS && macWindow() && mode !== 'wing')),
-    !!onRetry
+    paired ? !onCall : !talking || (KEEPS && macWindow() && mode !== 'wing'),
+    !!onRetry || (paired && !onCall)
   );
   // (a long upload holds up the look whether she can be reached: that never ends the upload)
   useSending(session.room, joined && session.connectionState === 'connected');
+  // (the Mac was asked and answered: she is on her way there. A line that is being made again has no answer yet)
+  const answered = problem
+    ? [SAY.waiting, SAY.starting, SAY.again].includes(problem)
+    : reachable && !['reconnecting', 'signalReconnecting'].includes(session.connectionState);
+  const failed = !ready && !quiet && (joinsLate || (!!problem && !answered));
   const waitingForRoom =
     problem === SAY.unpaired || problem === SAY.refused
-      ? problem
-      : paired && Boolean(message || files.length)
-        ? 'Reconnecting. Your draft is still here.'
+      ? problem === SAY.unpaired && window.vivKeeps
+        ? SAY.unpairedKept
+        : problem
+      : paired && !onCall
+        ? answered
+          ? SAY.starting
+          : says === SAY.failed || says === SAY.lost
+            ? window.vivUnsent
+              ? SAY.away
+              : SAY.awayOpen
+            : says
         : !reachable ||
             (paired && (!problem || problem === SAY.waiting)) ||
             (paired && session.isConnected && session.connectionState !== 'connected')
           ? 'Reconnecting to your Mac…'
           : says;
+  const byItself =
+    paired && !onCall && [SAY.away, SAY.awayOpen, SAY.starting].includes(waitingForRoom);
   const identity = joined ? agent.identity : undefined;
   const { room } = session;
   useEffect(() => {
@@ -258,29 +294,59 @@ export function AgentSessionView_01({
       .sendText('ready', { topic: 'viv.transcript-ready', destinationIdentities: [identity] })
       .catch(() => {});
   }, [room, identity]);
+  const lines = useMemo(() => withWhatWasAsked(messages), [messages]);
   // (each file she offers shown once, where her words carry it: lib/offered-once.ts)
   // (what the page had received when the history came: read then, not again with every new line)
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const held = useMemo(() => shownInHistory(earlier ?? [], messages), [earlier]);
+  const held = useMemo(() => shownInHistory(earlier ?? [], lines), [earlier]);
   const shown = useMemo(
     () =>
-      oneBubble(
-        offeredOnce(
-          earlier?.length
-            ? [...earlier, ...messages.filter((line) => !held.has(line.id))]
-            : messages
-        )
+      amongst(
+        oneBubble(
+          offeredOnce(
+            earlier?.length ? [...earlier, ...lines.filter((line) => !held.has(line.id))] : lines
+          )
+        ),
+        oneBubble(offeredOnce(beside ?? []))
       ),
-    [earlier, held, messages]
+    [earlier, held, lines, beside]
   );
+  // (what is said in another window neither moves the face here nor is a question she thinks about here)
+  const own = useMemo(() => shown.filter((line) => !elsewhere(line)), [shown]);
   // The face and thread share vertical space. Resizing never tears down the transcript or
   // changes the stream. Only Auto lets a new turn bring the words back into focus.
   const turns = useMemo(() => messages.filter((line) => speechStatus(line) !== 'live'), [messages]);
   // (their newest line, not the talk's: her thinking can be told before the words it is about)
+  const voice = useIsSpeaking(room.localParticipant);
+  const paused = usePaused(agent.state, voice);
   const agentState = useThought(
     agent.state,
-    isSpoken(turns.findLast((line) => line.from?.isLocal))
+    isSpoken(turns.findLast((line) => line.from?.isLocal && !line.attributes?.['viv.later'])),
+    voice
   );
+  // 'Thinking...' and Stop come together: by her own state, or while she is at a line before that says so (lib/outbox.ts).
+  // Of a line they pressed Stop on she is not said to think as it becomes hers; of one behind it she is, while it still waits.
+  const newest = own.findLast(
+    (line) => !line.attributes?.['viv.stopped'] && !line.attributes?.['viv.later']
+  );
+  const dropped = agentState === 'thinking' && outbox.stopped.has(newest?.id ?? '');
+  const state = dropped ? 'listening' : agentState;
+  const answers = state === 'thinking' || state === 'speaking';
+  const atLine = ready && state !== 'speaking' && atNow(unsent).length > 0;
+  const [stoppable, setStoppable] = useStays(atLine, state);
+  const onStop = useCallback(() => {
+    if (answers) return; // (that is what they stop: a line she is at beside it goes on)
+    outbox.stop();
+    setStoppable(false);
+  }, [answers, outbox, setStoppable]);
+  // (what is kept with Command and Return waits for what she really does, also where 'Thinking...' does not show it yet)
+  const engaged =
+    stoppable || paused || (!dropped && (agent.state === 'thinking' || agent.state === 'speaking'));
+  // (told before a way to her is taken up in the same drawing, useSending: she may be speaking as this page joins)
+  useLayoutEffect(() => {
+    if (engaged) outbox.answers(true);
+  }, [outbox, engaged]);
+  useEffect(() => (engaged ? () => outbox.answers(false) : undefined), [outbox, engaged]);
   const [size, setSize] = useState(readFaceSize);
   const desktopToolbar = React.useContext(ConversationToolbar);
   const chooseSize = useCallback((next: FaceSize) => {
@@ -309,12 +375,15 @@ export function AgentSessionView_01({
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   // (a window opened again keeps the place its words had, until that conversation is over: app.tsx; tools/menubar/main.swift)
   const compact =
-    preferThread(turns, aloud(talking, onCall, shown), size) ||
+    preferThread(turns, aloud(talking, onCall, own), size) ||
     (size === 'auto' && !!window.vivAsLeft);
   useMoves(thread, !paired && compact);
-  const localSendId = turns.findLast(
-    (m) => m.type === 'chatMessage' && m.from?.isLocal && !m.attributes?.['viv.approval.choice']
-  )?.id;
+  // (what they sent last, which can stand above a line kept for later: the talk goes to its end at that, and at no other)
+  const localSendId =
+    outbox.newest ??
+    turns.findLast(
+      (m) => m.type === 'chatMessage' && m.from?.isLocal && !m.attributes?.['viv.approval.choice']
+    )?.id;
 
   // Why the microphone could not be turned on (blocked for this page, none found, held by another app), in one plain
   // sentence above the bar until it works; typing goes on meanwhile.
@@ -328,11 +397,14 @@ export function AgentSessionView_01({
   const hers = microphoneTrack?.track;
   if (hers && early) setEarly(undefined);
   const theirs = turns.findLast((line) => line.type === 'userTranscript');
+  // (the words of a whole sentence: while only its beginning stands there, the rest is still waited for)
+  const whole = turns.findLast(isWhole);
   const waits = useSaid(
     hers ?? early,
     mode === 'talk' && (!!early || (talking && ready)),
     agentState === 'speaking',
-    `${theirs?.id} ${theirs?.message}`,
+    `${whole?.id} ${whole?.message}`,
+    localSendId,
     over,
     !hers
   );
@@ -353,7 +425,7 @@ export function AgentSessionView_01({
       if (source !== 'microphone') return;
       const says = microphoneSentence(error);
       // (a start that is over, and they said something into it: they are told that, not of a call)
-      setMicProblem(says === TOO_LATE && unheard.current ? LINES.lost : says);
+      setMicProblem(says === TOO_LATE && unheard.current ? LOST_DARK : says);
     },
     []
   );
@@ -421,12 +493,11 @@ export function AgentSessionView_01({
       </ConversationOrbit>
       <div className="vx-thread" ref={thread}>
         <AgentChatTranscript
-          agentState={onCall || someoneAsked(turns, shown) ? agentState : undefined}
+          agentState={onCall || someoneAsked(turns, own) ? state : undefined}
           messages={shown}
-          waiting={
-            ready && agentState !== 'speaking' && unsent.length > 0 && !unsent[0].files.length
-          }
+          waiting={atLine}
           localSendId={localSendId}
+          localSpokenId={theirs?.id}
           onApprovalReply={(text, code) =>
             room.localParticipant.sendText(text, {
               topic: 'lk.chat',
@@ -455,7 +526,8 @@ export function AgentSessionView_01({
               data-late={joinsLate || undefined}
             >
               <p role="status">{!quiet && waitingForRoom}</p>
-              {problem && onRetry && !quiet && (
+              {/* (the phone's page tries again by itself all the time: nothing to press) */}
+              {problem && onRetry && !quiet && !byItself && (
                 <button type="button" onClick={onRetry}>
                   Try now
                 </button>
@@ -473,18 +545,20 @@ export function AgentSessionView_01({
         </div>
         <div>
           {/* (in a first setup the start has not chosen yet what she thinks with: nothing is missing there) */}
-          {hasSettings && !(mind?.state === 'setup' && !ready && window.vivStarts) && (
-            <Tip text={mind?.detail ?? 'Choose a mind in Brain'}>
-              <Link
-                className="vx-mind"
-                href={mind?.accounts ? '/settings#accounts' : '/settings#brain'}
-                prefetch={false}
-                data-state={mind?.state}
-              >
-                <span>{mind?.label ?? 'Choose a mind'}</span>
-              </Link>
-            </Tip>
-          )}
+          {hasSettings &&
+            mind !== null &&
+            !(mind?.state === 'setup' && !ready && window.vivStarts) && (
+              <Tip text={mind?.detail ?? 'Choose a mind in Brain'}>
+                <Link
+                  className="vx-mind"
+                  href={mind?.accounts ? '/settings#accounts' : '/settings#brain'}
+                  prefetch={false}
+                  data-state={mind?.state}
+                >
+                  <span>{mind?.label ?? 'Choose a mind'}</span>
+                </Link>
+              </Tip>
+            )}
           <AgentControlBar
             toolbar={paired ? toolbar : desktopToolbar}
             variant="livekit"
@@ -492,8 +566,10 @@ export function AgentSessionView_01({
             isChatOpen={isChatOpen}
             isConnected={session.isConnected}
             waiting={!ready}
+            failed={failed}
             closed={problem === SAY.unpaired}
-            busy={agentState === 'thinking' || agentState === 'speaking'}
+            busy={answers || stoppable}
+            onStop={onStop}
             callMode={mode}
             modes={modes}
             onMode={onMode}

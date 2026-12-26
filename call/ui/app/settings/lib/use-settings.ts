@@ -16,10 +16,9 @@ const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a
 // window, or on a paired phone at any time, it shows what it last showed at once, before any answer (lib/last.ts). On the
 // phone that can be days old: it is for the eye until the Mac has answered (current), so that no tap on it undoes a newer
 // choice. offline: the phone's Mac does not answer (components/phone-access.tsx).
-export function useSettings(phone = false, offline = false) {
-  const [settings, setSettings] = useState<Settings | null>(() =>
-    phone ? null : recall<Settings>('settings')
-  );
+// covered: a page of its own stands over them there (components/on-phone.tsx).
+export function useSettings(phone = false, offline = false, covered = false) {
+  const [settings, setSettings] = useState<Settings | null>(() => recall<Settings>('settings'));
   const [notice, setNotice] = useState('');
   const [saving, setSaving] = useState(0);
   const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
@@ -41,11 +40,13 @@ export function useSettings(phone = false, offline = false) {
     };
   }, []);
   useLayoutEffect(() => {
-    if (phone) setSettings((had) => had ?? recallHere<Settings>()); // (before the first picture is drawn)
+    if (!phone) return;
+    const kept = recallHere<Settings>(); // (one kept before a phone had the accounts whole is not drawn)
+    setSettings((had) => had ?? (kept?.accounts.every((a) => a.companion) ? kept : null)); // (before the first picture)
   }, [phone]);
   useEffect(() => {
-    if (!phone) remember('settings', settings);
-    else if (settings) keepHere(settings);
+    remember('settings', settings);
+    if (phone && settings) keepHere(settings);
   }, [phone, settings]);
 
   const say = useCallback((text: string) => {
@@ -108,10 +109,10 @@ export function useSettings(phone = false, offline = false) {
     const look = () => {
       const now = document.visibilityState !== 'hidden';
       setSeen(now);
-      if (phone) {
+      if (phone && now) {
         painted.current = asked.current; // (the app keeps this page for hours: as at its first opening)
         setCurrent(false);
-        if (now) void open();
+        void open();
       } else if (now) {
         void refresh(false); // (seen again: a choice made on the phone, at once, before a press here is built on the old one)
         void refresh(true); // (and whatever else changed meanwhile, a sign-in in the browser too)
@@ -144,10 +145,16 @@ export function useSettings(phone = false, offline = false) {
     return () => window.removeEventListener('vs-look', now);
   }, [refresh]);
   useEffect(() => {
-    if (!seen || offline) return;
-    const timer = setInterval(() => refresh(busy), busy ? BUSY : CALM);
+    if (!seen || offline || covered) return;
+    // (a phone whose first reading was lost asks again soon: until one comes, nothing there takes a press)
+    const timer = setInterval(() => refresh(busy), busy || !current ? BUSY : CALM);
     return () => clearInterval(timer);
-  }, [busy, seen, offline, refresh]);
+  }, [busy, current, seen, offline, covered, refresh]);
+  const under = useRef(covered);
+  useEffect(() => {
+    if (under.current && !covered) void open(); // (back on them: as they are now)
+    under.current = covered;
+  }, [covered, open]);
   const away = useRef(false);
   useEffect(() => {
     if (offline) setCurrent(false);

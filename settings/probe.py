@@ -104,7 +104,7 @@ def happened(error: Exception, provider: str) -> tuple[str, str]:
         return "silent", f"{name} is not answering"
     code = error.status_code if isinstance(error, APIStatusError) else -1
     if getattr(error, "turned_off", False):  # (you turned it off, and no backup is declared: brain/queen._TurnedOff)
-        return f"refused {code}", f"{name}: your subscription is turned off for the conscious mind (Settings, Accounts)"
+        return f"refused {code}", f"{name}: your subscription is turned off for Chat (Settings, Accounts)"
     if 400 <= code < 500:
         return f"refused {code}", (REFUSED_PLAN if provider in SIGNED_IN else REFUSED).get(code, "{p} refused it").format(p=name)
     if isinstance(error, Unanswered):
@@ -242,6 +242,8 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["connection"]:
         print(connection_reason())
         sys.exit(0)
+    from core import later
+    later.stands_back()  # (before LiveKit, which loads it at its top: a person waits for this answer, and it unpacks no sound)
     if sys.argv[1:] == ["next"]:
         sys.exit(next_answers())
     if sys.argv[1:] in (["answer"], ["greeting"]) or os.environ.get("QUEEN") == "chatgpt_plan":

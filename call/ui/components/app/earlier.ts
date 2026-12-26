@@ -5,7 +5,7 @@ import { usePathname } from 'next/navigation';
 import type { LocalParticipant } from 'livekit-client';
 import { type ReceivedMessage, useSessionContext } from '@livekit/components-react';
 import { type Said, nativePair } from '@/lib/native-call';
-import { heldInHistory } from '@/lib/offered-once';
+import { ELSEWHERE, elsewhere, heldInHistory } from '@/lib/offered-once';
 import { useAway } from '@/lib/put-away';
 
 // A typed chat opens on the last of the one conversation, from any channel: when her agent joins it sends
@@ -50,11 +50,17 @@ const oldest = (said: Said[]) => (said.length ? Math.min(...said.map((line) => l
 const between = (said: Said[], from: number, until: number) =>
   said.filter((line) => line.t >= from && line.t <= until);
 const row = (line: Pick<Said, 't' | 'role' | 'turn'>) => line.turn ?? `${line.t} ${line.role}`;
+/** What came after that moment from another window or Telegram (`others`). */
+const since = (said: Said[], after: number, others: Set<string>) =>
+  said.filter((line) => line.t > after && others.has(row(line)));
 /** What was told at once: the lines, and what the first of them says of others (core/last_lines.py told): those that were
  * forgotten. That is for the page that is open, and kept nowhere. Not said: only the newest lines were told. */
-type Told = { said: Said[]; gone?: Map<string, string | null> };
+type Told = { said: Said[]; gone?: Map<string, string | null>; elsewhere: string[] };
 const told = (lines: Said[]): Told => ({
-  said: lines.filter((line) => line.role).map((line) => ({ ...line, gone: undefined })), // (none left to tell: it stands alone)
+  said: lines
+    .filter((line) => line.role) // (none left to tell: it stands alone)
+    .map((line) => ({ ...line, gone: undefined, elsewhere: undefined })),
+  elsewhere: lines.filter((line) => line.role && line.elsewhere).map(row),
   gone: lines[0]?.gone && new Map(lines[0].gone.map((line) => [row(line), line.text ?? null])),
 });
 /** A line this page was told, whole, and what a forgetting left of it (null: nothing): taken back, it stands as before. */
@@ -67,26 +73,32 @@ const standing = (held: Held[]): Said[] =>
 const PUT_RIGHT = /\[the user corrected this on [^\]"]*: "[^"]*"\] /;
 const bare = (text: string) => text.replace(PUT_RIGHT, '');
 const asHere = (text: string, was: string) => (PUT_RIGHT.test(was) ? text : bare(text));
-/** What is held by a new reading of her record: from the moment `from` until `until` a line that is not told is forgotten,
- * and so is any she names. (Before the first line of a reading they were only not told again: she hands over the last days,
- * or the newest lines. Where she names what was forgotten, all others there stand; and all others, where none is left to tell.) */
-const now = (held: Held[], { said, gone }: Told, from = oldest(said), until = Infinity): Held[] => {
+/** Where a reading begins: the time of its oldest line, and its first one. (She hands them over as they were written: a line
+ * written late bears an older time than those before it.) */
+type Begins = { at: number; line?: string };
+const begins = (said: Said[]): Begins => ({ at: oldest(said), line: said[0] && row(said[0]) });
+/** What is held by a new reading of her record: from where it begins until `until` a line that is not told is forgotten,
+ * and so is any she names. (Before that they were only not told again: she hands over the last days, or the newest lines.
+ * Where she names what was forgotten, all others there stand; and all others, where none is left to tell.) */
+const now = (held: Held[], { said, gone }: Told, from = begins(said), until = Infinity): Held[] => {
   const read = new Map(said.map((line) => [row(line), line]));
   const was = new Map(held.map((line) => [row(line), line]));
-  if (!said.length && gone) from = Infinity;
+  if (!said.length && gone) from = { at: Infinity };
+  const first = held.findIndex((line) => row(line) === from.line);
   const behind = new Map<string, Held[]>(); // (what is held and was not told, by the line told before it: it keeps its place)
   let last = '';
-  for (const line of held) {
+  for (const [n, line] of held.entries()) {
     if (read.has(row(line))) {
       last = row(line);
       continue;
     }
+    const older = first < 0 ? line.t < from.at : n < first;
     const text = gone?.get(row(line));
     const left = text
       ? asHere(text, line.text)
-      : text === null || (line.t >= from && line.t <= until)
+      : text === null || (!older && line.t <= until)
         ? null
-        : gone && line.t < from
+        : gone && older
           ? undefined
           : line.left;
     behind.set(last, [...(behind.get(last) ?? []), { ...line, left }]);
@@ -105,7 +117,8 @@ const now = (held: Held[], { said, gone }: Told, from = oldest(said), until = In
   ];
 };
 
-const received = (said: Said[], me: LocalParticipant) => {
+// (`others`: which of them were said elsewhere, and are marked so)
+const received = (said: Said[], me: LocalParticipant, others?: Set<string>) => {
   const met = new Map<string, number>(); // (a line no page numbered is known by its time, so it keeps its place as she sends more)
   const name = (item: Said) => {
     const at = `earlier-${item.t}-${item.role}`;
@@ -120,12 +133,15 @@ const received = (said: Said[], me: LocalParticipant) => {
         timestamp: item.t * 1000,
         // (what she put in a call's chat was simply shown there, as it is here)
         message: item.text.replace(/^\(in the chat\) /, ''),
-        attributes:
-          item.role === 'assistant' && item.interrupted === true
+        attributes: {
+          ...(others?.has(row(item)) && { [ELSEWHERE]: '1' }),
+          ...(item.role === 'assistant' && item.interrupted === true
             ? { 'viv.speech.interrupted': '1' }
-            : item.spoken
-              ? { 'viv.spoken': '1' }
-              : undefined,
+            : item.spoken && {
+                'viv.spoken': '1',
+                ...(item.said && { 'viv.said': item.said }),
+              }),
+        },
         attachedFiles: (item.files ?? []).map((f) => ({
           name: f.name,
           size: f.bytes,
@@ -138,16 +154,21 @@ const received = (said: Said[], me: LocalParticipant) => {
 };
 
 /** `earlier`: what stands above the room's own lines. `known`: all her record held as it was last read here, the room's own
- * lines too: what goes from it was forgotten (useStanding). */
+ * lines too: what goes from it was forgotten (useStanding). `beside`: what was said elsewhere since she sent the first, in
+ * another window or on Telegram: the room itself never tells of it, and it stands among the room's own lines
+ * (lib/offered-once.ts amongst). */
 export function useEarlier(on: boolean) {
   const { room } = useSessionContext();
   const [earlier, setEarlier] = useState(() => received(last(), room?.localParticipant));
   const [known, setKnown] = useState(earlier);
+  const [beside, setBeside] = useState<ReceivedMessage[]>([]);
   const record = useRef<Held[]>(last()); // (the same, as it came)
-  const from = useRef(0); // (where her readings begin; it moves on only as something newer is said)
+  const from = useRef<Begins>({ at: 0 }); // (where her readings begin; it moves on only as something newer is said)
   const upTo = useRef(0); // (the newest line of the reading `from` was taken from)
   const hers = useRef<number | null>(null); // (she is in this room and has sent them: when the newest of them was said)
   const stands = useRef(''); // (the lines that stand here, as they came)
+  const others = useRef(new Set<string>()); // (which lines of her record were said elsewhere)
+  const besides = useRef('[]'); // (those of them that stand among the room's own)
   const away = useAway();
   const chat = usePathname() === '/';
   useEffect(() => {
@@ -175,17 +196,20 @@ export function useEarlier(on: boolean) {
       if (all) {
         const { said } = all;
         if (said.length && newest(said) > upTo.current)
-          [from.current, upTo.current] = [oldest(said), newest(said)];
+          [from.current, upTo.current] = [begins(said), newest(said)];
         record.current = now(record.current, all, from.current);
       }
       // (it cannot be read: what stood above waits, also where this room had it too; what was only said here stays)
       const held = standing(record.current);
       const readable = all ? held : held.filter((line) => line.t > until);
-      if (chat || all) setKnown(received(readable, room?.localParticipant));
+      if (chat || all) setKnown(received(readable, room?.localParticipant, others.current));
       if (!chat) return;
-      const said = all ? between(held, from.current, until) : [];
+      const said = all ? between(held, from.current.at, until) : [];
       if (stands.current !== (stands.current = JSON.stringify(said)))
         setEarlier(received(said, room?.localParticipant));
+      const more = all && sent !== null ? since(held, sent, others.current) : [];
+      if (besides.current !== (besides.current = JSON.stringify(more)))
+        setBeside(received(more, room?.localParticipant, others.current));
     };
     void look();
     return () => {
@@ -203,10 +227,12 @@ export function useEarlier(on: boolean) {
         if (!here) return;
         hers.current = newest(said);
         // (as she comes she leaves out what was said in this room: call/agent.py)
-        record.current = now(record.current, all, oldest(said), hers.current);
-        if (said.length) [from.current, upTo.current] = [oldest(said), newest(said)];
+        record.current = now(record.current, all, begins(said), hers.current);
+        if (said.length) [from.current, upTo.current] = [begins(said), newest(said)];
+        others.current.clear(); // (all of it stands above now)
+        if (besides.current !== (besides.current = '[]')) setBeside([]);
         const held = standing(record.current);
-        const above = between(held, from.current, hers.current);
+        const above = between(held, from.current.at, hers.current);
         stands.current = JSON.stringify(above);
         setEarlier(received(above, room.localParticipant));
         setKnown(received(held, room.localParticipant));
@@ -225,12 +251,17 @@ export function useEarlier(on: boolean) {
         keep(said);
         const until = hers.current;
         if ((!said.length && !gone) || until === null) return; // (what stands above has not come yet)
-        record.current = now(record.current, all, said.length ? oldest(said) : from.current);
+        record.current = now(record.current, all, said.length ? begins(said) : from.current);
+        for (const line of said.map(row)) // (each reading anew: a request asked here too has its card by now)
+          others.current[all.elsewhere.includes(line) ? 'add' : 'delete'](line);
         const held = standing(record.current);
-        setKnown(received(held, room.localParticipant));
-        const above = between(held, from.current, until);
+        setKnown(received(held, room.localParticipant, others.current));
+        const above = between(held, from.current.at, until);
         if (stands.current !== (stands.current = JSON.stringify(above)))
           setEarlier(received(above, room.localParticipant));
+        const more = since(held, until, others.current);
+        if (besides.current !== (besides.current = JSON.stringify(more)))
+          setBeside(received(more, room.localParticipant, others.current));
       } catch {
         // (the next one comes with the next line)
       }
@@ -243,7 +274,7 @@ export function useEarlier(on: boolean) {
   }, [on, room]);
   // The page owns its history through a transport restart.
   // A fresh history (including an empty one) still replaces it immediately.
-  return { earlier, known };
+  return { earlier, known, beside };
 }
 
 const under = (stood: ReceivedMessage[], received: ReceivedMessage[]) => {
@@ -254,10 +285,13 @@ const under = (stood: ReceivedMessage[], received: ReceivedMessage[]) => {
 
 type Row = { id: string; said: string; part: boolean };
 /** Which row of her record each of the room's lines is, and its words then: typed ones by their number, the others by their
- * words, once: from then on a row that goes or changes is known by itself, not by how it reads. */
-const rowsOf = (rows: Map<string, Row>, known: ReceivedMessage[], lines: ReceivedMessage[]) => {
+ * words, once: from then on a row that goes or changes is known by itself, not by how it reads. (A row said elsewhere in the
+ * same words is none of them, also where it was taken for one before her agent said so.) */
+const rowsOf = (before: Map<string, Row>, known: ReceivedMessage[], lines: ReceivedMessage[]) => {
+  const there = new Set(known.filter(elsewhere).map((line) => line.id));
+  const rows = new Map([...before].filter(([, one]) => !there.has(one.id)));
   const taken = new Set([...rows.values()].map((one) => one.id));
-  const left = known.filter((line) => !taken.has(line.id));
+  const left = known.filter((line) => !taken.has(line.id) && !there.has(line.id));
   const ids = new Map(left.map((line) => [line.id, line]));
   const found = heldInHistory(
     left,

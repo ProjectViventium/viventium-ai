@@ -74,6 +74,12 @@ def capture(purpose, *, attended=False):
         return Admission(purpose, denied="unavailable")
 
 
+def standing(error) -> bool:
+    """Whether a mind refused for good what nobody sits at (require: no attended turn), not just this time: a later request goes
+    no better. One that a stand-in was asked after may."""
+    return getattr(error, "plan_state", "") == "authorization_required" and not getattr(error, "backup_outcome", "")
+
+
 def require(approval, purposes):
     if (not isinstance(approval, Admission) or not isinstance(approval.purpose, Purpose)
             or approval.purpose not in ATTENDED or approval.purpose not in purposes):

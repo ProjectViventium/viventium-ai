@@ -43,6 +43,7 @@ LOGS = data("logs", ROOT)
 CODE = Path(__file__).resolve().parents[1]  # (this checkout's code: her state is read from here, whatever the settings root)
 CALL_ON = 75  # vx restart's exit while a call is live: nothing was stopped (vx restart, call_on)
 SETTLE = float(os.environ.get("VX_SETTINGS_SETTLE", "4"))  # s: choices made in a row are applied together
+PROGRAM_WAIT = 180  # s: the longest her restart waits for the program a sign-in here brings (own_sign_in_done)
 
 
 def vx(*args: str, timeout: int = 60) -> subprocess.CompletedProcess:
@@ -539,7 +540,7 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
     # A working Claude Code command can use a key. First chat requires the
     # same subscription as core.helpers._claude_signed_in, even on a cache hit.
     chat = setup and name == "claude"
-    again = patient and last.get("unavailable")
+    again = patient and last.get("unavailable") or last.get("absent") and said_out  # (its program came since: nobody was asked)
     if not waiting and not again and name in known and 0 <= time.time() - known[name]["t"] < max_age:
         row = known[name]
         if not chat or not row["ok"] or row.get("unavailable"):
@@ -581,6 +582,8 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
         known[name] = {"ok": ok, "t": time.time(), **({"plan": plan} if plan else {})}
         if unavailable:
             known[name]["unavailable"] = True
+        elif not tool:
+            known[name]["absent"] = True
         elif chat and ok:
             known[name]["chat"] = eligible
         private_write(_sign_ins(), json.dumps(known))
@@ -792,8 +795,8 @@ def _own_presence(name: str, wait: float = OWN_WAIT) -> tuple[bool, bool]:
         known = {}
     last = known.get(name) or {}
     from core import grok_sign_in
-    # (a sign-in kept after what the Keychain last said: that answer is old. Before, for about 18 s after
-    # its approval the page offered Connect again, from what it knew before it, even on a reload)
+    # (a sign-in kept after what the Keychain last said: that answer is old, and the page
+    # would offer Connect again from it)
     kept = grok_sign_in.kept_since(float(last.get("t") or 0))
     if last and not kept and time.time() - float(last.get("t") or 0) < OWN_FRESH:
         _own_now[name] = (bool(last.get("on")), False)
@@ -866,7 +869,8 @@ def own_sign_in(name: str, *, patient: bool = False) -> dict:
             said = json.loads((LOGS / "own-sign-in.json").read_text())
         except (OSError, ValueError):
             said = {}
-        return {"on": own_signed_in(name) or bool(said.get("on")), **{k: said[k] for k in ("setup", "last", "checking") if k in said}}
+        return {"on": own_signed_in(name) or bool(said.get("on")),
+                **{k: said[k] for k in ("setup", "last", "checking", "name", "email") if k in said}}
     on, checking = _own_presence(name, PATIENT) if patient else own_presence(name)
     from core import grok_sign_in
     status = dict(grok_sign_in.status(on=on))
@@ -1039,6 +1043,20 @@ def finish_chatgpt(account: str) -> bool:
     return True
 
 
+def sign_out(name: str) -> None:
+    """End a kept sign-in of Light's own (Grok's, from its row's Remove): its item goes and the page asks anew. Another
+    tool's sign-in on this Mac is never touched."""
+    if OFFLINE:  # (tests: the file that says whether one is kept)
+        with contextlib.suppress(OSError, ValueError):
+            said = json.loads((LOGS / "own-sign-in.json").read_text())
+            said = {**{k: v for k, v in said.items() if k not in ("name", "email", "setup")}, "on": False}
+            private_write(LOGS / "own-sign-in.json", json.dumps(said))
+        return
+    from core import grok_sign_in
+    grok_sign_in.sign_out()
+    own_known(name)
+
+
 def cancel_sign_in(name: str) -> None:
     """End a sign-in of Light's own that waits for you: nothing is kept from it."""
     if name not in catalog.OWN_SIGN_INS:
@@ -1062,19 +1080,27 @@ def cancel_sign_in(name: str) -> None:
 def own_sign_in_done(name: str) -> bool:
     """A quiet helper of the page's (python -m settings own-sign-in NAME): xAI's device flow, its page opened in your
     browser, until you approve it, refuse it or it expires. Signed in: how her mind was last found is cleared, and a mind
-    whose backup stood in for it comes back online at her next calm moment (as when a key is added)."""
+    whose backup stood in for it comes back online at her next calm moment (as when a key is added), once the program begun
+    at the press (sign_in) is here or has failed: a restart before that is away for as long as it still loads."""
     from core import accounts, grok_sign_in
     if grok_sign_in.login() != "signed_in":
         return False
     own_known(name)  # (a running call or Telegram drops its old token at its next request: grok_sign_in's stamp)
     accounts.up(name)
     from settings import service, store
+    for _ in range(PROGRAM_WAIT):  # (with no save held up meanwhile)
+        if (install.status("grok") or {}).get("state") != "running":
+            break
+        time.sleep(1)
+    if quit_by_you():  # (you turned her off meanwhile: her next start reads what was kept)
+        return True
     with saving():
         now = service.show()
         env = store.values(now["profile"], service.KEYS)
         from core import which_hearing
         if env.get("WORKERS") == "signed-in" or service.stood_in(name, now, env) or which_hearing.follows(name, env):
-            apply_when_idle(now["profile"], f"{name} sign-in")  # (the last: this plan is in the order that hears where nobody chose)
+            backed = env.get("QUEEN") == "xai_plan" and env.get("QUEEN_FALLBACK")  # (a talk begun without it has only that)
+            apply_when_idle(now["profile"], f"{name} sign-in" + (", backup" if backed else ""))  # (the last: this plan is in the order that hears where nobody chose)
     return True
 
 
@@ -1084,6 +1110,8 @@ def sign_in(name: str) -> str:
     if name == "chatgpt_mind":
         return "Connect ChatGPT in Accounts."
     if name in catalog.OWN_SIGN_INS:
+        with contextlib.suppress(OSError):  # (its program comes beside it, as at setup; one that cannot come keeps its button)
+            install.start("grok")
         if OFFLINE:
             said = {}
             with contextlib.suppress(OSError, ValueError):
@@ -1484,7 +1512,7 @@ RESTART_AGAIN = " Turn Viventium AI off and open it again to start with it."  # 
 # result's: her verdict (logs/mind-answer, which only a start's own check writes) says which, and a start after this
 # switch-over (its verdict newer than this record) decides it alone: heard, and nothing is said; not heard, said as it is
 # now (no answer in time may pass by asking again; anything else needs another mind, chosen right here under Brain).
-RESTART_MIND = "Your change is saved, but Viventium AI's mind did not answer. Choose another one under Brain."
+RESTART_MIND = "Your change is saved, but Viventium AI's mind did not answer. Choose another AI for Chat under Brain."
 RESTART_OFFLINE = "Your change is saved. This Mac is not online, and Viventium AI's mind needs a connection. It answers again once this Mac is back online."
 RESTART_SILENT = "Your change is saved, but Viventium AI's mind did not answer in time. Turn Viventium AI off and open it again to ask it again."
 
@@ -1498,9 +1526,14 @@ def applying() -> dict:
         pending = None
     if pending and alive(LOGS / "settings-apply.pid"):
         said = {"state": pending.get("state", "waiting"), "for": pending.get("for", ""), "profile": pending.get("profile", "")}
-        # (her mind alone, on a subscription: the call that holds the restart goes on with it from her next reply)
-        from brain import live_mind
-        return {**said, "now": True} if said["state"] == "waiting" and live_mind.answers_next(pending) else said
+        names = [name for asked in pending.get("asked") or [] for name in asked.split(", ")]
+        if last := next((name for name in reversed(names) if name in ("mind", "profile", "backup")), ""):
+            from brain import live_mind
+            if last == "backup" or not live_mind.goes_on(pending):
+                said["mind"] = True  # (another mind answers until then: the talk says so)
+            elif set(names) == {"mind"} and said["state"] == "waiting":
+                said["now"] = True  # (nothing else waits: what holds the restart goes on with it from her next reply)
+        return said
     record, verdict = LOGS / "settings-restart.code", LOGS / "mind-answer"
     code = read(record).split()[:1]  # (written last, so it settles the question; an older record has words after its number)
     heard, why = read(verdict).split()[:1], "".join(read(verdict).splitlines()[2:3])
@@ -1526,14 +1559,15 @@ def quit_by_you() -> bool:
 def apply_when_idle(profile: str, why: str = "", apart: bool = False) -> None:
     """Note that she must restart on this profile (none: on the one she has by then), and make sure one quiet helper is waiting
     to do it. `why` names what
-    asked (the settings that changed, never their values): kept with every choice still waiting, and written in
+    asked (the settings that changed, never their values; "backup": her mind had to do without it, and its backup
+    answers until the restart): kept with every choice still waiting, and written in
     logs/restarts.log by the restart it leads to (vx's VX_ASKED_BY). apart: asked from one of her own background parts,
     which a start may end; the helper outlives it."""
     try:
         asked = json.loads((LOGS / "settings-pending.json").read_text()).get("asked", [])
     except (OSError, ValueError, AttributeError):
         asked = []
-    asked = [*asked, *([why] if why and why not in asked else [])]
+    asked = [*(other for other in asked if other != why), *([why] if why else [])]  # (asked again, it is the last: applying)
     store.write(LOGS / "settings-pending.json", json.dumps({"profile": profile, "at": time.time(), "state": "waiting",
                                                              "for": "settling", "asked": asked}))
     (LOGS / "settings-restart.code").unlink(missing_ok=True)
@@ -1590,6 +1624,12 @@ def applier() -> None:
                     store.write(pending_file, json.dumps({**pending, "state": "waiting", "for": wait}))
             time.sleep(0.5 if wait == "settling" else 3)
             continue
+        if not unasked and pending.get("for"):
+            # (it waits for nothing but the lock now: in the first setup that start still holds it, and goes on at once: vx hello_over)
+            with locked("settings-save"):
+                if current().get("at") != pending["at"]:
+                    continue
+                store.write(pending_file, json.dumps({**pending, "state": "waiting", "for": ""}))
         from core.update_gate import closed, descriptor
         from core.updates import GUARDIAN, SWITCH_SECONDS  # (a slow start has the same time here as in an update)
         with closed(ROOT):

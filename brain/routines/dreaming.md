@@ -1,7 +1,7 @@
 ---
 name: Dreaming
 region: Deeper connections
-does: After sleep, wanders through your Life looking for connections nobody has made yet. Keeps at most three.
+does: After sleep, wanders through your Life folder looking for connections nobody has made yet, and keeps three of them at most.
 sign: cloud-moon
 at: 04:00
 runs_on: claude

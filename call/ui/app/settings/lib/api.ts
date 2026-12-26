@@ -94,6 +94,7 @@ export type Band = {
 };
 export type Nature = { id: string; name: string; sign: string; line?: string; rests: number[] };
 export type Account = {
+  companion?: boolean; // shortened for a paired phone
   id: string;
   name: string;
   product: string;
@@ -229,6 +230,7 @@ export type Settings = {
       voice: boolean;
       approvals: boolean;
       paired: boolean;
+      enrol?: boolean; // on a phone alone: it is to be paired once more on the Mac
     };
     web: { on: boolean; address: string; port: string };
     // calling from the phone on the same Wi-Fi: on or off, where the phone opens it, whether this Mac is on a network
@@ -292,6 +294,7 @@ export type Settings = {
   applying: {
     state: 'idle' | 'waiting' | 'restarting' | 'failed';
     for?: string;
+    mind?: boolean; // another model answers until then
     now?: boolean;
     why?: string;
   };
@@ -347,6 +350,7 @@ export type Change = Partial<{
     action: 'connect' | 'cancel' | 'disconnect';
     account?: string;
   };
+  grok: { action: 'disconnect' }; // her chat's own Grok sign-in ended from its row's Remove
   sign_in_for: string; // the voice or hearing row it was pressed in: chosen once it is there (OpenRouter)
   sign_in_cancel: string; // a sign-in of Viventium's own that waits: ended, nothing kept from it
   show: string; // 'privacy': where macOS lists what may read your folders
@@ -397,6 +401,24 @@ export const unpaired = (reply: Response) =>
 export async function show(fresh = false, phone = false): Promise<Settings> {
   return (await look(fresh, phone)).settings;
 }
+
+// A page of its own (Memory, Scheduling, ...): read, or one change of it. Each has its route on the Mac; a paired phone
+// asks for all of them by its one (app/api/token/settings), which says no to what stays on the Mac.
+export const pageAt = (page: string, phone: boolean) =>
+  phone
+    ? `/api/token/settings?page=${page}`
+    : page === 'brain'
+      ? '/api/brain'
+      : `/api/settings/${page}`;
+export const askPage = (page: string, phone: boolean, change?: unknown): Promise<Response> =>
+  fetch(pageAt(page, phone), {
+    cache: 'no-store',
+    ...(change !== undefined && {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(phone ? { change } : change),
+    }),
+  });
 
 export async function save(change: Change, phone = false): Promise<Saved> {
   try {

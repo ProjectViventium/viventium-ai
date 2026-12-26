@@ -21,6 +21,9 @@ from pathlib import Path
 from core.paths import ROOT as CODE, data
 
 ASKER = CODE / "brain/xperfect/runtime_phase1/src/workers_projects_runtime/native_models.py"
+# (the same file, byte for byte, that this version comes with: in the app's first setup her Workers' files, and ASKER with them,
+# come behind her, and what her chat starts on is chosen before that. tools/package/xperfect_files.py writes it, no one by hand)
+EARLY = CODE / "core/native_models.py"
 FIRST = CODE / "core/offered.json"
 ROOT = Path(os.environ.get("VX_SETTINGS_ROOT") or CODE)
 FRESH = 300  # seconds: a list this new is not asked for again when Settings opens
@@ -124,10 +127,10 @@ def fast_said(program: str = "", why: str | None = None) -> dict:
 
 
 def asker():
-    """xPerfect's own module that asks the programs; None where it is not installed."""
+    """xPerfect's own module that asks the programs: from its own folder, else the one this version comes with."""
     global _asker
-    if _asker is None and ASKER.is_file():
-        spec = importlib.util.spec_from_file_location("vx_native_models", ASKER)
+    if _asker is None and (found := next((file for file in (ASKER, EARLY) if file.is_file()), None)):
+        spec = importlib.util.spec_from_file_location("vx_native_models", found)
         _asker = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(_asker)
     return _asker

@@ -32,7 +32,12 @@ A call runs where every call of hers runs, in the session, by its own rules: the
 request ends there with LiveKit's own tool call, and its request stays open; the session's next request brings the
 call's output, which answers it, and the same answer of the process goes on. A next request without that output (it
 was interrupted, or needed no reply) answers it as not run and ends that answer before its own: never left waiting,
-never run twice. Pictures are not sent: words only.
+never run twice.
+
+A picture goes in the message it came with, right behind that message's words, as the Agent SDK sends one (an image block
+in the same user frame): once, like everything else, for the process keeps it. A system prompt is text alone, so what a
+process is warmed with ends before the first picture she still has before her (core/attachments.settle); from there on
+the conversation goes with its first request.
 """
 from __future__ import annotations
 
@@ -45,6 +50,7 @@ import logging
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -53,12 +59,12 @@ import weakref
 from pathlib import Path
 
 from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError
-from livekit.agents import llm as lk_llm
+from livekit.agents import llm as lk_llm, tokenize
 from livekit.agents.llm import ChatChunk, ChoiceDelta, CompletionUsage
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN
 
 from call import soul
-from core import offered
+from core import attachments, offered
 
 log = logging.getLogger("fastmind")
 
@@ -214,10 +220,18 @@ def _message_text(item) -> str:
     return "\n".join(c for c in item.content if isinstance(c, str))
 
 
+def _pictures(item) -> list[dict]:
+    """A message's pictures as Claude Code takes them beside words: the Messages API's image blocks."""
+    urls = [part.image for part in item.content if isinstance(part, lk_llm.ImageContent) and isinstance(part.image, str)
+            and part.image.startswith("data:")] if item.type == "message" else []
+    return [{"type": "image", "source": {"type": "base64", "media_type": kind, "data": data}}
+            for kind, _, data in (url[5:].partition(";base64,") for url in urls)]
+
+
 def _text(item) -> str:
     if item.type == "message":
-        # (a request made for a mind that sees, answered by this one: it is told of no picture as if it had it)
-        unseen = "" if all(isinstance(part, str) for part in item.content) else "\n(Your model cannot see pictures; a Worker can look at it.)"
+        # (one this process cannot be given, such as a live video frame: never told of it as if it had it)
+        unseen = "" if len(_pictures(item)) == sum(not isinstance(part, str) for part in item.content) else "\n(Your model cannot see pictures; a Worker can look at it.)"
         return _message_text(item) + unseen
     if item.type == "function_call":
         return item.arguments
@@ -273,9 +287,25 @@ def _turn(items) -> str:
     return next((i.id for i in reversed(items) if i.type == "message" and i.role == "user"), "")
 
 
-def _frame(text: str) -> dict:
+def _content(items, told: str | None = None) -> list[dict]:
+    """One user message's blocks: `told` and the items' words, as _render writes them, each message's pictures right behind
+    it. Without a picture: one text."""
+    blocks, words, run = [], [told], []
+    for item in items:
+        run.append(item)
+        if pictures := _pictures(item):
+            words.append(_render(run, last_plain=item is items[-1]))
+            blocks += [{"type": "text", "text": "\n\n".join(filter(None, words))}, *pictures]
+            words, run = [], []
+    if run or not blocks:
+        words.append(_render(run))
+        blocks.append({"type": "text", "text": "\n\n".join(filter(None, words))})
+    return blocks
+
+
+def _frame(content: list[dict]) -> dict:
     return {"type": "user", "session_id": "", "parent_tool_use_id": None, "uuid": str(uuid.uuid4()),
-            "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+            "message": {"role": "user", "content": content}}
 
 
 # What a process is told before their whole words, when what it began to answer was a draft (they were still speaking).
@@ -308,7 +338,7 @@ class _Claude:
         self.proc: subprocess.Popen | None = None
         self.folder = ""
         self.failure: Exception | None = None
-        self.dead = self.retired = False
+        self.dead = self.retired = self.stood = False  # (stood: it was ready once)
         self.route = NEEDS  # (the sign-in it runs on, as core/accounts names it: "claude-code", or "claude-code@<id>")
         self.pending: dict[str, asyncio.Future] = {}
         self.draining: asyncio.Task | None = None
@@ -355,6 +385,7 @@ class _Claude:
         threading.Thread(target=self._read, name="claude-mind", daemon=True).start()
         told = await self.control({"subtype": "initialize", "hooks": {}, "sdkMcpServers": [SERVER]}, START_WAIT)
         offered.keep(NEEDS, told.get("response"))  # (its models, as it names them: the list Settings offers)
+        self.stood = True
         self._rest()
 
     def _read(self) -> None:
@@ -639,6 +670,7 @@ class ClaudePlan(lk_llm.LLM):
             self._effort = "low"
         self._claude: _Claude | None = None
         self.whole = list  # (her conversation's own list of tools, named by warm(); none until then)
+        self.record = None  # (her conversation's own record, named by warm(): each reply's times go there, _Turn._keep)
 
     @property
     def model(self) -> str:
@@ -658,9 +690,25 @@ class ClaudePlan(lk_llm.LLM):
         if held is not None and not held.dead and not held.retired and held.instructions == instructions \
                 and held.holds(_said(items)) and held.fits(given):
             return
-        self._claude = _Claude(instructions, self._model, self._effort, items, tools=given)
+        settled = lk_llm.ChatContext(list(items))
+        attachments.settle(settled)  # (as a reply's own copy: only the pictures she still has before her)
+        seed = [now if _pictures(was) else was for was, now in zip(items, settled.items)]
+        first = next((n for n, item in enumerate(seed) if _pictures(item)), len(seed))
+        self._claude = _Claude(instructions, self._model, self._effort, seed[:first], tools=given)
         if held is not None:
             held.retire()
+
+    def ended(self) -> bool:
+        """Whether her conversation's process stood ready and has ended since (idle, or cut off). One that did not come to that is
+        their next turn's to try: here it would be started again at every sound."""
+        held = self._claude
+        return held is not None and held.stood and (held.dead or held.retired)
+
+    def stand_ready(self, instructions: str) -> None:
+        """Another process in place of the one that ended, started as their next words would start it (_for), and told the
+        conversation with them."""
+        self._claude.retire()
+        self._claude = _Claude(instructions, self._model, self._effort, tools=schemas(self.whole()))
 
     def _for(self, chat_ctx, tools: dict) -> tuple[_Claude, list, bool]:
         """The process a request goes to, its context, and whether that process is the request's own (stopped after it):
@@ -782,7 +830,7 @@ class _Turn(lk_llm.LLMStream):
                 if event.get("type") == "tool_call":
                     await claude.answer(event, "Not run.", failed=True)
             claude.said = ""
-            await claude.send(_frame("\n\n".join(filter(None, (told, _render(items, last_plain=True))))))
+            await claude.send(_frame(_content(items, told)))
             if not alone:
                 claude.asked = queen._speech_now(), turn, noted | {_message_text(i) for i in items if _note(i)}
                 claude.saw(items, turn)
@@ -834,6 +882,7 @@ class _Turn(lk_llm.LLMStream):
         worded = streamed = False
         error = reset = None
         block = False
+        self._split = {"sent_at": time.time()}
         while True:
             wait = queen.QUEEN_IDLE_WAIT if worded else until - time.monotonic()
             try:
@@ -857,6 +906,7 @@ class _Turn(lk_llm.LLMStream):
                     lk_llm.FunctionToolCall(name=event["name"], arguments=json.dumps(event["arguments"]),
                                             call_id=call_id)])))
                 self._ended = True  # (its answer waits on the session's tool: nothing to interrupt)
+                self._keep(claude, request, event)
                 return True
             if kind == "stream_event":
                 inner = event.get("event") or {}
@@ -869,6 +919,10 @@ class _Turn(lk_llm.LLMStream):
                     block = False
                 elif inner.get("type") == "message_start":
                     streamed = False
+                    if not worded:  # (of the message her first word comes in)
+                        self._split["ttft_ms"] = event.get("ttft_ms")
+                elif inner.get("type") == "message_delta":
+                    self._split["message_delta_at"] = time.time()
             elif kind == "rate_limit_event":  # (its provider's own reset, when it refuses for a limit)
                 info = event.get("rate_limit_info") or {}
                 if info.get("status") == "rejected" and isinstance(info.get("resetsAt"), (int, float)):
@@ -885,6 +939,8 @@ class _Turn(lk_llm.LLMStream):
             elif kind == "result":
                 self._ended = True
                 self._usage(request, event.get("usage") or {})
+                self._split["result_at"] = time.time()
+                self._keep(claude, request, event)
                 if event.get("is_error") or error:
                     from core import accounts, helpers
                     status = event.get("api_error_status")
@@ -907,6 +963,8 @@ class _Turn(lk_llm.LLMStream):
     def _word(self, claude: _Claude, request: str, text: str, *, apart: bool = False) -> None:
         if apart and claude.said and not claude.said[-1].isspace() and not text[0].isspace():
             text = " " + text  # (it thought again in between: "on the list.So, rope or wood?" is two sentences)
+        self._split.setdefault("first_text_at", time.time())
+        self._split["last_text_at"] = time.time()
         claude.said += text
         self._event_ch.send_nowait(ChatChunk(id=request, delta=ChoiceDelta(role="assistant", content=text)))
 
@@ -920,6 +978,23 @@ class _Turn(lk_llm.LLMStream):
         self._event_ch.send_nowait(ChatChunk(id=request, usage=CompletionUsage(
             completion_tokens=out, prompt_tokens=prompt, prompt_cached_tokens=read, cache_creation_tokens=wrote,
             cache_read_tokens=read, total_tokens=prompt + out)))
+
+    def _keep(self, claude: _Claude, request: str, event: dict) -> None:
+        """Where a reply's time went, one row beside its other numbers (Queen.record), found by its request and its reply:
+        our own clock (_at, s since 1970), the program's (_ms, from the start of its turn; a request that brings a tool's
+        output goes on in the turn that called it), and how much she said. Numbers alone, never a word; one the program does
+        not give is left out."""
+        if self._llm.record is None:
+            return
+        with contextlib.suppress(Exception):  # (never in the way of her reply)
+            spent = (event.get("usage") or {}).get("output_tokens_details") or {}
+            # (each by itself, however short: her voice is given one under 20 characters with the next, speech/tokenizer.py)
+            said = tokenize.blingfire.SentenceTokenizer(min_sentence_len=1).tokenize(soul.unmarked(claude.said))
+            numbers = {**self._split, "time_to_request_ms": event.get("time_to_request_ms"),
+                       "ttft_stream_ms": event.get("ttft_stream_ms"), "thinking_tokens": spent.get("thinking_tokens"),
+                       "first_sentence_chars": len(said[0]) if said else None, "sentences": len(said)}
+            self._llm.record("mind_split", request=request, **{name: round(number, 3) for name, number in numbers.items()
+                                                               if isinstance(number, (int, float))})
 
 
 # -- Her chain and her conversation ----------------------------------------------------------------------------------
@@ -950,11 +1025,12 @@ def own_recovery(chain, attended=lambda: True, answer=lambda: None) -> None:
       made, its later steps too), and a request each of them refused so ends at once. (A plan that ran out was asked round
       after round, and the person waited 34 s to read that there was no reply.)"""
     from livekit.agents.llm.fallback_adapter import AvailabilityChangedEvent
-    from livekit.plugins import anthropic, openai
+    from livekit.plugins import openai
+    keyed = sys.modules.get("livekit.plugins.anthropic")  # (loaded only where a mind may be asked through it: brain/queen.py)
 
     # (the local mind uses Chat Completions; the Responses type includes the xAI and ChatGPT plan transports)
     online = {mind: status for mind, status in zip(chain._llm_instances, chain._status)
-              if isinstance(mind, (ClaudePlan, anthropic.LLM, openai.responses.LLM))}
+              if isinstance(mind, (ClaudePlan, openai.responses.LLM, *((keyed.LLM,) if keyed else ())))}
     if not online:
         return
     chat = chain.chat
@@ -1032,16 +1108,49 @@ def _answers_first(minds: list):
     return minds[0]
 
 
+def _minds(queen) -> list:
+    """The minds that answer her words here, in their order: a call's own on a call (brain/queen.queen_llm), else her chosen ones."""
+    mind = queen.session.llm
+    call = getattr(mind, "_call_mind", None)
+    if call is not None and getattr(queen, "channel", "") == "call":
+        mind = call
+    return getattr(mind, "_llm_instances", None) or [mind]
+
+
+def stand_ready(queen) -> None:
+    """They begin to speak (call/agent.py answers_ready): the process of the mind that will answer them stands ready
+    again where it has ended, so that no answer waits for its start. The talk itself is never looked at here."""
+    from brain.queen import MIND
+    minds = _minds(queen)
+    ended = [each for each in minds if isinstance(each, ClaudePlan) and each.ended()]
+    if not ended or MIND["aside"]:  # (aside: her backup answers now)
+        return
+    first, by = _answers_first(minds), MIND["by"]
+    if first in ended and (by is None or by[0] == PROVIDER):  # (by: the subscription that answers in her chosen mind's place)
+        first.stand_ready(queen.instructions)
+
+
+def first_sentence(queen):
+    """What her session tells of its voice, read for one number: when a reply's first sentence was given to it, as LiveKit
+    counts each request to a voice (from its start to its end). A voice that takes her words as they come has its first
+    ones then (streamed). Kept beside the reply's other numbers; _Turn._keep has the rest of its time."""
+    last = ""
+
+    def given(ev) -> None:
+        nonlocal last
+        m = ev.metrics
+        if getattr(m, "type", "") == "tts_metrics" and m.speech_id and m.speech_id != last:
+            last = m.speech_id
+            queen.record("first_sentence", speech=last, at=round(m.timestamp - m.duration, 3), streamed=m.streamed)
+    return given
+
+
 def warm(queen) -> None:
     """Her fast mind's process for this conversation, warmed with her instructions as they stand (ClaudePlan.warm), when
-    the mind answering her words here is this one: a call's own mind on a call (brain/queen.queen_llm), else her chosen
-    mind, or the next one while that is out (_answers_first). Nothing for any other mind; never in her way."""
+    the mind answering her words here is this one (_minds), or the next one while that is out (_answers_first). Nothing for any
+    other mind; never in her way."""
     try:
-        mind = queen.session.llm
-        call = getattr(mind, "_call_mind", None)
-        if call is not None and getattr(queen, "channel", "") == "call":
-            mind = call
-        minds = getattr(mind, "_llm_instances", None) or [mind]
+        minds = _minds(queen)
         first = _answers_first(minds)
 
         def whole() -> list:
@@ -1052,7 +1161,7 @@ def warm(queen) -> None:
                 return []
         for each in minds:
             if isinstance(each, ClaudePlan):
-                each.whole = whole
+                each.whole, each.record = whole, getattr(queen, "record", None)
         if isinstance(first, ClaudePlan):
             from brain.queen import for_model
             first.warm(queen.instructions, for_model(queen.chat_ctx, call=getattr(queen, "channel", "") == "call"),

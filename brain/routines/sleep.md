@@ -1,7 +1,7 @@
 ---
 name: Sleep
 region: Memory hardening
-does: Each night, goes through the day and writes what should last into your Life. Repairs what contradicts.
+does: Each night, goes through the day and writes what should last into your Life folder. Where two notes no longer agree, it puts them right.
 sign: moon
 at: 03:00
 runs_on: claude

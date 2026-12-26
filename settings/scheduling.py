@@ -34,20 +34,39 @@ def defaults() -> list[dict]:
     return routines.defaults()
 
 
-def _yours() -> list[dict]:
+def _yours(unsaid: list[str] | None = ()) -> list[dict]:
     from core import schedules
-    return [{"id": i["id"], "what": i["what"], "when": i["when"], "repeat": i.get("repeat", ""), "paused": bool(i.get("paused")),
+    # (one that comes round in a named zone says its next turn as an instant: its wall time there is no time of this Mac's)
+    return [{"id": i["id"], "what": i["what"], "when": i["at"] if i.get("zone") and i.get("repeat") else i["when"], "repeat": i.get("repeat", ""), "paused": bool(i.get("paused")),
              "zone": str(i.get("zone") or ""),  # (a moment kept in a named zone, e.g. Europe/Paris; "" follows this Mac)
-             "history": [_run(r) for r in schedules.runs(i["id"])]} for i in schedules.upcoming()]
+             "history": [_run(r, unsaid) for r in schedules.runs(i["id"])]} for i in schedules.upcoming()]
 
 
-def _run(run: dict) -> dict:
+def _unsaid() -> list[str] | None:
+    """The lines of hers they asked to forget since, as she said them; None while that cannot be told."""
+    from core import last_lines, life
+    try:
+        rows = last_lines.forgotten()["rows"]
+        record = life.record_rows() if rows else []
+    except life.Unreadable:
+        return None
+    return [_flat(record[n - 1]["text"]) for n in rows if (record[n - 1] or {}).get("role") == "assistant"]
+
+
+def _flat(text: str) -> str:
+    return " ".join(str(text).split())
+
+
+def _run(run: dict, unsaid: list[str] | None = ()) -> dict:
     """One line of history, as core/schedules, core/routines and brain/night.py wrote it: when it was due (as this Mac read
     it, and `due_at`, the instant it is known by), when it was acted on, how it ended and why, who rang it, and "late"
     when this Mac was asleep; for a night, where it ran, what it wrote in your Life (the files it named, and how many
     others changed meanwhile), the step that can take it back, and what became of Dreaming's note in the morning."""
     out = {"what": run.get("what", ""), "due": run["due"], "at": run["at"], "how": run.get("how", ""), "by": run.get("by", "")}
     out.update({key: str(run[key])[:1200] for key in LINE if run.get(key)})
+    if said := _flat(out.get("said", "")):  # (a moment keeps her words, not which message they became)
+        if unsaid is None or any(said in line or line in said for line in unsaid):
+            del out["said"]
     if isinstance(run.get("span"), list) and len(run["span"]) == 2 and all(run["span"]):  # (the part of the day a night went through)
         out["span"] = [str(x) for x in run["span"]]
     if isinstance(run.get("tokens"), dict):  # (what a beat read and wrote, as its model counted it)
@@ -80,10 +99,10 @@ def _now(routine_id: str) -> dict:
     return out
 
 
-def _earlier() -> list[dict]:
+def _earlier(unsaid: list[str] | None = ()) -> list[dict]:
     """Moments that came once and are gone: their one line each, newest first."""
     from core import schedules
-    return [_run(r) for r in schedules.runs(None, limit=10)]
+    return [_run(r, unsaid) for r in schedules.runs(None, limit=10)]
 
 
 def _clock() -> str:
@@ -104,10 +123,11 @@ def show() -> dict:
     from core import schedules
     routines.ensure()  # (the clock as the routines are set, also on a first look at the page)
     beats = {i["id"]: i for i in schedules.upcoming(True) if i.get("routine")}
+    unsaid = _unsaid()
     return {
-        "yours": _yours(), "earlier": _earlier(), "clock": _clock(),
+        "yours": _yours(unsaid), "earlier": _earlier(unsaid), "clock": _clock(),
         "builtin": [{**r, "next": beats.get(r["id"], {}).get("when", ""), "now": _now(r["id"]),
-                     "history": [_run(x) for x in schedules.runs(r["id"], limit=12)] if r["running"] else []} for r in routines.read()],
+                     "history": [_run(x, unsaid) for x in schedules.runs(r["id"], limit=12)] if r["running"] else []} for r in routines.read()],
         "repeats": REPEATS, "every": list(EVERY),
     }
 
@@ -125,6 +145,8 @@ def apply(want: dict) -> dict:
     if "add" in want:
         what = str(want["add"].get("what", "")).strip()[:2000]  # (a longer prompt, written under its time)
         repeat = str(want["add"].get("repeat", ""))
+        zone = str(want["add"].get("zone") or "")  # (a phone's own, where it is another than this Mac's)
+        zone = zone if schedules._zone(zone) else ""
         if not what:
             return no("Say what it is for.")
         if repeat not in [r["id"] for r in REPEATS]:
@@ -133,9 +155,12 @@ def apply(want: dict) -> dict:
             when = dt.datetime.fromisoformat(str(want["add"].get("when", "")))
         except ValueError:
             return no("Choose a day and a time.")
-        if schedules.gone(when, repeat) is not None:  # (the same check as her schedule tool's)
+        if schedules.gone(when, repeat, zone) is not None:  # (the same check as her schedule tool's)
             return no("That time has passed.")
-        schedules.add(when, what, repeat)
+        # (asked again because its answer was lost on a phone's way: it is kept once)
+        if not any((i["what"], i.get("repeat", ""), i.get("zone", "")) == (what, repeat, zone) and not i.get("paused")
+                   and schedules.same(i["at"], schedules.stamp(schedules.instant(when, zone)), zone) for i in schedules.upcoming()):
+            schedules.add(when, what, repeat, zone)
     if "remove" in want and not schedules.cancel(str(want["remove"])):
         return no("That one is already gone.")
     if "pause" in want and not schedules.pause(str(want["pause"].get("id", "")), bool(want["pause"].get("paused"))):
@@ -165,7 +190,7 @@ def apply(want: dict) -> dict:
             change["prompt"] = str(change["prompt"])[:6000].strip() or base["prompt"]
         if "runs_on" in change or "effort" in change:
             if base["runs_on"] == "mind":
-                return no("It runs on the conscious mind itself.")
+                return no("It runs on the AI you chose for Chat.")
             now = next(r for r in show()["builtin"] if r["id"] == base["id"])
             option = catalog.option("hands", str(change.get("runs_on", now["runs_on"])))
             if option is None:

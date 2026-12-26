@@ -1,11 +1,11 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
 import { BrainCircuit, Plus } from 'lucide-react';
 import { CortexCard, ago, runsNow } from '../components/cortex';
 import { Pane, Segmented, Switch } from '../components/glass';
 import { Open, Prompt, Sheet, Thinking, Who, allWorkers, onThisMac } from '../components/mind';
+import { To, useOnPhone } from '../components/on-phone';
 import { program } from '../lib/api';
 import { type Cortex, type Subconscious, useKept } from '../lib/kept';
 import { useSettings } from '../lib/use-settings';
@@ -23,7 +23,8 @@ const views: { id: View; name: string }[] = [
 ];
 
 export default function SubconsciousPage() {
-  const { settings } = useSettings();
+  const phone = useOnPhone();
+  const { settings } = useSettings(!!phone, phone?.offline, phone?.covered);
   const { state, save, notice, saved } = useKept<Subconscious>('subconscious');
   const ready = settings && state;
   const [view, setView] = useState<View>('overview');
@@ -114,11 +115,10 @@ export default function SubconsciousPage() {
             <div className="vsx-two">
               <div className="vsx-words">
                 <p>
-                  After every turn, the coordinator reads the “When” of each card below and decides
-                  which ones to run. It is the same Worker manager you already have, in a second,
-                  separate copy that only does this.
+                  After every answer, the coordinator reads the “When” of each card below and picks
+                  the ones that fit.
                 </p>
-                <p>A card with an empty “When” does not ask it: it just runs.</p>
+                <p>A card with an empty “When” runs every time.</p>
               </div>
               <div className="vsx-sets">
                 <Who
@@ -153,9 +153,9 @@ export default function SubconsciousPage() {
                   onChange={(effort) => coordinator({ effort })}
                 />
                 <span className="vsx-set">
-                  <span className="vsx-lab">Wait for linked cortices, at most</span>
+                  <span className="vsx-lab">Linked cortices wait for each other, at most</span>
                   <Segmented
-                    label="Wait for linked cortices, at most"
+                    label="Linked cortices wait for each other, at most"
                     size="sm"
                     value={String(co.wait)}
                     options={state.waits.map((m) => ({
@@ -167,11 +167,10 @@ export default function SubconsciousPage() {
                 </span>
               </div>
             </div>
-            <Open title="The one prompt it reads, made from the cards">
+            <Open title="What the coordinator reads">
               <pre className="vsx-pre" data-merged="true">
                 {state.merged}
-                {state.always.length > 0 &&
-                  `\n\n(Not asked, started at once on every turn: ${state.always.join(', ')}.)`}
+                {state.always.length > 0 && `\n\n(Started every time: ${state.always.join(', ')}.)`}
               </pre>
             </Open>
           </Pane>
@@ -188,10 +187,10 @@ export default function SubconsciousPage() {
                   options={views}
                   onChange={show}
                 />
-                <Link href="/settings/subconscious/live" className="vsx-live">
+                <To page="subconscious/live" className="vsx-live">
                   <BrainCircuit />
                   View live
-                </Link>
+                </To>
               </span>
             }
           >
@@ -236,23 +235,23 @@ export default function SubconsciousPage() {
             <div className="vsx-two">
               <div className="vsx-words">
                 <p>
-                  A cortex never speaks to you. What it finds goes to the conscious mind as its own
-                  background thinking. The conscious mind then either continues its thought to you,
-                  in its own voice, or keeps it in mind and says nothing.
+                  A cortex never speaks to you. What it finds reaches Viventium AI as a thought of
+                  its own. Viventium AI then tells you, in its own words, or keeps it in mind and
+                  says nothing.
                 </p>
                 <p>
-                  Linked cortices arrive together. If you speak first, your words come first and the
-                  thoughts ride along with that turn.
+                  The thoughts of linked cortices arrive together. If you speak first, your words
+                  come first, and the answer has those thoughts in mind.
                 </p>
               </div>
               <div className="vsx-box">
-                <span className="vsx-box-name">What the conscious mind is told</span>
+                <span className="vsx-box-name">What Viventium AI is told</span>
                 <Prompt
-                  label="What the conscious mind is told"
+                  label="What Viventium AI is told"
                   field="surfacing"
                   whole
                   value={state.surfacing}
-                  onSave={(surfacing) => save({ surfacing })}
+                  onSave={(surfacing) => save({ surfacing }, (s) => ({ ...s, surfacing }))}
                 />
               </div>
             </div>
@@ -263,7 +262,7 @@ export default function SubconsciousPage() {
                   field="every_cortex"
                   whole
                   value={state.every_cortex}
-                  onSave={(every_cortex) => save({ every_cortex })}
+                  onSave={(every_cortex) => save({ every_cortex }, (s) => ({ ...s, every_cortex }))}
                 />
               </div>
             </Open>

@@ -13,12 +13,15 @@ declare global {
     vivInlineVoice?: boolean;
     vivTapped?: { mode: string; left?: number };
     vivDraft?: boolean;
+    vivHolds?: boolean; // of that draft, what a page made anew would not have
     vivWake?: () => void;
     vivChatMuted?: boolean;
     vivSheet?: boolean;
     vivLast?: Said[]; // the last lines of the conversation, from the app (components/app/earlier.ts)
-    vivUnsent?: Omit<Unsent, 'files'>[]; // what they sent and she does not have yet (lib/outbox.ts)
+    vivUnsent?: Left[]; // what they sent and she does not have yet (lib/outbox.ts)
+    vivKeeps?: boolean; // the app gives what waits, and the words in the box, to the page that comes next
     vivStarts?: boolean; // the app opened this window as it began to start her: she comes to this page by herself
+    vivHello?: boolean; // a first setup's window: her very first hello is still to come, and Talk goes on by itself behind it (lib/first-hello.ts)
     vivAsLeft?: boolean; // the app shows the window as it was last seen, with the larger thread: the page opens so
     vivTalks?: string; // the mode that was on in this window as the app ended (its id): it goes on again by itself
     vivBeside?: boolean; // another copy of the Mac's app ran as this window was made (lib/kept-pass.ts)
@@ -35,8 +38,10 @@ export type Said = {
   turn?: string;
   text: string;
   gone?: (Pick<Said, 't' | 'role' | 'turn'> & { text?: string })[]; // on the first: what was forgotten (core/last_lines.py told)
+  elsewhere?: boolean; // (said in another window or on Telegram, not in this page's room: core/last_lines.py told)
   interrupted?: boolean;
   spoken?: boolean; // (theirs, said aloud: lib/one-bubble.ts)
+  said?: string; // (theirs, said aloud with files beside: the turn that the page's own line of those files names)
   files?: { name: string; type: string; bytes: number }[];
 };
 
@@ -76,7 +81,8 @@ export function nativePair(where: unknown = globalThis): PairBridge | null {
 }
 
 // An app that can keeps the words that wait to be sent, so they still stand there, and still go, after it was closed: the
-// phone's in its protected storage, the Mac's in its window's own until they are hers. A file waits in the open page only.
+// phone's in its protected storage, the Mac's in its window's own until they are hers. A file waits in the open page only: of a
+// line with one its words are kept and what it was called, and they go back into the box (left), never to her alone.
 const UNSENT = 'viventium.unsent';
 // (the bridge both windows of the Mac's app carry, as in lib/start-call.ts; said here again, for this file runs as it is in Node too)
 const macWindow = () => {
@@ -90,13 +96,29 @@ const inWindow = () => {
     return [];
   }
 };
-export function unsentBefore(): Unsent[] {
-  const kept = nativePair() ? window.vivUnsent : macWindow() && inWindow();
-  return Array.isArray(kept) ? kept.map((line) => ({ ...line, files: [] })) : [];
-}
-export function keepUnsent(lines: Unsent[]) {
-  const words = lines.filter((line) => !line.files.length);
-  const unsent = JSON.stringify(words.map(({ key, text, at }) => ({ key, text, at })));
+export type Left = Pick<Unsent, 'key' | 'text' | 'at' | 'later'> & { names?: string[] };
+const kept = (): Left[] => {
+  const lines = nativePair() ? window.vivUnsent : macWindow() && inWindow();
+  return Array.isArray(lines) ? lines : [];
+};
+export const unsentBefore = (): Unsent[] =>
+  kept()
+    .filter((line) => !line.names)
+    .map((line) => ({ ...line, files: [] }));
+export const leftBefore = () => kept().filter((line) => line.names);
+export function keepUnsent(lines: Unsent[], left: Left[] = []) {
+  const unsent = JSON.stringify([
+    ...left,
+    ...lines
+      .filter((line) => !line.files.length || !line.working) // (she has all of one she is at)
+      .map(({ key, text, at, later, files }) => ({
+        key,
+        text,
+        at,
+        ...(later ? { later } : {}),
+        ...(files.length ? { names: files.map((file) => file.name) } : {}),
+      })),
+  ]);
   nativePair()?.postMessage({ unsent });
   try {
     if (macWindow()) window.localStorage.setItem(UNSENT, unsent);

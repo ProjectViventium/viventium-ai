@@ -97,12 +97,20 @@ type TrackDeviceSelectProps = React.ComponentProps<typeof SelectTrigger> &
     onOpenChange?: (open: boolean) => void;
   };
 
-// The inputs by name, as last seen: a list read anew has none for a moment, and the button would go and come back.
+// The inputs by name, as last seen: a picker made anew has none until they are read, and its button would go and come back.
 const named = new Map<MediaDeviceKind, MediaDeviceInfo[]>();
-function inputs(kind: MediaDeviceKind, devices: MediaDeviceInfo[]) {
-  const now = devices.filter((device) => device.deviceId && device.label);
-  if (now.length) named.set(kind, now);
-  return now.length ? now : (named.get(kind) ?? []);
+function useInputs(kind: MediaDeviceKind, devices: MediaDeviceInfo[]) {
+  const [unread] = useState(devices);
+  const seen = named.get(kind) ?? [];
+  if (devices === unread && !devices.length) return seen;
+  let now = devices.filter((device) => device.deviceId && device.label);
+  // (a list may come without names: what is in it by its id is there, and one without ids does not tell what is gone)
+  if (!now.length)
+    now = seen.filter(({ deviceId }) =>
+      devices.some((device) => !device.deviceId || device.deviceId === deviceId)
+    );
+  named.set(kind, now);
+  return now;
 }
 
 /**
@@ -138,7 +146,7 @@ function TrackDeviceSelect({
     requestPermissions: false,
     onError: onMediaDeviceError,
   });
-  const choices = inputs(kind, devices);
+  const choices = useInputs(kind, devices);
   const shown = choices.length > 1;
   // (a list that goes away while it is open, its inputs unplugged, is closed)
   useEffect(() => (shown ? () => onOpenChange?.(false) : undefined), [shown, onOpenChange]);
@@ -197,13 +205,11 @@ function TrackDeviceSelect({
         className={cn(selectVariants({ size, variant }), className)}
         {...props}
       >
-        {size !== 'sm' && (
-          <SelectValue className="font-mono text-sm" placeholder={`Select a ${kind}`} />
-        )}
+        {size !== 'sm' && <SelectValue className="text-sm" placeholder={`Select a ${kind}`} />}
       </SelectTrigger>
       <SelectContent position="popper">
         {choices.map((device) => (
-          <SelectItem key={device.deviceId} value={device.deviceId} className="font-mono text-xs">
+          <SelectItem key={device.deviceId} value={device.deviceId} className="text-xs">
             {device.label}
           </SelectItem>
         ))}

@@ -543,7 +543,7 @@ def export(destination, *, payload):
                 if not private_relay_kept(payload, source.read_bytes()):
                     continue
             elif target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | IPHONE_PROJECT | {
-                "profiles/resources.tsv", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
+                "profiles/resources.tsv", "call/ui/app/api/token/settings/reason.js", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
             }:
                 raise SystemExit(f"Unreviewed file type: {name}")
             contents = source.read_bytes()

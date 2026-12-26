@@ -26,6 +26,10 @@ export type AgentSessionProviderProps = SessionProviderProps &
      */
     muted?: boolean;
     /**
+     * Her player out of the page for a moment, to be put in again (components/app/sound-on.tsx).
+     */
+    out?: boolean;
+    /**
      * The session to provide.
      */
     session: UseSessionReturn;
@@ -50,13 +54,14 @@ export type AgentSessionProviderProps = SessionProviderProps &
 export function AgentSessionProvider({
   session,
   children,
+  out,
   ...roomAudioRendererProps
 }: AgentSessionProviderProps) {
   return (
     <SessionProvider session={session}>
       {children}
       {/* Starting a microphone can unmute attached elements. Keep playback detached while silent. */}
-      {!roomAudioRendererProps.muted && <RoomAudioRenderer {...roomAudioRendererProps} />}
+      {!roomAudioRendererProps.muted && !out && <RoomAudioRenderer {...roomAudioRendererProps} />}
     </SessionProvider>
   );
 }

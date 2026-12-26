@@ -14,6 +14,7 @@ import logging
 import os
 import subprocess
 
+from core import offered
 from core.paths import data
 from settings import models
 from speech import live
@@ -21,16 +22,16 @@ from speech import live
 log = logging.getLogger("queen")
 LAST = tuple(line for provider in models.MINDS for line in (models.mind_line(provider), f"QUEEN_FAST_{provider.upper()}"))
 # (which of its models a subscription was left on, and whether you chose its fast replies)
-KEYS = ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT", "QUEEN_URL", "QUEEN_FALLBACK", "CALL_QUEEN", "SMALL_MAC_TIER", *LAST)
+KEYS = ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT", "QUEEN_URL", "QUEEN_FALLBACK", "CALL_QUEEN", *LAST)
 PLANS = ("claude_plan", "chatgpt_plan", "xai_plan")
 RETIRED = 60.0  # s an old mind is kept for what it is still answering (a thought, a hand-off's own check), then closed
 
 
 def followed(values: dict) -> bool:
     """Whether a conversation that is already running can go on with this mind. Not where a call has a mind of its own
-    (CALL_QUEEN: what is chosen here is then not what answers there), and not on a small Mac, whose mind its size decides."""
+    (CALL_QUEEN: what is chosen here is then not what answers there). A small Mac too: its size decides only what runs on it."""
     return values.get("QUEEN") in PLANS and bool(values.get("QUEEN_MODEL")) \
-        and not values.get("CALL_QUEEN") and not values.get("SMALL_MAC_TIER")
+        and not values.get("CALL_QUEEN")
 
 
 def waiting() -> bool:
@@ -54,9 +55,10 @@ def read() -> dict | None:
 
 
 def apply(chosen: dict) -> None:
-    """This process's mind is this one from now on (what it asks is read from here at each request)."""
+    """This process's mind is this one from now on (what it asks is read from here at each request). An empty backup is kept
+    as it is: "none" (a small Mac), where no line at all means this Mac's model (brain/queen._mind_backup_available)."""
     for key, value in chosen.items():
-        if value:
+        if value or key == "QUEEN_FALLBACK" and value is not None:
             os.environ[key] = value
         else:
             os.environ.pop(key, None)
@@ -75,7 +77,7 @@ async def swap(queen, session, chosen: dict, record) -> None:
     """The conversation goes on with this mind: its next request is asked of it. What the old one is still answering
     ends on the old one."""
     from brain import queen as bq
-    before = {key: os.environ.get(key, "") for key in chosen}
+    before = {key: os.environ.get(key) for key in chosen}
     old = session.llm
     nexts = await asyncio.to_thread(bq._next_subscriptions, chosen["QUEEN"])  # (who is signed in: not on her voice's loop)
     ready = bq._READY.set((chosen["QUEEN"], nexts))
@@ -95,7 +97,7 @@ async def swap(queen, session, chosen: dict, record) -> None:
     task = asyncio.ensure_future(_retire(old))
     _RETIRING.add(task)
     task.add_done_callback(_RETIRING.discard)
-    await queen.mind_changed()
+    await queen.mind_changed(session)
     await queen.update_instructions(await asyncio.to_thread(queen._compose_instructions))  # (her new mind's own lines; it
     # is made ready with them at once, before the next words: Queen.update_instructions)
     record("mind_changed", provider=chosen["QUEEN"], model=chosen["QUEEN_MODEL"], effort=chosen["QUEEN_EFFORT"])
@@ -113,15 +115,28 @@ async def _retire(mind) -> None:
             log.debug("an old mind's close: %s", type(error).__name__)
 
 
+def _stamp(heard: tuple) -> tuple:
+    """The same look that follows Settings also takes a first list that missed setup. No extra wait or program call."""
+    if data("logs/.models-first", live.home()).exists() and (now := offered.changed()) != heard:
+        try:
+            from settings import service
+            if service.keep_arrived():
+                heard = now
+        except Exception as error:  # noqa: BLE001 (a bad list must not stop a choice made in Settings)
+            log.warning("could not follow the first model list: %s", type(error).__name__)
+            heard = now
+    return live.stamp(), heard
+
+
 async def follow(queen, session, record, every: float = 1.0) -> None:
     """Until cancelled: whenever her mind in the profile's files is another one, this conversation goes on with it. Read
     once at its start too: a choice is written a while before it is marked as waiting (now), while its mind is being
     checked, and a conversation that opened in between kept the old mind to its end."""
-    last = None
+    last, heard = None, ()
     while True:
         if last is not None:
             await asyncio.sleep(every)
-        stamp = await asyncio.to_thread(live.stamp)
+        stamp, heard = await asyncio.to_thread(_stamp, heard)
         if stamp == last:
             continue
         last = stamp
@@ -133,14 +148,12 @@ async def follow(queen, session, record, every: float = 1.0) -> None:
             record("error", source="mind change", error=f"{type(error).__name__}: {str(error)[:160]}")
 
 
-def answers_next(pending: dict) -> bool:
-    """For the settings page, of a saved change that waits for its restart: whether her conversations already use it
-    (only her mind was chosen, and it is one they can follow)."""
-    if set(pending.get("asked") or []) != {"mind"}:
-        return False
+def goes_on(pending: dict) -> bool:
+    """For the settings page, of a saved change that waits for its restart: whether her conversations use the chosen mind
+    already (one they can follow, on the profile she runs on: none named is that one), whatever else was changed with it."""
     try:
         values = live.read(KEYS, whole=True)
         profile = data("logs/profile", live.home()).read_text().strip()
     except (OSError, subprocess.SubprocessError):
         return False
-    return bool(values) and profile == pending.get("profile") and followed(values)
+    return bool(values) and (pending.get("profile") or profile) == profile and followed(values)

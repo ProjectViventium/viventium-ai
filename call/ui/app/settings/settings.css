@@ -668,11 +668,13 @@
   color: var(--text);
   font: inherit;
   letter-spacing: inherit;
-  resize: vertical;
   outline: none;
   transition:
     box-shadow var(--respond) ease,
     background var(--respond) ease;
+}
+textarea.vs-input {
+  resize: vertical;
 }
 .vs-input:hover {
   box-shadow: inset 0 0 0 1px var(--line-2);
@@ -1932,7 +1934,7 @@
   }
   .vs-band {
     display: grid;
-    /* (the number column fits its longest word, "self-contained", and "100 · rests 100" on one line; the bar is shorter) */
+    /* (the number column fits its longest word, "self-contained", and "100 · usual 100" on one line; the bar is shorter) */
     grid-template-columns: 96px minmax(0, 1fr) 108px;
     grid-template-areas: 'top tube num' 'trail trail trail';
     align-items: center;
@@ -2000,7 +2002,7 @@
     left: -6px;
     top: -6px;
   }
-  .vs-trail {
+  .vs-band > .vs-trail {
     display: none;
   }
   .vs-band-num {
@@ -2708,8 +2710,29 @@
   align-items: center;
   gap: 10px;
 }
-.vsx-addrow-when .vs-input {
+.vsx-when {
+  position: relative;
   flex: 0 1 260px;
+}
+/* An empty time shows its word in place of the browser's own pale one: not while it is being set, nor once something was
+   typed in it, so nothing typed is ever out of sight. */
+.vsx-when > span {
+  position: absolute;
+  inset: 0 auto 0 14px;
+  display: none;
+  align-items: center;
+  font-size: 13.5px;
+  color: var(--quiet);
+  pointer-events: none;
+}
+.vsx-when > input[data-empty='true']:not(:focus-within) + span {
+  display: flex;
+}
+.vsx-when > input[data-empty='true']:not(:focus-within) {
+  color: transparent;
+}
+.vsx-when > input[data-empty='true']:not(:focus-within)::-webkit-datetime-edit {
+  opacity: 0;
 }
 .vsx-addwhat {
   min-height: 96px;
@@ -2717,8 +2740,11 @@
   line-height: 1.5;
   resize: vertical;
 }
-.vsx-addrow > .vs-act {
-  justify-self: end;
+.vsx-addrow-end {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 14px;
 }
 .vsx-addrow .vs-input {
   min-height: 42px;

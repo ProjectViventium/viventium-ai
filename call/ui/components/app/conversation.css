@@ -266,6 +266,8 @@
 .vx-thread [data-slot='message-scroller-content'] {
   padding: 12px 2px 26px;
   gap: 18px;
+  /* (the room below a request: components/agents-ui/agent-chat-transcript.tsx) */
+  min-height: max(100%, min(var(--room, 0px), calc(var(--room-from, 0px) + 100%)));
 }
 .vx-thread [data-slot='message'] {
   color: var(--chat-ink);
@@ -321,15 +323,16 @@
   mask-image: linear-gradient(
     transparent var(--fade-from),
     black var(--fade-over),
-    black calc(100% - var(--fade-under)),
-    transparent
+    black calc(100% - var(--clear-under) - var(--fade-under)),
+    transparent calc(100% - var(--clear-under))
   );
   transition:
     --fade-from 0.15s,
     --fade-over 0.15s,
     --fade-under 0.15s,
     --clear-from 0.15s,
-    --clear-over 0.15s;
+    --clear-over 0.15s,
+    --clear-under 0.15s;
 }
 /* (the same below a request that is held at the upper edge) */
 @property --clear-from {
@@ -363,6 +366,11 @@
   inherits: false;
   initial-value: 9px;
 }
+@property --clear-under {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
 .vx-thread [data-slot='message-scroller-viewport'][data-scrollable~='start'] {
   --fade-over: 32px;
 }
@@ -377,12 +385,44 @@
 .vx-thread
   [data-slot='message-scroller-viewport'][data-scrollable~='end']:not([data-autoscrolling]) {
   --fade-under: 32px;
+  --clear-under: 36px;
+}
+/* The arrow to the newest line stands under the words, in the 36 points they leave free for it. */
+.vx-thread [data-slot='message-scroller-button'] {
+  bottom: 4px;
+}
+.vx-thread [data-slot='message-scroller-button'][data-active='false'] {
+  transition-duration: 0.15s;
 }
 /* While the page follows her words the bar is not seen but keeps its place: gone, every line gets wider and wraps anew, and
    what you are about to press moves away under the pointer (with a mouse, where a bar takes room). */
 .vx-thread [data-slot='message-scroller-viewport'][data-autoscrolling] {
   scrollbar-width: thin;
   scrollbar-color: transparent transparent;
+}
+/* On the Mac it stands at the window's edge, not beside the lines, and is seen only while the pointer is over the talk: it
+   comes with no line and goes with none. The lines keep to the width of the message box, in the middle. */
+@media (hover: hover) {
+  html:not([data-viv-phone]) .vx-thread [data-slot='message-scroller-viewport'] {
+    scrollbar-width: thin;
+    scrollbar-color: transparent transparent;
+    scrollbar-gutter: stable both-edges;
+  }
+  html:not([data-viv-phone]) .vx-thread:hover [data-slot='message-scroller-viewport'] {
+    scrollbar-color: color-mix(in srgb, var(--chat-soft) 45%, transparent) transparent;
+  }
+}
+@media (min-width: 641px) {
+  html:not([data-viv-phone]) .vx-thread {
+    width: 100%;
+  }
+  html:not([data-viv-phone]) .vx-thread [data-slot='message-scroller-content'] {
+    padding-inline: max(18px, calc((100% - var(--chat-width)) / 2 + 2px));
+  }
+}
+/* (its lines glide to a new place: components/agents-ui/agent-chat-transcript.tsx) */
+.vx-thread [data-slot='message-scroller-content'][data-glides] {
+  overflow: clip;
 }
 .vx-compose-wrap {
   align-self: end;
@@ -520,6 +560,27 @@
 /* (as the look's own switch in this bar: on dark, glass was darker than the tray, so the lit mode read as a hole) */
 .dark .vx-mode-choices button[aria-pressed='true'] {
   background: #43454b;
+}
+/* Talk and the microphone on their way by themselves, behind her first hello: they breathe, and are not lit as one that is on. */
+.vx-mode-choices button[aria-busy='true'][aria-pressed='false'],
+.vx-call-controls button[aria-busy='true'][data-state='off'] {
+  color: var(--chat-ink);
+  animation: vx-comes 2.4s ease-in-out infinite;
+}
+.vx-mode-choices button[aria-busy='true'][aria-pressed='false'] {
+  background: color-mix(in srgb, var(--chat-ink) 10%, transparent);
+}
+@keyframes vx-comes {
+  50% {
+    opacity: 0.42;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .vx-mode-choices button[aria-busy='true'][aria-pressed='false'],
+  .vx-call-controls button[aria-busy='true'][data-state='off'] {
+    animation: none;
+    opacity: 0.7;
+  }
 }
 .vx-call-controls button[data-state] {
   color: var(--chat-soft);

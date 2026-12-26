@@ -33,12 +33,12 @@ PROFILE_KEYS = ["WORKERS", "MANAGER_PROFILE", "WORKER_PROFILE", "HELPERS", "QUEE
                 "WORKER_MODEL_CLAUDE_CODE"]
 # Working Memory: a card that hands back neither a thought nor a change to Feelings but writes what she keeps in mind of
 # where they are and their coming days (her view's My days ahead, core/life.refresh_days, on core/clock.py's upkeep). It
-# writes itself: the coordinator never reads its "When" (that says its real trigger) and a round never runs it.
+# writes itself: the coordinator never reads its "When" (that says its real trigger) and a round never runs it. A Mac too
+# small for a model of its own (no MEMORY_URL) has nothing that writes it, so the page has no such card there: it stood
+# "on" with a line that it is not written.
 WORKING = "working_memory"
 WORKING_PLACE = {"kind": "mac", "name": "this Mac", "effort": "",
                  "note": "Always on this Mac's own model, so your notes never leave this Mac for it."}
-WORKING_NONE = {"kind": "none", "name": "", "effort": "",  # (a Mac too small for a model of its own: core/life._this_mac)
-                "note": "This Mac runs no model of its own for it, so it is not written here."}
 RESTS = "Too slow on this Mac right now, so it rests and tries again by itself."
 
 
@@ -117,12 +117,14 @@ def show() -> dict:
     base, saved, coordinator, cortices = now["base"], now["saved"], now["coordinator"], now["cortices"]
     env, last = _profile(), _last()
     from brain import rounds
+    if not env.get("MEMORY_URL"):
+        cortices = [c for c in cortices if in_round(c)]
     for c in cortices:
         where = rounds.cortex_place(c, env)
         c["runs_on"], c["place"] = where.chose, _runs(where)
         c["last"] = last.get(c["id"])
         if c["hands_back"] == WORKING:
-            c.update(_working(bool(env.get("MEMORY_URL"))))
+            c.update(_working())
         if c["on"] and c["place"]["kind"] == "mac" and rounds.too_slow(c["hands_back"] == WORKING, env=env):
             c["place"] = {**c["place"], "note": f"{c['place']['note']} {RESTS}".strip()}
     coordinator["place"] = _runs(rounds.coordinator_place(coordinator, env))
@@ -143,7 +145,7 @@ def show() -> dict:
     }
 
 
-def _working(model: bool) -> dict:
+def _working() -> dict:
     """Working Memory as it is now: its switch (My days ahead's own, core/life.days_on), what it holds as her mind reads
     it in every conversation (core/life.days_shown: your corrections and forgets applied; nothing while the change list
     cannot be read), when that was written, and what its last writing did (written, or nothing usable)."""
@@ -161,8 +163,7 @@ def _working(model: bool) -> dict:
     written, tried = float(kept.get("written_at") or 0), float(kept.get("tried_at") or 0)
     last = ({"at": tried, "state": "failed", "how": "nothing_usable"} if tried > written else
             {"at": written, "state": "written"} if written else None)
-    return {"on": life.days_on(), "holds": holds, "written": written or None, "last": last,
-            "place": dict(WORKING_PLACE if model else WORKING_NONE)}
+    return {"on": life.days_on(), "holds": holds, "written": written or None, "last": last, "place": dict(WORKING_PLACE)}
 
 
 def _runs(where) -> dict:
@@ -182,8 +183,19 @@ def _profile() -> dict:
 
 
 def _last() -> dict:
+    """What each part did last. A thought stays without its words once a message it was made from was forgotten."""
     from brain import rounds
-    return rounds.last_runs()
+    from core import last_lines, life
+    runs = rounds.last_runs()
+    if any(run.get("words") for run in runs.values()):
+        try:
+            gone = last_lines.forgotten()
+        except life.Unreadable:
+            gone = None
+        for run in runs.values():
+            if run.get("words"):
+                run["words"] = last_lines.quotable(run["words"], run.pop("made_of", None), gone)
+    return runs
 
 
 def _helpers(env: dict) -> dict:

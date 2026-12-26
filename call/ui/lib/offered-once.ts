@@ -25,16 +25,23 @@ type Said = {
   attributes?: Record<string, string>;
 };
 
+/** The mark of a line said in another window or on Telegram (components/app/earlier.ts useEarlier). It stands among this
+ * window's own by its time (amongst), and is read as a talk of its own: her answer here is never the answer to it. */
+export const ELSEWHERE = 'viv.elsewhere';
+export const elsewhere = (line: Said) => !!line.attributes?.[ELSEWHERE];
+
 /** A reply that consists entirely of a file reference must not silently disappear.
  * Other standalone paragraphs in a longer report can still be omitted as before. */
 export function fileOnlyAnswer(messages: Said[], index: number): boolean {
   const row = messages[index];
-  return Boolean(
-    messages[index - 1]?.from?.isLocal &&
-      !row.from?.isLocal &&
-      OFFER.test(row.message?.trim() ?? '') &&
-      (!messages[index + 1] || messages[index + 1].from?.isLocal)
-  );
+  if (row.from?.isLocal || !OFFER.test(row.message?.trim() ?? '')) return false;
+  const near = (step: number) => {
+    let at = index + step;
+    while (messages[at] && elsewhere(messages[at]) !== elsewhere(row)) at += step;
+    return messages[at];
+  };
+  const next = near(1);
+  return !!near(-1)?.from?.isLocal && (!next || !!next.from?.isLocal);
 }
 
 /** The messages as shown: an offer row is left out when a later message of hers, before their next one, links the same named
@@ -61,19 +68,21 @@ export type ReplyFiles = ReadonlyMap<string, string>;
 
 export function replyFiles<T extends Said>(messages: T[]): Map<T, ReplyFiles> {
   const byReply = new Map<T, ReplyFiles>();
-  let files: Map<string, string> | undefined;
+  const waiting = new Map<boolean, Map<string, string>>(); // (offered and not reported yet: in this window, or elsewhere)
   for (const line of messages) {
+    const files = waiting.get(elsewhere(line));
     if (line.from?.isLocal) {
-      files = undefined;
+      waiting.delete(elsewhere(line));
       continue;
     }
     const row = DELIVERY.exec(line.message?.trim() ?? '');
     if (row) {
-      files ??= new Map();
-      files.set(row[1].replace(/\\([\\[\]])/g, '$1'), row[2]);
+      const group = files ?? new Map<string, string>();
+      group.set(row[1].replace(/\\([\\[\]])/g, '$1'), row[2]);
+      waiting.set(elsewhere(line), group);
     } else if (files) {
       byReply.set(line, files);
-      files = undefined; // only the report immediately after this group of offers
+      waiting.delete(elsewhere(line)); // only the report immediately after this group of offers
     }
   }
   return byReply;
@@ -109,6 +118,10 @@ export function heldInHistory<T extends Said & { id: string }>(
   const left = history.map((row) => ({ row, his: !!row.from?.isLocal, said: row.message.trim() }));
   const held = new Map<string, T>();
   for (const line of [...received].reverse()) {
+    // (files that went along with what they said: one line of her record with those words, whose turn it names)
+    const beside = line.attributes?.['viv.beside'];
+    const words = beside && history.find((row) => row.attributes?.['viv.said'] === beside);
+    if (words) held.set(line.id, words);
     if (line.attributes?.['viv.turn']) continue; // (known by its own number: lib/chat-receipt.ts)
     const said = line.message.trim();
     const at = left.findLastIndex(
@@ -126,3 +139,24 @@ export function heldInHistory<T extends Said & { id: string }>(
 
 export const shownInHistory = <T extends Said & { id: string }>(history: T[], received: T[]) =>
   new Set(heldInHistory(history, received).keys());
+
+/** The lines of this window with what was said elsewhere since among them (`beside`: components/app/earlier.ts useEarlier), each
+ * by its time: it stands before the first of them that came later, and before each that still waits for her answer. */
+export function amongst<T extends { timestamp?: number; attributes?: Record<string, string> }>(
+  lines: T[],
+  beside: T[]
+): T[] {
+  if (!beside.length) return lines;
+  const all = [...lines];
+  let from = 0;
+  for (const line of beside) {
+    const later = all.findIndex(
+      (one, n) =>
+        n >= from &&
+        (!!one.attributes?.['viv.later'] || (one.timestamp ?? 0) > (line.timestamp ?? 0))
+    );
+    from = later < 0 ? all.length : later;
+    all.splice(from++, 0, line);
+  }
+  return all;
+}

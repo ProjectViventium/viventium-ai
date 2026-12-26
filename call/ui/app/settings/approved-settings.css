@@ -93,7 +93,8 @@
   color: inherit;
   text-decoration: none;
 }
-.vs-routing a {
+/* (a line between the two only where something stands before it) */
+.vs-routing .vs-line:not(:empty) + a {
   box-shadow: -1px 0 var(--line-3);
   padding-left: 12px;
 }
@@ -160,18 +161,31 @@
 .vs-desktop .vs-tile[aria-expanded='true'] .vs-channel-arrow {
   rotate: 180deg;
 }
-.vs-media .vs-more-btn {
-  margin-top: -6px;
-  font-size: 15px;
-  min-height: 36px;
-  background: transparent;
-  box-shadow: none;
+/* (closed, the whole card is its button) */
+.vs-desktop .vs-pane.vs-media {
+  padding: 0;
 }
-.vs-media .vs-more-btn:hover {
-  background: var(--tone);
+.vs-media .vs-title button {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 24px 32px;
+  border-radius: inherit;
+  text-align: left;
 }
-.vs-media .vs-pane {
-  margin-top: 14px;
+.vs-media .vs-title svg {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  color: var(--quiet);
+  transition: rotate var(--reveal) var(--ease);
+}
+.vs-media .vs-title [aria-expanded='true'] svg {
+  rotate: 180deg;
+}
+#media-choices {
+  padding: 0 32px 29px;
 }
 .vs-desktop .vsx-doors {
   margin: 0 0 28px;
@@ -373,9 +387,15 @@
   .vs-desktop .vs-routing .vs-line {
     font-size: 13px;
   }
-  .vs-routing a {
+  .vs-routing .vs-line:not(:empty) + a {
     box-shadow: none;
     padding-left: 0;
+  }
+  .vs-media .vs-title button {
+    padding: 20px 16px;
+  }
+  #media-choices {
+    padding: 0 16px 21px;
   }
   .vs-routing .vs-warn {
     flex-basis: 100%;

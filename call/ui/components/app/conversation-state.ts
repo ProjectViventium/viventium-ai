@@ -23,7 +23,11 @@ export async function conversationSettings(response: Response): Promise<Settings
 
 // This is the configured choice. A configured model alone does not establish connectivity,
 // a signed-in account, or which model handled a previous turn.
-export function conversationMind(settings: Settings): ConversationMind | undefined {
+export function conversationMind(
+  settings: Settings,
+  starting = false
+): ConversationMind | null | undefined {
+  if (starting) return null; // The profile can still name a different account until setup chooses.
   const id = settings?.choices?.mind?.id;
   if (!id || !settings.parts?.mind?.options) return;
   // (set by hand, outside the choices in Brain: settings/service.py read_choice)
@@ -39,7 +43,8 @@ export function conversationMind(settings: Settings): ConversationMind | undefin
   const configured =
     'Selected in Brain · ' + [mind.provider, mind.model, where].filter(Boolean).join(' · ');
   const switching = settings.applying?.state;
-  if (switching === 'waiting' || switching === 'restarting') {
+  // (only while another model still answers: never for the hearing, nor once the talk goes on with the chosen one)
+  if ((switching === 'waiting' || switching === 'restarting') && settings.applying.mind) {
     return {
       label: 'Switch pending',
       detail: configured + ' · Waiting to switch',
@@ -166,11 +171,13 @@ export function aloud(talking: boolean, onCall: boolean, shown: ReadonlyArray<un
 
 // Whether she thinks about something somebody said here: in this window, or as the last word of what was there before it
 // opened. Without that the page has no word for it: what comes is her own hello.
-export function someoneAsked(
-  turns: ReadonlyArray<{ from?: { isLocal: boolean } }>,
-  shown: ReadonlyArray<{ from?: { isLocal: boolean } }>
-): boolean {
-  return turns.some((line) => line.from?.isLocal) || !!shown.at(-1)?.from?.isLocal;
+// (one kept for the end of her answer is asked only then)
+type Line = { from?: { isLocal: boolean }; attributes?: Record<string, string> };
+export function someoneAsked(turns: ReadonlyArray<Line>, shown: ReadonlyArray<Line>): boolean {
+  const now = (line: Line) => !line.attributes?.['viv.later'];
+  return (
+    turns.some((line) => line.from?.isLocal && now(line)) || !!shown.findLast(now)?.from?.isLocal
+  );
 }
 
 // The toolbar may only mute. The track itself remains the source of truth for its indicator.

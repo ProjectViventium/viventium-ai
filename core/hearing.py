@@ -18,13 +18,16 @@ usage: python -m core.hearing --port PORT [FOLDER]
 """
 import argparse
 import asyncio
+import contextvars
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
 import unicodedata
+import wave
 
 import numpy as np
 import onnxruntime
@@ -32,17 +35,24 @@ import onnxruntime
 RATE = 16000  # (samples a second, what both models were made for)
 LONGEST = 25 * RATE  # a longer recording is heard piece by piece, cut where it is quiet: the memory one piece takes grows with it
 MOST = 512 * 2**20  # bytes of one request
-SURE, SHORTEST = 0.5, 3  # speech: this sure (Silero's own line), for this many of its windows (32 ms each)
+# Speech: this sure (Silero's own line), for this many of its windows (32 ms each). The shortest short word, "Stop.", held 6 of
+# them at an ordinary strength; a tap or the start of a hum had 3 or 4 and came out as "Uh".
+SURE, SHORTEST = 0.5, 5
 SILENCE = np.zeros(RATE // 2, np.float32)
 # A sound shorter than this gets that silence after it: a word said alone is then heard as itself far more often (of 240,
 # "What?", "Wait." and their like, 10 came out as another word, where it was 31).
 ALONE = 2 * RATE
 # How sure the voice filter was where it heard speech, and the model of its words (the mean of their logarithms), below which
-# both have to be for the words to count as made up. Of 620 sounds with no word in them 33 came out as one (32 hums), now 3; of 504
-# short words and thanks 2 go, both heard wrong anyway, and with hiss or a household's sounds behind them no right one more.
-# Only a sound with a second of speech in it at most: the longest of the 52 this takes held 0.67 s, and a sentence never goes.
-# (One word alone, said very quietly or from far away, can: 10 of 114 heard right at a thirtieth of the strength.)
-VOICE, WORDS, BRIEF = 0.8, -0.3, 31
+# both have to be for the words to count as made up. With the line above, 1 of 620 sounds with no word in them comes out as one,
+# where it was 33 with neither rule. Of 500 short words and thanks 4 go, one of them heard right (a "Pause."), and no sentence.
+# What stays: the same hums as loud as a page makes them (165 of 1860 are still written; 347 with 3 windows and 0.8).
+# Only a sound with a second of speech in it at most is judged so.
+# (One word alone, said very quietly or from far away, can go: 20 of 149 heard right at a thirtieth of the strength.)
+VOICE, WORDS, BRIEF = 0.85, -0.3, 31
+
+# The engine's own switch for the request it works on (onnxruntime.RunOptions): a line that is closed ends it. A thread cannot be
+# ended, and what nobody waits for any more was computed to its end beside the next sentence.
+STOP = contextvars.ContextVar("stop", default=None)
 
 # The script a language is written in, by Unicode's own name for it. Every other language the model knows is written in Latin.
 SCRIPT = {"bg": "CYRILLIC", "ru": "CYRILLIC", "uk": "CYRILLIC", "el": "GREEK"}
@@ -90,15 +100,15 @@ def parakeet(folder: Path):
 
     def words(sound, language: str) -> tuple[str, float]:
         made, length = features.run(["features", "features_lens"],
-                                    {"waveforms": sound[None], "waveforms_lens": np.array([len(sound)], np.int64)})
-        heard, length = encoder.run(["outputs", "encoded_lengths"], {"audio_signal": made, "length": length})
+                                    {"waveforms": sound[None], "waveforms_lens": np.array([len(sound)], np.int64)}, STOP.get())
+        heard, length = encoder.run(["outputs", "encoded_lengths"], {"audio_signal": made, "length": length}, STOP.get())
         never, said, sure, now, since = left_out(language), [], [], 0, 0
         state = [np.zeros((shape[f"input_states_{n}"][0], 1, shape[f"input_states_{n}"][2]), np.float32) for n in (1, 2)]
         end = min(int(length[0]), heard.shape[2])
         while now < end:  # (the model's own way of reading: its likeliest piece, then as many steps on as it says)
             scores, *after = decoder.run(["outputs", "output_states_1", "output_states_2"], {
                 "encoder_outputs": heard[:, :, now:now + 1], "targets": np.array([[said[-1] if said else blank]], np.int32),
-                "target_length": np.array([1], np.int32), "input_states_1": state[0], "input_states_2": state[1]})
+                "target_length": np.array([1], np.int32), "input_states_1": state[0], "input_states_2": state[1]}, STOP.get())
             scores = scores.reshape(-1)
             choice, on = scores[:len(pieces)], int(scores[len(pieces):].argmax())
             if never is not None:
@@ -145,8 +155,56 @@ def pieces_of(sound, sure):
     yield sound[at:], sure[at // 512:]
 
 
+def lowered(sound, rate: int):
+    """From `rate` to 16 kHz as FFmpeg's own resampler does it (its default filter: 32 values, cut at 0.97, a Kaiser window of 9,
+    both ends mirrored), to the last digit but one: the models get what they were measured with."""
+    up = RATE // math.gcd(RATE, rate)
+    down, narrow = rate * up // RATE, min(1, RATE * 0.97 / rate)
+    long = math.ceil(32 / narrow)
+    long += long % 2
+    before = long // 2 - 1
+
+    def part(late: int):
+        at = (np.arange(long) - before - late / up) * narrow
+        return np.sinc(at) * np.i0(9 * np.sqrt(np.maximum(0, 1 - (2 * at / (narrow * long)) ** 2)))
+
+    def reached(size: int) -> int:  # (how many values that much sound gives)
+        return max(0, (size - long + 1) * up - 1) // down + 1
+    size = before + len(sound)
+    behind = (min(long, size - reached(size) * down // up) + 1) // 2
+    made = np.empty(reached(size + behind), np.float32)
+    sound = np.concatenate((sound[before:0:-1], sound, sound[:-behind - 1:-1]))
+    for n in range(up):
+        first, late = divmod(n * down, up)
+        made[n::up] = np.correlate(sound[first:], (part(late) / part(0).sum()).astype(np.float32), "valid")[::down]
+    return made
+
+
+def own_wav(body: bytes):
+    """A plain 16-bit WAV, which is all this Mac sends itself (a call, a voice note, a start's own try), opened without the library
+    decoded() needs for the rest. On a new Mac macOS looks at each of its 64 files the first time, and the start's try, seconds
+    in front of her first hello, was that first time. None: another kind, or not whole."""
+    if body[12:22] != b"fmt \x10\0\0\0\x01\0":
+        return None
+    try:
+        with wave.open(io.BytesIO(body)) as file:
+            rate, channels, size = file.getframerate(), file.getnchannels(), file.getnframes()
+            if file.getsampwidth() != 2 or channels > 2 or rate not in (RATE, 24000, 48000) or size < RATE // 10:
+                return None
+            sound = np.frombuffer(file.readframes(size), "<i2").astype(np.float32) / 32768
+    except (wave.Error, EOFError, ValueError):
+        return None
+    if len(sound) != size * channels:
+        return None
+    if channels == 2:
+        sound = (sound[::2] + sound[1::2]) * np.float32(math.sqrt(0.5))
+    return sound if rate == RATE else lowered(sound, rate)
+
+
 def decoded(body: bytes):
     """Any sound file as 16 kHz, one channel."""
+    if (sound := own_wav(body)) is not None:
+        return sound
     import av
     with av.open(io.BytesIO(body)) as file:
         resampler, parts = av.AudioResampler(format="flt", layout="mono", rate=RATE), []
@@ -162,6 +220,15 @@ class Hearing:
     def __init__(self, engine, speech):
         self.engine, self.speech, self.turn = engine, speech, asyncio.Lock()
 
+    async def _asked(self, piece, language: str) -> tuple[str, float]:
+        stop = onnxruntime.RunOptions()
+        STOP.set(stop)  # (asyncio.to_thread takes it along)
+        try:
+            return await asyncio.to_thread(self.engine, piece, language)
+        except asyncio.CancelledError:
+            stop.terminate = True
+            raise
+
     async def hear(self, sound, language: str, filtered: bool = True, measured: list | None = None) -> str:
         """The words in this sound. measured: gets how sure the model was of each piece's words and the voice filter of its
         speech, whatever is then made of them."""
@@ -173,9 +240,9 @@ class Hearing:
             if filtered and len(piece) < ALONE:
                 piece = np.concatenate((piece, SILENCE))
             async with self.turn:
-                words, certain = await asyncio.to_thread(self.engine, piece, language)
+                words, certain = await self._asked(piece, language)
                 if filtered and not words:
-                    words, certain = await asyncio.to_thread(self.engine, np.concatenate((SILENCE, piece, SILENCE)), language)
+                    words, certain = await self._asked(np.concatenate((SILENCE, piece, SILENCE)), language)
             spoken = [s for s in voice if s >= SURE]
             if measured is not None and words and spoken:
                 measured.append((certain, float(np.mean(spoken))))

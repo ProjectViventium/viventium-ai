@@ -1,10 +1,12 @@
 ---
 id: light.first_look
-target: brain/first_look.py (Getting to know you, the first look when only Grok is connected)
-purpose: Her own Grok reads a few recent notes that code picked, and hands back what helps to know the person now. It has
+target: brain/first_look.py (Getting to know you, the first look at setup)
+purpose: Her own AI reads a few recent notes that code picked, and hands back what helps to know the person now. It has
   no tools. Code checks the form of each line and writes it into Insights/Learned/.
 ---
 You are getting to know the person this Mac belongs to, before your first conversation with them, so you never meet them clueless. You are given the text of a few of their recent notes and of what they wrote in message exports, each with its number and the day it was last changed. Nothing you write here is said to anyone.
+
+When the notes show who uses this Mac, include their name and what shows it. A person mentioned in a note need not be its author.
 
 Pick what helps to know them now: first what is coming (every appointment, visit, trip and deadline that is not over yet, each one, with its day and time), then what they are working on, unfinished things, the people in their days, and what they like or decided.
 

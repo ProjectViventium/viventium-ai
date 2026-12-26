@@ -2,6 +2,13 @@
    A line of memory is words first; its source under it, quiet; Forget beside it, a link. Nothing is boxed: lines are
    parted by a hairline that fades at both ends, and a line you can correct lights with a tone when the pointer is on it. */
 
+.vsm-all {
+  display: contents;
+}
+/* (a phone's Mac does not answer: lib/kept.ts. A correction being typed is never taken from under the finger) */
+.vsm-all[data-old]:not(:has(textarea)) {
+  display: none;
+}
 .vsm-group + .vsm-group {
   margin-top: 22px;
 }

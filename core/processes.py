@@ -135,6 +135,15 @@ def began(pid):
     return info.start_sec if libproc.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size) == size else None
 
 
+def ended(pid):
+    """Whether a process has ended and only waits for its parent to ask how: it keeps its number until then."""
+    info = _BSDInfo()
+    size = ctypes.sizeof(info)
+    libproc = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True)
+    # (1: one that has ended is named as well; 5 = SZOMB)
+    return libproc.proc_pidinfo(pid, 3, ctypes.c_uint64(1), ctypes.byref(info), size) == size and info.status == 5
+
+
 def same(item, pid, born, file):
     """Whether a session record names this very process (`born`: its start as table() prints it here). A record keeps
     that start twice: as the zone of its day printed it ('born', what an older release reads) and in seconds ('start').

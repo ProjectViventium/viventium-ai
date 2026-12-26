@@ -90,7 +90,7 @@
 </table>
 
 Talk, type, call it, or write on Telegram. It is one conversation.
-In the top bar, **Mode** holds **Talk**, **Quiet** (it answers only when you speak to it) and **Listen**: tap one to turn voice on, tap it again to turn it off.
+In the top bar, **Mode** holds **Talk**, **Quiet** (it answers only when you speak to it, and finished work waits in the conversation) and **Listen**: tap one to turn voice on, tap it again to turn it off.
 [Pair an iPhone](docs/install.md#pair-an-iphone) to keep talking while you move around.
 
 ## How it fits together
@@ -98,7 +98,7 @@ In the top bar, **Mode** holds **Talk**, **Quiet** (it answers only when you spe
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-fits-dark.png">
-    <img src="docs/images/how-it-fits-light.png" alt="You reach one Conscious Mind through the Mac app, the iPhone app or Telegram, by typing or by voice. On a Mac that runs voice, transcription can stay there: private, free and unlimited. Memory and context, and a personality with feelings and emotional reactions, shape every reply. Two xPerfect coordinators share Workers that run in parallel: one does what you ask, the other wakes the background agents that can help. Results are saved until delivered and told once. At night, sleep and dreaming get the context ready for the next conversation." width="880">
+    <img src="docs/images/how-it-fits-light.png" alt="You reach one Conscious Mind through the Mac app, the iPhone app or Telegram, by typing or by voice. On a Mac that runs voice, transcription can stay there: private, free and unlimited. Memory and context, and a personality with feelings and emotional reactions, shape every reply. Two xPerfect coordinators share Workers that run in parallel: one does what you ask, the other wakes the background agents that can help. Results are saved until they are delivered. At night, sleep and dreaming get the context ready for the next conversation." width="880">
   </picture>
 </p>
 
@@ -180,7 +180,8 @@ depending on how you signed in. To use the Claude or Codex account already on yo
 Codex use its own saved sign-in, where it is kept. It makes no copy. It opens the Codex one itself for two things only:
 to see whose account it is, and to put back a newer sign-in that an earlier version had kept in its own copy.
 When a part is set to an online service, that
-service receives what the request needs, through your own account: your words for an online mind (with the time, and
+service receives what the request needs, through your own account: your words, and the photos and files you send with
+them, for an online mind (with the time, and
 the time zone and region your Mac is set to, so it knows where you are; for its first hello, also your name on the
 Mac and on the account you connected; and what it keeps in mind of you, such as your coming days from your notes and, once you allow it, your
 calendar), the sound of your voice for online hearing, the text to speak for an online voice, the task and its files
@@ -228,9 +229,8 @@ nothing is read. The same notes can go to both. A Claude or ChatGPT plan that ha
 later, can still take its own first look, as described above. That one goes through these folders too, and through your
 messages and mail where macOS lets it. A Mac that was set up with an earlier release reads and sends nothing here.
 
-If you connected ChatGPT for chat alone, the same smaller look goes to one of your ChatGPT plan's models instead, and only
-during setup, while a Viventium AI window is open. Once a Claude or ChatGPT Worker is signed in, it can take its own first
-look as well.
+If Viventium AI runs on your Claude or ChatGPT plan, the same smaller look can go to one of that plan's models, and only
+during setup. A signed-in Claude or ChatGPT Worker can still take its own first look, as described above.
 
 On the Local setup, getting to know you runs fully on this Mac, and only then is your browser history read too. The
 notes it writes are files in your Life folder: a summary of each conversation, and what it learned about you. Your
@@ -242,8 +242,8 @@ after an update from a version without it, until it has found something once. It
 leave out anything private. Up to three short phrases, copied from those files and at most eight words each, then join
 what Viventium AI knows about you, with the file's date. Your chosen AI reads them, also when it runs online. This
 check sends it neither the files nor their names. The first look above is different: it reads the folders you allowed
-too, and what it reads there goes to the AI it runs on. Where Grok takes the smaller look, this check runs only if that
-one failed or found nothing.
+too, and what it reads there goes to the AI it runs on. Where your chat takes the smaller look, this check is left out once
+that one has found something.
 
 Viventium AI's mood is simulated, and it is not a therapist.
 

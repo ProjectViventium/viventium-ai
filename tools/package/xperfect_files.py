@@ -26,6 +26,9 @@ def record(archive):
         proof = {'pin': pin, 'patches': {p.name: {"sha256": digest(p)} for p in patches}, 'files': files(xp)}
         target = ROOT / 'brain/xperfect.files.json'
         target.write_text(json.dumps(proof, indent=2, sort_keys=True) + '\n')
+        # (asked in the app's first setup, before these files are there: core/offered.py)
+        asks = xp / 'runtime_phase1/src/workers_projects_runtime/native_models.py'
+        (ROOT / 'core/native_models.py').write_bytes(asks.read_bytes())
 
 
 if __name__ == '__main__':

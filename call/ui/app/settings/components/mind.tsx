@@ -26,6 +26,8 @@ import { type Option, type Settings, program } from '../lib/api';
 import { goToAccount } from './choices';
 import { Field } from './field';
 import { Disc, Expand, Segmented, useChoiceKeys } from './glass';
+import { Back, useOnPhone } from './on-phone';
+import { useTyped } from './typed';
 
 // What the two pages one step from Brain share (Subconscious, Scheduling): their top, a drawn sign, who runs a
 // thing and at what thinking effort, a prompt that keeps itself, and more opened in place.
@@ -75,6 +77,7 @@ export function Sheet({
   wide?: boolean; // more of a wide screen, for long prompts side by side with their settings
   children: ReactNode;
 }) {
+  const phone = useOnPhone();
   const [flash, setFlash] = useState(false);
   useEffect(() => {
     if (!saved) return;
@@ -82,37 +85,53 @@ export function Sheet({
     const timer = setTimeout(() => setFlash(false), 1800);
     return () => clearTimeout(timer);
   }, [saved]);
+  const said = phone?.offline
+    ? 'Mac unavailable. Check the connection to your paired Mac.' // (the reason, before what failed by it)
+    : notice;
+  const all = (
+    <>
+      <header className="vs-top">
+        <Mark size={96} />
+        <span className="vs-word">Viventium AI</span>
+        <h1 className="vsx-title">{title}</h1>
+        <p className="vsx-lede">{lede}</p>
+        {note && (
+          <p className="vsx-yet" role="note">
+            {note}
+          </p>
+        )}
+      </header>
+      {children}
+    </>
+  );
   return (
     <MotionConfig reducedMotion="user">
       <Field />
       <AnimatePresence>
-        {(notice || flash) && (
+        {(said || flash) && (
           <motion.div
-            key={notice || 'saved'}
+            key={said || 'saved'}
             className="vs-toast"
-            data-tone={notice ? 'warn' : ''}
+            data-tone={said ? 'warn' : ''}
             initial={{ opacity: 0, y: -10 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -10 }}
           >
-            {notice || 'Saved'}
+            {said || 'Saved'}
           </motion.div>
         )}
       </AnimatePresence>
-      <main className="vs-col" data-wide={wide || undefined}>
-        {/* (one way back: the toolbar's "Settings", as in the approved pictures) */}
-        <header className="vs-top">
-          <Mark size={96} />
-          <span className="vs-word">Viventium AI</span>
-          <h1 className="vsx-title">{title}</h1>
-          <p className="vsx-lede">{lede}</p>
-          {note && (
-            <p className="vsx-yet" role="note">
-              {note}
-            </p>
-          )}
-        </header>
-        {children}
+      <main className={phone ? 'vs-col vs-companion' : 'vs-col'} data-wide={wide || undefined}>
+        {/* (one way back: the toolbar's "Settings", as in the approved pictures; on a phone, its own) */}
+        <Back />
+        {/* (for the eye alone while a phone's Mac is away; the way back stays) */}
+        {phone ? (
+          <div style={{ display: 'contents' }} inert={phone.offline}>
+            {all}
+          </div>
+        ) : (
+          all
+        )}
       </main>
     </MotionConfig>
   );
@@ -176,12 +195,13 @@ export function Who({
               type="button"
               className="vsx-who"
               data-needs="true"
-              aria-label={`${o.provider} ${o.model}: log in first`}
+              aria-label={`${o.provider} ${o.model}: ${o.companion ? 'set up on Mac' : 'log in first'}`}
+              disabled={o.companion}
               onClick={() => goToAccount(o.account)}
             >
               <Disc mark={o.mark} size="sm" />
               <span>{label(o)}</span>
-              <em>Log in first</em>
+              <em>{o.companion ? 'Set up on Mac' : 'Log in first'}</em>
             </button>
           ) : (
             <motion.button
@@ -247,36 +267,22 @@ export function Prompt({
 }: {
   label: string;
   value: string;
-  onSave: (text: string) => Promise<unknown>;
+  onSave: (text: string) => Promise<{ ok: boolean }>;
   placeholder?: string;
   whole?: boolean; // never cut short (a "When" is a few lines)
   field?: string;
 }) {
-  const [text, setText] = useState(value);
+  const { text, change } = useTyped(value, async (words) => (await onSave(words)).ok);
   const box = useRef<HTMLTextAreaElement>(null);
-  const typing = useRef(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fit = (all: boolean) => {
     const el = box.current;
-    if (!el) return;
+    if (!el?.offsetWidth) return; // (on a page another stands over: it has no height)
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight + 2, all || whole ? 4000 : 264)}px`;
   };
   useEffect(() => {
-    if (!typing.current) setText(value);
-  }, [value]);
-  useEffect(() => {
     fit(document.activeElement === box.current);
   });
-  const change = (next: string) => {
-    typing.current = true;
-    setText(next);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(async () => {
-      await onSave(next);
-      typing.current = false;
-    }, 900);
-  };
   return (
     <textarea
       ref={box}

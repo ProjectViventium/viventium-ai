@@ -39,9 +39,15 @@ LocalAudioTrack.prototype.startPreConnectBuffer = function (
   type Kept = MediaRecorder & { byteStream: AsyncIterable<Uint8Array> };
   const mine = this as unknown as { localTrackRecorder?: Kept };
   const had = mine.localTrackRecorder;
-  opens.apply(this, asked);
+  // (said before this page was there: the app has it, and this page keeps its own behind it all the same, as without the app)
+  const app =
+    !had && !ownOnly.has(this) && !!theApp() && (!!pressed || !picked(this) || !pageAlone(this));
+  if (!app || KEEPS) opens.apply(this, asked);
   const recorder = mine.localTrackRecorder;
-  if (!recorder || recorder === had) return; // (asked again while it runs: what waits already stays)
+  if (recorder && recorder !== had) keepsItsOwn(recorder); // (else asked again while it runs: what waits already stays)
+  if (app) keptByTheApp(this, recorder && recorder !== had ? recorder : undefined);
+};
+function keepsItsOwn(recorder: MediaRecorder & { byteStream: AsyncIterable<Uint8Array> }) {
   const pieces: Blob[] = [];
   let over = false;
   let more = () => {};
@@ -49,7 +55,7 @@ LocalAudioTrack.prototype.startPreConnectBuffer = function (
   let cut = false;
   recorder.addEventListener('dataavailable', (piece) => {
     (apart ?? pieces).push(piece.data);
-    if (cut) apart ??= [];
+    if (cut && piece.data.size) apart ??= []; // WebKit can answer requestData with an empty piece.
     more();
   });
   last.set(recorder, {
@@ -79,7 +85,7 @@ LocalAudioTrack.prototype.startPreConnectBuffer = function (
       }
     },
   };
-};
+}
 
 // The buffer ends once the microphone's own sound flows. LiveKit ends it as she takes the microphone, and she takes it from
 // what the page has told the server: the way for the sound is still being opened then, for up to seconds on a busy Mac, and
@@ -92,7 +98,7 @@ const ends = LocalAudioTrack.prototype.stopPreConnectBuffer;
 const FLOWS = 7000; // ms: the longest wait for both. She gives up on the buffer after 10 s (WORDS_ARRIVE in call/agent.py).
 const ending = new WeakSet<object>();
 const made = new Set<string>(); // (the microphones whose way is made at her end)
-let hall: Pick<Room, 'remoteParticipants'> | undefined; // (the page's room, where she is)
+let hall: (Pick<Room, 'remoteParticipants'> & Partial<Pick<Room, 'localParticipant'>>) | undefined; // (the page's room, where she is)
 const tells = () =>
   Array.from(hall?.remoteParticipants.values() ?? []).some(
     (one) => one.kind === ParticipantKind.AGENT && one.attributes['viv.line'] === '1'
@@ -131,7 +137,7 @@ LocalAudioTrack.prototype.stopPreConnectBuffer = function (this: LocalAudioTrack
 // would then go on, and she would give up on it, first words and all. So the page's room listens from its start; this
 // comes after LiveKit's own step in the same moment, which still has to pick the buffer up.
 export function endsAsSheListens(
-  room: Pick<Room, 'on' | 'off' | 'remoteParticipants'>
+  room: Pick<Room, 'on' | 'off' | 'remoteParticipants'> & Partial<Pick<Room, 'localParticipant'>>
 ): () => void {
   hall = room;
   const end = (taken: { track?: unknown }) => {
@@ -150,11 +156,180 @@ export function endsAsSheListens(
   };
 }
 
+// What was said before this page was there at all: at an opening of her window in the Mac app, where Talk or Listen was left
+// on (tools/menubar/main.swift, OpeningWords). The app keeps it in its memory from the opening on and hands it here as the
+// microphone goes to her: then it is the one parcel of first words, plain sound as the app read it. This page keeps its own
+// behind it from its start, as without the app, and that goes in its place wherever the app has nothing for her (let go, or
+// no answer in time); an empty parcel where neither has any, since she waits for one. One of them goes, never both.
+const TOPIC = 'lk.agent.pre-connect-audio-buffer';
+type Asked = { postMessage: (ask: string) => Promise<unknown>; cancelled?: boolean };
+type Handlers = {
+  vivFirstWords?: Asked;
+  vivPress?: { postMessage: (pair: string[]) => Promise<unknown> };
+};
+const handlers = () =>
+  (globalThis as unknown as { webkit?: { messageHandlers?: Handlers } }).webkit?.messageHandlers;
+let pressed: Asked | undefined;
+const theApp = () => pressed ?? handlers()?.vivFirstWords;
+
+// On a press of Talk, ask in the press itself, before WebKit opens its microphone. Only this Mac's default
+// microphone, and only where the page will take a parcel. Every ask belongs to this press, even after another.
+// LiveKit can set an exact device ID when the Mac's device list changes. Only a saved choice is theirs.
+export function pressTalk(choice?: string) {
+  const app = handlers()?.vivPress;
+  if (!app || !KEEPS || (choice && choice !== 'default')) return;
+  const id = crypto.randomUUID();
+  const mine: Asked = { postMessage: (word) => app.postMessage([id, word]) };
+  pressed = mine;
+  void ask('start', mine);
+  return () => {
+    mine.cancelled = true;
+    void ask('drop', mine);
+  };
+}
+
+async function ask(what: string, app = theApp()): Promise<unknown> {
+  if (!app) return undefined;
+  if (app === pressed && (what === 'drop' || what.startsWith('send'))) pressed = undefined;
+  let late: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      app.postMessage(what),
+      new Promise((none) => (late = setTimeout(none, 2000))),
+    ]);
+  } catch {
+    return undefined;
+  } finally {
+    clearTimeout(late);
+  }
+}
+/** What the app kept from the opening is not for her: the next microphone asks for nothing of it. */
+export const appLetsGo = () => void ask('drop');
+const instead = new Set<() => void>(); // (kept by the app, which let it go: this page's own from here on)
+const ownOnly = new WeakSet<object>(); // (the microphones the app has nothing for any more)
+// The app listens to this Mac's default microphone. One they picked is asked for by its very name and may be another, so
+// what goes to her from that one is this page's own, as without the app, and the app lets go.
+const picked = (track: LocalAudioTrack) => {
+  const asked = track.constraints.deviceId;
+  return typeof asked === 'object' && 'exact' in asked && !!asked.exact;
+};
+function pageAlone(track: LocalAudioTrack) {
+  ownOnly.add(track);
+  void ask('drop');
+  return true;
+}
+globalThis.addEventListener?.('viv-first-words-gone', () => instead.forEach((own) => own()));
+function keptByTheApp(
+  track: LocalAudioTrack,
+  real?: MediaRecorder & { byteStream: AsyncIterable<Uint8Array> }
+) {
+  type Its = {
+    localTrackRecorder?: object;
+    autoStopPreConnectBuffer?: ReturnType<typeof setTimeout>;
+  };
+  const mine = track as unknown as Its;
+  const source = theApp();
+  const request = (what: string) => ask(what, source);
+  let hers = false;
+  let gone = false; // (the app has nothing for her any more)
+  let over = false;
+  const kept = {
+    mimeType: 'audio/pcm',
+    stop() {
+      if (over) return;
+      over = true;
+      instead.delete(own);
+      void hand();
+    },
+  };
+  const endsItsOwn = () => {
+    try {
+      if (real?.state === 'recording') real.stop();
+    } catch {
+      // (already over)
+    }
+  };
+  const own = () => {
+    if (gone || over) return;
+    gone = true;
+    instead.delete(own);
+    ownOnly.add(track);
+    void request('drop');
+    // (not yet on its way to her: this page's own, as without the app, and LiveKit sends it, since it reads the buffer in the
+    // same step as it gives the microphone its sid. Once on its way, or with none of its own, it goes by hand() below)
+    if (real && !track.sid && mine.localTrackRecorder === kept) mine.localTrackRecorder = real;
+  };
+  async function hand() {
+    const her = Array.from(hall?.remoteParticipants.values() ?? []).find(
+      (one) => one.kind === ParticipantKind.AGENT
+    );
+    const me = hall?.localParticipant;
+    if (!track.sid || !her || !me) {
+      void request('drop'); // (never hers: nobody waits for it)
+      return endsItsOwn();
+    }
+    const answer = gone ? undefined : await request(hers ? 'send hers' : 'send');
+    const said = source?.cancelled ? '' : answer;
+    const app = typeof said === 'string';
+    if (!app) void request('drop'); // (not taken: should the app still have it, it goes)
+    let body: AsyncIterable<Uint8Array> | undefined;
+    let shape = { mimeType: 'audio/pcm', sampleRate: '24000', channels: '1' };
+    if (app) {
+      endsItsOwn();
+      const sound = Uint8Array.from(atob(said), (c) => c.charCodeAt(0));
+      body = (async function* () {
+        if (sound.length) yield sound;
+      })();
+    } else if (real) {
+      // (this page's own, from its start: as LiveKit sends it, by the microphone's own numbers)
+      const settings = track.getSourceTrackSettings();
+      shape = {
+        mimeType: real.mimeType,
+        sampleRate: String(settings.sampleRate ?? 48000),
+        channels: String(settings.channelCount ?? 1),
+      };
+      body = real.byteStream;
+      endsItsOwn();
+    }
+    try {
+      const to = await me.streamBytes({
+        name: 'first-words',
+        topic: TOPIC,
+        mimeType: shape.mimeType,
+        destinationIdentities: [her.identity],
+        attributes: { trackId: track.sid, sampleRate: shape.sampleRate, channels: shape.channels },
+      });
+      for await (const piece of body ?? []) await to.write(piece);
+      await to.close();
+    } catch {
+      // (she gives up on it by her own clock: WORDS_ARRIVE in call/agent.py)
+    }
+  }
+  // (so LiveKit tells her that this microphone brings what was said before, and sends nothing of it itself; the cut at her
+  // line is this page's own too, in case its own goes)
+  mine.localTrackRecorder = kept;
+  const its = real ? last.get(real) : undefined;
+  last.set(kept, {
+    waits: () => {
+      void request('flows');
+      its?.waits();
+    },
+    goes: () => {
+      hers = true;
+      its?.goes();
+    },
+  });
+  if (source !== pressed) instead.add(own);
+  clearTimeout(mine.autoStopPreConnectBuffer);
+  mine.autoStopPreConnectBuffer = setTimeout(() => track.stopPreConnectBuffer(), 10_000); // (LiveKit's own limit)
+  void request('take').then((yes) => yes === true || source?.cancelled || own());
+}
+
 export function firstWords(
   me: Pick<LocalParticipant, 'createTracks' | 'publishTrack' | 'unpublishTrack'>,
   opens?: (track?: LocalAudioTrack) => void // (the microphone this page keeps for her, and nothing once it is thrown away)
 ): FirstWords {
-  let over = !KEEPS;
+  let over = !KEEPS && !theApp(); // (what the app keeps needs no recorder of this page's)
   let track: LocalAudioTrack | undefined;
   const opened = over
     ? Promise.resolve()
@@ -167,8 +342,12 @@ export function firstWords(
         })
         .then(([made]) => {
           if (over) return made.stop();
+          if (!KEEPS && picked(made as LocalAudioTrack)) {
+            pageAlone(made as LocalAudioTrack); // (nobody can keep this one: it starts once she is here)
+            return made.stop();
+          }
           track = made as LocalAudioTrack;
-          track.startPreConnectBuffer();
+          if (KEEPS || theApp()) track.startPreConnectBuffer();
           // (LiveKit ends it after 10 s, which cuts a longer start in two; the end of the kept tap ends this one)
           clearTimeout(
             (track as unknown as { autoStopPreConnectBuffer?: number }).autoStopPreConnectBuffer

@@ -89,6 +89,13 @@ QUERY = 6000  # characters searched as one (about 1,500 tokens; its server reads
 # of milliseconds, so the wait ends as soon as it does: the bound binds only on a server waking from idle, which can
 # take a few tenths of a second. At 0.15 s, the first message after a long quiet spell lost its meaning half.
 TURN_WAIT = float(os.environ.get("MEMORY_TURN_WAIT", "0.8"))
+# Behind a search that came later than that, or not at all: a Mac this slow, or this busy, would take the whole wait from
+# every reply and give nothing for it. One that answers in time again gets the whole wait again, and so do the first words
+# a minute later: a server waking up is what the whole wait is for.
+LATE_WAIT = min(0.3, TURN_WAIT)
+LATE_FOR = 60.0  # s
+_late = 0.0  # (when the newest per-turn search by meaning was found late, by the clock that runs on while a Mac sleeps; 0: in time)
+_newest: object = None  # (that search: an older one that ends behind it says nothing about the server as it is now)
 TURN_ASK = 5.0  # seconds the per-turn request itself may take: never hung up at her turn's wait (it finishes, warm)
 ANSWER_ROOM = 900  # characters a found conversation summary may add: what came of it (life.answer_lines), at most
 ANSWERED_FILES = 3  # summaries found by words whose answering parts recall adds, at most (with ANSWER_ROOM each)
@@ -431,6 +438,9 @@ def _vector_size() -> int:
         return 0
 
 
+_WIDTH = "CASE WHEN vec IS NULL THEN NULL WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END"
+
+
 def _prepare_vectors(db: sqlite3.Connection, size: int) -> None:
     """Retain words, retry invalid widths and incomplete files, including an older partial batch."""
     with db:
@@ -443,6 +453,8 @@ def _prepare_vectors(db: sqlite3.Connection, size: int) -> None:
             "WHERE f.embedded=1 AND c.vec IS NULL AND length(c.text)>=?", (LEAST,)) if _wants_vectors(path, count)]
         db.executemany("UPDATE files SET embedded=0 WHERE path=?", missing)
         db.execute("INSERT OR REPLACE INTO meta VALUES('vector_bytes', ?)", (str(size),))
+        # Made by the background writer, never on opening Settings. SQLite maintains it even on a partial repair.
+        db.execute(f"CREATE INDEX IF NOT EXISTS chunks_width ON chunks({_WIDTH})")
 
 
 def _expected_size(db: sqlite3.Connection) -> int:
@@ -668,6 +680,8 @@ def _who(row: dict) -> str:
         return "heard nearby (maybe not said to you, maybe someone else's)"
     if row.get("notice"):
         return "a notice shown to them"
+    if "own" in row:
+        return "they said, or only passed on (forwarded or quoted: the lines that begin with >)"
     return {"user": "they said", "assistant": "you said", "worker": "a Worker's result"}.get(row.get("role"), "said")
 
 
@@ -1325,8 +1339,8 @@ _turns = ThreadPoolExecutor(max_workers=2, thread_name_prefix="memory-turn")  # 
 def per_turn(text: str, limit_chars: int = 700, below: int | None = None) -> tuple[str, list[str]]:
     """This turn's memory note and what of Life it showed, by line (passage_keys): the word match
     (core/life.related_hits) and the nearest passage by meaning from the same folders, in the space the word match had
-    alone, each saying where it comes from. Her turn waits TURN_WAIT for the meaning search; if it has not answered by then the turn goes on
-    with words only (the request itself finishes: never hung up at her wait), and the log says why.
+    alone, each saying where it comes from. Her turn waits TURN_WAIT for the meaning search (LATE_WAIT behind a late
+    one); if it has not answered by then the turn goes on with words only (the request itself finishes: never hung up at her wait), and the log says why.
     The whole note gets NOTE_WAIT: her reply never waits on it longer (nothing on her reply path
     waits unbounded); without it she answers from the conversation, and recall is still hers to call.
     It looks in her conversation record too, by words and by meaning: the messages before row `below`, the first one her
@@ -1341,8 +1355,16 @@ def per_turn(text: str, limit_chars: int = 700, below: int | None = None) -> tup
         return "", []
 
 
+@life.one_pass()  # (the change list and each summary read once for all of it, not once for each part)
 def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[str, list[str]]:
-    began = time.monotonic()
+    global _newest
+    began, wait = time.monotonic(), LATE_WAIT if 0 <= time.time() - _late < LATE_FOR else TURN_WAIT
+    _newest = mine = object()
+
+    def late(so: bool) -> None:
+        global _late
+        if mine is _newest:
+            _late = time.time() if so else 0.0
     if below is None:
         from core import relationship
         try:
@@ -1359,6 +1381,7 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
     # The record's newest messages, for the turns after this one, never waited for: once this search is done (answered,
     # failed, or late and finished), so it has her embedding server to itself: a batch sent
     # beside it holds the answer back.
+    meaning.add_done_callback(lambda _: late(time.monotonic() - began > TURN_WAIT))
     meaning.add_done_callback(lambda _: top_up())
     try:
         words = life.related_hits(text)
@@ -1366,9 +1389,11 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
     except life.Unreadable as e:
         return life.UNREADABLE_NOTE.format(why=e)[:limit_chars], []
     try:
-        found = meaning.result(timeout=max(TURN_WAIT - (time.monotonic() - began), 0.01))
+        found = meaning.result(timeout=max(wait - (time.monotonic() - began), 0.01))
     except Exception as e:  # noqa: BLE001 (late, or Life unreadable: words only this turn)
-        found = Near(answered=False, why=f"it did not answer within {TURN_WAIT:g} s" if isinstance(e, TimeoutError)
+        if not meaning.done():  # (still out: the next turn may come before it does)
+            late(True)
+        found = Near(answered=False, why=f"it did not answer within {wait:g} s" if isinstance(e, TimeoutError)
                      else f"it failed ({type(e).__name__})")
     if not answered(found) and found.why:
         logging.getLogger("viventium.memory").info("the per-turn search by meaning gave nothing: %s", found.why)
@@ -2598,8 +2623,8 @@ def _said(row: dict, text: str, score: float) -> dict:
     """One message as a look shows it: its full reference (row:<n>:<digest>), who said it, where and when, its words as
     they stand now; a Worker's result as a result of background work, in plain words (work_words)."""
     import datetime as dt
-    who = {"user": "you said", "assistant": "Viventium AI said", "worker": "a result of background work"}.get(
-        row.get("role"), "said")
+    who = "a notice the app showed" if row.get("notice") else {
+        "user": "you said", "assistant": "Viventium AI said", "worker": "a result of background work"}.get(row.get("role"), "said")
     where = {"telegram": "on Telegram", "typed": "in the chat", "call": "on a call"}.get(row.get("channel"), "")
     when = dt.datetime.fromtimestamp(float(row.get("t") or 0))
     return {"id": f"row:{row['row']}:{row['digest']}", "mark": row["digest"], "kind": "conversation", "path": "",
@@ -2615,6 +2640,7 @@ _WORK = re.compile(r'The background work for "(?P<asked>.*)" (?:\(job [^)]*\) )?
                    r'go on: |ended as (?P<state>[\w-]+): |could not start\b)(?P<rest>.*)\Z', re.S)
 _MADE = re.compile(r"\s*Files it made or changed, on this Mac: (?P<files>.*?) \(a Worker cannot send anything to their "
                    r"chat\)\.(?:\n\nFor reference, what the files it made hold.*)?\s*\Z", re.S)  # (brain/queen._held)
+_SOUGHT = re.compile(r" \((?:these \d+ )?in your own working folder: [^)]*\)")  # (brain/queen._places_of)
 _LOCAL = re.compile(r"\[([^\]]*)\]\(https?://(?:127\.0\.0\.1|localhost)[:/][^)]*\)|https?://(?:127\.0\.0\.1|localhost)[:/]\S*")
 
 
@@ -2627,7 +2653,7 @@ def work_words(text: str) -> str:
     m = _WORK.match((text or "").strip())
     if not m:
         return plain(text or "")
-    rest, files = m.group("rest"), []
+    rest, files = _SOUGHT.sub("", m.group("rest")), []
     if made := _MADE.search(rest):
         files = [Path(f.strip()).name for f in made.group("files").split(",") if f.strip()]
         rest = rest[:made.start()]
@@ -2698,7 +2724,7 @@ def told(receipt: dict) -> str:
             + tail)
 
 
-def status() -> dict:
+def status(*, page: bool = False) -> dict:
     """What her memory runs on now, each part with its own state (they fail on their own): the Life folder; the
     search by meaning (its index, its model); the conversation record and the days a new conversation carries; the
     standing view and when it was written; the change list."""
@@ -2710,7 +2736,7 @@ def status() -> dict:
         record = len(life.record_rows())
     except OSError:
         record = 0
-    index = stats() if root else {"index": False}
+    index = stats(page=page) if root else {"index": False}
     model = bool(index.pop("model_ready", False))
     built = life.core_applied(core_file) if core_file and core_file.exists() else 0  # (whole, or a section since)
     return {"life": bool(root), "index": index, "meaning": bool(model and index.get("vector_bytes")),
@@ -2727,25 +2753,33 @@ def _list_state() -> dict:
         return {"changes": 0, "unreadable": str(e)}
 
 
-def stats() -> dict:
+def stats(*, page: bool = False) -> dict:
     if not INDEX.exists():
         return {"index": False}
     try:
-        return _stats()
+        return _stats(page)
     except sqlite3.DatabaseError as e:
         if not _to_make_again(e):
             raise
         return {"index": False}
 
 
-def _stats() -> dict:
-    with closing(_open()) as db:
+def _stats(page: bool = False) -> dict:
+    with closing(_open()) as db:  # (as every reader: while its writer holds it, or was cut in the middle, it waits or puts it right)
+        db.execute("BEGIN")
         meta = dict(db.execute("SELECT key, value FROM meta"))
         current = (meta.get("model") == EMBED_MODEL and meta.get("life") == str(life.life())
                    and meta.get("chunker") == CHUNKER)
         width = _expected_size(db)
-        low, high = db.execute("SELECT min(CASE WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END), "
-                               "max(length(vec)) FROM chunks WHERE vec IS NOT NULL").fetchone()
+        # (two lookups, one at each end: min and max in one visit every vector. An index made before has no widths yet:
+        # the page goes by what its writer noted, and the writer lays them at its next look)
+        if page:
+            laid = db.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='chunks_width'").fetchone()
+            low, high = (db.execute(f"SELECT {end}({_WIDTH}) FROM chunks INDEXED BY chunks_width").fetchone()[0]
+                         for end in ("min", "max")) if laid else (width, width)
+        else:  # the full diagnostic still reads the actual vectors, including damaged pages
+            low, high = db.execute("SELECT min(CASE WHEN typeof(vec)='blob' THEN length(vec) ELSE 0 END), "
+                                   "max(length(vec)) FROM chunks WHERE vec IS NOT NULL").fetchone()
         ready = (current and os.environ.get("MEMORY_EMBED") != "off" and (low is None or low == high == width)
                  and bool(meta.get("embedding_server")) and meta["embedding_server"] == _server_id())
         return {"files": db.execute("SELECT count(*) FROM files").fetchone()[0],

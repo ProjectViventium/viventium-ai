@@ -57,6 +57,7 @@ export interface UseInputControlsProps {
 
 export interface UseInputControlsReturn {
   microphoneTrack?: TrackReference;
+  microphoneChoice?: string;
   microphoneToggle: ReturnType<typeof useTrackToggle<Track.Source.Microphone>>;
   cameraToggle: ReturnType<typeof useTrackToggle<Track.Source.Camera>>;
   screenShareToggle: ReturnType<typeof useTrackToggle<Track.Source.ScreenShare>>;
@@ -94,6 +95,7 @@ export function useInputControls({
   });
 
   const {
+    userChoices,
     saveAudioInputEnabled,
     saveVideoInputEnabled,
     saveAudioInputDeviceId,
@@ -156,6 +158,7 @@ export function useInputControls({
 
   return {
     microphoneTrack,
+    microphoneChoice: userChoices.audioDeviceId,
     cameraToggle: {
       ...cameraToggle,
       toggle: handleToggleCamera,

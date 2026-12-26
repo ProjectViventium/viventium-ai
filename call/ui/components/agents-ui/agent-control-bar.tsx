@@ -11,7 +11,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
-import { type LocalAudioTrack, Track } from 'livekit-client';
+import { ConnectionState, type LocalAudioTrack, Track } from 'livekit-client';
 import {
   ArrowUp,
   Loader,
@@ -32,7 +32,7 @@ import {
   agentTrackToggleVariants,
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
-import { useConversationDraft } from '@/components/app/conversation-draft';
+import { stopHer, useConversationDraft } from '@/components/app/conversation-draft';
 import { HEARING_COMES, cannotHear, useHearing } from '@/components/app/mind-line';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
@@ -43,13 +43,15 @@ import {
   usePublishPermissions,
 } from '@/hooks/agents-ui/use-agent-control-bar';
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
-import { type FirstWords, firstWords } from '@/lib/first-words';
+import { HELLO_ASKED, HELLO_MS, HELLO_OVER, HELLO_SAID_MS, helloOver } from '@/lib/first-hello';
+import { type FirstWords, appLetsGo, firstWords, pressTalk } from '@/lib/first-words';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
 import { cameOnByItself, meantOn, wishMicrophone, wishedOn } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
   type InlineDial,
   KEPT_MS,
+  START_MS,
   TOO_LATE,
   YOU_CAN_TALK,
   handOff,
@@ -218,10 +220,12 @@ function AgentChatInput({
     };
   }, [add, here, onWantOpen, inputRef]);
 
-  const handleSend = () => {
+  // (`later`, with Command and Return: it waits until what she says now is over)
+  const handleSend = (later = false) => {
     if (isDisabled) return;
     setNotice('');
-    outbox.add(message.trim(), files);
+    helloOver(); // (she answers this first)
+    outbox.add(message.trim(), files, undefined, later);
     setMessage('');
     setFiles([]);
     caret.current = null;
@@ -235,7 +239,7 @@ function AgentChatInput({
     const newLine = e.shiftKey && (shift.current || !touchScreen());
     if (e.key === 'Enter' && !newLine && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      handleSend();
+      handleSend(e.metaKey);
     }
   };
 
@@ -326,7 +330,7 @@ function AgentChatInput({
             disabled={isDisabled}
             variant={isDisabled ? 'secondary' : 'default'}
             aria-label="Send"
-            onClick={handleSend}
+            onClick={() => handleSend()}
             className="self-end disabled:cursor-not-allowed"
           >
             <ArrowUp />
@@ -414,10 +418,14 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   toolbar?: HTMLElement | null;
   /** Viventium has not joined the chat yet: the text box waits (a typed chat). */
   waiting?: boolean;
+  /** ...and the page says that she could not come. */
+  failed?: boolean;
   /** This page can no longer reach their Mac by itself: nothing is sent from it. */
   closed?: boolean;
   /** She is thinking or answering: she can be stopped from the message box. */
   busy?: boolean;
+  /** Stop was pressed. */
+  onStop?: () => void;
   /**
    * What the leave button says (a typed chat is not a call).
    *
@@ -473,8 +481,10 @@ export function AgentControlBar({
   isChatOpen = false,
   isConnected = false,
   waiting = false,
+  failed = false,
   closed = false,
   busy = false,
+  onStop,
   leaveLabel = 'End call',
   saveUserChoices = true,
   onDisconnect,
@@ -489,15 +499,16 @@ export function AgentControlBar({
   ...props
 }: AgentControlBarProps & ComponentProps<'div'>) {
   const room = useRoomContext();
-  // Stop: her turn ends now (her agent's "viv.stop": LiveKit's own interrupt of what she is thinking or saying).
   const stop = useCallback(() => {
-    room.localParticipant.sendText('stop', { topic: 'viv.stop' }).catch(() => undefined);
-  }, [room]);
+    stopHer(room);
+    onStop?.();
+  }, [room, onStop]);
   const speakerOff = useSpeakerOff();
   const publishPermissions = usePublishPermissions();
   const [isChatOpenUncontrolled, setIsChatOpenUncontrolled] = useState(isChatOpen);
   const {
     microphoneTrack,
+    microphoneChoice,
     cameraToggle,
     microphoneToggle,
     screenShareToggle,
@@ -563,6 +574,7 @@ export function AgentControlBar({
   const early = useRef(false); // (a tap ended before her ears were there)
   const told = useRef(0); // (the line that says they are there now goes by itself)
   const back = useRef(false); // (it was on, and nobody turned it off: on again by itself, below)
+  const unheard = useRef(false); // (a mode chosen here while she was not there to be told)
   const [coming, setComing] = useState(false); // (on its way: the mode is lit at the tap)
   // Her voice in this Mac's menu bar has the microphone: lit here too, and turned off here (lib/menu-voice.ts).
   const others = useRemoteParticipants({ room });
@@ -581,12 +593,22 @@ export function AgentControlBar({
   // published. Only their own pick does: LiveKit also chooses anew by itself whenever this Mac's list of devices moves, as
   // when headphones open their microphone, and what was said until then stays)
   const [picks, setPicks] = useState(0);
+  const press = useRef<(() => void) | undefined>(undefined);
+  const endPress = useCallback(() => {
+    press.current?.();
+    press.current = undefined;
+  }, []);
+  useEffect(() => endPress, [endPress, room]);
+  useEffect(() => {
+    if (!on || callMode !== 'talk') endPress();
+  }, [on, callMode, endPress]);
   const handleMicrophonePicked = useCallback(
     (id: string) => {
+      endPress();
       handleAudioDeviceChange(id);
       setPicks((n) => n + 1);
     },
-    [handleAudioDeviceChange]
+    [handleAudioDeviceChange, endPress]
   );
   useEffect(() => {
     if (!keeps || now.current.here || !kept.current) return;
@@ -617,6 +639,7 @@ export function AgentControlBar({
   useEffect(() => {
     // (she cannot hear here, and the status line says so; or his window is closed: the tap is over)
     if (!deaf && !away) return;
+    endPress();
     // (over, so it is not kept as on either; what was on before she went comes back once she hears here again)
     if (away ? back.current || kept.current : kept.current && !back.current) {
       back.current = false;
@@ -626,7 +649,7 @@ export function AgentControlBar({
     kept.current.abort();
     kept.current = null;
     setComing(false);
-  }, [deaf, away, room]);
+  }, [deaf, away, room, endPress]);
   useEffect(() => {
     if (hearing || waiting || !early.current) return;
     early.current = false;
@@ -637,11 +660,43 @@ export function AgentControlBar({
     told.current = window.setTimeout(() => onAsked?.(), 10_000);
   }, [hearing, waiting, onDeviceError, onAsked]);
   useEffect(() => () => window.clearTimeout(told.current), []);
+  // Behind setup her window stands before she does, and Talk goes on by itself once her first hello is said: Talk and the
+  // microphone show that they come until then (lib/first-hello.ts), and never that they are on: nothing is heard yet, and a press
+  // turns Talk on, with what is said kept from that press.
+  const [hello, setHello] = useState<'' | 'comes' | 'said' | 'asked'>('');
+  useLayoutEffect(() => {
+    if (away) return; // (made ready out of sight: the app says it as the window opens)
+    setHello(window.vivHello ? 'comes' : '');
+    const asked = () => setHello((was) => was && 'asked');
+    const over = () => setHello('');
+    window.addEventListener(HELLO_ASKED, asked);
+    window.addEventListener(HELLO_OVER, over);
+    return () => {
+      window.removeEventListener(HELLO_ASKED, asked);
+      window.removeEventListener(HELLO_OVER, over);
+    };
+  }, [away]);
+  useEffect(() => {
+    if (busy && !waiting) return () => setHello((was) => (was === 'comes' ? 'said' : was));
+  }, [busy, waiting]);
+  // (never without end: not where she does not come, nor where no hello comes, nor behind one whose answer nobody asks for. While
+  // she thinks or speaks it is at work, however long it takes)
+  useEffect(() => {
+    if (!hello || hello === 'asked') return;
+    if (!waiting && (busy || (hearing && hello === 'comes'))) return;
+    const most = waiting ? START_MS : hello === 'said' ? HELLO_SAID_MS : HELLO_MS;
+    const none = window.setTimeout(helloOver, most);
+    return () => window.clearTimeout(none);
+  }, [hello, waiting, busy, hearing]);
+  const comes = !!hello && !failed && !on && !deaf && callMode === 'talk';
   const toggleMicrophone = useCallback(
-    async (on: boolean) => {
+    async (on: boolean, pressed?: string) => {
       if (!on && meantOn(room.localParticipant)) return; // (it was on its way as Talk lit by itself)
+      helloOver(); // (theirs now)
       if (on && deaf) return;
       if (!on) back.current = false;
+      if (!on || pressed) endPress();
+      if (on && !bridge && pressed === 'talk') press.current = pressTalk(microphoneChoice);
       wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
       const waited = kept.current;
       waited?.abort();
@@ -672,12 +727,15 @@ export function AgentControlBar({
             ))
         );
         if (kept.current !== mine) return;
-        // (tapped before she was in the room: she hears the mode before the microphone opens)
+        // (tapped before she was in the room: she hears the mode before the microphone opens. Only where they chose one here that
+        // she was not told: any other she reads as it is saved, the newest from anywhere, where this page may show an older one)
         const voice = came && !noVoice(room) && !(back.current && there.current); // (never a second microphone)
-        if (voice)
+        if (voice && unheard.current) {
+          unheard.current = false;
           await room.localParticipant
             .sendText(now.current.mode, { topic: 'viv.mode' })
-            .catch(() => undefined);
+            .catch(() => (unheard.current = true));
+        }
         const said = words.current;
         words.current = null;
         if (voice) await said?.send(mine.signal);
@@ -685,6 +743,7 @@ export function AgentControlBar({
         if (kept.current !== mine) return; // (taken back)
         kept.current = null;
         if (!voice) {
+          endPress();
           setComing(false);
           if (came || !back.current) wishMicrophone(room.localParticipant, false); // (it ends dark: not kept as on)
           back.current &&= !came;
@@ -712,7 +771,7 @@ export function AgentControlBar({
         setDialing(false);
       }
     },
-    [bridge, microphoneToggle, room, onDeviceError, onAsked, deaf]
+    [bridge, microphoneToggle, microphoneChoice, room, onDeviceError, onAsked, deaf, endPress]
   );
   // Talk, Quiet or Listen was on as the Mac's app ended (window.vivTalks), or as her room went from under this window (an
   // update, a crash of hers): on again by itself in the same mode, lit at once, as a press would do it. Nobody has to press
@@ -772,16 +831,24 @@ export function AgentControlBar({
                   <button
                     type="button"
                     aria-pressed={on && id === callMode}
-                    aria-busy={onItsWay && id === callMode}
+                    aria-busy={(onItsWay || comes) && id === callMode}
                     disabled={still}
                     title={still ? hint : undefined} // (a button that takes no press gets no tip of ours)
                     onClick={() =>
                       void tapMode(on, callMode, id, {
                         choose: (mode) => {
+                          if (mode !== 'talk') endPress();
                           until.current = Date.now() + KEPT_MS;
+                          // (what was kept in Listen was not said to her, by this page or the app: another mode begins anew)
+                          if (callMode === 'listen' && mode !== 'listen') {
+                            appLetsGo();
+                            setPicks((n) => n + 1);
+                          }
+                          unheard.current =
+                            waiting || !!hearing || room.state !== ConnectionState.Connected;
                           onMode(mode);
                         },
-                        microphone: toggleMicrophone,
+                        microphone: (on) => toggleMicrophone(on, id),
                       })
                     }
                   >
@@ -845,10 +912,10 @@ export function AgentControlBar({
             aria-label="Toggle microphone"
             source={Track.Source.Microphone}
             pressed={on}
-            pending={onItsWay && !microphoneToggle.enabled}
+            pending={(onItsWay || comes) && !microphoneToggle.enabled}
             disabled={microphoneToggle.pending || (deaf && !microphoneToggle.enabled && !menu)}
             audioTrack={microphoneTrack}
-            onPressedChange={toggleMicrophone}
+            onPressedChange={(on) => toggleMicrophone(on, callMode)}
             onActiveDeviceChange={handleMicrophonePicked}
             onMediaDeviceError={handleMicrophoneDeviceSelectError}
             className={cn(

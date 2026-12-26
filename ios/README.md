@@ -48,8 +48,9 @@ separate Viventium AI account.
    phone paired before that, or removed on the Mac, scans the code once more.
    The sheet keeps the room and draft open. **Soulface** is in the shared settings. The phone remembers its
    own size for each paired Mac.
-   Manage keys, sign-ins, channel setup, files, memory, prompts, installations
-   and system actions on the Mac. **Remove** stops settings access
+   The rest of the Mac's settings are there too, with Memory, Scheduling,
+   Subconscious and Prompts. Keys, sign-ins, channel setup, installations and
+   system actions stay on the Mac. **Remove** stops settings access
    without ending chat or calls. Forgetting paired phones also ends all grants.
    A temporary call visit does not include settings.
 3. Tap **Talk**, **Quiet** or **Listen** to start voice in chat. Tap another

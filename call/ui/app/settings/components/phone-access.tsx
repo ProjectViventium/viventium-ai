@@ -2,10 +2,9 @@
 
 import { type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { Mark } from '@/components/app/mark';
-import { type Settings, unpaired } from '../lib/api';
-import { healthy } from '../lib/connection';
+import { unpaired } from '../lib/api';
 import { keepHere } from '../lib/last';
-import { Disc, Pane, Row } from './glass';
+import { Row } from './glass';
 import './phone-access.css';
 
 type Approval = { status?: 'approved' | 'pair'; phones?: { code: string }[] };
@@ -57,7 +56,8 @@ function useAccess(mac: boolean) {
         if (inFlight.current !== next) return;
         missed.current = 0;
         heard.current = true;
-        set(value);
+        // (the same answer draws nothing again)
+        set((had) => (had?.status && had.status === value.status ? had : value));
         failed(false);
       } catch {
         if (inFlight.current !== next) return;
@@ -116,7 +116,7 @@ export function PhoneAccess({ children }: { children: (offline: boolean) => Reac
   );
 }
 
-// Inside the Phone tile, once a person has opened it: each phone that also opens these settings, and its Remove.
+// Inside the Phone tile, once a person has opened it: each phone that also opens these settings, and its Turn off.
 export function PhoneRows() {
   const { result, offline, saving, refresh } = useAccess(true);
   const list = result?.phones ?? [];
@@ -134,7 +134,7 @@ export function PhoneRows() {
             disabled={saving}
             onClick={() => refresh({ remove: code })}
           >
-            Remove
+            Turn off
           </button>
         </Row>
       ))}
@@ -144,29 +144,5 @@ export function PhoneRows() {
         </p>
       )}
     </>
-  );
-}
-
-export function PhoneSystem({ settings: s }: { settings: Settings }) {
-  return (
-    <Pane title="Accounts" id="accounts">
-      <div className="vs-account-status">
-        {s.accounts.map((a) => (
-          <div key={a.id}>
-            <Disc mark={a.mark} />
-            <span>{a.product || a.name}</span>
-            <span>
-              {[a.key, a.mind, a.plan].some((line) => line?.on && line.use && !healthy(line.state))
-                ? 'Check on Mac'
-                : [a.key, a.mind, a.plan].some((line) => line?.on && line.use)
-                  ? 'Connected'
-                  : [a.key, a.mind, a.plan].some((line) => line?.on)
-                    ? 'Off'
-                    : 'Not connected'}
-            </span>
-          </div>
-        ))}
-      </div>
-    </Pane>
   );
 }

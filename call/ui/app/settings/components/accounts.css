@@ -1,5 +1,5 @@
 /* Accounts: one row per company, its round logo, its name,
-   one state and an arrow, a hairline between rows. A row opens in place, one at a time, to its lines (Plan, any other
+   its state beside it and an arrow, a hairline between rows. A row opens in place, one at a time, to its lines (Plan, any other
    account, API key) in one soft box, each with its own switch. Then Add account, then This Mac. */
 #accounts .vs-accounts {
   gap: 0;
@@ -36,7 +36,6 @@
   outline-offset: 2px;
 }
 .vs-co-name {
-  flex: 1;
   min-width: 0;
   font-size: 17px;
   font-weight: 620;
@@ -45,6 +44,7 @@
   overflow-wrap: anywhere;
 }
 .vs-co-state {
+  margin-right: auto;
   font-size: 15px;
   font-weight: 500;
   color: var(--quiet);
@@ -64,7 +64,7 @@
 .vs-co-open[aria-expanded='true'] .vs-co-arrow {
   transform: rotate(90deg);
 }
-/* (the one button a closed row needs sits where its state would, beside the arrow, never inside the row's button) */
+/* (the one button a closed row needs sits beside the arrow, never inside the row's button) */
 .vs-co-go {
   grid-column: 2;
   grid-row: 1;

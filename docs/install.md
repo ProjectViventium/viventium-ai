@@ -95,8 +95,9 @@ the first look described below. Viventium AI keeps its notes about you in a fold
 folder (`~/Documents/Viventium/Life`). macOS asks about Documents and about your calendar separately. Allow Documents if
 Viventium AI may look at your own files there. Allow both if it may also keep a note of your coming days. Said no and
 changed your mind? Open Settings, press Allow under This
-Mac, and macOS asks you again. Your chosen AI uses the name on your Mac or connected account to ask a first question.
-What it learned from your notes can help it later in the conversation.
+Mac, and macOS asks you again. For its first question, your chosen AI gets the name on your Mac. With a ChatGPT
+or Grok plan, it can also get the name on that account. If the name on your Mac is a person's, it goes by that one.
+What it has learned from your notes can help it tell who is there, and help it later in the conversation.
 
 On Macs with a local memory model, that model reads parts of a few recent notes, documents and message exports in
 the Documents, Desktop and Downloads folders you allow. It does this at setup, and after an update from a version
@@ -124,9 +125,9 @@ can still take its own first look, as described above. That one goes through the
 messages and mail where macOS lets it. A note Grok refuses to read is left out; the others go again in smaller parts. A
 file is skipped where the part it reads seems to hold a password, a key or a card number. A Mac that was set up with an
 earlier release reads and sends nothing here. This look leaves messages, mail, other apps and your Claude Code and
-Codex conversations unread. If you connected ChatGPT for chat alone, the same smaller look goes to one of your ChatGPT
-plan's models instead, and only during setup, while a Viventium AI window is open. Browser history stays on this Mac
-and is read only when Viventium AI runs fully on this Mac.
+Codex conversations unread. If Viventium AI runs on your Claude or ChatGPT plan, the same smaller look can go to one of
+that plan's models, and only during setup. A signed-in Claude or ChatGPT Worker can still take its own first look, as
+described above. Browser history stays on this Mac and is read only when Viventium AI runs fully on this Mac.
 
 ## Install from source
 
@@ -189,6 +190,7 @@ Choose **No** if you are unsure. This may be the only choice if the change is un
 **Allow** gives permission for one action. Some requests also offer
 **Allow everything for this job**. Choose it only if you want the Worker to
 run commands and edit files for the rest of this job without asking again.
+It also allows this job's requests of that kind that are already open.
 A command can change or delete files too. A web page may still be asked for by itself.
 
 A request you can allow waits up to seven days, one with only **No** about a minute. Then

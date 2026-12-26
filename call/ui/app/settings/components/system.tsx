@@ -12,6 +12,9 @@ import { AddCredit, Connect, outOfCredit } from './connect';
 import { Disc, Expand, Pane, Switch } from './glass';
 import { Install } from './install';
 
+// On a paired phone the same rows, with what keeps or ends a sign-in, a key or a program left to the Mac.
+const OnMac = () => <span className="vs-hint">Set up on Mac</span>;
+
 // Show one row per connected provider, with its logo, name and status. Each row
 // opens in place, one at a time, to its plan and its API key, each with its own switch, and any further account. A
 // company not connected is under Add account. Nothing it could do before is gone: each is one click deeper.
@@ -337,7 +340,9 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
   const [why, setWhy] = useState(''); // (why it stays, once its switch or its × was pressed)
   const label = added.email || added.label;
   const ready = added.status === 'ready';
-  const signIn = (
+  const signIn = account.companion ? (
+    <OnMac />
+  ) : (
     <button
       type="button"
       className="vs-act"
@@ -395,15 +400,17 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
             }
           />
         )}
-        <button
-          type="button"
-          className="vs-x"
-          aria-label={`Remove ${label}`}
-          title="Remove"
-          onClick={() => (added.stays ? setWhy(added.stays) : setRemoving(true))}
-        >
-          <X />
-        </button>
+        {!account.companion && (
+          <button
+            type="button"
+            className="vs-x"
+            aria-label={`Remove ${label}`}
+            title="Remove"
+            onClick={() => (added.stays ? setWhy(added.stays) : setRemoving(true))}
+          >
+            <X />
+          </button>
+        )}
       </div>
       {why && <Stays why={why} close={() => setWhy('')} />}
       {removing && (
@@ -476,6 +483,7 @@ function Company({
   save: Save;
 }) {
   const keyInput = useRef<HTMLInputElement>(null);
+  const opened = useRef(0); // (when a sign-in page was last opened from here)
   const [keyOpen, setKeyOpen] = useState(false);
   const [keyError, setKeyError] = useState('');
   const [keeping, setKeeping] = useState(false);
@@ -487,7 +495,7 @@ function Company({
   // Turned off, Light stops using it (her Workers, her chat, her voice); the log-in and the Keychain item stay.
   const [review, setReview] = useState<'sub' | 'key'>();
   const [why, setWhy] = useState(''); // (why this Mac's own stays, once its switch or its × was pressed)
-  const { mind, plan, key } = account;
+  const { mind, plan, key, companion } = account;
   const chatgpt = mind?.id === 'chatgpt_mind' ? mind : undefined;
   const name = account.product || account.name;
   const keyName = KEY_NAME[account.id] ?? account.name;
@@ -544,6 +552,7 @@ function Company({
     }
   };
   const connect = async (id: string) => {
+    opened.current = Date.now();
     setFailed(false);
     setAsked(id);
     if (!(await save({ sign_in: id }))) {
@@ -572,6 +581,27 @@ function Company({
     if (which === 'mind') return chatgpt ? change() : connect(mind!.id);
     if (plan?.installed) connect(plan.id);
   };
+  // Its program is not here yet: the same one press gets it, and its sign-in opens as soon as it is there.
+  const [wanted, setWanted] = useState(false);
+  const here = !!plan?.installed;
+  const getting = plan?.install?.state;
+  useEffect(() => {
+    if (getting === 'failed') setWanted(false); // (what comes later by another way opens nothing by itself)
+  }, [getting]);
+  useEffect(() => {
+    if (!wanted || !here) return;
+    setWanted(false);
+    if (plan && !plan.on && !plan.signing_in) connect(plan.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- (once, as its program comes: connect is new at each look)
+  }, [wanted, here]);
+  const install = plan && !here && (
+    <Install
+      item={plan.install}
+      quiet={false}
+      ask={plan.needed === false ? undefined : 'Sign in'}
+      onAsk={() => setWanted(plan.needed !== false)}
+    />
+  );
   // The closed row's one button: the row opens, and what it needs starts (its key's field, or its sign-in).
   const go = () => {
     onOpen(true);
@@ -605,7 +635,7 @@ function Company({
           (plan.state === 'refused' ? refusedBy(name) : (FOUND[plan.state] ?? 'Not answering')));
   const address =
     chatgpt?.email ||
-    (mind?.on && mind.name) ||
+    (mind?.on && (mind.email || mind.name)) ||
     (plan?.on && (plan.plan_name ? `${plan.plan_name} plan` : plan.email)) ||
     (subOn ? 'Subscription' : 'Not signed in');
   const both = !!(mind && plan);
@@ -637,7 +667,9 @@ function Company({
       Sign in
     </button>
   );
-  const planActs = mind?.setup?.url ? (
+  const planActs = companion ? (
+    next && !mind?.pending && !plan?.signing_in && <OnMac />
+  ) : mind?.setup?.url ? (
     <>
       <a className="vs-act" href={mind.setup.url} target="_blank" rel="noreferrer">
         {mind.setup.code || 'Finish in your browser'}
@@ -660,8 +692,16 @@ function Company({
     >
       Cancel
     </button>
-  ) : next === 'plan' && (waiting || plan?.signing_in) ? (
-    <button type="button" className="vs-act" disabled>
+  ) : plan && next === 'plan' && (waiting || plan.signing_in) ? (
+    // (its page was closed or lost: a press opens it again, as in setup, but not while the first is still on its way)
+    <button
+      type="button"
+      className="vs-act"
+      aria-label={`Finish in browser, open the ${name} sign-in again`}
+      onClick={() => {
+        if (Date.now() - opened.current > 3000) connect(plan.id);
+      }}
+    >
       Finish in browser
     </button>
   ) : (
@@ -676,11 +716,7 @@ function Company({
           Use another account
         </button>
       )}
-      {next === 'plan' && plan && !plan.installed ? (
-        <Install item={plan.install} quiet={false} />
-      ) : (
-        next && signIn(next)
-      )}
+      {next === 'plan' && install ? install : next && signIn(next)}
     </>
   );
   const browser = key.browser; // (made in the browser: nothing to paste)
@@ -702,11 +738,17 @@ function Company({
   // The order of this subscription's sign-ins ("" this Mac's own, else an added account's id), held here while they drag
   // (the page looks every two seconds) and kept on the server when they let go, or at each key press.
   const ownListed = !!plan && !plan.removed;
-  const ownLabel = plan?.email || `${name} on this Mac`;
+  // (her chat's own sign-in where no ChatGPT stands for it, Grok's: its address first, else its name)
+  const ownKept = !chatgpt && !!mind?.on;
+  const ownLabel = plan?.email || (ownKept && (mind?.email || mind?.name)) || `${name} on this Mac`;
   // (the line names her chat's own sign-in when this Mac's Codex is on another account, her Workers': never that one as
   // if it were her chat's)
   const chatLabel =
-    chatgpt?.email && plan?.email && chatgpt.email !== plan.email ? chatgpt.email : ownLabel;
+    chatgpt?.email && plan?.email && chatgpt.email !== plan.email
+      ? chatgpt.email
+      : companion && chatgpt?.on
+        ? name // (a phone is not told which account it is, so not that it is this Mac's either)
+        : ownLabel;
   // Its second line, as every sign-in's: its plan if known, then how much is left; nothing known, "Signed in" (a problem
   // is said on its own line instead). A ChatGPT sign-in named by its company says its address here.
   const second = chatgpt?.checking
@@ -765,7 +807,7 @@ function Company({
   // Remove takes it out of her list, and ends the ChatGPT sign-in Viventium made for her chat; the sign-in of the app on
   // this Mac is never touched, only no longer used. It says what stops using it.
   const chatgptKept = !!chatgpt && (chatgpt.on || chatgpt.state === 'scope_missing');
-  const removable = (ownListed && !!plan?.on) || chatgptKept;
+  const removable = !companion && ((ownListed && !!plan?.on) || chatgptKept || ownKept);
   const leaving = stays ? roles.mind : subRoles; // (her Workers keep this Mac's: only what runs on her chat's own)
   const users =
     leaving.length > 1
@@ -776,10 +818,14 @@ function Company({
     : stays
       ? ''
       : 'Viventium AI stops using it';
-  const ending = chatgptKept ? 'Viventium AI ends the ChatGPT sign-in it made' : '';
+  const ending = chatgptKept
+    ? 'Viventium AI ends the ChatGPT sign-in it made'
+    : ownKept
+      ? `Viventium AI ends the ${name} sign-in it made`
+      : '';
   const removeSaid =
     `Remove ${ownLabel}? ${[stopping, ending].filter(Boolean).join(', and ')}.` +
-    (ownListed && plan?.on ? ` You stay signed in to ${name} on this Mac.` : '');
+    (ownListed && plan?.on && !ownKept ? ` You stay signed in to ${name} on this Mac.` : '');
   // (this Mac's own sign-in of a company with a subscription; none for a key alone)
   const ownLine = (mind || plan) && (
     <>
@@ -797,7 +843,9 @@ function Company({
           {mind?.setup?.url && (
             <small className="vs-hint">Approve it in your browser with this code.</small>
           )}
-          {chatgpt?.pending && <small className="vs-hint">Finish in your browser</small>}
+          {(companion ? mind : chatgpt)?.pending && (
+            <small className="vs-hint">{companion ? 'Signing in' : 'Finish in your browser'}</small>
+          )}
           {!signing && problem && <small className="vs-warn">{problem}</small>}
           {!signing && said && <small className="vs-warn">{said}</small>}
           {!signing && ask && !mind?.setup?.url && !chatgpt?.pending && (
@@ -819,7 +867,9 @@ function Company({
             className="vs-x"
             aria-label={`Remove ${ownLabel}`}
             title="Remove"
-            onClick={() => (stays && !chatgptKept ? setWhy(stays) : setRemovingOwn(true))}
+            onClick={() =>
+              stays && !chatgptKept && !ownKept ? setWhy(stays) : setRemovingOwn(true)
+            }
           >
             <X />
           </button>
@@ -833,7 +883,7 @@ function Company({
           cancel={() => setRemovingOwn(false)}
           remove={async () => {
             setRemovingOwn(false);
-            const listed = ownListed && !!plan?.on && !stays;
+            const listed = ownListed && !!plan?.on && !stays && !ownKept; // (Grok's Workers run on that same sign-in)
             // (the whole row goes at the press; a refusal of either puts it back. While its chat sign-in is being ended,
             // signing in again starts a new one, and Add account does not offer yet what is about to go)
             const gone = (s: Settings, ending = false): Settings => ({
@@ -844,7 +894,7 @@ function Company({
                   : {
                       ...a,
                       mind:
-                        a.mind && chatgptKept
+                        a.mind && (chatgptKept || ownKept)
                           ? { ...a.mind, on: false, state: 'revoked', reconnect: '' }
                           : a.mind,
                       plan:
@@ -858,6 +908,8 @@ function Company({
               chatgptKept &&
               !(await save({ chatgpt: { action: 'disconnect' } }, (s) => gone(s, true)))
             )
+              return;
+            if (ownKept && !(await save({ grok: { action: 'disconnect' } }, (s) => gone(s, true))))
               return;
             if (listed) save({ remove_account: { id: account.id, account: '' } }, (s) => gone(s));
           }}
@@ -925,18 +977,16 @@ function Company({
           <Disc mark={account.mark} />
           <span className="vs-co-name">{name}</span>
           <span className="vs-co-state" data-warn={closed.warn || undefined}>
-            {closed.word}
+            {closed.word || (companion && closed.act && 'Set up on Mac')}
           </span>
           <ChevronRight className="vs-co-arrow" aria-hidden="true" />
         </button>
-        {!open && closed.act && browser ? (
+        {companion ? null : !open && closed.act && browser ? (
           <span className="vs-co-go">
             <Connect account={account} />
           </span>
-        ) : !open && closed.act === 'plan' && plan && !plan.installed ? (
-          <span className="vs-co-go">
-            <Install item={plan.install} quiet={false} />
-          </span>
+        ) : !open && closed.act === 'plan' && install ? (
+          <span className="vs-co-go">{install}</span>
         ) : (
           !open &&
           closed.act && (
@@ -1037,8 +1087,9 @@ function Company({
               </small>
             </span>
             <span className="vs-co-acts">
-              {browser && (!key.on || refused) && <Connect account={account} />}
-              {outOfCredit(account) && <AddCredit />}
+              {companion && (!key.on || refused) && <OnMac />}
+              {!companion && browser && (!key.on || refused) && <Connect account={account} />}
+              {!companion && outOfCredit(account) && <AddCredit />}
               {keyOpen && key.page && (
                 <a
                   className="vs-co-link"
@@ -1050,7 +1101,7 @@ function Company({
                   Get a key
                 </a>
               )}
-              {!browser && !keyOpen && (
+              {!companion && !browser && !keyOpen && (
                 <button
                   type="button"
                   className={key.on ? 'vs-co-link' : 'vs-act'}
@@ -1235,7 +1286,8 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
           />
         ))}
       </div>
-      {(hidden.length > 0 || more.length > 0) && (
+      {settings.companion && !shown.length && <OnMac />}
+      {!settings.companion && (hidden.length > 0 || more.length > 0) && (
         <button
           type="button"
           className="vs-co-add"
@@ -1315,51 +1367,53 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
           })}
         </div>
       </Expand>
-      <div id="system" className="vs-system">
-        <div id="this-mac">
-          <div className="vs-col-head">
-            <span className="vs-h3">This Mac</span>
-          </div>
-          {settings.system.update && (
-            <div role="status">
-              <p>Viventium AI · {settings.system.update.version}</p>
-              {settings.system.update.reason && <p>{settings.system.update.reason}</p>}
+      {!settings.companion && (
+        <div id="system" className="vs-system">
+          <div id="this-mac">
+            <div className="vs-col-head">
+              <span className="vs-h3">This Mac</span>
             </div>
-          )}
-          <div className="vs-toggles">
-            {row('menubar', 'Show in the menu bar')}
-            {row('login', 'Open at login')}
-            {/* (only what macOS was told no to; the press makes macOS ask again) */}
-            {settings.system.refused?.map(({ id, asking }) => (
-              <div key={id} className="vs-toggle">
-                <button
-                  type="button"
-                  className="vs-act"
-                  aria-label={`Allow: ${REFUSED[id]}`}
-                  disabled={asking}
-                  onClick={() => save({ allow: id })}
-                >
-                  Allow
-                </button>
-                <span className="vs-name">{REFUSED[id]}</span>
+            {settings.system.update && (
+              <div role="status">
+                <p>Viventium AI · {settings.system.update.version}</p>
+                {settings.system.update.reason && <p>{settings.system.update.reason}</p>}
               </div>
-            ))}
+            )}
+            <div className="vs-toggles">
+              {row('menubar', 'Show in the menu bar')}
+              {row('login', 'Open at login')}
+              {/* (only what macOS was told no to; the press makes macOS ask again) */}
+              {settings.system.refused?.map(({ id, asking }) => (
+                <div key={id} className="vs-toggle">
+                  <button
+                    type="button"
+                    className="vs-act"
+                    aria-label={`Allow: ${REFUSED[id]}`}
+                    disabled={asking}
+                    onClick={() => save({ allow: id })}
+                  >
+                    Allow
+                  </button>
+                  <span className="vs-name">{REFUSED[id]}</span>
+                </div>
+              ))}
+            </div>
+            {/* macOS asks once before a background program may read Documents, Desktop or Downloads */}
+            <Expand open={settings.system.blocked}>
+              <p className="vs-blocked" role="status">
+                <span>
+                  macOS is asking whether Viventium AI may read its own folder. Until you allow it,
+                  Viventium AI cannot start by itself.
+                </span>
+                <button type="button" className="vs-act" onClick={() => save({ show: 'privacy' })}>
+                  Show me where
+                </button>
+              </p>
+            </Expand>
+            {/* (the files you sent are kept and removed as before: their part of the page is hidden) */}
           </div>
-          {/* macOS asks once before a background program may read Documents, Desktop or Downloads */}
-          <Expand open={settings.system.blocked}>
-            <p className="vs-blocked" role="status">
-              <span>
-                macOS is asking whether Viventium AI may read its own folder. Until you allow it,
-                Viventium AI cannot start by itself.
-              </span>
-              <button type="button" className="vs-act" onClick={() => save({ show: 'privacy' })}>
-                Show me where
-              </button>
-            </p>
-          </Expand>
-          {/* (the files you sent are kept and removed as before: their part of the page is hidden) */}
         </div>
-      </div>
+      )}
     </Pane>
   );
 }

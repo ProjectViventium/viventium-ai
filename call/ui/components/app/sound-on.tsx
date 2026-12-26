@@ -1,10 +1,21 @@
 'use client';
 
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { ParticipantKind, type Room, RoomEvent } from 'livekit-client';
+import {
+  ConnectionState,
+  type LocalTrack,
+  type LocalTrackPublication,
+  ParticipantKind,
+  type Room,
+  RoomEvent,
+  Track,
+  TrackEvent,
+  type TrackPublication,
+} from 'livekit-client';
 import { Volume2 } from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
-import { canHear, silentWav } from '@/lib/sound';
+import { canHear, renewHerPlayer, silentWav } from '@/lib/sound';
+import { macWindow } from '@/lib/start-call';
 
 // Her voice on this page, never spoken into silence (core/page_sound.py). Before her first greeting she asks
 // ("viv.sound"): the page tries her own track and answers "on" or "off". While the browser keeps the page silent, one
@@ -26,7 +37,10 @@ function sample(): HTMLAudioElement {
   return element;
 }
 
-export function SoundOn({ muted }: { muted: boolean }) {
+// (her player out of the page this long and in again: the act of the bar's speaker, done for a moment)
+const OUT = 250;
+
+export function SoundOn({ muted, out }: { muted: boolean; out?: (gap: number) => void }) {
   const { room } = useSessionContext();
   const [blocked, setBlocked] = useState<Room | null>(null);
   const off = !!room && blocked === room;
@@ -108,6 +122,87 @@ export function SoundOn({ muted }: { muted: boolean }) {
       for (const name of events) window.removeEventListener(name, turnOn, true);
     };
   }, [room, muted, mark, turnOn]);
+
+  // Her player renewed after the page stood still and after each start of a microphone (lib/sound.ts says why): the
+  // page's own clock and microphone, the room's players and her state ('lk.agent.state': she speaks, or thinks and is
+  // about to, so the gap never takes the first sound of an answer; or the room hears her speak), nothing else; the act
+  // is the page's own (app.tsx: her player out of the page a moment, as the bar's speaker). The clock looks for as long
+  // as the page holds her room and sounds, with a microphone or none.
+  useLayoutEffect(() => {
+    if (!room || muted || !out) return;
+    let microphone: { publication: LocalTrackPublication; track: LocalTrack } | undefined;
+    let held: { track: LocalTrack; restarted: () => void } | undefined;
+    const watcher = renewHerPlayer({
+      sent: async () => {
+        let seconds: number | undefined;
+        (await microphone?.track.getRTCStatsReport())?.forEach((entry) => {
+          if (entry.type === 'media-source' && typeof entry.totalSamplesDuration === 'number')
+            seconds = entry.totalSamplesDuration;
+        });
+        return seconds;
+      },
+      microphone: () =>
+        !!microphone &&
+        room.state !== ConnectionState.Disconnected &&
+        microphone.publication.track === microphone.track &&
+        !microphone.track.isMuted &&
+        microphone.track.mediaStreamTrack?.readyState === 'live',
+      elements: () =>
+        [...room.remoteParticipants.values()]
+          .flatMap((person) => [...person.audioTrackPublications.values()])
+          .flatMap((sound) => sound.track?.attachedElements ?? []),
+      renew: () =>
+        new Promise<void>((resolve) => {
+          out(OUT);
+          setTimeout(resolve, OUT * 2);
+        }),
+      speaking: () =>
+        [...room.remoteParticipants.values()].some(
+          (person) =>
+            person.kind === ParticipantKind.AGENT &&
+            (person.isSpeaking ||
+              ['thinking', 'speaking'].includes(person.attributes?.['lk.agent.state'] ?? ''))
+        ),
+      seen: () => typeof document === 'undefined' || document.visibilityState === 'visible',
+      refused: () => mark(true),
+      played: () => {
+        if (!room.canPlaybackAudio) void room.startAudio().catch(() => undefined);
+      },
+      renewed: (round, why) =>
+        console.info(`viv.sound: her player renewed (${why}), round ${round}`),
+    });
+    const watch = (publication?: LocalTrackPublication) => {
+      const track = publication?.track;
+      if (!publication || publication.source !== Track.Source.Microphone || !track) return;
+      held?.track.off(TrackEvent.Restarted, held.restarted);
+      const restarted = () => {
+        microphone = { publication, track };
+        watcher.started();
+      };
+      track.on(TrackEvent.Restarted, restarted);
+      held = { track, restarted };
+      restarted();
+    };
+    // In the Mac window, WebKit can keep reading the input for as long as her player uses
+    // the same audio unit. Once the actual track has stopped, let that player go in her quiet.
+    const released = (publication: TrackPublication) => {
+      if (microphone?.publication !== publication || !macWindow()) return;
+      if (microphone.track.mediaStreamTrack.readyState !== 'ended') return;
+      microphone = undefined;
+      watcher.released();
+    };
+    room.on(RoomEvent.TrackMuted, released);
+    room.on(RoomEvent.LocalTrackUnpublished, released);
+    room.on(RoomEvent.LocalTrackPublished, watch);
+    watch(room.localParticipant.getTrackPublication(Track.Source.Microphone));
+    return () => {
+      watcher.stop();
+      held?.track.off(TrackEvent.Restarted, held.restarted);
+      room.off(RoomEvent.TrackMuted, released);
+      room.off(RoomEvent.LocalTrackUnpublished, released);
+      room.off(RoomEvent.LocalTrackPublished, watch);
+    };
+  }, [room, muted, out, mark]);
 
   // A muted conversation or a native call has no web audio to unlock.
   // Keep the room handshake and gesture listener ready for an explicit unmute.

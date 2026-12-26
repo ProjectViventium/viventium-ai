@@ -71,7 +71,7 @@ export function CortexCard({
   macEfforts?: string[]; // this Mac's levels, for a cortex asked there directly
   open: boolean;
   onToggle: () => void;
-  change: (fields: Partial<Cortex>) => Promise<unknown>;
+  change: (fields: Partial<Cortex>) => Promise<{ ok: boolean }>;
   remove: () => void;
 }) {
   const always = !cortex.when.trim();
@@ -160,12 +160,12 @@ export function CortexCard({
               <span className="vs-tip" role="tooltip">
                 {cortex.linked ? (
                   <>
-                    <b>Waits for the others.</b> Its thought reaches the conscious mind together
-                    with the rest, once every linked one is done.
+                    <b>Waits for the others.</b> Its thought reaches Viventium AI together with the
+                    rest, once every linked one is done.
                   </>
                 ) : (
                   <>
-                    <b>On its own.</b> Its thought reaches the conscious mind as soon as it is done.
+                    <b>On its own.</b> Its thought reaches Viventium AI as soon as it is done.
                   </>
                 )}
               </span>
@@ -197,24 +197,27 @@ export function CortexCard({
         {itself ? (
           <div className="vsx-body">
             <div>
-              <div className="vsx-box">
-                <span className="vsx-box-name">
-                  Holds now
-                  <em>
-                    {cortex.written
-                      ? `written ${ago(cortex.written)}; Viventium AI reads this in every conversation`
-                      : cortex.holds
-                        ? 'Viventium AI reads this in every conversation'
-                        : 'not written yet'}
-                  </em>
-                </span>
-                <pre className="vsx-pre" data-holds="true">
-                  {cortex.holds ||
-                    (cortex.on
-                      ? 'Nothing yet.'
-                      : 'Off: nothing of your coming days is kept in mind.')}
-                </pre>
-              </div>
+              {/* (null: a phone's Mac does not answer, and what it held may be forgotten since: lib/kept.ts) */}
+              {cortex.holds !== null && (
+                <div className="vsx-box">
+                  <span className="vsx-box-name">
+                    Holds now
+                    <em>
+                      {cortex.written
+                        ? `written ${ago(cortex.written)}; Viventium AI reads this in every conversation`
+                        : cortex.holds
+                          ? 'Viventium AI reads this in every conversation'
+                          : 'not written yet'}
+                    </em>
+                  </span>
+                  <pre className="vsx-pre" data-holds="true">
+                    {cortex.holds ||
+                      (cortex.on
+                        ? 'Nothing yet.'
+                        : 'Off: nothing of your coming days is kept in mind.')}
+                  </pre>
+                </div>
+              )}
               <div className="vsx-flow">
                 <div className="vsx-box">
                   <span className="vsx-box-name">

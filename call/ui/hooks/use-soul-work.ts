@@ -7,6 +7,10 @@ import { useSessionContext } from '@livekit/components-react';
 
 // RoomActivity in call/agent.py publishes [distinct running Workers, oldest observation in ms].
 const lifetime = 8000;
+// One look at a job that fails says that nothing runs, and the next one says it again: the sign beside her face went and came.
+// So the last one goes only once that has lasted, in ms, and at once where she says that work has ended.
+const lasting = 3000;
+const ends = new Set(['finished', 'success', 'failure', 'partial', 'cancelled']);
 
 function sample(raw?: string) {
   if (!raw) return;
@@ -65,6 +69,14 @@ export function useSoulWork(enabled: boolean, cue?: (event: string) => void): nu
   useEffect(() => {
     if (!active) return;
     let expiry: number | undefined;
+    let fall: number | undefined;
+    let ended = 0;
+    let shown = 0;
+    function show(count: number) {
+      window.clearTimeout(fall);
+      fall = undefined;
+      setCount((shown = count));
+    }
     let felt: string | undefined;
     // Her levels stay on her in the room. A page that opens later, or comes back, has them at once.
     function levels() {
@@ -81,16 +93,27 @@ export function useSoulWork(enabled: boolean, cue?: (event: string) => void): nu
       if (!document.hidden && room.state === ConnectionState.Connected) {
         for (const participant of room.remoteParticipants.values()) {
           if (!participant.isAgent) continue;
-          const work = sample(participant.attributes['viv.workers']);
-          if (!work) continue;
-          setCount(work.count);
-          expiry = window.setTimeout(() => setCount(0), work.remaining);
-          return;
+          const told = participant.attributes['viv.workers'];
+          const work = sample(told);
+          if (work) {
+            show(work.count);
+            expiry = window.setTimeout(() => show(0), work.remaining);
+            return;
+          }
+          if (told === '' && shown && Date.now() - ended >= lasting) {
+            fall ??= window.setTimeout(() => show(0), lasting);
+            return;
+          }
         }
       }
-      setCount(0);
+      show(0);
     }
-    const receive = roomCue(room, cue);
+    const receive = roomCue(room, (name) => {
+      cue?.(name);
+      if (!ends.has(name)) return;
+      ended = Date.now();
+      if (fall !== undefined) show(0);
+    });
     function detach() {
       room.off(RoomEvent.DataReceived, receive);
       room.off(RoomEvent.ParticipantAttributesChanged, read);
@@ -98,6 +121,8 @@ export function useSoulWork(enabled: boolean, cue?: (event: string) => void): nu
       room.off(RoomEvent.ParticipantDisconnected, read);
       room.off(RoomEvent.ConnectionStateChanged, read);
       window.clearTimeout(expiry);
+      window.clearTimeout(fall);
+      fall = undefined;
     }
     function visibility() {
       detach();

@@ -3,37 +3,63 @@
 
     python -m core.last_lines        prints them as JSON, oldest first; null when they cannot be read whole (then none is
                                      shown: any of them may be one they asked to forget)
+    python -m core.last_lines forgotten    the messages they asked to forget, by their own ids and by their rows, for a page that
+                                     reads the turn log (call/ui/app/api/brain/traces.ts); it fails when that cannot be said
 """
 import json
 import math
+import re
+import sys
 import time
 
 from core import attachments, life, relationship
 
 OPEN_SPAN = 30 * 86400  # s: no page stays open for longer behind a forgetting
+# What they passed on or answered to on Telegram stands in their row under a mark for her mind (chat/telegram._apart).
+MARKED = re.compile(r"^\((Forwarded(?: voice note)?|Replying to this): [^()\n]+, not a request\)\n((?:> .*(?:\n|\Z))+)", re.M)
+
+
+def as_read(text: str) -> str:
+    """A message of theirs as a person reads it: whose words they passed on or answered to, then the words, and no note to
+    her mind."""
+    def words(mark: re.Match) -> str:
+        said, name = [line[2:] for line in mark[2].splitlines()], ""
+        if len(said) > 1 and said[0].endswith(":"):  # (whose they are: the first line of it)
+            name = said.pop(0)[:-1]
+        head = "Replying to" if mark[1].startswith("Replying") else mark[1] + (f" from {name}" if name else "")
+        return "\n\n" + "\n".join([f"{head}:", *said]) + "\n\n"
+    return re.sub(r"\n{3,}", "\n\n", MARKED.sub(words, text)).strip() if MARKED.search(text) else text
 
 
 def shown(item: dict) -> dict:
     """One message as the typed chat shows it: every word, and the files they sent as chips: never a path, never what
     was read from them."""
-    text = item["text"]
+    text = as_read(item["text"]) if "own" in item else item["text"]
     key = attachments.line_key(item.get("item", ""))
+    spoken = item["role"] == "user" and item.get("channel") == "call" and not key
     return {"t": item["t"], "role": item["role"],
             "text": "" if item.get("files") and text == attachments.reference_text(item["files"]) else text,
             **({"files": [{"name": f.get("name", ""), "type": f.get("type", ""), "bytes": f.get("bytes", 0)}
                           for f in item["files"]]} if item["role"] == "user" and item.get("files") else {}),
             # (said aloud, not typed beside a microphone that was on: that has the page's number)
-            **({"spoken": True} if item["role"] == "user" and item.get("channel") == "call" and not key else {}),
+            **({"spoken": True} if spoken else {}),
+            # (a photo from their box went along with these words, as a line of the page's own that names them: viv.beside)
+            **({"said": item["item"]} if spoken and item.get("files") and item.get("item") else {}),
             **({"turn": key} if key else {})}
 
 
-def told(rows: list[dict], newest: int | None = None) -> list[dict]:
+def told(rows: list[dict], newest: int | None = None, room: str = "", asked=()) -> list[dict]:
     """These lines as an open page is told them; newest: only so many of them. Where all are told, the first says which
     lines were forgotten ("gone": when each was said and by whom, no word of it; none: every other line it holds stands,
     also one they took back), and what stands of one before it that was forgotten in part: the page may show them still, and
     could not tell them from those that are only too old to be handed over. With no line left to tell, that stands alone, in a
-    line of nobody's. Raises life.Unreadable."""
-    said = [shown(row) for row in (rows[-newest:] if newest else rows)]
+    line of nobody's. room: the conversation the page is in: a line from another one says so ("elsewhere"), for the room
+    itself never brings it; but not the line of a request that stands on this page as its card (`asked`: those lines), nor
+    the one that says how it ended, which begins with it: the card says that too.
+    Raises life.Unreadable."""
+    def elsewhere(row: dict) -> bool:
+        return bool(room) and row.get("call_id") != room and not row["text"].removeprefix("(in the chat) ").startswith(tuple(asked))
+    said = [{**shown(row), **({"elsewhere": True} if elsewhere(row) else {})} for row in (rows[-newest:] if newest else rows)]
     if not newest:
         gone = _gone(rows[0]["row"] if rows else math.inf)
         if said or gone:
@@ -60,7 +86,27 @@ def rows() -> list[dict]:
     return [row for row in relationship.said_last() if row.get("role") in ("user", "assistant")]
 
 
+def forgotten() -> dict:
+    """The messages a forget in force names, whole or in part: "items", their own ids (a turn has its message's), and "rows",
+    where they stand in the record (a thought has the rows it was made from: brain/rounds.py made_of). Raises life.Unreadable."""
+    if life.revision() == (0, 0) and not life.ledger_file().exists():
+        return {"items": [], "rows": []}  # (nothing ever was: the record is not read for it)
+    changes = life.in_force()
+    rows = sorted(n for n, its in changes.by_row.items() if any(change["kind"] == "forget" for change in its))
+    return {"items": sorted({str(changes.record[n - 1].get("item") or "") for n in rows} - {""}), "rows": rows}
+
+
+def quotable(words: str, made_of: list | None, gone: dict | None) -> str:
+    """The words of a thought of hers as a page may still show them: none once a message it was made from was forgotten, or
+    any was and it does not say what it was made from (one of before this was kept), or that cannot be said (gone: None)."""
+    rows = None if gone is None else set(gone["rows"])
+    return words if rows == set() or rows and made_of is not None and not rows & set(made_of) else ""
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["forgotten"]:
+        print(json.dumps(forgotten()))
+        sys.exit()
     try:
         said = told(rows())
     except OSError:  # (life.Unreadable, and her Life or her record closed to this process)

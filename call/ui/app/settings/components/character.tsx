@@ -287,7 +287,7 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
           className="vs-rest"
           role="slider"
           tabIndex={on ? 0 : -1}
-          aria-label={`Where ${band.name} rests`}
+          aria-label={`Usual level of ${band.name}`}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={rest}
@@ -303,7 +303,7 @@ function BandTube({ band, save, alive }: { band: Band; save: Save; alive: boolea
       <span className="vs-band-num">
         <b>{band.word}</b>
         <span>
-          {now} · rests {rest}
+          {now} · usual {rest}
         </span>
       </span>
     </div>
@@ -533,7 +533,7 @@ function Editor({ band, save, tune }: { band: Band; save: Save; tune: boolean })
                 </span>
                 <b>{band.levels[n].word}</b>
                 {n === level && <i>now</i>}
-                {n === restLevel && n !== level && <i data-quiet="true">rests</i>}
+                {n === restLevel && n !== level && <i data-quiet="true">usual</i>}
               </span>
               {tune ? (
                 <Says band={band} n={n} save={save} />
@@ -627,7 +627,7 @@ export function Character({
         </div>
       )}
 
-      {!settings.companion && c.on && c.bands.length > 0 && (
+      {c.on && c.bands.length > 0 && (
         <p className="vs-inner" data-empty={!c.inner}>
           {c.inner ? (
             <>
@@ -644,8 +644,9 @@ export function Character({
         <span className="vs-h3">Choose a personality</span>
         <span className="vs-hint">
           {c.nature === 'custom'
-            ? 'Custom: you moved where a feeling rests.'
-            : (c.natures.find((n) => n.id === c.nature)?.line ?? 'Where every feeling rests.')}
+            ? 'Custom: you moved the usual level of a feeling.'
+            : (c.natures.find((n) => n.id === c.nature)?.line ??
+              'The usual level of every feeling.')}
         </span>
       </div>
       <div
@@ -677,7 +678,9 @@ export function Character({
       <div className="vs-feelings-title" id="feelings">
         <span className="vs-kv">
           <span className="vs-h3">Feelings</span>
-          <span className="vs-hint">Drag the light for now, the dashed line for rest.</span>
+          <span className="vs-hint">
+            Drag the color for the feeling right now, the dashed line for its usual level.
+          </span>
         </span>
         <Switch
           label="Feelings"
@@ -694,67 +697,63 @@ export function Character({
               <BandTube key={band.id} band={band} save={save} alive={c.on} />
             ))}
           </div>
-          {!settings.companion && (
-            <>
-              <button
-                type="button"
-                className="vs-more-btn"
-                aria-expanded={fine}
-                onClick={() => setFine(!fine)}
-              >
-                Fine-tune
-                <ChevronDown />
-              </button>
-              <Expand open={fine}>
-                <div className="vs-fine">
-                  <div className="vs-fine-top">
-                    <div
-                      className="vs-chips"
-                      role="radiogroup"
-                      aria-label="Feeling to fine-tune"
-                      data-dim={all}
-                      ref={chipKeys.ref}
-                      onKeyDown={chipKeys.onKeyDown}
+          <button
+            type="button"
+            className="vs-more-btn"
+            aria-expanded={fine}
+            onClick={() => setFine(!fine)}
+          >
+            Fine-tune
+            <ChevronDown />
+          </button>
+          <Expand open={fine}>
+            <div className="vs-fine">
+              <div className="vs-fine-top">
+                <div
+                  className="vs-chips"
+                  role="radiogroup"
+                  aria-label="Feeling to fine-tune"
+                  data-dim={all}
+                  ref={chipKeys.ref}
+                  onKeyDown={chipKeys.onKeyDown}
+                >
+                  {c.bands.map((band) => (
+                    <button
+                      key={band.id}
+                      type="button"
+                      role="radio"
+                      aria-checked={!all && band.id === one.id}
+                      className="vs-chip"
+                      style={{ '--c': band.color } as React.CSSProperties}
+                      onClick={() => {
+                        setAll(false);
+                        setPicked(band.id);
+                      }}
                     >
-                      {c.bands.map((band) => (
-                        <button
-                          key={band.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={!all && band.id === one.id}
-                          className="vs-chip"
-                          style={{ '--c': band.color } as React.CSSProperties}
-                          onClick={() => {
-                            setAll(false);
-                            setPicked(band.id);
-                          }}
-                        >
-                          <span className="vs-band-light" />
-                          {band.name}
-                        </button>
-                      ))}
-                    </div>
-                    <span className="vs-aside">
-                      <span className="vs-sub">All feelings</span>
-                      <Switch label="Show all feelings" on={all} onChange={setAll} />
-                      <button
-                        type="button"
-                        className="vs-quiet-btn"
-                        onClick={() => save({ reset_feelings: true })}
-                      >
-                        Back to rest
-                      </button>
-                    </span>
-                  </div>
-                  <div className="vs-editors" data-all={all}>
-                    {(all ? c.bands : [one]).map((band) => (
-                      <Editor key={band.id} band={band} save={save} tune={c.tune} />
-                    ))}
-                  </div>
+                      <span className="vs-band-light" />
+                      {band.name}
+                    </button>
+                  ))}
                 </div>
-              </Expand>
-            </>
-          )}
+                <span className="vs-aside">
+                  <span className="vs-sub">All feelings</span>
+                  <Switch label="Show all feelings" on={all} onChange={setAll} />
+                  <button
+                    type="button"
+                    className="vs-quiet-btn"
+                    onClick={() => save({ reset_feelings: true })}
+                  >
+                    Back to usual
+                  </button>
+                </span>
+              </div>
+              <div className="vs-editors" data-all={all}>
+                {(all ? c.bands : [one]).map((band) => (
+                  <Editor key={band.id} band={band} save={save} tune={c.tune} />
+                ))}
+              </div>
+            </div>
+          </Expand>
         </>
       )}
     </Pane>

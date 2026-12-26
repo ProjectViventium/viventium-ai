@@ -1,6 +1,6 @@
 /* Prompts (settings/prompts.py): each text Viventium is given, by category, and the one in force. Only the page's own
    tokens: graphite text on the glass, no outlines; a saved text that cannot be used says so in its own place. */
-.vsp-cat {
+.vs .vsp-cat {
   margin: -2px 0 18px;
 }
 .vsp-texts {
@@ -23,7 +23,7 @@
 .vsp-head .vs-h3 {
   font-size: 16px;
 }
-.vsp-aside {
+.vs .vsp-aside {
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -37,8 +37,4 @@
 .vsp-aside > strong {
   font-weight: 620;
   color: var(--low);
-}
-.vsp-code {
-  margin: 6px 4px 40px;
-  text-align: center;
 }

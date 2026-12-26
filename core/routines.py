@@ -329,11 +329,12 @@ def _asked(job: str, line: dict) -> str:
 
 
 def _job(job_id: str) -> dict:
-    """A job's own record (core/jobs), finished ones too while it keeps them; {} once it left."""
+    """A job's own record (core/jobs), by its id or by a call that was given it again (jobs.accept), finished ones too
+    while it keeps them; {} once it left."""
     from core import jobs
     get = getattr(jobs, "get", None)
     if callable(get):
-        return get(job_id) or {}
+        return get(job_id) or next((j for j in jobs.peek().values() if job_id in j.get("repeat_calls", ())), {})
     return next((j for j in jobs.open_jobs() if j.get("job_id") == job_id), {})
 
 
@@ -377,7 +378,7 @@ def facts(queen, now: dt.datetime | None = None) -> str:
     t = time.time()
     said = relationship.recent()
     theirs = next((m for m in reversed(said) if m["role"] == "user"), None)
-    mine = next((m for m in reversed(said) if m["role"] == "assistant"), None)
+    mine = next((m for m in reversed(said) if m["role"] == "assistant" and not m.get("notice")), None)  # (the app's are not hers)
     notes = [f"It is {_now()}.",
              f"They last said something to you {_ago(theirs['t'], t)}." if theirs else "They have not spoken to you yet.",
              f"You last said something to them {_ago(mine['t'], t)}." if mine else "",
@@ -585,8 +586,8 @@ def _id(call) -> str:
 
 def accepted(speech) -> list[str]:
     """The jobs her hand-offs in this reply started, by their receipts: each hand_off_to whose
-    output came back and is no error, and whose job (core/jobs) is not failed. A hand-off without one started nothing,
-    for a beat and for a moment (core/clock); an empty output with no job kept for it is no receipt either."""
+    output came back and is no error, and whose job (core/jobs) is kept and not failed. A hand-off without one started
+    nothing, for a beat and for a moment (core/clock): one refused (no Worker, or a sign-in first) says so in plain words."""
     outputs = {str(getattr(i, "call_id", "")): i for i in speech.chat_items if getattr(i, "type", "") == "function_call_output"}
     started = []
     for call in _calls(speech):
@@ -594,7 +595,7 @@ def accepted(speech) -> list[str]:
         if call.name not in ("hand_off_to", "look_into") or out is None or getattr(out, "is_error", False):
             continue
         job = _job(_id(call))
-        if job.get("state") == "failed" or not (str(getattr(out, "output", "") or "").strip() or job):
+        if not job or job.get("state") == "failed":
             continue
         started.append(_id(call))
     return started
@@ -914,6 +915,14 @@ def _turns(queen, last: int = 8) -> list:
     return items[-last:] if last else items
 
 
+def _own_ask(item) -> str:
+    """What a message of theirs can ask for: their own words, or the lines of files sent alone; "" for one that only passes
+    something on (extra "own": nothing in it is theirs, a forwarded file neither: core/relationship.append)."""
+    from core import attachments
+    extra = getattr(item, "extra", None) or {}
+    return attachments.said(item).strip() or ("" if extra.get("own") == [] else "\n".join(attachments.lines(extra.get("files"))))
+
+
 async def _which(queen, told: str, sees: str) -> list | None:
     """Which of his words the promised work is about: their items, in order (a correction included); [] when none is
     (0); None when the answer was not one of the declared ones (numbers, or 0). Asked on the whole relevant
@@ -921,7 +930,7 @@ async def _which(queen, told: str, sees: str) -> list | None:
     two opposite promises apart)."""
     talk, theirs = [], []
     for who, words, item in _conversation(queen)[-40:]:
-        if who == "They":
+        if who == "They" and _own_ask(item):
             theirs.append(item)
             talk.append(f"[{len(theirs)}] They: {' '.join(words.split())}")
         else:
@@ -1151,7 +1160,7 @@ async def _in_place(queen, hand, asked: list, item: dict, started_turn: int) -> 
         return speech
     queen._reply = reply
     try:
-        job = await hand("\n\n".join(m.text_content or "" for m in asked), [m.id for m in asked], instructions=STARTED)
+        job = await hand("\n\n".join(_own_ask(m) for m in asked), [m.id for m in asked], instructions=STARTED)
     finally:
         if own:
             queen._reply = real
@@ -1161,7 +1170,7 @@ async def _in_place(queen, hand, asked: list, item: dict, started_turn: int) -> 
     words = _spoken(speech) if speech is not None and not stopped else ""
     got = await _delivery(queen, speech) if words else ""
     heard = {"result": words, "delivery": got} if words else {}
-    requests = {job: "\n\n".join(m.text_content or "" for m in asked)[:200]} if job else {}
+    requests = {job: "\n\n".join(_own_ask(m) for m in asked)[:200]} if job else {}
     if stopped:
         return {**_stopped(stopped, [job] if job else None), **heard, **({"requests": requests} if requests else {})}
     return {"how": "work", "jobs": [job], "requests": requests, **heard} if job else \

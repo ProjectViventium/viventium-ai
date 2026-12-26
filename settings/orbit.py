@@ -16,7 +16,7 @@ def _work(active: bool) -> list[dict]:
         # Respect a delayed, held, private-channel or explicitly quiet delivery. A question they pressed Stop on stays open.
         asks = job.get("held") == "stopped" and job.get("state") == "needs_input"
         if (job.get("dest") == "telegram" or (job.get("held") and not asks) or now < float(job.get("not_before") or 0)
-                or (job.get("quiet") and not jobs.weighed_tell(job))):
+                or jobs.kept_quiet(job)):
             continue
         state = job.get("state")
         finished = job.get("finished")

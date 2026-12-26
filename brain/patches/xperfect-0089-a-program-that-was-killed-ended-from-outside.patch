@@ -1,0 +1,43 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 2b31def..622c592 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -598,7 +598,8 @@ def classify_cli_failure(
+             ),
+             diagnostic_summary=diagnostic_summary,
+         )
+-    if exit_code in {143, -15} or "sigterm" in lowered or "terminated" in lowered:
++    # A program that is killed ends like one that is asked to end: from outside, whoever did it.
++    if exit_code in {143, -15, 137, -9} or "sigterm" in lowered or "terminated" in lowered:
+         return FailureClassification(
+             failure_class="runtime_terminated",
+             retryable=False,
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 926576d..57ef02d 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -10144,12 +10144,13 @@ def test_runtime_error_classifies_sandbox_lifecycle_failure():
+     assert "sandbox/workstation" in failure.user_message
+ 
+ 
+-def test_cli_failure_classifies_sigterm_as_runtime_terminated():
++@pytest.mark.parametrize("exit_code", (143, -15, 137, -9))
++def test_cli_failure_classifies_a_program_ended_from_outside_as_runtime_terminated(exit_code):
+     failure = classify_cli_failure(
+         stdout="",
+         stderr="",
+         runtime_name="claude-code",
+-        exit_code=143,
++        exit_code=exit_code,
+     )
+ 
+     assert failure.failure_class == "runtime_terminated"
+@@ -10158,7 +10159,7 @@ def test_cli_failure_classifies_sigterm_as_runtime_terminated():
+     assert "workspace_continue" in failure.recommended_recovery
+ 
+ 
+-@pytest.mark.parametrize("exit_code", (-9, 137, 77, None))
++@pytest.mark.parametrize("exit_code", (77, None))
+ def test_an_end_nobody_can_name_is_told_in_a_persons_words(exit_code):
+     failure = classify_cli_failure(stdout="", stderr="odd", runtime_name="claude-code", exit_code=exit_code)
+ 

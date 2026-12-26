@@ -51,6 +51,8 @@ On an Apple silicon Mac without Homebrew, the same tools come from conda-forge t
 [pixi](https://pixi.sh) (BSD-3-Clause), as `tools/system/pixi.lock` pins them, and LiveKit server
 from Homebrew's bottle. They go into Viventium AI's own data folder, with each package's own licence; conda-forge's
 FFmpeg is its GPL build. There, the upgrade owner in the table below is Viventium AI's maintainers, through that lock.
+The one Node.js file that serves the page on the first day comes from [its makers](https://nodejs.org) (MIT), as
+`tools/system/node-first.txt` pins it; that lock's own takes its place.
 
 | Tool | Licence | Upgrade owner |
 | --- | --- | --- |

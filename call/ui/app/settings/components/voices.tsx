@@ -47,19 +47,24 @@ export function Voices({
   on,
   few,
   id,
+  silent,
+  onSilent,
   onPick,
 }: {
   option: Option;
   on: boolean;
   few: string[] | null;
   id: string;
+  silent: string;
+  onSilent: (id: string) => void;
   onPick: (voice: string) => void;
 }) {
   const [more, setMore] = useState(false);
-  const [silent, setSilent] = useState('');
   const keys = useChoiceKeys<HTMLDivElement>();
   const rest = useId();
   const all = option.voices ?? [];
+  const mine = (voice: GrokVoice) => `${option.id}/${voice.id}`; // (apart from its row's own button)
+  const mute = all.find((v) => mine(v) === silent);
   const one = (voice: GrokVoice) => {
     const picked = on && voice.id === option.voice;
     return (
@@ -69,7 +74,7 @@ export function Voices({
             sample={voice.sample}
             by={option.id}
             name={voice.name}
-            onSilent={(none) => setSilent(none ? voice.name : '')}
+            onSilent={(none) => onSilent(none ? mine(voice) : '')}
           />
         )}
         <button
@@ -107,10 +112,10 @@ export function Voices({
               {later.map(one)}
             </div>
           </Expand>
-          {(later.length > 0 || silent) && (
+          {(later.length > 0 || mute) && (
             <div className="vs-voices-foot">
               <small className="vs-warn" role="status">
-                {silent && `${silent} could not be played just now.`}
+                {mute && `${mute.name} could not be played just now.`}
               </small>
               {later.length > 0 && (
                 <button

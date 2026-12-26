@@ -14,13 +14,17 @@ the log that keeps every one of them; then the Life summaries of the week's conv
 message carried. Computed from the log alone, so a restart, a new call and a new chat start from the same window. The
 log itself always keeps every message whole; the page is sent the whole text (said_last()).
 """
+import asyncio
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
+import select
 import time
+from pathlib import Path
 
-from core.state import STATE_ROOT, closed_file
+from core.state import STATE_ROOT, closed_file, private_dir
 
 STATE = STATE_ROOT / "core"
 LOG = STATE / "conversation.jsonl"
@@ -41,7 +45,7 @@ WHOLE_KEPT = 2 * 86400     # a whole-text file no carried message names is remov
 
 def append(role: str, text: str, channel: str, call_id: str = "", files: list[dict] | None = None,
            heard: bool = False, item: str = "", file_offer: str = "", once: bool = False, at: float | None = None,
-           notice: bool = False) -> int:
+           notice: bool = False, opener: bool = False, own: list[str] | None = None) -> int:
     """One message into the log. Her replies are kept exactly as she wrote them, their outer spaces and line breaks too
     (literal text); his words and Worker results as they came, trimmed at their ends. The log is
     only ever appended to, so the row a message lands on is its one identity for her memory (every
@@ -49,7 +53,10 @@ def append(role: str, text: str, channel: str, call_id: str = "", files: list[di
     Listen), maybe not said to her, maybe someone else's: a summary says so. item: the live conversation's own id
     of the message (its row is found by it). file_offer links a delivery receipt to an existing offer.
     at: the event's time when a call queues the write off its audio loop. notice: a notice of Light's shown to the
-    person (who answers for her mind, and why), kept with its line and read back to her mind as a fact, not her words."""
+    person (who answers for her mind, and why), kept with its line and read back to her mind as a fact, not her words.
+    opener: her line written on their return, the next call's hello until said or answered (brain/greeting.py shown).
+    own: for a message that also holds words they passed on (forwarded, quoted): the pieces of it they said themself,
+    [] for none; the rest is content, never their order (core/life.own_now). None: all of it is theirs."""
     if not text or not text.strip() or role not in ("user", "assistant", "worker"):
         return 0
     line = (json.dumps({"t": time.time() if at is None else at, "role": role, "text": text if role == "assistant" else text.strip(),
@@ -57,7 +64,8 @@ def append(role: str, text: str, channel: str, call_id: str = "", files: list[di
                         "channel": channel, "call_id": call_id,
                         **({"files": files} if files else {}), **({"heard": True} if heard else {}),
                         **({"item": item} if item else {}), **({"file_offer": file_offer} if file_offer else {}),
-                        **({"notice": True} if notice else {})}) + "\n").encode()
+                        **({"notice": True} if notice else {}), **({"opener": True} if opener else {}),
+                        **({"own": own} if own is not None else {})}) + "\n").encode()
     with closed_file(LOG, "ab") as f:  # (the user's words and their folder are private from creation, core/state.py)
         fcntl.flock(f.fileno(), fcntl.LOCK_EX)  # (one append at a time: each one's row counted exactly)
         if once and item:
@@ -74,6 +82,66 @@ def append(role: str, text: str, channel: str, call_id: str = "", files: list[di
         _COUNTED.update(size=_COUNTED["size"] + len(torn) + len(line), count=row,
                         key=_record_key(os.fstat(f.fileno())), tail=(torn + line)[-64:])
     return row
+
+
+def size(log: Path | None = None) -> int:
+    """How long the log is now, in bytes (follow); 0 while there is none."""
+    try:
+        return (log or LOG).stat().st_size
+    except FileNotFoundError:
+        return 0
+
+
+async def follow(at: int | None, log: Path | None = None):
+    """The lines that come into the log behind `at` (size), from whichever process writes them (each open window has its
+    own, Telegram another), as they come: a list of them each time. macOS says when the log grew (kqueue): nothing looks
+    again and again. Of a log written anew the lines that stand there as it is seen are not told. Runs until it is closed.
+    log: another file of whole lines that only grows (what they asked her to forget: life.ledger_file())."""
+    log = log or LOG
+    loop, came = asyncio.get_running_loop(), asyncio.Event()
+
+    def held() -> tuple:  # (disk work, off the loop: the log, or its folder while there is none; and how far it is known)
+        for path in (log, private_dir(log.parent)):
+            with contextlib.suppress(FileNotFoundError):
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+                return fd, path == log, os.fstat(fd)
+        raise FileNotFoundError(log)
+
+    def new(fd: int, at: int) -> tuple[list[dict], int]:
+        said = os.pread(fd, max(0, os.fstat(fd).st_size - at), at)
+        whole = said[:said.rfind(b"\n") + 1]  # (a line half written: once it ends)
+        rows = []
+        for line in whole.splitlines():
+            with contextlib.suppress(ValueError):  # (a line no reader can read)
+                rows.append(json.loads(line))
+        return rows, at + len(whole)
+
+    while True:
+        fd, there, was = await asyncio.to_thread(held)
+        queue = select.kqueue()
+        try:
+            queue.control([select.kevent(fd, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                         select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND | select.KQ_NOTE_DELETE
+                                         | select.KQ_NOTE_RENAME)], 0)
+            loop.add_reader(queue.fileno(), lambda queue=queue: (queue.control(None, 8, 0), came.set()))
+            if there and at is None:
+                at = was.st_size
+            while True:
+                if there:
+                    rows, at = await asyncio.to_thread(new, fd, at)
+                    if rows:
+                        yield rows
+                now = await asyncio.to_thread(lambda: log.stat() if log.exists() else None)
+                if now is not None and (not there or (now.st_dev, now.st_ino) != (was.st_dev, was.st_ino)):
+                    if there:
+                        at = None  # (written anew)
+                    break
+                await came.wait()
+                came.clear()
+        finally:
+            loop.remove_reader(queue.fileno())
+            queue.close()
+            os.close(fd)
 
 
 _COUNTED: dict = {}  # (the log's lines counted so far, up to where, and the bytes it ended with there)
@@ -180,7 +248,10 @@ def room_for(context_tokens: int) -> int:
     return max(SHOWN_AT_LEAST, min(int(context_tokens) // 8 * 4, RECENT_MOST))
 
 
-ANCHOR_ROWS = 16  # the newest messages whose latest time anchors the window (a late write's older time never does)
+ANCHOR_ROWS = 16  # the newest messages whose latest time anchors the window (a late write's older time never does, nor her
+                  # line written on a return: the talk it picks up may lie further back than the window is long)
+UNASKED_ROWS = 64  # (their last words are carried, with the RECENT_SPAN before them, where at most this many messages came
+                   # since: a reminder each morning of a week away never pushes the talk out that they come back to)
 
 
 def _time(row: dict) -> float | None:
@@ -197,8 +268,11 @@ def _window(lines: list, room: int, withheld=frozenset()) -> list[dict]:
     second such message in a row: one late write between recent messages (a call's queued write keeps its event's
     time) never ends it early. The walk stays short: every message it carries adds at least one character to the
     floor, which stops at `room`, and it never passes more than one older message before a carried one."""
-    times = [t for row in lines[-ANCHOR_ROWS:] if row and (t := _time(row)) is not None]
+    times = [t for row in lines[-ANCHOR_ROWS:] if row and not row.get("opener") and (t := _time(row)) is not None]
     since = max(times) - RECENT_SPAN if times else None
+    theirs = max((t for row in lines[-UNASKED_ROWS:] if row and row.get("role") == "user" and (t := _time(row)) is not None), default=None)
+    if since is not None and theirs is not None and theirs < since:
+        since = theirs - RECENT_SPAN
     picked, floor, older = [], 0, False
     for n in range(len(lines), 0, -1):
         row = lines[n - 1]

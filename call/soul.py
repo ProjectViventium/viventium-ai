@@ -99,24 +99,32 @@ def opened(source):
 
 # What her Feelings said moved her (brain/feelings_kernel.py: cause, and band and way) -> what her face does. The first row
 # that fits a message is its one reaction: the kind decides, how strongly she was moved only sets the size. A slight move
-# shows for the first three they asked to see; for the others her levels move, and that is all.
+# shows, small, where its cause names a surprise or a loss (the last two rows); any other moves her levels, and that is all.
+# Nor is being watchful a reaction, as at a question back: it is anger or worry once her mood falls with it, or once it is strong.
 UP, DOWN, ANY = "up", "down", None
-FELT = (("surprise", ("surprise",), (), 1),
-        ("angry", ("conflict",), (("vigilance", UP),), 2),
-        ("sad", ANY, (("mood", DOWN),), 1),
-        ("sad", ("loss", "setback"), ((ANY, DOWN),), 1),
-        ("stressed", ("risk_or_boundary", "uncertainty"), (("vigilance", UP),), 2),
-        ("laugh", ("playful_exchange",), (("play", UP), ("mood", UP)), 1),
+FELT = (("surprise", ("surprise",), (), 2),
+        ("angry", ("conflict",), (("vigilance", UP),), 3),
+        ("angry", ("conflict",), (("mood", DOWN),), 2),
+        ("sad", ("loss", "setback"), (("mood", DOWN), ("connection", DOWN), ("drive", DOWN)), 2),
+        ("stressed", ("risk_or_boundary", "uncertainty"), (("vigilance", UP),), 3),
+        ("stressed", ("risk_or_boundary", "uncertainty"), (("mood", DOWN),), 2),
+        ("sad", ANY, (("mood", DOWN),), 2),
+        ("laugh", ("playful_exchange",), (("play", UP), ("mood", UP)), 2),
         ("heart", ("connection_bid", "care_signal", "praise"), (("care", UP), ("connection", UP), ("mood", UP)), 2),
-        ("spark", ("progress", "praise", "new_information"), (("mood", UP), ("energy", UP), ("drive", UP)), 2))
+        ("spark", ("progress", "praise", "new_information"), (("mood", UP), ("energy", UP), ("drive", UP)), 2),
+        ("surprise", ("surprise",), (), 1),
+        ("sad", ("loss", "setback"), (("mood", DOWN),), 1))
 SIZE = {"slight": 1, "clear": 2, "strong": 3}
 
 
 def felt(moved: list[dict]) -> tuple[str, int] | None:
     """The one reaction of what her Feelings committed for one message (typed moves: band, direction, strength, cause)."""
+    wary = any((m["band"], m["direction"]) == ("vigilance", UP) and m["strength"] != "slight" for m in moved)
     for kind, causes, moves, least in FELT:
+        if kind == "angry" and not wary:  # (somebody's quarrel, told to her, saddens her)
+            continue
         size = max((SIZE[m["strength"]] for m in moved if (causes is ANY or m["cause"] in causes) and
-                    (not moves or any(band in (ANY, m["band"]) and way == m["direction"] for band, way in moves))), default=0)
+                    (not moves or any((m["band"], m["direction"]) == move for move in moves))), default=0)
         if size >= least:
             return kind, size
     return None

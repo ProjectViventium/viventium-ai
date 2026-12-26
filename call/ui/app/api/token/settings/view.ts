@@ -1,11 +1,14 @@
 import { savedArt } from '../../../../lib/soul/art-format.js';
-import type { One, Option, Settings } from '../../../settings/lib/api';
+import type { Account, One, Option, Settings } from '../../../settings/lib/api';
+import { reason } from './reason.js';
 
 // The settings owner validates every catalog id and its availability. Accept one
-// typed edit. Never forward extra operations (including setup or account actions).
+// typed edit. Never forward extra operations: a sign-in, a key, an install, a removal, what macOS asks.
 const object = (x: unknown): x is Record<string, unknown> =>
   !!x && typeof x === 'object' && !Array.isArray(x);
 const id = (x: unknown): x is string => typeof x === 'string' && x.length > 0 && x.length <= 128;
+const whole = (x: unknown, from: number, to: number) =>
+  Number.isInteger(x) && (x as number) >= from && (x as number) <= to;
 const keys = (x: Record<string, unknown>, ...names: string[]) =>
   Object.keys(x).every((k) => names.includes(k));
 export function permitted(change: unknown): boolean {
@@ -20,7 +23,62 @@ export function permitted(change: unknown): boolean {
     case 'nature':
       return id(x);
     case 'feelings':
+    case 'telegram':
+    case 'telegram_voice':
       return typeof x === 'boolean';
+    case 'reset_feelings':
+      return x === true;
+    case 'workers_note':
+      return typeof x === 'string' && x.length <= 600;
+    // (one line of an account used or not: nothing is signed out by it; and which of its sign-ins comes first)
+    case 'account':
+      return (
+        object(x) &&
+        keys(x, 'id', 'line', 'use', ...(x.line === 'account' ? ['account'] : [])) &&
+        id(x.id) &&
+        typeof x.use === 'boolean' &&
+        (x.line === 'account'
+          ? id(x.account)
+          : typeof x.line === 'string' && ['plan', 'mind', 'key'].includes(x.line))
+      );
+    case 'accounts_order':
+      return (
+        object(x) &&
+        keys(x, 'id', 'order') &&
+        id(x.id) &&
+        Array.isArray(x.order) &&
+        x.order.length <= 32 &&
+        x.order.every((one) => one === '' || id(one))
+      );
+    // (faster replies of a model, beside its price)
+    case 'fast':
+      return (
+        object(x) &&
+        keys(x, 'part', 'id', 'on') &&
+        (x.part === 'mind' || x.part === 'hands') &&
+        id(x.id) &&
+        typeof x.on === 'boolean'
+      );
+    // (one level of one feeling, in your own words or what it says; and where the levels begin)
+    case 'words':
+    case 'says':
+      return (
+        object(x) &&
+        keys(x, 'band', 'level', 'text') &&
+        id(x.band) &&
+        whole(x.level, 0, 4) &&
+        typeof x.text === 'string' &&
+        x.text.length <= (kind === 'words' ? 600 : 1200)
+      );
+    case 'bounds':
+      return (
+        object(x) &&
+        keys(x, 'band', 'at') &&
+        id(x.band) &&
+        Array.isArray(x.at) &&
+        x.at.length === 4 &&
+        x.at.every((n) => whole(n, 0, 100))
+      );
     case 'call_mode':
       return x === 'talk' || x === 'wing' || x === 'listen';
     case 'presence':
@@ -66,13 +124,8 @@ export function permitted(change: unknown): boolean {
         Object.entries(x).every(([key, value]) => {
           if (key === 'id') return true;
           if (key === 'on') return typeof value === 'boolean';
-          return (
-            (key === 'rest' || key === 'now') &&
-            typeof value === 'number' &&
-            Number.isInteger(value) &&
-            value >= 0 &&
-            value <= 100
-          );
+          if (key === 'pace') return whole(value, 5, 10080); // (minutes)
+          return (key === 'rest' || key === 'now') && whole(value, 0, 100);
         })
       );
     default:
@@ -114,6 +167,7 @@ const option = (o: Option) => ({
     'connection',
     'account'
   ),
+  ...(o.fast && { fast: pick(o.fast, 'name', 'on', 'price') }),
   ...(o.voices && {
     voice: o.voice,
     voices: o.voices.map((v) => pick(v, 'id', 'name', 'says', 'more')),
@@ -121,8 +175,55 @@ const option = (o: Option) => ({
   companion: true,
 });
 const one = (o: One) => pick(o, 'id', 'effort');
-const state = (r?: { on?: boolean; use?: boolean; state?: string }) =>
-  r && pick(r, 'on', 'use', 'state');
+// (how each sign-in is and how much is left of it; never whose it is, a link to sign in, or a code)
+const account = (a: Account) => ({
+  companion: true,
+  ...pick(a, 'id', 'name', 'product', 'mark'),
+  key: { ...pick(a.key, 'on', 'use', 'state', 'by'), ...(a.key.browser && { browser: {} }) },
+  ...(a.mind && {
+    mind: {
+      ...pick(a.mind, 'id', 'on', 'use', 'state', 'checking', 'last', 'plan', 'transport', 'reset'),
+      pending: !!(a.mind.pending || a.mind.setup),
+    },
+  }),
+  ...(a.plan && {
+    plan: {
+      ...pick(
+        a.plan,
+        'id',
+        'on',
+        'use',
+        'state',
+        'installed',
+        'checking',
+        'needed',
+        'signing_in',
+        'removed',
+        'order',
+        'stays',
+        'plan_name',
+        'job_plan_name',
+        'line'
+      ),
+      accounts: a.plan.accounts.map((x) => ({
+        ...pick(
+          x,
+          'id',
+          'label',
+          'status',
+          'use',
+          'state',
+          'checking',
+          'same',
+          'stays',
+          'plan_name',
+          'line'
+        ),
+        ...(x.setup?.again && { setup: { url: '', code: '', input: false, again: true } }),
+      })),
+    },
+  }),
+});
 
 // What a phone's conversation follows (settings/service.py presence).
 export const soul = (saved: { presence?: unknown; face?: unknown; art?: unknown }) => ({
@@ -131,8 +232,8 @@ export const soul = (saved: { presence?: unknown; face?: unknown; art?: unknown 
   art: typeof saved.art === 'string' ? saved.art : '',
 });
 
-// Project both reads and save replies here. Desktop-only identities, setup links,
-// memories, custom text, file paths, runtime notices and watch lists stay on Mac.
+// Project both reads and save replies here. Whose an account is, setup links and codes,
+// file paths, runtime notices and watch lists stay on the Mac.
 export function companion(s: Settings) {
   const c = s.character,
     ch = s.choices;
@@ -146,7 +247,11 @@ export function companion(s: Settings) {
       'backup',
       'backup_now',
       'backup_of',
+      'backup_answers',
+      'backup_seen',
       'paused',
+      'ask',
+      'workers_note',
       'call_mode',
       'installing',
       'where',
@@ -154,6 +259,7 @@ export function companion(s: Settings) {
       'smart',
       'effort_names'
     ),
+    ...(s.last_mind && { last_mind: pick(s.last_mind, 'provider', 'model') }),
     profiles: s.profiles.map((p) => pick(p, 'id', 'name', 'line')),
     choices: {
       listen: one(ch.listen),
@@ -177,20 +283,28 @@ export function companion(s: Settings) {
         ])
       ),
     },
-    accounts: s.accounts.map((a) => ({
-      ...pick(a, 'id', 'name', 'product', 'mark'),
-      key: state(a.key),
-      mind: state(a.mind),
-      plan: state(a.plan),
-    })),
+    accounts: s.accounts.map(account),
     call_modes: s.call_modes.map((m) => pick(m, 'id', 'name', 'hint')),
     character: {
-      ...pick(c, 'on', 'nature', 'manner', 'module', 'as_of'),
+      ...pick(c, 'on', 'nature', 'manner', 'inner', 'module', 'tune', 'as_of'),
       natures: c.natures.map((n) => pick(n, 'id', 'name', 'sign', 'line', 'rests')),
       bands: c.bands.map((b) => ({
-        ...pick(b, 'id', 'name', 'low', 'high', 'color', 'now', 'rest', 'on', 'pace'),
-        word: '',
-        trail: [],
+        ...pick(
+          b,
+          'id',
+          'name',
+          'low',
+          'high',
+          'color',
+          'word',
+          'now',
+          'rest',
+          'on',
+          'pace',
+          'bounds'
+        ),
+        trail: b.trail.map((t) => pick(t, 't', 'from', 'to')),
+        levels: b.levels.map((l) => pick(l, 'word', 'text', 'original', 'yours', 'inUse')),
       })),
     },
     presence: {
@@ -200,9 +314,21 @@ export function companion(s: Settings) {
     channels: {
       phone: pick(s.channels.phone, 'on'),
       web: pick(s.channels.web, 'on'),
-      telegram: pick(s.channels.telegram, 'on', 'connected'),
+      telegram: {
+        ...pick(s.channels.telegram, 'on', 'connected', 'bot', 'paired', 'voice'),
+        // (known from a first contact, and to be paired once on the Mac: the bot's own number stays there)
+        enrol:
+          !!s.channels.telegram.id && s.channels.telegram.paired && !s.channels.telegram.approvals,
+      },
     },
     system: pick(s.system, 'login', 'menubar'),
-    applying: pick(s.applying, 'state', 'for'),
+    applying: {
+      ...pick(s.applying, 'state', 'for', 'mind', 'now'),
+      ...(s.applying.why && { why: reason(s.applying.why) }),
+    },
   };
 }
+
+// Why this Mac did not take a change from a phone: what its own page says of it.
+export const refused = (why?: unknown) =>
+  why ? reason(String(why)) : 'Couldn’t save this choice. Check availability on your Mac.';

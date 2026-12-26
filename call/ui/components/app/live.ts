@@ -5,7 +5,7 @@ import { type Participant, RoomEvent } from 'livekit-client';
 import { useSessionContext } from '@livekit/components-react';
 import { useConversationDraft } from '@/components/app/conversation-draft';
 import { HEARING_COMES, useHearing } from '@/components/app/mind-line';
-import { answerAloud, inFront } from '@/lib/first-hello';
+import { HELLO_ASKED, answerAloud, helloOver, inFront } from '@/lib/first-hello';
 import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
 import {
   cameOnByItself,
@@ -73,8 +73,9 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
     const me = room.localParticipant;
     // (beside the conversation, in Settings, nobody sees it go on: it waits for them there as for her hearing on its way)
     const hears = () => (window.location.pathname === '/' ? blocked.current : HEARING_COMES);
-    room.registerRpcMethod('viv.hello', () =>
-      answerAloud({
+    room.registerRpcMethod('viv.hello', () => {
+      window.dispatchEvent(new Event(HELLO_ASKED));
+      return answerAloud({
         free: () =>
           showing.current === 'talk' &&
           !me.isMicrophoneEnabled &&
@@ -97,8 +98,8 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
           }
           return me.isMicrophoneEnabled;
         },
-      })
-    );
+      }).finally(helloOver);
+    });
     return () => {
       room.unregisterRpcMethod('viv.hello');
       room.off(RoomEvent.ParticipantAttributesChanged, there);

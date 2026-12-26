@@ -73,7 +73,7 @@ export function ViewController({
   const { isMicrophoneEnabled, localParticipant } = useLocalParticipant();
   const his = useRef(new Set<string>()); // (their words through a call leg of this page: his-lines.ts)
   const behind = useRef(new Map<string, string>()); // (what a line that waits stands behind: lib/chat-receipt.ts)
-  const { earlier, known } = useEarlier(isConnected);
+  const { earlier, known, beside } = useEarlier(isConnected);
   const filed = useMemo(
     () => hisLines(heardHere, localParticipant, his.current),
     [heardHere, localParticipant]
@@ -124,7 +124,9 @@ export function ViewController({
     [localParticipant, room]
   );
   // (the newest piece of speech-to-text: a new one brings the mode's toast while Quiet or Listen is on)
-  const heard = messages.filter((m) => m.type === 'userTranscript').at(-1)?.id;
+  // (by the piece's own number: every rewriting of its line comes under a new one)
+  const newest = messages.filter((m) => m.type === 'userTranscript').at(-1);
+  const heard = newest?.attributes?.['lk.segment_id'] ?? newest?.id;
   const toast = useModeToast(mode, setMode, talking, agent.state === 'speaking', heard);
   const waiting: Record<string, string> = {
     talk: 'Viventium AI is listening. Say hello.',
@@ -147,6 +149,7 @@ export function ViewController({
         onCall={onCall}
         mode={mode}
         earlier={earlier}
+        beside={beside}
         messages={messages}
         preConnectMessage={waiting[mode]}
         supportsAudioInput={voiceAvailable}

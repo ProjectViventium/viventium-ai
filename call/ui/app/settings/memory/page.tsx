@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { BookOpen, Brain, ChevronRight, Clock, MessagesSquare, Search } from 'lucide-react';
 import { Expand, Pane } from '../components/glass';
 import { Sheet } from '../components/mind';
+import { useOnPhone } from '../components/on-phone';
+import { askPage } from '../lib/api';
 import { useKept } from '../lib/kept';
 import './memory.css';
 
@@ -55,6 +57,7 @@ type Status = {
   index: { passages?: number };
   meaning: boolean;
   model: boolean;
+  meaning_off: boolean; // this Mac's setup has no search by meaning (MEMORY_EMBED=off: settings/memory.py)
   record: number;
   carried_days: number; // a new conversation's span (core/relationship.py RECENT_SPAN)
   core: string;
@@ -114,12 +117,8 @@ const offered = (item: Item) => ({
   still: false,
 });
 // A look, never a change: beside the page's saves, so none of them waits for it.
-const ask = async (body: Record<string, unknown>) => {
-  const reply = await fetch('/api/settings/memory', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  }).catch(() => null);
+const ask = async (body: Record<string, unknown>, phone: boolean) => {
+  const reply = await askPage('memory', phone, body).catch(() => null);
   return (reply?.ok ? await reply.json() : { ok: false }) as Answer;
 };
 const NO_LOOK = 'The look could not be made just now.';
@@ -171,6 +170,7 @@ function Line({
   const [taken, setTaken] = useState(false);
   const [done, setDone] = useState<(Receipt & { words: string; warning?: string }) | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
+  const away = !!useOnPhone()?.offline;
   useEffect(() => setShown(text), [text]);
   useEffect(() => setTaken(false), [state]);
   useEffect(() => {
@@ -186,6 +186,11 @@ function Line({
     if (!answer.ok) return setShown(text);
     if (answer.receipt) setDone({ ...answer.receipt, words: KEPT, warning: answer.warning });
   };
+  // (words left in their box as a phone's Mac went away: sent once it is back)
+  useEffect(() => {
+    if (!away && editing && field.current && field.current !== document.activeElement)
+      void keep(field.current.value);
+  }, [away]);
   const drop = async () => {
     if (!forget || taken) return;
     setTaken(true);
@@ -194,6 +199,10 @@ function Line({
     if (!answer.ok) return;
     if (onGone) onGone(answer);
     else if (answer.receipt) setDone({ ...answer.receipt, words: GONE, warning: answer.warning });
+  };
+  // (refused: it is still as it was changed, and the page says why)
+  const undone = async (id: string) => {
+    if ((await undo(id)).ok) setDone(null);
   };
   if (done?.words === GONE)
     return (
@@ -204,7 +213,7 @@ function Line({
             type="button"
             className="vs-missing"
             data-link="true"
-            onClick={() => undo(done.id).then(() => setDone(null))}
+            onClick={() => undone(done.id)}
           >
             Undo
           </button>
@@ -240,7 +249,7 @@ function Line({
             defaultValue={shown}
             aria-label="What it should say"
             rows={Math.min(6, Math.ceil(shown.length / 70) + 1)}
-            onBlur={(e) => keep(e.target.value)}
+            onBlur={(e) => !away && keep(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
@@ -280,7 +289,7 @@ function Line({
                     type="button"
                     className="vs-missing"
                     data-link="true"
-                    onClick={() => undo(done.id).then(() => setDone(null))}
+                    onClick={() => undone(done.id)}
                   >
                     Undo
                   </button>
@@ -322,24 +331,32 @@ function Line({
   );
 }
 
+// How it finds things right now. A setup with no search by meaning (meaning_off) finds things by words: how it runs
+// there, never shown as a fault.
+function finds(status: Status, phone: boolean): { words: string; low?: boolean } {
+  if (status.meaning) {
+    return {
+      words: `Finds things by meaning, not only by words (${(status.index.passages ?? 0).toLocaleString()} passages)`,
+    };
+  }
+  if (status.meaning_off)
+    return { words: `Finds things by words on ${phone ? 'your' : 'this'} Mac` };
+  return {
+    words: status.model
+      ? 'Finds things by words; by meaning once its index is built'
+      : 'Finds things by words only: its meaning model is not running',
+    low: true,
+  };
+}
+
 // How memory runs right now, each part on its own: one fact each, said once.
 function HowItRuns({ status }: { status: Status }) {
+  const phone = !!useOnPhone();
   const facts: { icon: typeof Brain; words: string; low?: boolean }[] = [
     status.life
       ? { icon: BookOpen, words: 'Reads your Life folder, where it is, and never edits your notes' }
       : { icon: BookOpen, words: 'No Life folder yet: only the conversation it is in', low: true },
-    status.meaning
-      ? {
-          icon: Search,
-          words: `Finds things by meaning, not only by words (${(status.index.passages ?? 0).toLocaleString()} passages)`,
-        }
-      : {
-          icon: Search,
-          words: status.model
-            ? 'Finds things by words; by meaning once its index is built'
-            : 'Finds things by words only: its meaning model is not running',
-          low: true,
-        },
+    { icon: Search, ...finds(status, phone) },
     {
       icon: MessagesSquare,
       words: `Each new conversation picks up from about the last ${status.carried_days} days of conversation`,
@@ -366,13 +383,14 @@ function HowItRuns({ status }: { status: Status }) {
 }
 
 function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer> }) {
+  const phone = !!useOnPhone();
   const [about, setAbout] = useState('');
   const [found, setFound] = useState<Item[] | null>(null);
   const [why, setWhy] = useState(''); // (a look that could not be made says so; never "nothing holds those words")
   const [looked, setLooked] = useState('');
   const look = async (words = about) => {
     if (!words.trim()) return setFound(null);
-    const answer = await ask({ look: words.trim() });
+    const answer = await ask({ look: words.trim() }, phone);
     setWhy(answer.ok ? answer.warning || '' : answer.why || NO_LOOK);
     setFound(answer.ok ? (answer.found ?? []) : []);
     setLooked(words.trim());
@@ -425,7 +443,7 @@ function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer
                 }
                 forget={() => save({ forget: { ...offered(item) } })}
                 forgetFrom={(left) => save({ forget: { ...offered(left) } })}
-                undo={(id) => undo(id).then((a) => (look(looked), a))}
+                undo={(id) => undo(id).then((a) => (a.ok && look(looked), a))}
               />
             ))
           ) : !why ? (
@@ -446,6 +464,7 @@ function Talk({
   save: Save;
   onGone: (answer: Answer) => void;
 }) {
+  const phone = !!useOnPhone();
   const [open, setOpen] = useState(false);
   // An older summary cannot say which messages it was written from: its forget first shows them (the conversation's
   // own messages, as Viventium has them), then one click forgets all of them. Nothing is changed before that click.
@@ -459,7 +478,7 @@ function Talk({
   };
   // Her own summaries are forgotten in one click; an older one shows its messages first (a look: nothing changes).
   const start = async () => {
-    const found = await ask({ older: talk.id });
+    const found = await ask({ older: talk.id }, phone);
     if (found.ok && found.look?.length) return setLook({ items: found.look, all: found.all ?? '' });
     return forget();
   };
@@ -824,8 +843,10 @@ function RecentChats({ recent, save }: { recent: Recent; save: Save }) {
 }
 
 export default function MemoryPage() {
+  const phone = !!useOnPhone();
   const {
     state: kept,
+    old,
     save: keep,
     notice,
     saved,
@@ -835,7 +856,12 @@ export default function MemoryPage() {
       : undefined
   );
   const state = kept as Memory | null;
-  const save = keep as unknown as Save;
+  // (undone already, in the changes below or by a word to her: that is what an Undo asks for)
+  const undoes = new Set<unknown>(state?.changes.filter((c) => c.undone).map((c) => c.id));
+  const save: Save = (change, now) =>
+    undoes.has(change.undo)
+      ? Promise.resolve({ ok: true })
+      : (keep as unknown as Save)(change, now);
   const undo = (id: string) => save({ undo: id });
   const [gone, setGone] = useState<Gone[]>([]);
   const forgot = (where: Gone['where'], words: string) => (answer: Answer) =>
@@ -857,7 +883,7 @@ export default function MemoryPage() {
   const pushed = useRef(-Infinity);
   const others = (id: string, what: string, passages: string[]) => {
     looks.current = looks.current.then(async () => {
-      const { ok, still = [], warning } = await ask({ still: { what, passages } });
+      const { ok, still = [], warning } = await ask({ still: { what, passages } }, phone);
       if (still.length || warning || !ok) pushed.current = performance.now();
       setGone((had) =>
         had.map((g) =>
@@ -880,7 +906,7 @@ export default function MemoryPage() {
       saved={saved}
     >
       {state && (
-        <>
+        <div className="vsm-all" data-old={old || undefined}>
           {state.recent && <RecentChats recent={state.recent} save={save} />}
           <Pane
             title="Kept in mind"
@@ -989,7 +1015,7 @@ export default function MemoryPage() {
               </table>
             </Pane>
           )}
-        </>
+        </div>
       )}
     </Sheet>
   );

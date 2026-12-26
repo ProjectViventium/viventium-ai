@@ -1,5 +1,12 @@
 import { execFile, execFileSync } from 'node:child_process';
-import { constants, promises as fs, readFileSync, readdirSync } from 'node:fs';
+import {
+  constants,
+  promises as fs,
+  lstatSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+} from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../../../lib/paths';
 import { ROOT } from '../settings/carry';
@@ -25,7 +32,8 @@ const ASK = [
   'print(state._unsafe(sys.argv[2]) or "ok")',
 ].join('\n');
 
-// This checkout, and the one it is a git worktree of (whose private settings core/state.py reads too).
+// This checkout, and the one it is a git worktree of (whose private settings core/state.py reads too). Git is asked only
+// where it would find one: without Apple's developer tools it is a stub that opens their install window.
 const GIT_ENV: Record<string, string | undefined> = {
   PATH: process.env.PATH,
   HOME: process.env.HOME,
@@ -33,6 +41,11 @@ const GIT_ENV: Record<string, string | undefined> = {
 function checkouts(): string[] {
   const found = [ROOT];
   try {
+    let at = realpathSync(ROOT);
+    while (!lstatSync(path.join(at, '.git'), { throwIfNoEntry: false })) {
+      if (at === path.dirname(at)) return found;
+      at = path.dirname(at);
+    }
     const common = execFileSync(
       'git',
       ['-C', ROOT, 'rev-parse', '--path-format=absolute', '--git-common-dir'],

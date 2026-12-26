@@ -1,9 +1,10 @@
 'use client';
 
 import { useEffect, useState } from 'react';
-import Link from 'next/link';
 import { Pane } from '../components/glass';
 import { Open, Sheet } from '../components/mind';
+import { To, useOnPhone } from '../components/on-phone';
+import { askPage } from '../lib/api';
 import { recall, remember } from '../lib/last';
 import './prompts.css';
 
@@ -30,43 +31,49 @@ type Prompts = {
   status: string;
   categories: { id: string; title: string; about: string }[];
   prompts: Prompt[];
-  in_code: number;
 };
 
 const kept = (p: Prompt) =>
-  p.set_aside ? 'The shipped text, for now' : p.yours ? 'Yours' : 'As shipped';
+  p.set_aside ? 'The original, for now' : p.yours ? 'Yours' : 'Original';
 
 export default function PromptsPage() {
+  const here = useOnPhone();
+  const phone = !!here;
+  const rests = !!here && (here.offline || here.covered); // (its Mac does not answer, or another page is over it)
   const [state, setState] = useState<Prompts | null>(() => recall<Prompts>('prompts')); // (at once)
   const [notice, setNotice] = useState('');
 
   useEffect(() => {
-    let here = true;
+    if (rests) return;
+    let open = true;
     const look = async () => {
+      if (document.hidden) return;
       try {
-        const reply = await fetch('/api/settings/prompts', { cache: 'no-store' });
+        const reply = await askPage('prompts', phone);
         if (!reply.ok) throw new Error();
         const fresh = (await reply.json()) as Prompts;
-        if (here) {
+        if (open) {
           setState(remember('prompts', fresh));
           setNotice('');
         }
       } catch {
-        if (here) setNotice('It could not be read. Is Viventium AI running?');
+        if (open) setNotice('It could not be read. Is Viventium AI running?');
       }
     };
     look();
     const again = setInterval(look, 15000);
+    document.addEventListener('visibilitychange', look); // (seen again: at once)
     return () => {
-      here = false;
+      open = false;
       clearInterval(again);
+      document.removeEventListener('visibilitychange', look);
     };
-  }, []);
+  }, [phone, rests]);
 
   return (
     <Sheet
       title="Prompts"
-      lede="Every text Viventium AI is given, and the one in force for each: as shipped, or your own."
+      lede="Every text Viventium AI is given, and the one in use for each: the original, or yours."
       note={state?.status}
       notice={notice}
       saved={0}
@@ -87,8 +94,8 @@ export default function PromptsPage() {
                   <p className="vs-sub">{p.about}</p>
                   {p.edited_on && (
                     <p className="vs-hint" data-edited-on={p.edited_at}>
-                      Changed on <Link href={p.edited_at}>{p.edited_on}</Link>; shown here as it is
-                      in force.
+                      Changed on <To page={p.edited_at.replace('/settings/', '')}>{p.edited_on}</To>
+                      ; shown here as it is now.
                     </p>
                   )}
                   {p.set_aside && (
@@ -99,7 +106,7 @@ export default function PromptsPage() {
                     </p>
                   )}
                   {p.text && (
-                    <Open title="The text in force">
+                    <Open title="The text in use">
                       <pre className="vsx-pre">{p.text}</pre>
                     </Open>
                   )}
@@ -109,12 +116,6 @@ export default function PromptsPage() {
           </Pane>
         );
       })}
-      {state && state.in_code > 0 && (
-        <p className="vs-hint vsp-code">
-          {state.in_code} more texts are still written in code; each is named in the prompt ledger,
-          where it is placed and why.
-        </p>
-      )}
     </Sheet>
   );
 }

@@ -42,8 +42,9 @@ export function pitch(sound: Float32Array, rate: number): [at: number, loud: num
 }
 
 const SENTENCE = 250; // ms of voice: a 'yes' has 300, a cough less
-const MOVES = 0.08; // (octaves its pitch goes up and down in all, at least)
+const MOVES = 0.2; // (octaves its pitch goes up and down in all, at least)
 const STEADY = 0.015; // (less from one piece to the next is one pitch, badly measured)
+const LIVELY = 0.5; // (of a voice's pieces: its pitch moves in at least so many, a hum's only where its sound breaks off or jumps)
 const QUIET = 0.12; // (of its loudest piece: below this it is what sounds behind it)
 const APART = 700; // ms without a voice: that sentence is over
 const WAITS = 2600; // ms without its words: it is said that they are worked on
@@ -54,8 +55,10 @@ const TOLD = 10_000; // ms: as long it stands that one did not come through
 /** The sentences said here that have no words yet. Times in ms, on one clock. */
 export class Said {
   private last = -Infinity;
+  private spoke = -Infinity; // (the same, where it is a voice and no hum)
   private voice = 0;
   private moved = 0;
+  private moving = 0; // (ms of the voice in which it did)
   private peak = 0;
   private before = 0;
   private read = false; // (words of the one that is being said are here already)
@@ -70,11 +73,15 @@ export class Said {
     if (!at || sheSpeaks || loud < this.peak * QUIET) return;
     const step = this.before ? Math.abs(Math.log2(at / this.before)) : 0;
     const moved = Math.abs(step - Math.round(step)); // (a hum is met at twice its pitch too)
-    if (moved > STEADY) this.moved += moved;
+    if (moved > STEADY) {
+      this.moved += moved;
+      this.moving += ms;
+    }
     this.before = at;
     this.peak = Math.max(this.peak, loud);
     this.voice += ms;
     this.last = now;
+    if (this.sentence()) this.spoke = now;
   }
 
   /** Words of theirs came, or her agent is through with what was said. `tells`: it says so of every sentence. */
@@ -91,17 +98,27 @@ export class Said {
     this.ends = this.ends.length > 1 ? this.ends.filter((end) => now - end < BEHIND) : [];
   }
 
-  /** Whether one of them waits too long. `kept`: the page keeps them for her, so they wait until she is here and has them. */
+  /** They typed instead: what the line stood for is not told any more. One said just now still waits for its words. */
+  typed(now: number) {
+    this.nothing = -Infinity;
+    this.ends = this.ends.filter((end) => now - end < WAITS);
+  }
+
+  /** Whether one of them waits too long. `kept`: the page keeps them for her, so they wait until she is here and has them.
+   * While they speak on none does: a softer voice, a laugh or a breath looks like an end here and is none, and the words of a
+   * long story come with its real one. */
   late(now: number, kept = false): boolean {
     if (now - this.last > APART) this.close();
     if (this.kept && !kept) this.ends = this.ends.map(() => now - WAITS); // (from here on she works on them)
     this.kept = kept;
-    if (!kept && now - this.ends[0] >= this.given) {
+    const since = kept ? this.ends[0] : Math.max(this.ends[0], this.spoke);
+    if (!kept && now - since >= this.given) {
       // (she never said a word of it: the next one is not waited for as long. Her words may come behind a quick line's end)
-      this.nothing = Math.max(now, this.ends.shift()! + GIVEN[1]);
+      this.ends.shift();
+      this.nothing = Math.max(now, since + GIVEN[1]);
       this.given = GIVEN[0];
     }
-    return now - this.ends[0] >= WAITS;
+    return now - since >= WAITS || now < this.nothing; // (until it is said that nothing came, it waits)
   }
 
   /** Whether one of them came to nothing: no words, and no word of her agent about it. */
@@ -109,12 +126,16 @@ export class Said {
     return now >= this.nothing && now - this.nothing < TOLD;
   }
 
+  private sentence() {
+    return this.voice >= SENTENCE && this.moved >= MOVES && this.moving >= LIVELY * this.voice;
+  }
+
   private close() {
-    if (this.voice >= SENTENCE && this.moved >= MOVES && !this.read) {
+    if (this.sentence() && !this.read) {
       this.ends.push(this.last);
       this.nothing = -Infinity;
     }
-    this.voice = this.moved = this.peak = this.before = 0;
+    this.voice = this.moved = this.moving = this.peak = this.before = 0;
     this.read = false;
   }
 }

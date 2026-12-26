@@ -6,6 +6,8 @@ import { useLate } from '@/hooks/use-late';
 
 export type ApprovalReply = (text: string, code: string) => Promise<unknown>;
 
+/** What she answers where a press may not have come through (brain/queen.py approval_reply). */
+const UNSURE = 'I could not tell whether your answer arrived.';
 /** How long a request's buttons must have stood in their place before a press counts, in ms. */
 const STILL = 500;
 /** A pointer that has rested this long on a request lets the page follow again, in ms. */
@@ -13,7 +15,7 @@ const RESTED = 5000;
 /** Further below the line before it than this it is held at the edge of the talk (the lines stand 18 px apart). */
 const APART = 24;
 /** That far below the talk's upper end, clear of its fade (conversation.css), in px. */
-const EDGE = 32;
+export const EDGE = 32;
 /** So much of the talk is left free below it, in px: a small talk would be nothing but the request, and there it goes by. */
 const FREE = 100;
 /** Over so many px a line comes out from below it (conversation.css). */
@@ -101,15 +103,14 @@ export function WorkerApproval({
   message,
   structured,
   result,
-  brief,
+  said,
   onReply,
   onHold,
 }: {
   message: string;
   structured: boolean;
   result?: string;
-  /** The answer stands whole behind it in the talk. */
-  brief?: boolean;
+  said?: string; // (the number of that word: the same one can come twice)
   onReply?: ApprovalReply;
   /** The pointer moves on this open request or its Details stand open (true), or neither: the page stands still meanwhile. */
   onHold?: (held: boolean) => void;
@@ -159,7 +160,15 @@ export function WorkerApproval({
     return () => clearInterval(timer);
   }, [expires]);
   const expired = !!approval && now >= approval.expires_at * 1000;
-  const open = !!approval && !expired && !result && !!onReply;
+  // Nobody knows whether it arrived: the request may still wait, so it can be answered again.
+  const unsure = result === UNSURE;
+  const closed = !!result && !unsure;
+  useEffect(() => {
+    if (!unsure) return;
+    locked.current = false;
+    setSending(false);
+  }, [unsure, said]);
+  const open = !!approval && !expired && !closed && !!onReply;
   useEffect(() => {
     if (!open) return;
     look();
@@ -186,7 +195,7 @@ export function WorkerApproval({
       const over =
         item.previousElementSibling?.getBoundingClientRect().bottom ??
         item.parentElement!.getBoundingClientRect().top;
-      // (held once it stays held for a line more: 'Sending…' under the press takes one)
+      // (held once it stays held for a line more: that a reply was not sent takes one)
       const free = item.hasAttribute('data-pinned') ? FREE - 60 : FREE;
       item.toggleAttribute('data-goes-by', view.clientHeight < EDGE + item.offsetHeight + free);
       const here = item.getBoundingClientRect();
@@ -216,8 +225,12 @@ export function WorkerApproval({
       if (!open) view.dispatchEvent(new Event('scroll')); // (the next one that waits takes the place at once)
     };
   }, [stays, open]);
+  // (answered, there is nothing left to look into: open Details stood on under the answer)
+  useLayoutEffect(() => {
+    if (closed && more.current) more.current.open = false;
+  }, [closed]);
   const settled =
-    result === 'Allowed once.' || (brief && result?.startsWith('Allowed'))
+    result === 'Allowed once.'
       ? 'Allowed'
       : result === 'Denied.'
         ? 'Denied'
@@ -231,7 +244,7 @@ export function WorkerApproval({
       !approval ||
       !onReply ||
       locked.current ||
-      result ||
+      closed ||
       (press?.detail && !look()) || // (0: a key, or a screen reader)
       Date.now() >= approval.expires_at * 1000
     )
@@ -258,9 +271,11 @@ export function WorkerApproval({
       onPointerLeave={() => hold(false)}
     >
       <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{text}</p>
-      {(settled || expired || result || error || slow) && (
-        <p role="status" className="mt-2">
-          {settled || (expired ? 'This request has run out.' : result || error || 'Sending…')}
+      {(settled || expired || result || error) && (
+        // (its answer stands where its buttons stood, as tall as they were: nothing above it moves)
+        <p role="status" className={approval && !open ? 'mt-3 flex min-h-11 items-center' : 'mt-2'}>
+          {settled ||
+            (expired ? 'This request has run out.' : (unsure && error) || result || error)}
         </p>
       )}
       {approval && open && (
@@ -299,6 +314,12 @@ export function WorkerApproval({
             >
               No
             </Button>
+          )}
+          {/* (beside the buttons: a line of its own above them moved them) */}
+          {slow && (
+            <span role="status" className="self-center">
+              Sending…
+            </span>
           )}
         </div>
       )}

@@ -33,12 +33,16 @@ export const isSpoken = (line?: Line): boolean =>
   (line.type === 'userTranscript' || !!line.attributes?.['viv.spoken']) &&
   !line.attachedFiles?.length;
 
+/** Whether these are the words of a whole piece of theirs: what is written along while they still say it is not. */
+export const isWhole = (line: Line): boolean =>
+  line.type === 'userTranscript' && line.attributes?.['lk.transcription_final'] !== 'false';
+
 const hers = (line: Line) =>
   !line.from?.isLocal && line.type === 'agentTranscript' && !line.attributes?.['viv.approval'];
-const goesOn = (before: Line, line: Line) =>
+const goesOn = (before: Line, line: Line, until: number) =>
   hers(before) &&
   hers(line) &&
-  (line.timestamp ?? NaN) - (before.timestamp ?? NaN) < PARTS &&
+  (line.timestamp ?? NaN) - until < PARTS &&
   !before.attributes?.['viv.speech.interrupted'] &&
   /[\p{L}\p{N},;]\s*$/u.test(before.message) &&
   /^\s*\p{Ll}/u.test(line.message);
@@ -49,6 +53,8 @@ export function oneBubble<T extends Line>(lines: T[]): T[] {
   const shown: T[] = [];
   let until = NaN; // (when the last piece's words came)
   for (const line of lines) {
+    // (written along while they spoke, and then their sound held no words: call/ears.py Along)
+    if (isSpoken(line) && !line.message.trim()) continue;
     const before = shown.at(-1);
     const from = since(line);
     if (before && isSpoken(before) && isSpoken(line) && from - until < PAUSE)
@@ -56,7 +62,7 @@ export function oneBubble<T extends Line>(lines: T[]): T[] {
         ...before,
         message: `${before.message.trimEnd()} ${line.message.trim()}`,
       };
-    else if (before && goesOn(before, line))
+    else if (before && goesOn(before, line, until))
       // (how far it is said, and whether it was broken off, is told of its last part)
       shown[shown.length - 1] = {
         ...line,

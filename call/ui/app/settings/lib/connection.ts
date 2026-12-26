@@ -92,7 +92,11 @@ export function chatStatus(s: Settings): { label: string; detail: string; warn?:
   const name = account?.product || mind.provider;
   const basis = {
     mac: { label: 'On this Mac', detail: 'Chat is set to run on this Mac.' },
-    plan: { label: 'Subscription', detail: 'Chat is set to use your ' + name + ' subscription.' },
+    // (named as in Brain and beside the message box: components/app/conversation-state.ts)
+    plan: {
+      label: account?.product ? account.product + ' plan' : 'Subscription',
+      detail: 'Chat is set to use your ' + name + ' subscription.',
+    },
     key: {
       label: 'Pay per use',
       detail: 'Chat is set to pay per use with your ' + mind.provider + ' API key.',

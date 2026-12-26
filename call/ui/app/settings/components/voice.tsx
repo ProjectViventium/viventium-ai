@@ -1,17 +1,19 @@
 'use client';
 
+import { ChevronDown } from 'lucide-react';
 import type { Option, Settings } from '../lib/api';
 import { Pair, type Save } from './choices';
 import { Pane, Segmented } from './glass';
 
 // What each call mode does, as her agent does it (call/agent.py switch_to, brain/queen.py): Talk answers and brings
-// things up; Quiet keeps what it hears, answers only words said to it, and still tells finished work; Listen never
-// speaks (it stops at once) and holds finished work. A mode is for calls: typed messages are always answered.
+// things up; Quiet keeps what it hears, answers only words said to it, and puts finished work in the chat, telling it aloud only
+// once spoken to or back in Talk; Listen never
+// speaks (it stops at once) and puts finished work in the chat. A mode is for calls: typed messages are always answered.
 const MODE_SAYS: Record<string, string> = {
   talk: 'A normal conversation. Viventium AI answers what you say, and can bring things up by itself.',
-  wing: 'For when you talk with other people. Viventium AI hears and remembers it all, answers only when you speak to it, and still tells you when its work is done.',
+  wing: 'For when you talk with other people. Viventium AI hears and remembers it all, answers only when you speak to it, and puts finished work in the chat without interrupting.',
   listen:
-    'Viventium AI hears and remembers, and never speaks. It stops at once if it is talking. Finished work waits until you switch back.',
+    'Viventium AI hears and remembers, and never speaks. It stops at once if it is talking. Finished work goes into the chat.',
 };
 
 // A plan's row has the name its account has in Accounts (Grok), never the company behind it.
@@ -46,7 +48,7 @@ export function Voice({
         <>
           <b className="vs-tip-name">{m.name}</b>
           <span>{MODE_SAYS[m.id]}</span>
-          <span className="vs-tip-foot">On a call, while your microphone is on.</span>
+          <span className="vs-tip-foot">While your microphone is on.</span>
         </>,
       ])
   );
@@ -82,11 +84,11 @@ export function Voice({
       />
       <div className="vs-foot">
         <span className="vs-kv">
-          <span className="vs-h3">On a call</span>
+          <span className="vs-h3">Mode</span>
           <span className="vs-hint">{mode?.hint}</span>
         </span>
         <Segmented
-          label="On a call"
+          label="Mode"
           value={settings.call_mode}
           options={settings.call_modes}
           tips={tips}
@@ -97,8 +99,19 @@ export function Voice({
   );
 }
 
-// Photos and videos: which tool makes them when you ask. The same table as Voice, on purpose.
-export function Media({ settings, save }: { settings: Settings; save: Save }) {
+// Photos and videos: which tool makes them when you ask. The same table as Voice, on purpose, in a card that is closed
+// until its title is pressed.
+export function Media({
+  settings,
+  save,
+  open,
+  onOpen,
+}: {
+  settings: Settings;
+  save: Save;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+}) {
   const column = (kind: 'photos' | 'videos') => ({
     name: settings.media.parts[kind].name,
     hint: settings.media.parts[kind].hint,
@@ -111,8 +124,20 @@ export function Media({ settings, save }: { settings: Settings; save: Save }) {
       })),
   });
   return (
-    <Pane title="Photos and videos">
-      <Pair left={column('photos')} right={column('videos')} settings={settings} />
+    <Pane id="media" className="vs-media">
+      <h2 className="vs-title">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls="media-choices"
+          onClick={() => onOpen(!open)}
+        >
+          Photos and videos <ChevronDown aria-hidden="true" />
+        </button>
+      </h2>
+      <div id="media-choices" hidden={!open}>
+        <Pair left={column('photos')} right={column('videos')} settings={settings} />
+      </div>
     </Pane>
   );
 }

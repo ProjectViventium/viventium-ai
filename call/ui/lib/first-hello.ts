@@ -4,6 +4,20 @@
 // microphone already and no other program uses one (tools/menubar/main.swift). What passes in a moment is asked again. In a
 // browser, or when the app says nothing, it stays off. No imports, so it runs as it is in Node too (tests/first_hello_aloud_test.py).
 
+/** The app says as it opens the window of a first setup that her first hello is still to come (window.vivHello). She needs some
+ * seconds more, and a dark bar beside her silent window read as "she is off": until that hello has been said and Talk went on, or
+ * did not, Talk shows that it comes. It says no more than that: nothing is heard or kept, and a press turns Talk on as ever. */
+export const HELLO_OVER = 'vivHelloOver';
+export const HELLO_ASKED = 'vivHelloAsked'; // (she said it, and her agent asks for the answer: answerAloud ends it by itself)
+export const HELLO_MS = 30_000; // she is here, can hear, and begins no hello for as long: it is not coming any more
+export const HELLO_SAID_MS = 8_000; // it was said, and nobody asks for its answer: Talk does not go on by itself
+
+/** Her hello was answered here, or they were quicker (a press, a message). */
+export function helloOver() {
+  delete (window as { vivHello?: boolean }).vivHello;
+  window.dispatchEvent(new Event(HELLO_OVER));
+}
+
 type Page = {
   free: () => boolean; // the mode is Talk, nothing chosen or half written on this page yet, the microphone off, the page in view
   hearing: () => string; // why she cannot hear yet, '' once she can

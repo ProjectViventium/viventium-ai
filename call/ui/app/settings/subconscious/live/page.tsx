@@ -22,6 +22,9 @@ import {
   X,
 } from 'lucide-react';
 import { Block, defaultRemarkPlugins } from 'streamdown';
+import { useOnPhone } from '../../components/on-phone';
+import { askPage, pageAt } from '../../lib/api';
+import { recall, remember } from '../../lib/last';
 import {
   COLORS,
   CORE,
@@ -41,8 +44,10 @@ import {
   crowded,
   inferredSources,
   inside,
+  linked,
   resultAt,
   schedule,
+  stillTold,
   wires as wiresOf,
 } from './brain';
 import Flat, { flatPlace } from './flat';
@@ -61,7 +66,7 @@ type Why = 'none' | 'black' | 'start' | 'lost';
 // Why the plain view is shown, in plain words.
 const PLAIN: Record<Why, string> = {
   none: 'This browser cannot draw in 3D, so this is the plain view.',
-  black: 'The 3D view could not draw on this computer, so this is the plain view.',
+  black: 'The 3D view could not draw here, so this is the plain view.',
   start: 'The 3D view did not start, so this is the plain view.',
   lost: 'The 3D view stopped, so this is the plain view.',
 };
@@ -130,14 +135,28 @@ function ReplyPreview({ source }: { source: string }) {
 }
 
 type FeelingsIssue = 'incomplete' | 'unavailable';
+type Bands = Record<string, { name: string; color: string }>;
+const bandsOf = (
+  s: { character?: { bands?: { id: string; name: string; color: string }[] } } | null
+) => Object.fromEntries((s?.character?.bands ?? []).map((b) => [b.id, b])) as Bands;
+const parts = (s: { cortices: Cortex[] } | null) =>
+  (s?.cortices ?? []).filter((c) => c.hands_back !== 'working_memory');
 
 export default function LivePage() {
-  const [traces, setTraces] = useState<Trace[] | null>(null);
+  const phone = useOnPhone();
+  const away = !!phone;
+  const macAway = !!phone?.offline; // (its Mac does not answer: known before this page's own look gives up)
+  // (at once what was read a moment ago, also ahead on a phone; never older: they may have asked to forget it since)
+  const [traces, setTraces] = useState(() => {
+    const read = recall<{ traces: Trace[]; now: number }>('brain');
+    return read && Math.abs(Date.now() / 1000 - read.now) < 60 ? read.traces : null;
+  });
+  const [heard, setHeard] = useState(false); // (an answer came since this page opened)
   const [skew, setSkew] = useState(0); // the server's clock minus this one, in seconds
   const [failed, setFailed] = useState(false);
   const [feelingsIssue, setFeelingsIssue] = useState<FeelingsIssue>();
-  const [cortices, setCortices] = useState<Cortex[]>([]);
-  const [bands, setBands] = useState<Record<string, { name: string; color: string }>>({});
+  const [cortices, setCortices] = useState(() => parts(recall('subconscious')));
+  const [bands, setBands] = useState(() => bandsOf(recall('settings')));
   const [following, setFollowing] = useState(true);
   const [playback, setPlayback] = useState<'step' | 'playing' | 'complete'>('complete');
   const [showing, setShowing] = useState<Showing | null>(null);
@@ -191,8 +210,10 @@ export default function LivePage() {
   useEffect(() => {
     if (draw !== '3d' || drawn || paused) return;
     let seen = 0;
+    let here = false; // (what it is drawn with has arrived, or cannot: a slow way to the Mac is no fault of the view)
+    void import('./scene').catch(() => null).then(() => (here = true));
     const watch = setInterval(() => {
-      if (document.hidden) return;
+      if (document.hidden || !here) return;
       seen += 250;
       if (seen >= START) {
         setDraw('flat');
@@ -247,29 +268,21 @@ export default function LivePage() {
 
   // The cortices as the Subconscious page has them, and Feelings' band colours: once.
   useEffect(() => {
-    fetch('/api/settings/subconscious', { cache: 'no-store' })
+    askPage('subconscious', away)
       .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (s) => s && setCortices(s.cortices.filter((c: Cortex) => c.hands_back !== 'working_memory'))
-      )
+      .then((s) => s && setCortices(parts(s)))
       .catch(() => {});
-    fetch('/api/settings', { cache: 'no-store' })
+    if (recall('settings')) return; // (their colours are here)
+    fetch(away ? '/api/token/settings' : '/api/settings', { cache: 'no-store' })
       .then((r) => (r.ok ? r.json() : null))
-      .then((s) => {
-        const list = s?.character?.bands ?? [];
-        setBands(
-          Object.fromEntries(
-            list.map((b: { id: string; name: string; color: string }) => [b.id, b])
-          )
-        );
-      })
+      .then((s) => setBands(bandsOf(s)))
       .catch(() => {});
-  }, []);
+  }, [away]);
 
-  // Keep at most one request in flight. A replay is a fixed snapshot. The first check after
-  // returning to the window is immediate, with no background polling while the view is hidden.
+  // Keep at most one request in flight. A replay is a fixed snapshot: it asks on, not as often, only
+  // for what they asked to forget meanwhile (stillTold). The first check after returning to the
+  // window is immediate, with no background polling while the view is hidden.
   useEffect(() => {
-    if (!following) return;
     let revision: string | null = null;
     let snapshot = true;
     let current: AbortController | null = null;
@@ -278,10 +291,10 @@ export default function LivePage() {
       if (document.hidden || current) return;
       const controller = new AbortController();
       current = controller;
-      const timeout = window.setTimeout(() => controller.abort(), 5000);
-      let delay = LOOK;
+      const timeout = window.setTimeout(() => controller.abort(), away ? 20000 : 5000);
+      let delay = away || !following ? 2000 : LOOK; // (on a phone's way, not as often)
       try {
-        const reply = await fetch('/api/brain', {
+        const reply = await fetch(pageAt('brain', away), {
           cache: 'no-store',
           signal: controller.signal,
           headers: revision ? { 'X-Brain-Revision': revision } : undefined,
@@ -295,17 +308,27 @@ export default function LivePage() {
             revision: string | null;
           };
           if (current !== controller) return;
+          if (!following) {
+            revision = data.revision;
+            remember('brain', data);
+            setTraces((held) => held && stillTold(held, data.traces));
+            return;
+          }
           if (snapshot) played.current = null;
           snapshot = false;
           revision = data.revision;
           setFeelingsIssue(data.feelingsIssue);
           if (data.feelingsIssue === 'unavailable') delay = 2200;
           setTraces(data.traces);
+          remember('brain', data);
           setSkew(data.now - Date.now() / 1000);
         }
-        if (current === controller) setFailed(false);
+        if (current === controller) {
+          setFailed(false);
+          setHeard(true);
+        }
       } catch {
-        if (current === controller) setFailed(true);
+        if (current === controller && following) setFailed(true);
         delay = 2200;
       } finally {
         clearTimeout(timeout);
@@ -334,7 +357,7 @@ export default function LivePage() {
       cancel();
       document.removeEventListener('visibilitychange', visibility);
     };
-  }, [following]);
+  }, [following, away]);
 
   const regions: Region[] = useMemo(() => [...CORE, ...cortexRegions(cortices)], [cortices]);
   const byId = useMemo(() => new Map(regions.map((r) => [r.id, r])), [regions]);
@@ -391,9 +414,9 @@ export default function LivePage() {
   }, [flat, still]);
 
   // One step shown: its signals run along their wires, and the region lights as they arrive. A region switched off
-  // is never lit, and no signal runs into it.
+  // is never lit, and no signal runs into it. aside: what stands on show stays.
   const fire = useCallback(
-    (trace: Trace, i: number) => {
+    (trace: Trace, i: number, aside = false) => {
       const step = trace.steps[i];
       if (!step) return;
       const t = performance.now() / 1000;
@@ -414,7 +437,7 @@ export default function LivePage() {
           });
         glow(step.region, step.state, from.length ? PULSE * 1000 : 0);
       }
-      setShowing({ id: trace.id, upto: i });
+      if (!aside) setShowing({ id: trace.id, upto: i });
       setVersion((v) => v + 1);
       if (runs && flat)
         setFlatLit((had) => ({
@@ -442,14 +465,14 @@ export default function LivePage() {
 
   // Steps first..last of a turn, after whatever is still to be shown, in recorded order with adjusted timing.
   const enqueue = useCallback(
-    (trace: Trace, first: number, last: number, total: number) => {
+    (trace: Trace, first: number, last: number, total: number, aside = false) => {
       const plan = schedule({ ...trace, steps: trace.steps.slice(first, last) }, total);
       const base = Math.max(performance.now(), queueEnd.current + 280);
       plan.forEach(({ at }, k) => {
         const when = base + at * 1000;
         const timer = window.setTimeout(() => {
           timers.current.delete(timer);
-          fire(trace, first + k);
+          fire(trace, first + k, aside);
         }, when - performance.now());
         timers.current.add(timer);
         queueEnd.current = when;
@@ -483,6 +506,12 @@ export default function LivePage() {
     return () => document.removeEventListener('visibilitychange', hide);
   }, [following, clear]);
 
+  const follow = useCallback(() => {
+    clear();
+    played.current = null;
+    setFollowing(true);
+  }, [clear]);
+
   const replay = useCallback(
     (trace: Trace, index?: number) => {
       clear();
@@ -497,14 +526,15 @@ export default function LivePage() {
     [clear, enqueue, fire]
   );
 
-  // Track step identities across all turns. A late result must be shown on its source, even after a newer turn.
+  // Track step identities across all turns. A late result must be shown on its source, even after a newer turn; a step
+  // with no known source lights its region alone.
   useEffect(() => {
     if (!following || !traces) return;
     const { seen, fresh } = arrivals(traces, played.current);
     const first = played.current === null;
     played.current = seen;
-    const newest = traces[traces.length - 1];
-    if (first || !newest || (!fresh.length && !newest.steps.length)) {
+    const newest = traces.filter(linked).at(-1);
+    if (first || (!fresh.length && !newest?.steps.length)) {
       setShowing(newest ? { id: newest.id, upto: newest.steps.length - 1 } : null);
     } else {
       // Keep recorded gaps within each consecutive group. Flattening every batch to 280 ms can replace a region's
@@ -518,7 +548,7 @@ export default function LivePage() {
           fresh[end].i === fresh[end - 1].i + 1
         )
           end++;
-        enqueue(trace, i, fresh[end - 1].i + 1, 4.2);
+        enqueue(trace, i, fresh[end - 1].i + 1, 4.2, !linked(trace));
         at = end;
       }
     }
@@ -642,6 +672,9 @@ export default function LivePage() {
   const shownTrace =
     showing && traces?.find((t) => t.id === showing.id || t.replyTrace === showing.id);
   const shownLabel = shownTrace && activityLabel(shownTrace);
+  useEffect(() => {
+    if (!following && showing && traces && !shownTrace) follow(); // (it was forgotten meanwhile)
+  }, [following, showing, traces, shownTrace, follow]);
   const upto =
     shownTrace && showing?.id !== shownTrace.id
       ? shownTrace.steps.length - 1
@@ -701,25 +734,33 @@ export default function LivePage() {
 
   return (
     <div className="vlx">
-      <header className="vlx-top">
-        <Link href="/settings/subconscious" className="vlx-back">
+      {phone && (
+        <button type="button" className="vlx-back" data-phone="true" onClick={phone.back}>
           <ArrowLeft />
-          Subconscious
-        </Link>
+          {phone.from}
+        </button>
+      )}
+      <header className="vlx-top">
+        {!phone && (
+          <Link href="/settings/subconscious" className="vlx-back">
+            <ArrowLeft />
+            Subconscious
+          </Link>
+        )}
         <div className="vlx-head">
           <h1 className="vlx-title">{following ? 'Live' : 'Replay'}</h1>
           <span
             className="vlx-state"
             role="status"
-            data-on={following && !failed && traces !== null}
+            data-on={following && !failed && !macAway && heard}
           >
             <i aria-hidden="true" />
             {following
-              ? failed
+              ? failed || macAway
                 ? 'Reconnecting'
-                : traces
+                : heard
                   ? 'Following recorded turns'
-                  : 'Connecting'
+                  : ''
               : playback === 'step'
                 ? 'Inspecting a recorded step'
                 : playback === 'complete'
@@ -1021,11 +1062,7 @@ export default function LivePage() {
                   type="button"
                   className="vlx-follow"
                   title="Return to the latest recorded activity"
-                  onClick={() => {
-                    clear();
-                    played.current = null;
-                    setFollowing(true);
-                  }}
+                  onClick={follow}
                 >
                   Follow live
                 </button>

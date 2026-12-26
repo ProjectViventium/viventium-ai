@@ -1,0 +1,38 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 12cc75a..4133a93 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -599,7 +599,10 @@ def classify_cli_failure(
+             diagnostic_summary=diagnostic_summary,
+         )
+     # A program that is killed ends like one that is asked to end: from outside, whoever did it.
+-    if exit_code in {143, -15, 137, -9} or "sigterm" in lowered or "terminated" in lowered:
++    # Words count only where they name the signal: a connection that was terminated is no program that was ended.
++    if exit_code in {143, -15, 137, -9} or any(
++        named in lowered for named in ("sigterm", "sigkill", "terminated: 15", "terminated by signal", "killed: 9")
++    ):
+         return FailureClassification(
+             failure_class="runtime_terminated",
+             retryable=False,
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index ff95555..b2edbb2 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -10159,6 +10159,17 @@ def test_cli_failure_classifies_a_program_ended_from_outside_as_runtime_terminat
+     assert "workspace_continue" in failure.recommended_recovery
+ 
+ 
++@pytest.mark.parametrize(
++    ("words", "ended"),
++    (("Terminated: 15", True), ("received SIGTERM", True), ("stream error: connection terminated", False),
++     ("TLS session terminated by the server", False)),
++)
++def test_only_words_that_name_the_signal_say_a_program_ended_from_outside(words, ended):
++    failure = classify_cli_failure(stdout="", stderr=words, runtime_name="codex", exit_code=1)
++
++    assert (failure.failure_class == "runtime_terminated") is ended
++
++
+ def test_a_session_that_closed_early_is_told_in_a_persons_words():
+     failure = classify_cli_failure(stdout="", stderr="write_stdin failed", runtime_name="codex", exit_code=1)
+ 

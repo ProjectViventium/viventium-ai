@@ -438,7 +438,8 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
         if row.get("role") == "worker" and len(text) > LONG:
             text = text[:LONG] + f"\n(cut here: the whole result is line {n} of {life.record_where(routine)})"
         files = row.get("files") or []
-        entries.append((at, n, row.get("channel") or "-", row.get("role") or "-", text, files))
+        who = "a notice the app showed" if row.get("notice") else row.get("role") or "-"  # (never her own words)
+        entries.append((at, n, row.get("channel") or "-", who, text, files))
     part.pop("unread", None)
     if not problem:
         part.pop("read_to", None)
@@ -1570,8 +1571,7 @@ async def _recover(routine: dict, held: dict, attempt_file: Path) -> bool | None
         if found is None:
             why = f"its run from before cannot be shown to have ended ({held.get('why') or 'xPerfect does not answer'})"
     if why:
-        stop = (f"to stop it yourself: {_workers_page(held)}, Worker {held.get('worker', '?')}, Stop (it stops the Worker too); "
-                "once no run of it is going, Clear lets the night go")
+        stop = f"to stop it yourself: {_workers_page(held)}, Worker {held.get('worker', '?')}, Stop (it stops the Worker too)"
         why += f": nothing else starts until xPerfect shows it ended; {stop}"
         _status(routine_id, state="waiting", why=why, occurrence=occurrence, worker=held.get("worker", ""))
         schedules.waiting(routine_id, occurrence, why)

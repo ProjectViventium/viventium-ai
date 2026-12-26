@@ -162,11 +162,16 @@ export function useOfferedFiles(on: boolean) {
 /** A note or plain text, by its name: one a person reads right here, at a press on its name. */
 const READ_HERE = /\.(md|markdown|txt)$/i;
 
+/** On this Mac every other file opens at a press on its name, where it lies in a folder of theirs (call/agent.py open_file);
+ *  where none lies there it is downloaded, as on a phone. */
+const THIS_MAC = 'voice_assistant_user_mac_'; // (app/api/token/route.ts MAC_PAGE)
+
 export const OfferedInReply = createContext<ReplyFiles | 'only' | undefined>(undefined);
 
 /** A reference in the conversation, downloaded through LiveKit, never an arbitrary HTTP file path. A picture she offered
  *  is drawn as itself above its link once it is in view (its bytes by the same download, kept on the page), and the
- *  link still downloads it. A file link she made up is her label, plain; alone in its paragraph (markLoneFileLinks) it
+ *  link still downloads it. A file stands by its name where a press opens it, with its download beside it. A file link she
+ *  made up is her label, plain; alone in its paragraph (markLoneFileLinks) it
  *  is left out, so no "Download ..." line stands where nothing downloads. */
 export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>) {
   const { room } = useSessionContext();
@@ -184,7 +189,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   useEffect(() => {
     if (missing && room) healers.get(room)?.unknown(missing); // (her set again: perhaps a word of hers was missed)
   }, [missing, room]);
-  const [busy, setBusy] = useState<false | 'read' | 'save'>(false);
+  const [busy, setBusy] = useState<false | 'read' | 'save' | 'open'>(false);
   const [error, setError] = useState('');
   const [shown, setShown] = useState<{ url: string; name: string }>();
   const [undrawn, setUndrawn] = useState(''); // (its bytes are no picture after all: its link alone, as for any other file)
@@ -195,6 +200,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   const label = typeof children === 'string' ? children.trim() : '';
   const name = label.replace(/^Download /, '');
   const readable = !!id && !isPicture && READ_HERE.test(name);
+  const onThisMac = !!id && !!name && !!room?.localParticipant.identity?.startsWith(THIS_MAC);
   const pending = useRef<DownloadRequest | undefined>(undefined);
   function save(url: string, name: string, label?: string) {
     if (label !== name && label !== 'Download ' + name) {
@@ -314,6 +320,31 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     }
   };
 
+  async function openThere() {
+    if (busy || pending.current || !room || !id) return;
+    const agent = [...room.remoteParticipants.values()].find(
+      (person) => person.kind === ParticipantKind.AGENT
+    );
+    let how = '';
+    setBusy('open');
+    setError('');
+    try {
+      if (agent)
+        how = await room.localParticipant.performRpc({
+          destinationIdentity: agent.identity,
+          method: 'viv.file.open',
+          payload: JSON.stringify({ id, name }),
+          responseTimeout: 30_000,
+        });
+    } catch {
+      // (it cannot be opened there: downloaded below, which says why where that fails too)
+    }
+    setBusy(false);
+    if (how) return;
+    if (shown) save(shown.url, shown.name, label);
+    else await fetchBytes.current(false, label);
+  }
+
   // A picture is drawn once it is in view (a long history's pictures are not all fetched when the page opens).
   useEffect(() => {
     const element = holder.current;
@@ -350,7 +381,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
         {children}
       </a>
     );
-  const opens = readable && !actual;
+  const opens = (readable || onThisMac) && !actual;
   return (
     <span ref={holder} className={isPicture ? 'inline-block max-w-full' : undefined}>
       {shown && shown.url !== undrawn && (
@@ -367,12 +398,14 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
         <>
           <button
             type="button"
-            aria-expanded={text !== undefined}
-            aria-busy={busy === 'read'}
+            aria-expanded={readable ? text !== undefined : undefined}
+            aria-busy={busy === 'read' || busy === 'open'}
             className="cursor-pointer text-left underline underline-offset-2"
-            onClick={() =>
-              text !== undefined ? setText(undefined) : void fetchBytes.current(false, label, true)
-            }
+            onClick={() => {
+              if (!readable) void openThere();
+              else if (text !== undefined) setText(undefined);
+              else void fetchBytes.current(false, label, true);
+            }}
           >
             {busy === 'read' ? 'Opening…' : name}
           </button>{' '}

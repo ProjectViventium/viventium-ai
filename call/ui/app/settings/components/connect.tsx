@@ -12,6 +12,7 @@ export function Connect({ account, row }: { account: Account; row?: string }) {
   const [asked, setAsked] = useState(false);
   const [why, setWhy] = useState('');
   const { url, failed } = account.key.browser ?? {};
+  if (account.companion) return <span className="vs-hint">Set up on Mac</span>;
   const press = async (e: React.MouseEvent, change: Change) => {
     e.stopPropagation();
     setAsked(true);

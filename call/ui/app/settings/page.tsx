@@ -1,8 +1,8 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { usePathname } from 'next/navigation';
-import { ChevronDown, ChevronRight } from 'lucide-react';
+import { ChevronRight } from 'lucide-react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
 import { Filaments } from '@/components/app/filaments';
 import { Mark } from '@/components/app/mark';
@@ -13,10 +13,12 @@ import { Character } from './components/character';
 import { goToAccount, restsAt } from './components/choices';
 import { Field } from './components/field';
 import { Segmented } from './components/glass';
-import { PhoneAccess, PhoneSystem } from './components/phone-access';
+import { OnPhone, useAhead } from './components/on-phone';
+import { PhoneAccess } from './components/phone-access';
 import { System } from './components/system';
 import { Media, Voice } from './components/voice';
 import { chatStatus, selectedMind } from './lib/connection';
+import { readAhead } from './lib/kept';
 import { useSettings } from './lib/use-settings';
 
 // Settings. One calm column under the mark: where Viventium runs, then from the surface down: the face
@@ -25,21 +27,46 @@ import { useSettings } from './lib/use-settings';
 
 const WAITING: Record<string, string> = {
   settling: 'Saved.',
-  call: 'Saved. It switches over when your call ends.',
+  call: 'Saved. It changes once your talk is over.',
   work: 'Saved. It switches over when the work in progress is done.',
+};
+
+// The iPhone's row of names, and the part each leads to.
+const JUMPS = {
+  Soulface: 'personality',
+  Personality: 'personalities',
+  Channels: 'channels',
+  Voice: 'voice',
+  Brain: 'brain',
+  Accounts: 'accounts',
 };
 
 export default function SettingsPage() {
   const phone = usePathname() === '/settings/phone';
   return phone ? (
-    <PhoneAccess>{(offline) => <Settings phone offline={offline} />}</PhoneAccess>
+    <PhoneAccess>
+      {(offline) => (
+        <OnPhone offline={offline}>
+          {(covered) => <Settings phone offline={offline} covered={covered} />}
+        </OnPhone>
+      )}
+    </PhoneAccess>
   ) : (
     <Settings />
   );
 }
 
-function Settings({ phone = false, offline = false }: { phone?: boolean; offline?: boolean }) {
-  const { settings, current, save, notice, saved, saving } = useSettings(phone, offline);
+function Settings({
+  phone = false,
+  offline = false,
+  covered = false,
+}: {
+  phone?: boolean;
+  offline?: boolean;
+  covered?: boolean;
+}) {
+  const { settings, current, save, notice, saved, saving } = useSettings(phone, offline, covered);
+  useAhead(current);
   const [media, setMedia] = useState(false);
   const [flash, setFlash] = useState(false);
   useEffect(() => {
@@ -49,6 +76,28 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
     const timer = setTimeout(() => setFlash(false), 1800);
     return () => clearTimeout(timer);
   }, [saved]);
+  // That a change waits is said behind the change, long enough to be read, and not for as long as it waits. What it waits
+  // for is known some seconds after the press, and after a sign-in only once that is done: said then, for as long.
+  const applying = current ? settings?.applying : undefined; // (a kept view may be of the middle of a switch long over)
+  const waits =
+    applying &&
+    (applying.state !== 'waiting' ? '' : applying.now ? 'now' : applying.for || 'settling');
+  const had = useRef({ waits, saved });
+  const [told, setTold] = useState(false);
+  useEffect(() => {
+    const before = had.current;
+    had.current = { waits, saved };
+    const began = before.waits !== undefined && before.waits !== waits && waits !== 'settling';
+    // (a save that joins the wait begins it anew, so one that finds it as it was, a voice in a talk, is in use already)
+    const joined = saved !== before.saved && (waits === 'settling' || waits === 'now');
+    if (!waits || !(joined || began)) return;
+    setTold(true);
+    const read = setTimeout(() => setTold(false), 4500);
+    return () => {
+      clearTimeout(read);
+      setTold(false);
+    };
+  }, [waits, saved]);
   // Settings arrive after the first paint. Handle both a direct link and later toolbar searches.
   const drawn = !!settings;
   useEffect(() => {
@@ -69,9 +118,11 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
     window.addEventListener('hashchange', again);
     return () => window.removeEventListener('hashchange', again);
   }, [drawn]);
+  useEffect(() => {
+    if (current && !phone) void readAhead();
+  }, [current, phone]);
   const mind = settings && selectedMind(settings);
   const chat = settings && chatStatus(settings);
-  const applying = current ? settings?.applying : undefined; // (a kept view may be of the middle of a switch long over)
   const profile = settings?.profiles.find((p) => p.id === settings.profile);
   const line = notice
     ? { tone: 'warn', text: notice }
@@ -81,7 +132,7 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
         ? { tone: 'warn', text: applying.why || 'It could not switch over.' }
         : applying?.state === 'restarting'
           ? { tone: 'busy', text: 'Switching over. Up to half a minute.' }
-          : applying?.state === 'waiting'
+          : applying?.state === 'waiting' && told
             ? {
                 tone: 'busy',
                 text: applying.now
@@ -116,15 +167,11 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
       >
         {phone && settings && (
           <nav className="vs-phone-jump" aria-label="Settings sections">
-            {['Soulface', 'Voice', 'Brain', 'Accounts'].map((name) => (
+            {Object.entries(JUMPS).map(([name, id]) => (
               <button
                 type="button"
                 key={name}
-                onClick={() =>
-                  document
-                    .getElementById(name === 'Soulface' ? 'personality' : name.toLowerCase())
-                    ?.scrollIntoView({ block: 'start' })
-                }
+                onClick={() => document.getElementById(id)?.scrollIntoView({ block: 'start' })}
               >
                 {name}
               </button>
@@ -194,28 +241,11 @@ function Settings({ phone = false, offline = false }: { phone?: boolean; offline
         {settings && (
           <>
             <Character settings={settings} current={current} save={save} />
-            {!phone && <Channels settings={settings} save={save} />}
+            <Channels settings={settings} save={save} />
             <Voice settings={settings} current={current} save={save} />
-            <div className="vs-media" id="media">
-              <button
-                type="button"
-                className="vs-more-btn"
-                aria-expanded={media}
-                aria-controls="media-choices"
-                onClick={() => setMedia(!media)}
-              >
-                Photos and videos <ChevronDown />
-              </button>
-              <div id="media-choices" hidden={!media}>
-                <Media settings={settings} save={save} />
-              </div>
-            </div>
+            <Media settings={settings} save={save} open={media} onOpen={setMedia} />
             <Brain settings={settings} save={save} />
-            {phone ? (
-              <PhoneSystem settings={settings} />
-            ) : (
-              <System settings={settings} save={save} saving={saving} />
-            )}
+            <System settings={settings} save={save} saving={saving} />
           </>
         )}
       </main>

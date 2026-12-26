@@ -33,9 +33,10 @@ const Conversation = dynamic(() => import('./app').then((m) => m.App), {
 });
 // Asked for with the page's first line of code, not once the page around it is drawn.
 if (typeof window !== 'undefined' && window.location.pathname === '/') void import('./app');
-const chapters = ['Soulface', 'Channels', 'Voice', 'Brain', 'Accounts'];
-// (the first card: Soulface on top, the personality and the feelings under it)
-const partOf = (c: string) => (c === 'Soulface' ? 'personality' : c.toLowerCase());
+const chapters = ['Soulface', 'Personality', 'Channels', 'Voice', 'Brain', 'Accounts'];
+// (the first card: Soulface on top, the personality and the feelings under it, with a name of their own in the bar)
+const PARTS: Record<string, string> = { Soulface: 'personality', Personality: 'personalities' };
+const partOf = (c: string) => PARTS[c] ?? c.toLowerCase();
 const views: Record<string, string> = {
   '/': 'Conversation',
   '/settings': 'Settings',
@@ -57,7 +58,9 @@ const locations: Record<string, string> = {
   scheduling: '/settings/scheduling',
   ...Object.fromEntries(chapters.map((x) => [partOf(x), '/settings#' + partOf(x)])),
 };
-const shortcuts = ['chat', ...chapters.map(partOf), 'subconscious', 'replay', 'memory'];
+// (one number for each card, as the Mac app's menu counts them)
+const cards = chapters.filter((c) => c !== 'Personality').map(partOf);
+const shortcuts = ['chat', ...cards, 'subconscious', 'replay', 'memory'];
 const themes = [
   ['system', 'System', Monitor],
   ['light', 'Light', Sun],
@@ -85,7 +88,7 @@ const index: Result[] = [
   ['Brain replay', brain + '/live', 'activity live view neurons mesh'],
   ['Scheduling', '/settings/scheduling', 'reminders sleep dream routines clock'],
   ['Memory', '/settings/memory', 'saved notes sources chats history forget'],
-  ['Prompts', '/settings/prompts', 'edit reset overrides'],
+  ['Prompts', '/settings/prompts', 'instructions'],
   [
     'Accounts',
     '/settings#accounts',
@@ -225,11 +228,13 @@ export function CallChrome({
     setReady(true);
   }, []);
   // Its page is here before the button is pressed (Next lets go of it after five minutes: the pointer brings it back).
+  // And the talk's code is here before somebody goes to it from a window that opened in Settings.
   const ahead = useCallback(() => {
-    if (!chat || nativePair()) return;
+    if (nativePair() || !views[path]) return;
+    if (!chat) return void import('./app');
     router.prefetch('/settings');
     glassAhead();
-  }, [chat, router]);
+  }, [chat, path, router]);
   useEffect(ahead, [ahead]);
   useEffect(() => {
     if (chat) start(true);
@@ -300,13 +305,23 @@ export function CallChrome({
       frame = 0;
       last = scrollY;
       if (!settings) return;
+      // The section that fills most of the window, or the one that rests under the bar, as a press on its name leaves it.
+      const bar = document.querySelector('.vx-toolbar')?.getBoundingClientRect().height ?? 0;
       let active = 0;
-      chapters.forEach((c, i) => {
-        const y = document.getElementById(partOf(c))?.getBoundingClientRect().top;
-        if (y != null && y < Math.max(138, innerHeight * 0.22)) active = i;
+      let most = 0;
+      const places = chapters.map((c) =>
+        document.getElementById(partOf(c))?.getBoundingClientRect()
+      );
+      places.forEach((at, i) => {
+        if (!at) return;
+        const rests = scrollY > 0 && Math.abs(at.top - bar - 12) < 2;
+        // (a chapter goes on to where the next one begins, also inside one card)
+        const end = places[i + 1]?.top ?? at.bottom;
+        const seen = rests ? Infinity : Math.min(end, innerHeight) - Math.max(at.top, bar);
+        if (seen > most) [active, most] = [i, seen];
       });
       if (scrollY > 0 && scrollY + innerHeight >= document.documentElement.scrollHeight - 3)
-        active = 4;
+        active = chapters.length - 1;
       setSection(active);
     };
     const follow = () => {

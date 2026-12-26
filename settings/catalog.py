@@ -136,7 +136,7 @@ PARTS = {
             # process a conversation (brain/fastmind.py). Words only: no tools of hers on it (the quick check decides
             # her work), no pictures. Not measured here yet (first text 1.4 s on one sample, through the CLI alone).
             {"id": "claude-plan", "provider": "Anthropic", "model": "Claude Opus 5.5", "mark": "claude", "where": "plan",
-             "needs": "claude", "speed": "ok", "smart": "smart", "tried": False, "sees": False, "search": False,
+             "needs": "claude", "speed": "ok", "smart": "smart", "tried": False, "sees": True, "search": False,
              "backup": "qwen", "efforts": ["low", "medium", "high"], "effort": "low",
              "env": {"QUEEN": "claude_plan", "QUEEN_MODEL": "claude-opus-5-5", "QUEEN_URL": "", "QUEEN_FALLBACK": "local"}},
             {"id": "qwen", "provider": "Ollama", "model": "Qwen 3.6", "mark": "ollama", "where": "mac",

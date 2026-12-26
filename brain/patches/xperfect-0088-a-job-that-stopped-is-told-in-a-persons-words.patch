@@ -1,0 +1,52 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 0fc656e..2b31def 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -602,9 +602,7 @@ def classify_cli_failure(
+         return FailureClassification(
+             failure_class="runtime_terminated",
+             retryable=False,
+-            user_message=(
+-                "The worker process was terminated before it could finish and report a result."
+-            ),
++            user_message="The work was stopped before it was done.",
+             recommended_recovery=(
+                 "Inspect the existing partial workspace state. Use "
+                 "workspace_continue only if the work should resume from that state."
+@@ -630,11 +628,10 @@ def classify_cli_failure(
+             diagnostic_summary=diagnostic_summary,
+         )
+ 
+-    suffix = f" exited with code {exit_code}" if exit_code is not None else " failed"
+     return FailureClassification(
+         failure_class="unknown",
+         retryable=False,
+-        user_message=f"The {runtime_name}{suffix}, but xPerfect could not classify the provider failure safely.",
++        user_message="The work stopped before it was done.",
+         recommended_recovery=(
+             "Inspect existing run details, then use workspace_continue only if the partial "
+             "workspace state is worth preserving."
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 96527a3..926576d 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -10153,10 +10153,19 @@ def test_cli_failure_classifies_sigterm_as_runtime_terminated():
+     )
+ 
+     assert failure.failure_class == "runtime_terminated"
++    assert failure.user_message == "The work was stopped before it was done."
+     assert failure.retryable is False
+     assert "workspace_continue" in failure.recommended_recovery
+ 
+ 
++@pytest.mark.parametrize("exit_code", (-9, 137, 77, None))
++def test_an_end_nobody_can_name_is_told_in_a_persons_words(exit_code):
++    failure = classify_cli_failure(stdout="", stderr="odd", runtime_name="claude-code", exit_code=exit_code)
++
++    assert failure.failure_class == "unknown"
++    assert failure.user_message == "The work stopped before it was done."
++
++
+ def test_openclaw_session_id_is_cli_safe_when_worker_session_key_uses_glasshive_colons(tmp_path):
+     runtime = OpenClawWorkstationRuntime(base_dir=str(tmp_path / "data"))
+     worker = {

@@ -337,8 +337,13 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
   // chat/telegram.py _owners_own. With that plan as her chat AI, Pair this chat stays on its row until it is paired
   // here once; with any other AI it changes nothing, so the row just says Paired)
   const enrol =
-    tg.paired && !tg.approvals && !!tg.id && tg.on && settings.choices.mind.id === 'chatgpt-plan';
+    tg.paired &&
+    tg.on &&
+    settings.choices.mind.id === 'chatgpt-plan' &&
+    (tg.enrol ?? (!tg.approvals && !!tg.id));
   const web = settings.channels.web;
+  // (on a paired phone, the same tiles: what needs a key, a code or this Mac's own network is set up on the Mac)
+  const mac = !settings.companion;
   const phone = settings.channels.phone;
   const settled = settings.applying.state === 'idle';
 
@@ -438,11 +443,17 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
         {tile(
           'telegram',
           'Telegram',
-          !tg.connected ? 'Not connected' : !tg.paired ? 'Not paired' : tg.on ? 'On' : 'Off'
+          !tg.connected
+            ? 'Not connected'
+            : tg.paired === false
+              ? 'Not paired'
+              : tg.on
+                ? 'On'
+                : 'Off'
         )}
         {tile('web', 'Web', web.on ? 'On' : 'Off')}
         {tile('phone', 'Phone', phone.on ? 'On' : 'Off')}
-        {tile('add', 'Add')}
+        {mac && tile('add', 'Add')}
       </div>
 
       <Expand open={open === 'telegram'}>
@@ -464,13 +475,15 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
               <Row
                 name="Your chat"
                 hint={
-                  enrol
+                  enrol && mac
                     ? 'Pair it once here to use your ChatGPT plan in Telegram'
-                    : tg.paired
+                    : tg.paired && !enrol
                       ? undefined
-                      : tg.id && tg.on
-                        ? 'Pair it, so Viventium AI knows it is you'
-                        : 'Turn Telegram on to pair your chat'
+                      : !mac
+                        ? 'Set up on Mac'
+                        : tg.id && tg.on
+                          ? 'Pair it, so Viventium AI knows it is you'
+                          : 'Turn Telegram on to pair your chat'
                 }
               >
                 {tg.paired && !enrol ? (
@@ -492,29 +505,33 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                   }
                 />
               </Row>
-              <Advanced>
-                {tg.id && <Row name="Bot id" hint={tg.id} />}
-                <Row name="Its token" hint="In your Keychain" />
-                {tg.paired && (
-                  <Row name="Another chat" hint="Forget this one, then pair again">
+              {mac && (
+                <Advanced>
+                  {tg.id && <Row name="Bot id" hint={tg.id} />}
+                  <Row name="Its token" hint="In your Keychain" />
+                  {tg.paired && (
+                    <Row name="Another chat" hint="Forget this one, then pair again">
+                      <Quiet
+                        label="Forget this chat"
+                        busyLabel="Forgetting…"
+                        run={() => save({ telegram_revoke: true })}
+                      />
+                    </Row>
+                  )}
+                  {/* Her bot let go (its token leaves your Keychain, its paired chat is forgotten, Telegram turns off):
+                    the token field comes back, for another bot. */}
+                  <Row name="Use another bot" hint="This one's token leaves your Keychain">
                     <Quiet
-                      label="Forget this chat"
-                      busyLabel="Forgetting…"
-                      run={() => save({ telegram_revoke: true })}
+                      label="Disconnect this bot"
+                      busyLabel="Disconnecting…"
+                      run={() => save({ telegram_disconnect: true })}
                     />
                   </Row>
-                )}
-                {/* Her bot let go (its token leaves your Keychain, its paired chat is forgotten, Telegram turns off):
-                    the token field comes back, for another bot. */}
-                <Row name="Use another bot" hint="This one's token leaves your Keychain">
-                  <Quiet
-                    label="Disconnect this bot"
-                    busyLabel="Disconnecting…"
-                    run={() => save({ telegram_disconnect: true })}
-                  />
-                </Row>
-              </Advanced>
+                </Advanced>
+              )}
             </>
+          ) : !mac ? (
+            <Row name="Telegram" hint="Set up on Mac" />
           ) : (
             <>
               <Row
@@ -537,7 +554,15 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
         </div>
       </Expand>
 
-      <Expand open={open === 'phone'}>
+      <Expand open={!mac && open === 'phone'}>
+        <div className="vs-panel">
+          <Row name="This phone">
+            <span className="vs-ok">Paired</span>
+          </Row>
+        </div>
+      </Expand>
+
+      <Expand open={mac && open === 'phone'}>
         <div className="vs-panel">
           <div className="vs-phone">
             {phone.on ? (
@@ -661,13 +686,15 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
 
       <Expand open={open === 'web'}>
         <div className="vs-panel">
-          <Row name="Reachable from" hint="This Mac only">
+          <Row name="Reachable from" hint={mac ? 'This Mac only' : 'Your Mac only'}>
             <span className="vs-ok">On</span>
           </Row>
-          <Advanced>
-            <Row name="Address" hint={web.address} />
-            <Row name="Port" hint={web.port} />
-          </Advanced>
+          {mac && (
+            <Advanced>
+              <Row name="Address" hint={web.address} />
+              <Row name="Port" hint={web.port} />
+            </Advanced>
+          )}
         </div>
       </Expand>
 

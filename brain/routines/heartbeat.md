@@ -1,7 +1,7 @@
 ---
 name: Continuous awareness
 region: Conscious stream
-does: Comes alive every so often without being asked: looks around, then does what it likes, says something, starts what it promised, or lets the moment pass. With a mind that does not choose its own tools, such as the one on your Mac, it speaks in words only and does not start work yet.
+does: Comes alive every so often without being asked: looks around, then does what it likes, says something, starts what it promised, or lets the moment pass.
 sign: activity
 every_minutes: 30
 awake_from: 08:00

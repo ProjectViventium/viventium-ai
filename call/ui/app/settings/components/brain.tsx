@@ -1,7 +1,6 @@
 'use client';
 
 import { useId, useState } from 'react';
-import Link from 'next/link';
 import {
   BookOpen,
   BrainCircuit,
@@ -24,7 +23,7 @@ import {
   refusedKey,
 } from '../lib/needed';
 import './brain.css';
-import { Bench, Missing, type Save, askFor, toItsAccount } from './choices';
+import { Bench, Missing, type Save, askFor, toItsAccount, turnedOff } from './choices';
 import {
   Check,
   Disc,
@@ -36,6 +35,7 @@ import {
   Words,
   useChoiceKeys,
 } from './glass';
+import { To } from './on-phone';
 
 // Show the current model for Chat, Worker manager and Workers. Each row opens in
 // place, one at a time, to the AIs ready to use, one per model (your plan first, then pay per use, then this Mac), with
@@ -157,6 +157,12 @@ function Fast({ role, option, save }: { role: 'mind' | 'hands'; option: Option; 
   );
 }
 
+const isOff = (option: Option, settings: Settings) =>
+  turnedOff(
+    option,
+    settings.accounts.find((a) => a.id === option.account)
+  );
+
 const Said = ({ option }: { option?: Option }) =>
   option?.said ? <p className="vs-hint vs-ai-said">{option.said}</p> : null;
 
@@ -181,13 +187,14 @@ function Choice({
   const { mind, manager, hands } = settings.choices;
   const ok = ready(option, settings);
   const refused = refusedKey(option, settings);
-  const lead = ok ? undefined : toItsAccount(option, refused);
+  const off = isOff(option, settings);
+  const lead = ok ? undefined : toItsAccount(option, refused, off);
   // (the same model in two places of one part, e.g. Grok on a key and on your subscription: its place is in its name)
   const twin = settings.parts[role].options.some((o) => o.id !== option.id && sameModel(o, option));
   const label = `${option.provider} ${option.model} as ${lineName(role, settings)}${
     twin ? ` (${settings.where[option.where].name})` : ''
   }`;
-  const waits = `${label}: not ready${lead ? `, ${askFor(option, refused).toLowerCase()}` : ''}`;
+  const waits = `${label}: not ready${lead ? `, ${askFor(option, refused, off).toLowerCase()}` : ''}`;
   const what = (
     <span className="vs-pick-what">
       <b className="vs-name">{option.model}</b>
@@ -257,7 +264,7 @@ function Choice({
                 </button>
               </Tip>
             )}
-            {asks && <Missing option={option} refused={refused} />}
+            {asks && <Missing option={option} refused={refused} off={off} />}
             <Check
               on={on}
               disabled={!ok && !on}
@@ -309,7 +316,7 @@ function Choice({
       <Disc mark={option.mark} />
       {what}
       <span className="vs-pick-end">
-        {asks && <Missing option={option} refused={refused} />}
+        {asks && <Missing option={option} refused={refused} off={off} />}
         <Check
           role="radio"
           on={on}
@@ -355,11 +362,27 @@ function Line({
   const places = [...new Set(chosen.map((o) => place(o, settings)))].join(', ');
   const needy = needed(role, settings);
   const list = readyList(role, settings);
-  const rest = STEPS.map((where) => ({
-    where,
-    options: part.options.filter((o) => o.where === where && !o.unlisted && !list.includes(o)),
-    why: part.absent?.[where],
-  })).filter((g) => g.options.length || g.why);
+  // (what a group means stands above already, where some of it is ready. More of a plan of yours needs no name of its own
+  // there, and a plan that still needs your login does not stand under yours)
+  const rest = STEPS.flatMap((where) => {
+    const place = settings.where[where];
+    const above = list.some((o) => o.where === where);
+    const options = part.options.filter(
+      (o) => o.where === where && !o.unlisted && !list.includes(o)
+    );
+    const yours = where === 'plan' ? options.filter((o) => ready(o, settings)) : [];
+    const known = above || yours.length > 0;
+    const name = where !== 'plan' ? place.name : known ? 'Add another plan' : 'Add a plan';
+    return [
+      { where, options: yours, place: above ? undefined : place, why: undefined },
+      {
+        where,
+        options: options.filter((o) => !yours.includes(o)),
+        place: { ...place, name, ...(known && { facts: [] }) },
+        why: part.absent?.[where],
+      },
+    ];
+  }).filter((g) => g.options.length || g.why);
   const asks = asking([...list, ...rest.flatMap((g) => g.options)], settings);
   const one = role !== 'hands';
   const effortOf = one ? settings.choices[role as 'mind' | 'manager'] : undefined;
@@ -400,7 +423,11 @@ function Line({
         </button>
         {!open && needy && (
           <span className="vs-ai-go">
-            <Missing option={needy} refused={refusedKey(needy, settings)} />
+            <Missing
+              option={needy}
+              refused={refusedKey(needy, settings)}
+              off={isOff(needy, settings)}
+            />
           </span>
         )}
       </div>
@@ -458,7 +485,16 @@ function Line({
             </div>
           ) : null}
           {one && <Said option={lead} />}
-          <Expand open={more}>
+          <Expand
+            open={more}
+            onOpened={() => {
+              // (what the press opened comes into sight, also at the window's lower edge)
+              const rows = document
+                .getElementById(`${id}-rest`)
+                ?.querySelectorAll('.vs-pick, .vs-ai-absent');
+              (rows?.[1] ?? rows?.[0])?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+            }}
+          >
             <div
               className="vs-ai-rest"
               id={`${id}-rest`}
@@ -468,15 +504,8 @@ function Line({
               onKeyDown={one ? restKeys.onKeyDown : undefined}
             >
               {rest.map((g) => (
-                <div key={g.where} className="vs-ai-grp">
-                  <GroupHead
-                    where={g.where}
-                    place={{
-                      ...settings.where[g.where],
-                      // (what it means stands above already, where some of it is ready)
-                      ...(list.some((o) => o.where === g.where) && { facts: [] }),
-                    }}
-                  />
+                <div key={g.options[0]?.id ?? g.where} className="vs-ai-grp">
+                  {g.place && <GroupHead where={g.where} place={g.place} />}
                   {g.options.length ? (
                     g.options.map(choice)
                   ) : (
@@ -486,7 +515,7 @@ function Line({
               ))}
             </div>
           </Expand>
-          {!settings.companion && role === 'hands' && (
+          {role === 'hands' && (
             <Expand open={settings.choices.hands.use.length > 1}>
               <div className="vs-ask">
                 <label className="vs-h3" htmlFor="vs-ask">
@@ -582,12 +611,10 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
       aside={
         // (her live brain, the Subconscious page's own button, here too: easy to find where the brain is set)
         <span className="vsx-aside vs-brain-aside">
-          {!settings.companion && (
-            <Link href="/settings/subconscious/live" className="vsx-live">
-              <BrainCircuit />
-              View live
-            </Link>
-          )}
+          <To page="subconscious/live" className="vsx-live">
+            <BrainCircuit />
+            View live
+          </To>
           <button
             type="button"
             className="vs-bench"
@@ -605,50 +632,48 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
     >
       {/* One step further in, each a page of its own: what it thinks about unasked, what it does at a set time, what
           it remembers, and every text it is given */}
-      {!settings.companion && (
-        <div className="vsx-doors">
-          <Link href="/settings/subconscious" className="vsx-door">
-            <span className="vsx-sign" aria-hidden="true">
-              <BrainIcon strokeWidth={1.7} />
-            </span>
-            <span>
-              <span className="vs-h3">Subconscious</span>
-              <span className="vs-hint">What it thinks about on its own.</span>
-            </span>
-            <ChevronRight />
-          </Link>
-          <Link href="/settings/scheduling" className="vsx-door">
-            <span className="vsx-sign" aria-hidden="true">
-              <Clock strokeWidth={1.7} />
-            </span>
-            <span>
-              <span className="vs-h3">Scheduling</span>
-              <span className="vs-hint">Reminders, continuous awareness, sleep, dreaming.</span>
-            </span>
-            <ChevronRight />
-          </Link>
-          <Link href="/settings/memory" className="vsx-door">
-            <span className="vsx-sign" aria-hidden="true">
-              <BookOpen strokeWidth={1.7} />
-            </span>
-            <span>
-              <span className="vs-h3">Memory</span>
-              <span className="vs-hint">See what it remembers, and correct it.</span>
-            </span>
-            <ChevronRight />
-          </Link>
-          <Link href="/settings/prompts" className="vsx-door">
-            <span className="vsx-sign" aria-hidden="true">
-              <FileText strokeWidth={1.7} />
-            </span>
-            <span>
-              <span className="vs-h3">Prompts</span>
-              <span className="vs-hint">Read and change the instructions it gets.</span>
-            </span>
-            <ChevronRight />
-          </Link>
-        </div>
-      )}
+      <div className="vsx-doors">
+        <To page="subconscious" className="vsx-door">
+          <span className="vsx-sign" aria-hidden="true">
+            <BrainIcon strokeWidth={1.7} />
+          </span>
+          <span>
+            <span className="vs-h3">Subconscious</span>
+            <span className="vs-hint">What it thinks about on its own.</span>
+          </span>
+          <ChevronRight />
+        </To>
+        <To page="scheduling" className="vsx-door">
+          <span className="vsx-sign" aria-hidden="true">
+            <Clock strokeWidth={1.7} />
+          </span>
+          <span>
+            <span className="vs-h3">Scheduling</span>
+            <span className="vs-hint">Reminders, continuous awareness, sleep, dreaming.</span>
+          </span>
+          <ChevronRight />
+        </To>
+        <To page="memory" className="vsx-door">
+          <span className="vsx-sign" aria-hidden="true">
+            <BookOpen strokeWidth={1.7} />
+          </span>
+          <span>
+            <span className="vs-h3">Memory</span>
+            <span className="vs-hint">See what it remembers, and correct it.</span>
+          </span>
+          <ChevronRight />
+        </To>
+        <To page="prompts" className="vsx-door">
+          <span className="vsx-sign" aria-hidden="true">
+            <FileText strokeWidth={1.7} />
+          </span>
+          <span>
+            <span className="vs-h3">Prompts</span>
+            <span className="vs-hint">Read the instructions it gets.</span>
+          </span>
+          <ChevronRight />
+        </To>
+      </div>
       <div className="vs-ais">
         {ROLES.map((role) => (
           <Line

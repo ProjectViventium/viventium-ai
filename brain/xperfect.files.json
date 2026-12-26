@@ -1446,7 +1446,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/failure_classification.py": {
       "executable": false,
-      "sha256": "f1a54ff4b87c445ed8d157a6a0594357d18ce17fabd34d9aaaed453cdb4c0829"
+      "sha256": "d22c1b9242230054b2f713e3360254dd4513702c64997eb6f4a2a740113a7b8d"
     },
     "runtime_phase1/src/workers_projects_runtime/grok_acp.py": {
       "executable": false,
@@ -3102,7 +3102,7 @@
     },
     "runtime_phase1/tests/test_profile_runtime.py": {
       "executable": false,
-      "sha256": "0d66e26496c809d102e04baf2e3bbda67c66b10e96f0afbeead447b192cc0f60"
+      "sha256": "7179c31dae36e08f4524f900781ddced39f05853a2c1a4b6d2529083f078bd9b"
     },
     "runtime_phase1/tests/test_provider_account_notice.py": {
       "executable": false,
@@ -3716,6 +3716,18 @@
     },
     "xperfect-0087-an-added-account-reaches-the-owners-browser.patch": {
       "sha256": "e68deb6a68d60618261656bdd997d721786625dea9000e7ab05edaf3cc73a44b"
+    },
+    "xperfect-0088-a-job-that-stopped-is-told-in-a-persons-words.patch": {
+      "sha256": "3fc1c423632cdcbba32d5f9f063519d0d7d01af0b278b9d6bcd6c66a52dac7ab"
+    },
+    "xperfect-0089-a-program-that-was-killed-ended-from-outside.patch": {
+      "sha256": "64b57610fee15ac482e6fdfb9c2487c9806db1706a64f1b65df248e0b421efca"
+    },
+    "xperfect-0090-a-session-that-closed-early-is-told-in-a-persons-words.patch": {
+      "sha256": "4dcdbe5700ba232544d1b92f549104c19f9f604a714e9b442781e071c7681a7b"
+    },
+    "xperfect-0091-a-dropped-connection-is-no-program-ended-from-outside.patch": {
+      "sha256": "1e237972c5a8c173d350b737dd1f8dc95496fe63b43692da9a921bb96c2a999c"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

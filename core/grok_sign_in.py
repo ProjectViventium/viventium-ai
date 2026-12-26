@@ -269,8 +269,9 @@ def _keep(tokens: dict) -> None:
     _put(_encode(tokens))
 
 
-def _forget() -> None:
-    _security("delete-generic-password", "-s", item(), "-a", ACCOUNT)
+def _forget() -> bool:
+    """Her item goes. False: it may still be there (the Keychain is locked, or did not answer in time)."""
+    return _security("delete-generic-password", "-s", item(), "-a", ACCOUNT).returncode in (0, 44)  # (44: there was none)
 
 
 def signed_in() -> bool:
@@ -467,14 +468,16 @@ def _tokens(said: dict, before: dict | None, forced: bool = False) -> dict:
         lifetime = float(said.get("expires_in") or 3600)
     except (TypeError, ValueError):
         lifetime = 3600.0
-    name = (before or {}).get("name", "")
+    name, email = (before or {}).get("name", ""), (before or {}).get("email", "")
     with contextlib.suppress(ValueError, IndexError, AttributeError, TypeError):
         part = said.get("id_token", "").split(".")[1]
         claims = json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4)))
         name = claims.get("name") or claims.get("given_name") or name
+        email = claims.get("email") or email  # (the address it was signed in with: the page shows it first)
     return {"refresh": refresh or (before or {}).get("refresh", ""), "access": access, "expires": round(time.time() + lifetime, 1),
             "saved": round(time.time(), 1), **({"forced": True} if forced else {}),
-            **({"name": " ".join(name.split())[:120]} if isinstance(name, str) and name.strip() else {})}
+            **({"name": " ".join(name.split())[:120]} if isinstance(name, str) and name.strip() else {}),
+            **({"email": email.strip()[:200]} if isinstance(email, str) and "@" in email else {})}
 
 
 def _refresh(kept: dict, forced: bool = False, still=lambda: True) -> dict:
@@ -700,8 +703,8 @@ def status(on: bool | None = None) -> dict:
     already knows of the item (settings/runtime asks it once, briefly); else it is read here."""
     out: dict = {"on": signed_in() if on is None else on}
     said = _said()
-    if out["on"] and said.get("state") == "signed_in" and said.get("name"):
-        out["name"] = str(said["name"])
+    if out["on"] and said.get("state") == "signed_in":
+        out.update({k: str(said[k]) for k in ("name", "email") if said.get(k)})
     if said.get("state") == "starting" and _alive(said):
         out["pending"] = True
     elif said.get("state") == "waiting" and float(said.get("until") or 0) > time.time() and _alive(said):
@@ -709,6 +712,20 @@ def status(on: bool | None = None) -> dict:
     elif said.get("state") in ENDED and (not out["on"] or said["state"] == "keychain_locked"):
         out.update(last=said["state"], at=float(said.get("at") or 0))
     return out
+
+
+def sign_out() -> None:
+    """Signed out from her Accounts (its row's Remove): her item goes, every process drops the token it holds at its next
+    request (_bump), and this one keeps nothing of it; the page asks anew (settings/runtime own_known). Another tool's
+    sign-in is never touched. A sign-in again, with this account or another, is its Sign in. Raise Unavailable where the
+    Keychain did not let it go: then nothing has changed, and the row says so."""
+    with _locked():
+        if not _forget():
+            raise Unavailable("the Keychain did not let her sign-in go")
+        with _mem:
+            _memory.clear()
+        _pending(state="signed_out")
+    _bump()
 
 
 def under_way() -> dict:
@@ -850,7 +867,7 @@ def _approved(said: dict, until: float, cancelled, started: float) -> str:
             failed = False
             try:
                 kept = time.time() < until and _pending(unless_cancelled_since=started, state="signed_in",
-                                                         **{k: tokens[k] for k in ("name",) if k in tokens})
+                                                         **{k: tokens[k] for k in ("name", "email") if k in tokens})
             except OSError:
                 kept, failed = False, True
             if not kept:

@@ -84,6 +84,13 @@ def warm() -> None:
         own.warming.add_done_callback(lambda task: task.cancelled() or task.exception())
 
 
+def stand_ready(voice) -> None:
+    """They are about to talk, or begin to: its program, which ends after QUIET with nothing to say, stands again before their answer
+    needs it, where hers is the voice that speaks first."""
+    if getattr((getattr(voice, "_tts_instances", None) or [voice])[0], "_provider", "") == "phonon":
+        warm()
+
+
 _MONTHS = "January February March April May June July August September October November December".split()
 _DAYS = "Monday Tuesday Wednesday Thursday Friday Saturday Sunday".split()
 _FULL = {name[:3]: name for name in _MONTHS + _DAYS} | {"Sept": "September", "Tues": "Tuesday", "Thur": "Thursday", "Thurs": "Thursday"}

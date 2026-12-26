@@ -23,7 +23,7 @@ from dataclasses import asdict
 from urllib.parse import urlparse
 
 from core import grok_voices, offered, openrouter, plans, resources, telegram_approvals, which_hearing
-from settings import art, catalog, files, install, limits, minds, models, probe, runtime, store
+from settings import CODE_FILLED, art, catalog, files, install, limits, minds, models, probe, runtime, store
 from settings.catalog import PARTS
 
 # _TAILNET_HERE: call/tailnet.py is imported inside the three functions that use it (away, phone_off, apply), never at
@@ -794,15 +794,27 @@ def _ended_chat(status: dict) -> bool:
                                          or status.get("registrations") or status.get("codex_off"))
 
 
-def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
+def setup_accounts(env: dict, *, chat_only: bool = False, switches: bool = False) -> list[dict]:
     """Status for the native rows, without installing, starting or refreshing a provider. Every row is found side by side,
     each tool asked with the setup window's short wait (runtime.signed_in setup); a subscription found on this Mac says
-    its plan ("Max") and carries its switch as Settings has it ("use": the account line; "disabled": turned off there)."""
+    its plan ("Max") and carries its switch as Settings has it ("use": the account line; "disabled": turned off there).
+    switches (the setup window's own look): a found one that is on and whose press off could only be refused says so
+    ("staysOn"), worked out beside the rows and given at most a second more; no answer in that time, no field."""
+    from core import chatgpt_sign_in
     off = set(turned_off())
     muted = set(env.get("KEYS_OFF", "").split())
     carries = {o["needs"]: o for o in models.WHOLE["mind"] if o["where"] == "plan"}  # (a sign-in her mind can run on)
     signed_in = set()  # (the programs behind the sign-ins found: their lists are asked for while she sets up)
     chosen = "" if chat_only or (runtime.LOGS / ".first-ready").exists() else store.read(runtime.LOGS / ".first-key").partition("\n")[0].strip()
+    refused: dict[str, bool] = {}
+    asked = threading.Event()
+    if switches and not chat_only:
+        def ask() -> None:  # (the press's own rule for each subscription, on the settings vx loaded for these rows)
+            workers = {part: read_choice(part, env) for part in ("hands", "manager")}
+            for entry in (a for a in catalog.ACCOUNTS if a.get("plan") in PLAN_HARNESS):
+                refused[entry["id"]] = bool(_setup_plan_refused({"id": entry["id"], "line": "plan", "use": False}, env, workers))
+            asked.set()
+        threading.Thread(target=ask, daemon=True).start()  # (it may wait on the Workers' program: never past the second below)
 
     def resolve(row: dict) -> dict:
         connect = row["connect"]
@@ -812,6 +824,7 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
                 "sign_in": "Log in again", "refresh_unavailable": "Sign-in could not refresh",
                 "unauthorized": "Sign-in rejected", "refused": "Sign-in rejected",
                 "scope_missing": "Plan access missing", "revoked": "Disconnected"}.get(status.get("state"))
+        installed = own or runtime.installed(connect)  # (before the sign-in: "here, and signed out" is only what it said itself)
         signed = status["on"] if own else runtime.signed_in(connect, setup=True)
         if signed and connect in carries:
             signed_in.add(offered.PROGRAM[carries[connect]["env"]["QUEEN"]])
@@ -826,7 +839,7 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
             if status.get("state") == "limited" and status.get("reset"):
                 role = time.strftime("Plan limit · resets %b %-d at %-I:%M %p", time.localtime(status["reset"]))
         return {
-            **row, "installed": own or runtime.installed(connect), "signedIn": signed and not needs_login,
+            **row, "installed": installed, "signedIn": signed and not needs_login,
             "needsLogin": needs_login, "carriesMind": connect in carries and not issue,
             "keySaved": not chat_only and bool(row["key"]) and runtime.has_key(row["key"], env),
             **({"keyChosen": True} if chosen and chosen == row["key"] else {}),  # (typed or pressed in this setup: setup_mind)
@@ -835,13 +848,18 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
             **({"unavailable": role or issue} if chat_only and issue and not needs_login else {}),
             **({"roles": role or issue} if role or issue else {}),
             **({"privacy": status["privacy"]} if connect == "chatgpt_mind" else {}),
+            **({"codeFilled": True} if connect in CODE_FILLED else {}),
             # A cached connection can still be waiting for confirmation.
             "checking": (bool(status.get("checking") or status.get("state") in ("down", "unavailable")) if own else
                          (not signed or connect in carries) and runtime.sign_in_unavailable(connect)),
             "disabled": connect in muted or status.get("state") == "off"
                         or (runtime.own_is_off(connect) if own else PLAN_HARNESS.get(connect) in off),
+            # Its program is still to come, and this Mac has used it before: who is signed in shows once it is here.
+            **({"unsure": True} if connect == "codex" and not installed and chatgpt_sign_in.codex_home().exists() else {}),
             **({"use": {"id": entry["id"], "line": "plan"}} if entry and connect not in muted else {}),
             **({"use": {"id": row["id"], "line": "mind"}} if chat_switch else {}),
+            **({"stays": entry["id"]} if entry and connect not in muted and not chat_switch and signed and not needs_login
+                and PLAN_HARNESS.get(connect) not in off else {}),  # (staysOn below, where the press's rule answered)
             **({"planName": plan} if plan else {}),
             **({"via": "codex"} if status.get("transport") == "codex" else {}),
         }
@@ -852,6 +870,10 @@ def setup_accounts(env: dict, *, chat_only: bool = False) -> list[dict]:
         rows = [r for r in rows if (id_ := r["connect"]) in carries and id_ not in muted
                 and PLAN_HARNESS.get(id_) not in off and (id_ not in catalog.OWN_SIGN_INS or not runtime.own_is_off(id_))]
     found = runtime.side_by_side(*[lambda row=row: resolve(row) for row in rows]) if rows else []
+    told = switches and not chat_only and asked.wait(1)
+    for row in found:
+        if (entry_id := row.pop("stays", None)) and told and refused.get(entry_id):
+            row["staysOn"] = True
     if any(not (offered.programs().get(program) or {}).get("signed_in") for program in signed_in):
         offered.refresh_soon(20)  # (behind this answer, so the first start knows what each program offers: starts_on)
     return found
@@ -934,7 +956,7 @@ def hear_first(wanted: list) -> None:
 def hear_late(most: float = 8) -> None:
     """Right before she starts in the first setup: where the program her chat runs on was still answering when setup went on,
     it is let finish, this long at most since then. (The first time a new Mac runs Claude's took 9.9 s to answer, any later
-    one 0.4 s.) One slower than that is followed at the next start."""
+    one 0.4 s.) One slower than that is followed by the open conversation or at the next start."""
     asked, chat = runtime.LOGS / ".models-asked", offered.PROGRAM.get(os.environ.get("QUEEN", ""), "")
     try:
         until = min(time.time(), asked.stat().st_mtime) + most
@@ -969,7 +991,7 @@ def keep_models() -> bool:
     """At a start, before anything runs: the model a subscription runs where no line names one is written down by its exact
     name, so nothing moves it later. That is the row you have ticked; on a new Mac, where nobody chose, the newest
     of the row's line there (models.starts). A program that has not answered yet is not waited for: catalog.py's row runs,
-    and the next start looks again, whether you have talked or not: a row nobody pressed is nobody's choice. A save under
+    and the open conversation or next start looks again: a row nobody pressed is nobody's choice. A save under
     way is not waited for either: it writes what it read, and the next start looks. Whether a line was written."""
     look_again()
     if undecided():
@@ -978,17 +1000,32 @@ def keep_models() -> bool:
         return editing is not None and _keep_models(undecided())
 
 
-def _keep_models(new: set[str]) -> bool:
+def keep_arrived() -> bool:
+    """The first list came after startup. Save only rows nobody chose, under the same lock as a press in Settings.
+    False means a save is in progress: look again after it, even if the list has not changed."""
+    with runtime.locked("settings-save", wait=False) as editing:
+        if editing is None:
+            return False
+        lists = offered.programs()
+        ready = {name for name in undecided() if lists.get(offered.PROGRAM.get(name, name), {}).get("signed_in")}
+        if ready:
+            _keep_models(ready, live=True)
+        return True
+
+
+def _keep_models(new: set[str], *, live: bool = False) -> bool:
     moved, wrote = {}, False  # ({whose: {the row it was: the row it is now}})
     active = os.environ.get("PROFILE") or runtime.profile_now()
     chose = _chose_workers(models.renamed(store.remembered()), active)
     for profile in [p["id"] for p in profiles(active)]:
         block, free = store.block(profile), _nobodys_models(profile, chose)
-        if (opened := _opened(profile, block)) != block:
+        if not live and (opened := _opened(profile, block)) != block:
             _save_setup(profile, block := opened)
             wrote = True
         env, found = store.values(profile, KEYS), {}
         for row in (o for o in OWN if "harness" in o and env.get("WORKERS") != "local"):
+            if live and row["harness"] not in new:
+                continue
             name, starts, one = catalog.HARNESS_ENV[row["harness"]], models.starts("hands", row), row["harness"]
             take = starts if one in new else starts or row if one in free else row
             now = env.get(f"WORKER_MODEL_{name}")
@@ -1012,7 +1049,7 @@ def _keep_models(new: set[str]) -> bool:
                     store.save_block(store.files("local")[1], {**store.machine_block(), models.mind_line(provider): models.exact("mind", take)})
                     wrote = True
                 moved.setdefault(provider, {row["id"]: take["id"]})
-        if block.get("QUEEN") in models.MINDS and not block.get("QUEEN_MODEL"):  # (an earlier version left it to the profile)
+        if not live and block.get("QUEEN") in models.MINDS and not block.get("QUEEN_MODEL"):  # (an earlier version left it to the profile)
             found.setdefault("QUEEN_MODEL", env["QUEEN_MODEL"])
         if any(block.get(k) != v for k, v in found.items()):
             _save_setup(profile, {**block, **found})
@@ -1020,7 +1057,8 @@ def _keep_models(new: set[str]) -> bool:
     if steps := {was: now for rows in moved.values() for was, now in rows.items() if was != now}:
         store.remember(lambda saved: _follow(saved, steps))
     decided(new.intersection(moved))
-    (runtime.LOGS / ".workers-newer").unlink(missing_ok=True)
+    if not live:
+        (runtime.LOGS / ".workers-newer").unlink(missing_ok=True)
     return wrote
 
 
@@ -1496,6 +1534,8 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
         if option["where"] == "plan":
             hear_first([*([] if named_by(own) else [option["env"]["QUEEN"]]), *filter(None, [
                 workers.get("WORKER_PROFILE"), *workers.get("WORKER_FALLBACK", "").split(",")])])
+        # A list that arrives during the save did not choose this model. Leave it for the next look.
+        answered = models.starts("mind", option)
         picked = lines("mind", {"id": starts_on(option, own.get("models"), named_by(own))["id"]})
         if env.get("SMALL_MAC_TIER") and picked.get("QUEEN_FALLBACK") == "local":
             picked["QUEEN_FALLBACK"] = ""  # A small Mac cannot run the full local backup.
@@ -1531,7 +1571,7 @@ def setup_mind(env: dict, *, plans: set[str] | None = None) -> bool:
                 store.save_block(path, {**block, **picked, **workers})
                 if workers and (slow or _worker_marks(store.remembered())["slow"]):
                     store.remember(lambda saved: saved.update(workers={"chosen": False, **(saved.get("workers") or {}), "slow": slow}))
-                if models.starts("mind", option):
+                if answered:
                     decided([picked["QUEEN"]])
                 if first:
                     note = dict(profile=profile, file=_revision(path), answer=_revision(answer), backup="QUEEN_FALLBACK" in picked)
@@ -2319,6 +2359,13 @@ def stood_in(key: str, now: dict, env: dict) -> bool:
 VOICE_KEYS = ("XAI_API_KEY", "OPENAI_API_KEY", "ASSEMBLYAI_API_KEY")  # (the keys she speaks or hears with, read at her start)
 
 
+def mind_lacked(key: str, now: dict) -> bool:
+    """Whether her chosen mind had to do without this key (or sign-in), as the page stood before: it answers only once she has
+    restarted with it (runtime.applying)."""
+    chosen = now["choices"]["mind"].get("id")
+    return any(o["id"] == chosen and o["needs"] in (f"key:{key}", f"signin:{key}") for o in now["parts"]["mind"]["options"])
+
+
 def speaks_with(key: str, env: dict, parts: tuple = ("listen", "talk")) -> bool:
     """Whether she speaks or hears with this key, as the profile stands now (an automatic voice takes a key as it comes)."""
     env = store.values(env.get("PROFILE") or runtime.profile_now(), KEYS)
@@ -2474,6 +2521,17 @@ def _setup_chat_switch(asked: dict) -> dict:
     return {"ok": True}
 
 
+def _setup_plan_refused(asked: dict, env: dict, chosen: dict) -> str:
+    """Why the setup window's switch on a subscription found on this Mac cannot do what it is pressed for, "" when it can:
+    as Settings' own switch, except that a change that would also move who manages her Workers waits for Settings, so
+    nothing restarts her while she starts. One rule for the press (menu_apply) and for the switch drawn (setup_accounts:
+    a row whose press off could only be refused stays on, with no switch)."""
+    made = account(asked, env, chosen)
+    if isinstance(made, str):
+        return made
+    return "" if set(made) == {"accounts_off"} else "Change this in Settings once Viventium AI is on."
+
+
 def menu_apply(want: dict) -> dict:
     """One change from the menu bar's panel, then the panel as it is now ({"ok", "why"?, "menu"}). Her ears and the
     mode at once (the open conversation follows them: core/live.py); a place the way the settings page applies it
@@ -2501,13 +2559,9 @@ def menu_apply(want: dict) -> dict:
         asked = want["account"] if isinstance(want["account"], dict) else {}
         if asked.get("line") == "mind":
             return _setup_chat_switch(asked)
-        made = account(asked, store.values(runtime.profile_now(), KEYS), dict(show()["choices"])) \
+        why = _setup_plan_refused(asked, store.values(runtime.profile_now(), KEYS), dict(show()["choices"])) \
             if asked.get("line") == "plan" else "That is not something the menu bar can change."
-        if isinstance(made, str):
-            why = made
-        elif set(made) != {"accounts_off"}:
-            why = "Change this in Settings once Viventium AI is on."
-        else:
+        if not why:
             with runtime.saving():  # (and not refused while she starts, as in apply: this switch stands beside that start)
                 done = _apply({"account": asked})
             why = "" if done.get("ok") else done.get("why", "")
@@ -2696,7 +2750,7 @@ def _apply(want: dict) -> dict:
         # before its row is chosen, and also a new one in the place of one that was refused)
         if stood_in(key, now, env) or key in VOICE_KEYS:
             # (kept while her first start goes on: that start chooses the place she goes to)
-            runtime.apply_when_idle("" if first_start_runs() else profile, f"key {key}")
+            runtime.apply_when_idle("" if first_start_runs() else profile, f"key {key}" + (", backup" if mind_lacked(key, now) else ""))
         return {"ok": True, "state": show()}
     if "chatgpt" in want:
         from core import accounts, chatgpt_sign_in as sign_in
@@ -2719,6 +2773,16 @@ def _apply(want: dict) -> dict:
                 return no("Choose a ChatGPT action.")
         except (OSError, sign_in.SignInError):
             return no("ChatGPT could not apply that change.")
+        return {"ok": True, "state": show()}
+    if "grok" in want:  # (her chat's own Grok sign-in ended from its row's Remove; this Mac's other tools stay signed in)
+        from core import accounts, grok_sign_in
+        if want["grok"] != {"action": "disconnect"}:
+            return no("Choose a Grok action.")
+        try:
+            runtime.sign_out(grok_sign_in.NEEDS)
+        except (OSError, grok_sign_in.Unavailable):
+            return no("Grok could not apply that change. Try again in a moment.")
+        accounts.down(grok_sign_in.NEEDS, "provider_auth_missing")
         return {"ok": True, "state": show()}
     if want.get("sign_in") == openrouter.ID:  # (a key made in the browser; the row it was pressed in is chosen then)
         row = str(want.get("sign_in_for") or "")
@@ -2875,7 +2939,7 @@ def _apply(want: dict) -> dict:
             runtime.logged("a sign-in code for an added account", f"{type(e).__name__}: {e}")
             return no("The code was not taken. Check it and try again.")
         return {"ok": True, "state": show()}
-    keys_off, restart, managed = None, False, "manager" in want  # (managed: the manager's model is one you pressed, now or before)
+    keys_off, restart, back, managed = None, False, set(), "manager" in want  # (managed: the manager's model is one you pressed, now or before)
     if "account" in want:  # (an account off or on: what it amounts to, applied as the same choices would be)
         made = account(want["account"], env, dict(now["choices"]))
         if isinstance(made, str):
@@ -2899,9 +2963,10 @@ def _apply(want: dict) -> dict:
                     and (env.get("SMALL_MAC_TIER") or runtime.own_is_off("OPENAI_API_KEY")):
                 changed_switch = runtime.own_is_off("OPENAI_API_KEY") == bool(want["account"].get("use"))
                 runtime.own_off("OPENAI_API_KEY", not want["account"].get("use"))
-                restart = bool(env.get("SMALL_MAC_TIER")) and (changed_switch or bool(toggled))
+                restart = changed_switch or (bool(env.get("SMALL_MAC_TIER")) and bool(toggled))
             if want["account"].get("line") == "key":  # (a voice of hers on this key: off, nothing more goes to its company)
                 key = next((a["key"] for a in catalog.ACCOUNTS if a["id"] == want["account"].get("id")), "")
+                back = {"backup"} if want["account"].get("use") and mind_lacked(key, now) else back
                 if key in toggled and key in VOICE_KEYS:
                     # (on again: hers as a pasted one is, whatever an automatic voice made of its absence; off with a hearing
                     # picked by hand on it too: she would start with nothing to hear with, so that waits)
@@ -2910,6 +2975,8 @@ def _apply(want: dict) -> dict:
             if want["account"].get("line") == "mind":  # (the page's own switch, as asked, whatever a profile line says:
                 # turned on, it is cleared even when KEYS_OFF never named it; no profile line undoes it)
                 name = next((a["mind"] for a in catalog.ACCOUNTS if a["id"] == want["account"].get("id") and a.get("mind")), "")
+                if want["account"].get("use") and name == "grok_mind" and env.get("QUEEN_FALLBACK") and mind_lacked(name, now):
+                    back = {"backup"}  # (a talk begun with it off has only her backup: runtime.own_sign_in_done)
                 if name and runtime.own_is_off(name) != (not want["account"].get("use")):
                     runtime.own_off(name, not want["account"].get("use"))
                     restart = True
@@ -3121,7 +3188,7 @@ def _apply(want: dict) -> dict:
     after = {own: store.join(store.split(before[own])[0], block), machine: store.join(store.split(before[machine])[0], mine)}
     changed = target != profile or any(before[f] != after[f] for f in before)
     # (what changed, by name: never a value; fast replies in chat are her mind's own, and a call takes them on as it does)
-    asked = ", ".join(sorted({"mind" if name == "fast" and want["fast"].get("part") == "mind" else name for name in want}))
+    asked = ", ".join(sorted({"mind" if name == "fast" and want["fast"].get("part") == "mind" else name for name in want} | back))
     for part in {"listen", "talk"} & set(want):
         if route := plan_route(part, catalog.option(part, chosen[part].get("id", "")) or {}):
             plans.forget(route, part)

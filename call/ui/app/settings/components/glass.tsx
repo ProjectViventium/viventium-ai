@@ -8,7 +8,6 @@ import {
   ChevronDown,
   Cloud,
   CreditCard,
-  Ear,
   Eye,
   Lock,
   Pause,
@@ -18,6 +17,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '@/lib/shadcn/utils';
 import type { Where } from '../lib/api';
+import { useTyped } from './typed';
 
 // The page's small parts. Each is plain: a pane of glass, a choice between a few, a switch, a check, a mark.
 // Motion comes from one package (motion) with one spring, so everything answers the same way.
@@ -229,7 +229,6 @@ export function Switch({
 // A provider's or channel's own mark, so a choice is recognised before it is read. A mark that is already a
 // full disc (Telegram, WhatsApp) fills the whole circle; the others sit on a light disc.
 const DRAWN: Record<string, React.ComponentType<{ strokeWidth?: number }>> = {
-  whisper: Ear,
   chatterbox: AudioLines,
   waveform: AudioLines,
 };
@@ -287,7 +286,7 @@ export function Disc({ mark, size }: { mark: string; size?: 'lg' | 'sm' }) {
   );
 }
 
-// What a place means, said once with icons: offline, private, free; or online and how it is paid.
+// What a place means, in words with their icons: offline, private, free; or online and how it is paid.
 function FreeIcon() {
   // a coin, struck through: it costs nothing
   return (
@@ -314,17 +313,12 @@ const FACT_ICON: Record<string, React.ComponentType> = {
   'Billed per use': CreditCard,
   'Uses your plan': BadgeCheck,
 };
-export function Facts({ where, facts, said }: { where: Where; facts: string[]; said?: boolean }) {
-  // said: already said beside it (the other column of a pair): its icons only, the words when you point at one
+export function Facts({ where, facts }: { where: Where; facts: string[] }) {
   return (
-    <span className="vs-facts" data-where={where} data-said={said || undefined}>
+    <span className="vs-facts" data-where={where}>
       {facts.map((fact) => {
         const Icon = FACT_ICON[fact];
-        return said && Icon ? (
-          <span key={fact} title={fact} aria-label={fact} role="img">
-            <Icon />
-          </span>
-        ) : (
+        return (
           <span key={fact}>
             {Icon && <Icon />}
             {fact}
@@ -339,12 +333,10 @@ export function Facts({ where, facts, said }: { where: Where; facts: string[]; s
 export function GroupHead({
   where,
   place,
-  said,
   table,
 }: {
   where: Where;
   place: { name: string; facts: string[]; hint?: string };
-  said?: boolean;
   table?: number; // in a table: a row of its own, its name the header of the columns it spans
 }) {
   return (
@@ -358,10 +350,10 @@ export function GroupHead({
       </span>
       {table ? (
         <span role="cell" className="vs-grp-facts">
-          <Facts where={where} facts={place.facts} said={said} />
+          <Facts where={where} facts={place.facts} />
         </span>
       ) : (
-        <Facts where={where} facts={place.facts} said={said} />
+        <Facts where={where} facts={place.facts} />
       )}
       <span className="vs-grp-line" aria-hidden="true" />
     </div>
@@ -461,7 +453,7 @@ export function Play({
     a.onplaying = () => setWaiting(false);
     a.onerror = () => {
       audio.current = null; // (asked for again at the next press)
-      onSilent?.(true);
+      if (playing === a) onSilent?.(true); // (given up for another meanwhile: nothing to say)
     };
     playing = a;
     setWaiting(true);
@@ -491,7 +483,15 @@ export function Play({
 }
 
 // More of the same thing, opened in place (never a modal, never another page).
-export function Expand({ open, children }: { open: boolean; children: ReactNode }) {
+export function Expand({
+  open,
+  onOpened,
+  children,
+}: {
+  open: boolean;
+  onOpened?: () => void; // (it stands there whole)
+  children: ReactNode;
+}) {
   return (
     <AnimatePresence initial={false}>
       {open && (
@@ -501,6 +501,9 @@ export function Expand({ open, children }: { open: boolean; children: ReactNode 
           animate={{ height: 'auto', opacity: 1 }}
           exit={{ height: 0, opacity: 0 }}
           transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+          onAnimationComplete={(to) =>
+            typeof to === 'object' && 'height' in to && to.height === 'auto' && onOpened?.()
+          }
         >
           {children}
         </motion.div>
@@ -525,24 +528,7 @@ export function Words({
   rows?: number;
   max?: number;
 }) {
-  const [text, setText] = useState(value);
-  const [kept, setKept] = useState(false);
-  const typing = useRef(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    if (!typing.current) setText(value);
-  }, [value]);
-  const change = (next: string) => {
-    typing.current = true;
-    setText(next);
-    setKept(false);
-    if (timer.current) clearTimeout(timer.current);
-    timer.current = setTimeout(async () => {
-      const ok = await onSave(next);
-      typing.current = false;
-      setKept(ok);
-    }, 900);
-  };
+  const { text, kept, change } = useTyped(value, onSave);
   return (
     <span className="vs-words">
       <textarea

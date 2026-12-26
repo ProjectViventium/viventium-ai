@@ -1,8 +1,9 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
-import type { Option } from './api';
-import { recall, remember } from './last';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useOnPhone } from '../components/on-phone';
+import { type Option, askPage } from './api';
+import { OLD, chosenSince, letGo, recall, remember, sending, tell, toldAt } from './last';
 
 // The two pages of their own (Subconscious, Scheduling): what each shows and the one small change it saves.
 // Each page has its own module in the settings package and its own kept file; this is their one adapter.
@@ -24,7 +25,7 @@ export type Cortex = {
   on: boolean;
   place?: Place; // where it runs on the profile now (Local: this Mac, whatever it chose)
   last?: LastRun | null; // what it did last (brain/rounds.py keeps it)
-  holds?: string; // Working Memory: what it holds now, as her mind reads it in every conversation
+  holds?: string | null; // Working Memory: what it holds now, as her mind reads it in every conversation
   written?: number | null; // Working Memory: when that was written (seconds since the epoch)
 };
 // Where a part runs now (brain/rounds.place): on a Worker harness, on this Mac's model, or on her quick helpers, at the
@@ -141,11 +142,40 @@ export type Scheduling = {
   earlier: Run[]; // moments that came once and are gone
   clock: 'xperfect' | 'light'; // who keeps the time now
   builtin: Routine[];
+  zone?: string; // (on a phone: this Mac's own, whose hours the built-in ones keep)
   repeats: { id: string; name: string }[];
   every: number[];
 };
 
 type Answer<T> = { ok: boolean; why?: string; warning?: string; state?: T; added?: string };
+
+const PAGES = ['scheduling', 'subconscious', 'memory'] as const;
+let going = false;
+
+/** What the pages behind Settings show is read while Settings stands there, one after the other: each is whole in its first
+ *  picture then, and looks again for itself as it opens. */
+export async function readAhead() {
+  if (going) return;
+  going = true;
+  for (const page of PAGES) {
+    if (recall(page)) continue;
+    try {
+      const reply = await fetch(`/api/settings/${page}`, { cache: 'no-store' });
+      if (reply.ok) {
+        const read = await reply.json();
+        if (!recall(page)) remember(page, read);
+      }
+    } catch {
+      /* (the page reads it itself) */
+    }
+  }
+  going = false;
+}
+
+// (what was said, thought, held in mind or handed back; all else of a page is no words of theirs)
+const THEIRS = ['words', 'said', 'holds', 'result'];
+const withoutTheirs = <T>(state: T): T =>
+  JSON.parse(JSON.stringify(state, (name, value) => (THEIRS.includes(name) ? null : value)));
 
 // A page's state, live. A change shows at once, saves itself, and is put back with a plain reason if it
 // cannot be kept. The page looks again now and then (a reminder may have come due meanwhile).
@@ -153,10 +183,26 @@ export function useKept<T>(
   page: 'subconscious' | 'scheduling' | 'memory',
   follow?: (state: T) => string | undefined
 ) {
+  const here = useOnPhone();
+  const phone = !!here;
+  const rests = !!here && (here.offline || here.covered); // (a phone's Mac does not answer, or another page is over it)
+  const covered = !!here?.covered;
   const [state, setState] = useState<T | null>(() => recall<T>(page)); // (what it last showed, at once)
-  const [notice, setNotice] = useState('');
-  const [saved, setSaved] = useState(0);
+  const at = useRef(toldAt(page)); // (when the Mac told it)
+  const offline = !!here?.offline;
+  const [old, setOld] = useState(() => offline && Date.now() - at.current > OLD);
   useEffect(() => {
+    if (!offline || old) return; // (once old, only what the Mac tells anew is drawn again)
+    const timer = setTimeout(() => setOld(true), Math.max(0, at.current + OLD - Date.now()));
+    return () => clearTimeout(timer);
+  }, [offline, old]);
+  const drawn = useMemo(() => (old && state ? withoutTheirs(state) : state), [old, state]);
+  const [told, setTold] = useState({ text: '' });
+  const [saved, setSaved] = useState(0);
+  const shown = useRef(state);
+  const base = useRef(state); // (as it stood before the changes now on their way)
+  useEffect(() => {
+    shown.current = state;
     remember(page, state);
   }, [page, state]);
   const queue = useRef<Promise<unknown>>(Promise.resolve());
@@ -166,25 +212,36 @@ export function useKept<T>(
   const retry = useRef(false);
   const readSequence = useRef(0);
   const accepted = useRef(0);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const again = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const open = useRef(true);
 
-  const say = useCallback((text: string) => {
-    setNotice(text);
-    if (timer.current) clearTimeout(timer.current);
-    if (text) timer.current = setTimeout(() => setNotice(''), 7000);
-  }, []);
+  const say = useCallback((text: string) => setTold({ text }), []);
+  useEffect(() => {
+    if (!told.text || covered) return; // (said under another page: it stands until it could be read)
+    const timer = setTimeout(() => setTold({ text: '' }), 7000);
+    return () => clearTimeout(timer);
+  }, [told, covered]);
 
   const look = useCallback(
     async function readPage() {
       if (pending.current || reading.current) return;
       reading.current = true;
       const read = ++readSequence.current;
+      const asked = Date.now();
       try {
-        const reply = await fetch(`/api/settings/${page}`, { cache: 'no-store' });
+        const reply = await askPage(page, phone);
         if (!reply.ok) throw new Error();
         const fresh = (await reply.json()) as T;
+        if (!accepted.current && chosenSince(asked)) {
+          // (a change from before this page was left and opened again is on its way: asked once more behind it)
+          if (open.current) again.current = setTimeout(() => void readPage(), 1000);
+          return;
+        }
         if (read <= accepted.current) return;
         accepted.current = read;
+        tell(page);
+        at.current = toldAt(page);
+        setOld(false);
         setState(fresh);
       } catch {
         if (read <= accepted.current) return;
@@ -198,16 +255,37 @@ export function useKept<T>(
         }
       }
     },
-    [page, say]
+    [page, phone, say]
   );
 
-  useEffect(() => {
-    void look();
+  const soon = useCallback(() => {
+    if (reading.current) retry.current = true;
+    else void look();
   }, [look]);
+  useEffect(() => {
+    open.current = true;
+    void look();
+    // Seen again (a phone's page is kept for hours): at once, not at the next beat below.
+    const seen = () => {
+      if (!document.hidden) soon();
+    };
+    document.addEventListener('visibilitychange', seen);
+    return () => {
+      open.current = false;
+      document.removeEventListener('visibilitychange', seen);
+      if (again.current) clearTimeout(again.current);
+    };
+  }, [look, soon]);
+  const rested = useRef(false);
+  useEffect(() => {
+    if (!rests && rested.current) soon(); // (its Mac is back, or nothing stands over it any more)
+    rested.current = rests;
+  }, [rests, soon]);
 
   // Only Memory follows a short preparation. A long wait returns to the ordinary pace.
   const stage = state && follow?.(state);
   useEffect(() => {
+    if (rests) return;
     const poll = () => {
       if (!document.hidden) return look();
     };
@@ -222,33 +300,43 @@ export function useKept<T>(
       clearInterval(again);
       if (backoff) clearTimeout(backoff);
     };
-  }, [look, stage]);
+  }, [look, stage, rests]);
 
   const save = useCallback(
     (change: Record<string, unknown>, now?: (s: T) => T) => {
       accepted.current = ++readSequence.current;
+      if (!pending.current) base.current = shown.current;
       pending.current += 1;
+      const sent = sending();
+      const left = recall<T>(page); // (this page may be left before the answer comes)
+      if (now && left) remember(page, now(left));
       if (now) setState((had) => (had ? now(had) : had));
       const run = queue.current.then(async (): Promise<Answer<T>> => {
         let answer: Answer<T> = { ok: false };
         try {
-          const reply = await fetch(`/api/settings/${page}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(change),
-          });
+          const reply = await askPage(page, phone, change);
           if (reply.ok) answer = await reply.json();
         } catch {
           /* said below */
         }
+        sent();
         pending.current -= 1;
         if (answer.ok && answer.state) {
-          if (!pending.current) setState(answer.state);
+          if (page === 'memory') letGo('brain');
+          tell(page);
+          at.current = toldAt(page);
+          base.current = answer.state;
+          if (!pending.current) {
+            setOld(false);
+            setState(remember(page, answer.state));
+          }
           setSaved((n) => n + 1);
           return answer;
         }
         say([answer.why || 'That could not be saved.', answer.warning].filter(Boolean).join(' '));
         if (!pending.current) {
+          // (never drawn as kept while its Mac cannot say how it stands)
+          if (base.current) setState(remember(page, base.current));
           // A read older than this failed save cannot restore its original value.
           if (reading.current) retry.current = true;
           else await look();
@@ -258,8 +346,9 @@ export function useKept<T>(
       queue.current = run.catch(() => undefined);
       return run;
     },
-    [page, say, look]
+    [page, phone, say, look]
   );
 
-  return { state, save, notice, saved };
+  // (old: Memory is their words from top to bottom, so all of it waits for the Mac, as it was left)
+  return { state: drawn, old, save, notice: told.text, saved };
 }

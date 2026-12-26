@@ -1,0 +1,46 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index 622c592..12cc75a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -618,10 +618,7 @@ def classify_cli_failure(
+         return FailureClassification(
+             failure_class="runtime_io_failed",
+             retryable=True,
+-            user_message=(
+-                "The worker made progress, but its command session closed before xPerfect could "
+-                "capture the final turn cleanly."
+-            ),
++            user_message="The work was cut off before it was done.",
+             recommended_recovery=(
+                 "Use workspace_continue to resume from the same workspace and ask the worker to "
+                 "verify or finish from the current files."
+@@ -980,10 +977,7 @@ def classify_runtime_error(
+         return FailureClassification(
+             failure_class="runtime_io_failed",
+             retryable=True,
+-            user_message=(
+-                f"The {runtime_label} worker made progress, but its command session closed before "
+-                "xPerfect could capture the final turn cleanly."
+-            ),
++            user_message="The work was cut off before it was done.",
+             recommended_recovery=(
+                 "Use workspace_continue to resume from the same workspace and ask the worker to "
+                 "verify or finish from the current files."
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index 57ef02d..ff95555 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -10159,6 +10159,13 @@ def test_cli_failure_classifies_a_program_ended_from_outside_as_runtime_terminat
+     assert "workspace_continue" in failure.recommended_recovery
+ 
+ 
++def test_a_session_that_closed_early_is_told_in_a_persons_words():
++    failure = classify_cli_failure(stdout="", stderr="write_stdin failed", runtime_name="codex", exit_code=1)
++
++    assert failure.failure_class == "runtime_io_failed"
++    assert failure.user_message == "The work was cut off before it was done."
++
++
+ @pytest.mark.parametrize("exit_code", (77, None))
+ def test_an_end_nobody_can_name_is_told_in_a_persons_words(exit_code):
+     failure = classify_cli_failure(stdout="", stderr="odd", runtime_name="claude-code", exit_code=exit_code)

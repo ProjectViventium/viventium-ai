@@ -228,6 +228,9 @@ export function App({
   const mounted = useRef(true);
   const retryTimer = useRef<number | undefined>(undefined);
   const joined = useRef(false); // (it was in the room before: a rejoin after a restart waits a moment first)
+  // (the phone's app knows that this way does not answer, and brings a page on another. While a line waits this one goes on
+  // trying until then: her Mac may wake first)
+  const gaveUp = useRef(false);
   const failures = useRef(0); // (her side failed to start this many times in a row: each rejoin waits longer)
   // A native call keeps the page's room even when WebKit sleeps. Never start a
   // second room alongside that leg. Swift owns route changes and any deferred retry.
@@ -252,7 +255,10 @@ export function App({
     return () => window.removeEventListener('vivCallActive', read);
   }, []);
   useEffect(() => {
-    if (connectionState === 'connected') nativePair()?.postMessage('joined');
+    if (connectionState === 'connected') {
+      gaveUp.current = false;
+      nativePair()?.postMessage('joined');
+    }
     // (cut off while a call on the phone goes on: the app shows what this page misses. A resumed line loses nothing.)
     else if (
       window.vivCallActive &&
@@ -341,12 +347,13 @@ export function App({
     }
     if (rests || joining.current || retryTimer.current !== undefined) return;
     if (failures.current >= MOST_FAILURES) {
-      if (bridge && !window.vivDraft && !window.vivStays) {
+      if (bridge && !window.vivHolds && !window.vivStays && !gaveUp.current) {
         bridge.postMessage('lost');
-        return;
+        gaveUp.current = true;
+        if (!window.vivDraft) return;
       }
       if (bridge) {
-        setProblem(window.vivDraft ? 'Reconnecting. Your draft is still here.' : SAY.failed);
+        setProblem(SAY.failed);
         failures.current = 0;
         retryTimer.current = window.setTimeout(() => {
           retryTimer.current = undefined;
@@ -428,13 +435,15 @@ export function App({
       if (said) {
         if (
           bridge &&
-          !window.vivDraft &&
+          !window.vivHolds &&
           !window.vivStays &&
           !window.vivCallActive &&
+          !gaveUp.current &&
           (signal.aborted || said === SAY.failed)
         ) {
           bridge.postMessage('lost');
-          return;
+          gaveUp.current = true;
+          if (!window.vivDraft) return;
         }
         setProblem(needsPairing ? SAY.unpaired : said);
         later(
@@ -494,14 +503,23 @@ export function App({
   const others = useRemoteParticipants({ room: ownRoom });
   const onPhone = legIn(ownRoom.localParticipant.identity, others);
   const silent = speakerOff || onPhone || onCall || away;
+  // (her player out of the page a moment and in again, as the bar's speaker does: components/app/sound-on.tsx says when.
+  // It comes back only once its absence was drawn, so out and in never fall into one drawing of a page just waking)
+  const [out, setOut] = useState(0);
+  useEffect(() => {
+    if (!out) return;
+    const back = window.setTimeout(() => setOut(0), out);
+    return () => window.clearTimeout(back);
+  }, [out]);
+  const takeOut = useCallback((gap: number) => setOut(gap), []);
   const said = saidNow(problem);
   return (
-    <AgentSessionProvider session={session} muted={silent}>
+    <AgentSessionProvider session={session} muted={silent} out={out > 0}>
       <AppSetup onFailed={onFailed} onHere={onHere} coming={coming} />
       <main className="vx-chat" data-on-call={onCall || undefined}>
         {/* These warnings have their own space, even at large text sizes or in a short window. */}
         <MindLine {...status} />
-        <SoundOn muted={silent} />
+        <SoundOn muted={silent} out={takeOut} />
         <Hearing.Provider value={status.hearing}>
           <ConversationDraft room={room} joining={checking} onWaits={setSent}>
             <ViewController
@@ -509,8 +527,9 @@ export function App({
               onTalkingChange={onTalkingChange}
               onCall={onCall}
               problem={said}
+              // (it stands still through every check the page makes by itself: `retry` begins none beside one that runs)
               onRetry={
-                checking || said === SAY.updating || connectionState !== 'disconnected'
+                [SAY.waiting, SAY.updating].includes(said) || connectionState !== 'disconnected'
                   ? undefined
                   : retry
               }

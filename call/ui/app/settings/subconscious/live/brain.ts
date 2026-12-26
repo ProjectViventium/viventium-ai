@@ -328,6 +328,10 @@ export function resultAt(trace: Trace, region: string, upto: number) {
   }
 }
 
+// While Live follows, what stands on show is a message, a check-in or work that came back. A step no message is known for
+// lights its region and stays in the list, and never takes that place.
+export const linked = (trace: Trace) => trace.kind !== 'unknown';
+
 // First look is a snapshot, even after returning from replay. Only a new step may light the live scene.
 // Count equal steps separately (two identical results at the same timestamp can both be real).
 export type Seen = { counts: Map<string, Map<string, number>>; oldest: number };
@@ -367,6 +371,33 @@ export function arrivals(traces: Trace[], previous: Seen | null) {
   return { seen: { counts, oldest }, fresh };
 }
 
+// What a replay may go on showing: nothing is added to it or moved in it, but what they asked to forget meanwhile goes from
+// it as well. A turn the newer answer no longer has, though it reaches back that far; and the words of a thought.
+export function stillTold(held: Trace[], now: Trace[]): Trace[] {
+  const ended = (t: Trace) => t.end ?? t.steps[t.steps.length - 1]?.at ?? -Infinity;
+  const oldest = now.length < 40 ? -Infinity : Math.min(...now.map(ended)); // (the API returns the last 40)
+  let same = true;
+  const left = held.flatMap((trace) => {
+    const its = now.find((t) => t.id === trace.id);
+    if (!its) {
+      if (ended(trace) < oldest || now.some((t) => t.replyTrace === trace.id)) return [trace];
+      same = false;
+      return [];
+    }
+    let told = true;
+    const steps = trace.steps.map((step) => {
+      const there = its.steps.filter((s) => s.at === step.at && s.region === step.region);
+      if (!there.length || there.some((s) => s.what === step.what)) return step;
+      told = false;
+      return { ...step, what: there[0].what, full: there[0].full };
+    });
+    if (told) return [trace];
+    same = false;
+    return [{ ...trace, steps }];
+  });
+  return same ? held : left;
+}
+
 // A turn's steps, replayed in their own order with their real gaps, made to fit a few seconds.
 export function schedule(trace: Trace | undefined, total = 4.2): { step: Step; at: number }[] {
   if (!trace || !trace.steps.length) return [];
@@ -396,13 +427,14 @@ const eventTime = new Intl.DateTimeFormat(undefined, { ...clockFormat, fractiona
 export function activityLabel(trace: Trace) {
   const source =
     trace.kind === 'unknown'
-      ? 'No linked request'
+      ? 'Other activity'
       : trace.kind === 'worker'
         ? 'Background work'
         : trace.kind === 'words'
           ? 'You'
           : 'What woke it';
-  const at = Math.round(trace.start * 1000);
+  // (one row gathers what no message is known for, for as long as it comes: its time is the latest, not its first)
+  const at = Math.round((linked(trace) ? trace.start : trace.end) * 1000);
   const when = dateTime.format(at);
   // Distinct notices sometimes land milliseconds apart. Keep the row compact.
   const exact = trace.kind === 'unknown' && at % 1000 ? eventTime.format(at) : when;

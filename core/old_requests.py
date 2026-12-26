@@ -11,6 +11,7 @@ never a word of it.
 
     python -m core.old_requests
 """
+import contextlib
 import os
 import re
 import sys
@@ -57,7 +58,8 @@ def clean(path: Path) -> int:
 
 
 def main() -> None:
-    os.nice(10)
+    with contextlib.suppress(OSError):  # (refused: it runs as it is, and never leaves the lines there)
+        os.nice(10)
     folder = logs()
     for path in sorted({path for name in LOGS for path in folder.glob(name)}):
         try:

@@ -2,17 +2,46 @@
 // until she says that it is hers (viv.chat.saved: call/agent.py, core/attachments.py Inbox). Each line has a number of its
 // own, so however often it arrives, in this conversation or after a restart of hers, she takes it once. While she is at it
 // (a long recording is heard first) she says so (viv.chat.working), and it is not sent again.
-export type Unsent = { key: string; text: string; files: File[]; at: number; working?: boolean };
+// `beside`: her number of the spoken turn these files go along with. `later`: it goes once what she says now is over, and
+// so does each such line behind it, one for each answer.
+export type Unsent = {
+  key: string;
+  text: string;
+  files: File[];
+  at: number;
+  working?: boolean;
+  beside?: string;
+  later?: boolean; // (until it leaves: from then on she is at it, as at any other)
+  stopped?: boolean; // (they pressed Stop while she was at it)
+};
+
+/** The lines she is at before her own state says so: words that are next go to her at once, files once she says that she has
+ * them. Never one they pressed Stop on, and the one behind it is next; nor one for later, which waits for what she says now
+ * (a press on Stop ends that, and the line goes). */
+export const atNow = (lines: Unsent[]) =>
+  lines
+    .filter((line) => !line.stopped && !line.later)
+    .filter((line, n) => (line.files.length ? line.working : n === 0));
+
+/** What goes now goes before what waits for the end of her answer, so it stands before it from the start. */
+const inTurn = (lines: Unsent[]) => [
+  ...lines.filter((line) => !line.later),
+  ...lines.filter((line) => line.later),
+];
 
 const TOLD_MS = 20_000; // (her word comes when the line is in her record: she may be busy with the one before)
 const FILE_MS = 150_000; // (with a file she waits up to two minutes for it herself, core/attachments.py)
 const AGAIN_MS = 3_000; // (after a line that could not leave)
+const BEGINS_MS = 1_500; // (behind a line that waited for her: until then her answer to it has begun)
+const ENDS_MS = 3_000; // (her answer to a line they pressed Stop on has ended by then)
 const OLDER_MS = 5_000; // (a program of hers from before these receipts: that it has left is all there is to know)
 
 type Way = {
   send: (line: Unsent) => Promise<unknown>;
   /** Whether her program here says when a line is hers. */
   receipts: () => boolean;
+  /** Ends her turn. */
+  stop: () => void;
 };
 
 /** A folder, or a file moved or changed since it was picked: the browser gives no byte of it, so it can never leave. Read
@@ -29,27 +58,49 @@ const unreadable = async (files: File[]) => {
 };
 
 export class Outbox {
-  lines: Unsent[];
+  lines: Unsent[]; // (in the order they go)
+  /** The number of the line they sent last, wherever it stands. */
+  newest?: string;
   /** The list changed; `told`: the number of a line that is hers now; `lost`: files that can never leave. */
   onChange: (lines: Unsent[], told?: string, lost?: File[]) => void = () => {};
+  /** The numbers of the lines they pressed Stop on, until her answer to each has ended. */
+  readonly stopped = new Set<string>();
   private way?: Way;
   private round = 0; // (one stretch in which she is here: nothing of an earlier one counts)
   private leaving?: Unsent;
   private left = new Set<string>(); // (gone out in this stretch, her word not here yet)
+  private kept = new Set<string>(); // (those that waited for what she said, and have gone)
   private early = new Set<string>(); // (her word was quicker than the end of the sending)
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private waits = new Map<string, ReturnType<typeof setTimeout>>(); // (for her word about each line that has left)
   private rests = false;
+  private answering = false;
+  private begins = false; // (her answer to a line that waited is about to)
 
   constructor(lines: Unsent[] = []) {
     this.lines = lines;
   }
 
-  add(text: string, files: File[]) {
+  add(text: string, files: File[], beside?: string, later?: boolean) {
     const key = crypto.randomUUID().replaceAll('-', '');
-    this.lines = [...this.lines, { key, text, files, at: Date.now() }];
+    this.lines = inTurn([...this.lines, { key, text, files, at: Date.now(), beside, later }]);
+    this.newest = key;
     this.onChange(this.lines);
     void this.go();
+  }
+
+  /** Whether she thinks or answers now: until that is over a line for later waits. */
+  answers(now: boolean) {
+    this.answering = now;
+    if (!now) void this.go();
+  }
+
+  private next() {
+    const waits =
+      this.answering ||
+      this.begins ||
+      this.lines.some((one) => this.kept.has(one.key) && this.left.has(one.key));
+    return this.lines.find((one) => !this.left.has(one.key) && !(one.later && waits));
   }
 
   /** She is here, by this way; undefined: she is not, and every line waits. */
@@ -57,7 +108,7 @@ export class Outbox {
     this.round += 1;
     this.way = way;
     this.leaving = undefined;
-    this.rests = false;
+    this.rests = this.begins = false;
     this.left.clear();
     this.timers.forEach(clearTimeout);
     this.timers.clear();
@@ -72,9 +123,27 @@ export class Outbox {
       this.early.add(key);
       return this.mark(key, false);
     }
-    if (!this.lines.some((line) => line.key === key)) return;
-    this.lines = this.lines.filter((line) => line.key !== key);
+    const line = this.lines.find((one) => one.key === key);
+    if (!line) return;
+    if (this.kept.delete(key)) {
+      this.begins = true;
+      this.later(BEGINS_MS, () => (this.begins = false));
+    }
+    this.lines = this.lines.filter((one) => one !== line);
     this.onChange(this.lines, key);
+    if (!this.stopped.has(key)) return;
+    this.way?.stop(); // (her answer to it begins now)
+    setTimeout(() => {
+      this.stopped.delete(key); // (what she thinks of from here on is something else, or was not ended: it is shown)
+      this.onChange((this.lines = [...this.lines]));
+    }, ENDS_MS);
+  }
+
+  /** They pressed Stop while she is at a line that is not hers yet. She has no answer to end until it is: then this ends it. */
+  stop() {
+    atNow(this.lines).forEach((line) => this.stopped.add(line.key));
+    this.lines = this.lines.map((line) => ({ ...line, stopped: this.stopped.has(line.key) }));
+    this.onChange(this.lines);
   }
 
   /** Her word, said again and again: all of this line is with her, and she is at it. */
@@ -127,8 +196,15 @@ export class Outbox {
     if (!way || this.leaving || this.rests) return;
     // (one leaves after the other, so a later "cancel that" never overtakes; her word about each is not waited for)
     let line: Unsent | undefined;
-    while ((line = this.lines.find((one) => !this.left.has(one.key)))) {
+    while ((line = this.next())) {
       const { key } = line;
+      if (line.later) {
+        line = { ...line, later: false, at: Date.now() }; // (sent now: what was said elsewhere meanwhile stands above it)
+        const goes = (this.leaving = line);
+        this.kept.add(key);
+        this.lines = this.lines.map((one) => (one.key === key ? goes : one));
+        this.onChange(this.lines);
+      }
       this.leaving = line;
       const lost = line.files.length ? await unreadable(line.files) : [];
       if (lost.length && round === this.round) {
@@ -159,6 +235,13 @@ export class Outbox {
         if (!way.receipts()) this.later(OLDER_MS, () => way.receipts() || this.told(key));
         else this.waitFor(key);
       } else {
+        if (this.kept.delete(key)) {
+          // (not gone after all: it waits again until what she says is over)
+          this.lines = inTurn(
+            this.lines.map((one) => (one.key === key ? { ...one, later: true } : one))
+          );
+          this.onChange(this.lines);
+        }
         this.rests = true;
         return this.later(AGAIN_MS, () => (this.rests = false));
       }

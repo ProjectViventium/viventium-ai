@@ -282,6 +282,10 @@ CORTEX_ROLE = "One of Viventium's background cortices: it thinks about one turn 
 COORDINATING = ("codex-cli", "claude-code")  # (the AIs a conversation can be named on, patch 0030's own list less Grok)
 
 
+# Its program was ended from outside, by the Mac or by a person (typed by xPerfect from how it ended): no fault of the task,
+# and none of the account. The job goes on once by itself on the same Worker (brain/queen._fall_back).
+ENDED_OUTSIDE = "runtime_terminated"
+
 # xPerfect's own failure classes (typed, never read from text) that mean the route failed, not the task: a
 # sign-in, a limit, the provider or its model out of reach. Only these let a job run again on WORKER_FALLBACK;
 # a refusal, a cancel, a rejected request or a full context never do.
@@ -638,6 +642,7 @@ def approval_ask(call: dict, complete: bool, workspace: str = "") -> str:
     return f"I'd like to {_ASKED.get(wish, wish)}{f': {why}' if why else ''}{'' if why.endswith(('.', '!', '?', '…')) else '.'}"
 
 
+THEIR_FOLDERS = ("Documents", "Desktop", "Downloads")
 _TO_SAVE: dict[str, dict[str, str]] = {}  # Worker -> {a file a card asked to save whole: the SHA-256 of its text}
 
 
@@ -662,6 +667,77 @@ def _with_places(worker: str, names: list[str]) -> list[str]:
                 attachments.worker_file({"path": path, "sha256": digest})
                 places.setdefault(Path(path).name, []).append(path)
     return [told for name in names for told in places.get(name) or [name]]
+
+
+def _their_folders() -> tuple[list[Path], bool]:
+    """Their Documents, Desktop and Downloads and the folders right in them, and whether these are all of them. One macOS has
+    not let this app into is never listed (macOS would ask them), nor one that lies only in their cloud: it would be fetched, and
+    nothing was just saved there, for that fetches it too."""
+    from core import acquaint
+    allowed = acquaint._first_grants(None)
+    folders, whole = [Path.home() / name for name in THEIR_FOLDERS], allowed.issuperset(THEIR_FOLDERS)
+    for folder in [one for one in folders if one.name in allowed]:
+        try:
+            with os.scandir(folder) as entries:
+                for one in entries:
+                    if one.is_symlink():  # (to a folder of theirs elsewhere, it may be)
+                        whole = False
+                    elif not one.name.startswith(".") and one.is_dir(follow_symlinks=False):
+                        if not _only_in_cloud(one.stat(follow_symlinks=False)):
+                            folders.append(Path(one.path))
+        except OSError:
+            whole = False
+    return folders, whole
+
+
+def _only_in_cloud(stat_) -> bool:
+    return bool(getattr(stat_, "st_flags", 0) & 0x40000000)  # (SF_DATALESS: to read it is to fetch it)
+
+
+def _in_their_folder(file: Path, digest: str, theirs: tuple[list[Path], bool] | None = None) -> str | None:
+    """Where a file a Worker made in its workspace lies in a folder of theirs too (_their_folders), under its own name and
+    byte for byte: she names that place, and never doubts what is there. "" where it surely lies in none of these, so she
+    never swears to a place only claimed; None where that is not known, or another file lies there under that name."""
+    folders, sure = theirs or _their_folders()
+    for folder in folders:
+        path = folder / file.name
+        try:
+            there = path.lstat()
+        except OSError as error:
+            sure = sure and isinstance(error, FileNotFoundError)
+            continue
+        sure = False
+        with contextlib.suppress(OSError, ValueError):
+            if path != file and there.st_size == file.lstat().st_size and not _only_in_cloud(there):
+                attachments.worker_file({"path": str(path), "sha256": digest})
+                return str(path)
+    return "" if sure else None
+
+
+def place_of(ref: dict) -> str:
+    """Where an offered file lies for them, to be opened by a press. The place its run's record names comes first, as the file
+    is there now: they may have worked on it since. Then the offered file itself, and then the same bytes under its name in a
+    folder of theirs. The first two count under the name they pressed alone, and in a folder they see in the Finder: a change
+    of theirs in a Worker's own copy would be lost. "" where none does: it is downloaded."""
+    path = Path(ref["path"])
+    with contextlib.suppress(OSError, ValueError):
+        for place in (Path(ref.get("source") or path), path):
+            if place.name == path.name and _in_sight(place) and place.is_file():
+                return str(place)
+    return _in_their_folder(path, ref["sha256"]) or ""
+
+
+def _in_sight(path: Path) -> bool:
+    """In their home, in a folder the Finder shows: not in the Library or a hidden folder, where a change of theirs would be lost.
+    What a link leads to is judged as well: such a place too, or one in their cloud's own folder or on a disk of theirs."""
+    def shown(place: Path, home: Path, led: bool = False) -> bool:
+        parts = place.relative_to(home).parts if place.is_relative_to(home) else ()
+        if led and not parts and place.parts[1:2] == ("Volumes",):
+            parts = place.parts[2:]
+        if led and parts[:2] in (("Library", "CloudStorage"), ("Library", "Mobile Documents")):
+            parts = parts[2:]
+        return bool(parts) and parts[0] != "Library" and not any(part.startswith(".") for part in parts)
+    return shown(path, Path.home()) and shown(path.resolve(), Path.home().resolve(), led=True)
 
 
 def _command_reason(call: dict) -> str:
@@ -1319,15 +1395,16 @@ def over(goal: dict) -> bool:
     return goal.get("state") in DONE and not kept_for_room(goal)
 
 
-def _reported(turns: list[dict], *, answered: bool = True) -> set[str] | None:
-    """The runs named in answered results turns, or in all results turns when checking for a pending review.
-    None when one of those notices cannot be read."""
+def _reported(turns: list[dict], *, answered: bool = True, of: set[str] | None = None) -> set[str] | None:
+    """The runs named in answered results turns, or in all results turns when checking for a pending review. of: only
+    those of these goals (a notice can name other jobs too). None when one of those notices cannot be read."""
     runs: set[str] = set()
     for turn in turns:
         if turn.get("origin") != "worker_results" or (answered and not turn.get("response_json")):
             continue
         try:
-            runs |= {str(item["run_id"]) for item in json.loads(turn.get("message") or "")["items"]}
+            runs |= {str(item["run_id"]) for item in json.loads(turn.get("message") or "")["items"]
+                     if of is None or item.get("goal_id") is None or item["goal_id"] in of}
         except (ValueError, KeyError, TypeError):
             return None
     return runs
@@ -1439,11 +1516,19 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     # (with no report of the coordinator's, the Workers' own results stand: a job none of whose goals completed, one of
     # them failed, ended failed, never "completed" with no result)
     failed = [g for g in goals if g.get("state") in ("failed", "blocked")]
-    declined = {"failure_class": DECLINED} if failed and failed[-1].get("failure_class") == DECLINED else {}
+    ended = failed[-1].get("failure_class") if failed else ""
+    declined = {"failure_class": DECLINED} if ended == DECLINED else {}
+    # (its program ended from outside: known by its class and its run, so the job can go on once, Workers._follow_loop.
+    # Never where the coordinator sent it on already: two runs of it reported, the second one was its own)
+    outside = {}
+    if ended == ENDED_OUTSIDE:
+        ran = _reported(turns, of={g["goal_id"] for g in goals if g.get("goal_id")})
+        if ran is not None and len(ran) < 2:
+            outside = {"failure_class": ENDED_OUTSIDE, "run_id": failed[-1].get("control_run_id") or failed[-1].get("run_id") or ""}
     if goals and failed and not any(g.get("state") == "completed" for g in goals):
         # (its reason in a person's words when its Worker's run gave one, xPerfect's failure_user_message; else its class)
-        why = failed[-1].get("failure_user_message") or failed[-1].get("failure_class") or "failed"
-        stands = {"state": "failed", "error_text": f"its background work ended: {why}", **declined}
+        why = failed[-1].get("failure_user_message") or (ended != ENDED_OUTSIDE and ended) or "failed"
+        stands = {"state": "failed", "error_text": f"its background work ended: {why}", **declined, **outside}
     else:
         stands = {"state": "completed", "goals": goals, "output_text": ""}
     # (a goal the coordinator did in its own turn, coordinator_handle, carries that turn's run: the turn's answer is its
@@ -1460,7 +1545,8 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
     if goals and not reported:
         if quiet_since is None or (now or time.time()) - quiet_since < (REPORT_WAIT if wait is None else wait):
             return None  # the coordinator has not reported its Workers' results yet
-        return stands
+        # (its report is still out: it can wake later and send the work on itself, so nothing goes on beside it)
+        return stands if wait == 0 else {key: value for key, value in stands.items() if key not in outside}
     if goals and not last.get("response_json"):
         # Its Workers finished, and the coordinator's report of them failed (its own route down: a file
         # made on the backup was told as "failed"): the Workers' own results stand.
@@ -1471,9 +1557,9 @@ def settled(snap: dict, quiet_since: float | None = None, now: float | None = No
             # The shared reply also names other jobs. Keep only this job's failure and check its run before telling.
             return {**stands, "result_version": result_version(snap)}
         # (its report of Workers none of which completed and one failed: completed, its report its words, and marked,
-        # so her telling may give that it failed: told_what)
+        # so her telling may give that it failed: told_what. Ended from outside, it can still go on once by itself)
         return {"state": "completed", "output_text": reply,
-                **({"workers_failed": True, **declined} if stands["state"] == "failed" else {})}
+                **({"workers_failed": True, **declined, **outside} if stands["state"] == "failed" else {})}
     # (a turn that ended failed: its reason in a person's words when its run gave one, xPerfect's failure_user_message
     # beside its blocker, else the blocker; the class is the blocker's alone, never read from those words)
     stopped = last.get("blocker") == "cancelled"
@@ -2130,7 +2216,11 @@ class XPerfect:
             return []
         with attachments.worker_directory(workspace) as directory:
             identity = attachments.worker_directory_identity(directory)
-        files = []
+        files, theirs = [], None
+        # (what the record also names in another place, or could not take from there)
+        named = [item.get("source_path") for item in items if isinstance(item, dict)] \
+            + [item.get("name") for item in published.get("rejected") or [] if isinstance(item, dict)]
+        elsewhere = {Path(name).name for name in named if isinstance(name, str)}
         for item in items:
             name = item.get("path") if isinstance(item, dict) else None
             if not isinstance(name, str) or "\x00" in name:
@@ -2139,11 +2229,16 @@ class XPerfect:
             digest = item.get("sha256")
             if relative.parts and not relative.is_absolute() and ".." not in relative.parts \
                     and isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
-                # (where the file itself lies, when that entry is xPerfect's own copy of it: told to her, never read)
+                # (where the file itself lies, when that entry is xPerfect's own copy of it, or the Worker saved it there too:
+                # told to her, never read. "sought": made in the Worker's own folder, and looked for in theirs in vain)
                 source = item.get("source_path")
-                source = source if isinstance(source, str) and source.isprintable() and Path(source).is_absolute() else ""
+                own = source is None and relative.parts[0] != ".selected-output" and relative.name not in elsewhere \
+                    and not worker.get("workspace_root") and not _in_sight(workspace / relative)
+                source = source if isinstance(source, str) and source.isprintable() and Path(source).is_absolute() \
+                    else _in_their_folder(workspace / relative, digest, theirs := theirs or _their_folders())
                 files.append({"workspace": str(workspace), "workspace_identity": identity,
-                              "relative": relative.as_posix(), "sha256": digest, **({"source": source} if source else {})})
+                              "relative": relative.as_posix(), "sha256": digest,
+                              **({"source": source} if source else {"sought": True} if own and source == "" else {})})
         return files
 
     async def held(self, conversation: str, turn: str, blocker) -> bool:
@@ -2293,6 +2388,7 @@ class XPerfect:
                                        and isinstance(g.get("worker_id"), str) and g["worker_id"].strip()))
 
         failures, unread_since, quiet_since, waiting_now = 0, None, None, set()
+        unasked = None  # (since when its Worker's question could not be looked for)
         finished, moved = set(), set()  # (moved: what was seen of its runs between two looks, _until_look)
         closing: dict = {}  # (goals its coordinator only recorded: seen since when, asked to stop when: _close)
         under_check: frozenset = frozenset()  # (the runs its coordinator is checking now)
@@ -2358,8 +2454,12 @@ class XPerfect:
                 if goal.get("failure_class") in ROUTE_DOWN and goal.get("state") in ("queued", "claimed"):
                     return await self._route_down(goal["failure_class"], goal)
                 if goal.get("state") in ("failed", "blocked") and over(goal):
-                    failure = goal.get("failure_class") or (await self._call(
-                        "GET", f"/v1/coordinator/conversations/{conversation}/goals/{goal['goal_id']}/result?max_chars=200")).get("failure_class")
+                    if not (failure := goal.get("failure_class")):
+                        got = await self._call(
+                            "GET", f"/v1/coordinator/conversations/{conversation}/goals/{goal['goal_id']}/result?max_chars=200")
+                        if (failure := got.get("failure_class")) == ENDED_OUTSIDE:  # (settled reads it from its goal)
+                            goal.update(failure_class=failure, failure_user_message=goal.get("failure_user_message")
+                                        or got.get("failure_user_message"))
                     if failure in ROUTE_DOWN:
                         return await self._route_down(failure, goal)
                     if failure == "provider_request_rejected" and (down := await self._forbidden(goal)):
@@ -2367,7 +2467,15 @@ class XPerfect:
                     if failure == "native_input_expired":
                         return {"state": "failed", "failure_class": failure, "error_text": GROK_APPROVAL_EXPIRED}
                 if grok_worker and goal.get("worker_id") == grok_worker and goal.get("state") == "running":
-                    if offer := await self._grok_approval(conversation, goal, seen_approval, held_open):
+                    try:
+                        offer, unasked = await self._grok_approval(conversation, goal, seen_approval, held_open), None
+                    except (httpx.HTTPError, RuntimeError) as e:  # (one look not answered: the next asks again, as for a job)
+                        if isinstance(e, httpx.HTTPStatusError) and e.response.status_code < 500 and e.response.status_code != 429:
+                            raise  # (refused, and it will be the next time too)
+                        offer, unasked = None, unasked or time.monotonic()
+                        if time.monotonic() - unasked > 60:
+                            raise Unreachable(f"xPerfect did not answer for a minute ({type(e).__name__})") from e
+                    if offer:
                         return offer
             ended = {(g.get("goal_id"), g.get("run_id"), g.get("active_attempt_id")) for g in goals} if all(
                 over(g) for g in goals) else set()
@@ -2387,6 +2495,9 @@ class XPerfect:
                     outcome = {"state": "completed", "output_text": "",
                                "goals": [g for g in goals if g.get("state") == "completed" and g.get("run_id")],
                                **({"workers_failed": True} if outcome.get("workers_failed") else {})}
+                if goal_id and self.reporting and not own_words and outcome.get("failure_class") == ENDED_OUTSIDE:
+                    # (a follow-up's report is not waited for: her coordinator can still send it on, never two at once)
+                    outcome = {key: value for key, value in outcome.items() if key not in ("failure_class", "run_id")}
                 if outcome["state"] == "completed" and NAMED.search(outcome.get("output_text") or ""):
                     try:
                         placed = await self._placed(conversation, outcome["output_text"], snap, wait=(
@@ -2629,8 +2740,8 @@ class XPerfect:
         except (httpx.HTTPError, RuntimeError) as e:
             if strict:
                 raise
-            return (text + f"\n(the rest of its result could not be read: {str(e)[:120]})" if text
-                    else f"(its result could not be read: {str(e)[:120]})")
+            log.info("a result could not be read: %s", str(e)[:200])  # (why is no word to a person)
+            return text + "\n(the rest of its result could not be read)" if text else "(its result could not be read)"
 
     async def stop(self, conversation: str, *, run_id: str = "") -> dict | None:
         """Request stop and return the snapshot only once the coordinator and its Workers cannot act. A job on her one

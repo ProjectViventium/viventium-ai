@@ -274,7 +274,7 @@ export function Soulface({
     const timer = window.setTimeout(() => setCue(undefined), 1100);
     return () => window.clearTimeout(timer);
   }, [active, cue]);
-  const { isSending, files, accepted, notice } = useConversationDraft();
+  const { isLeaving, files, accepted, notice } = useConversationDraft();
   const [body, , art] = useSoulBody();
   const report = useOrbitReport();
   const [activity, setActivity] = useState('present');
@@ -294,7 +294,7 @@ export function Soulface({
         talking: call ? call.live : talking,
         mode: call?.mode ?? mode,
         speaker: call ? call.output > 0 : speaker,
-        sending: joined && isSending, // (what waits for her to come is not on its way)
+        sending: joined && isLeaving, // (what waits for her to come is not on its way)
         attaching: files.length > 0,
         workload,
       },
@@ -373,7 +373,7 @@ export function Soulface({
     mode,
     talking,
     speaker,
-    isSending,
+    isLeaving,
     workload,
     microphoneTrack?.track,
     audioTrack?.publication?.track,

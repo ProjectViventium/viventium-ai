@@ -9,7 +9,18 @@ type Item = Install & { cannot?: string };
 // Something this Mac does not have yet (a photo, video or language model; a provider's own tool): one click gets
 // it. While it comes, a thin line, a percent and a few plain words; if it stops, why, and "Try again". The work
 // itself is a quiet helper on this Mac (settings/install.py), so it goes on if this page is closed.
-export function Install({ item, quiet = true }: { item?: Item | null; quiet?: boolean }) {
+// ask: what the press is for, when getting it is only the first half of it (a sign-in); onAsk hears the press.
+export function Install({
+  item,
+  quiet = true,
+  ask,
+  onAsk,
+}: {
+  item?: Item | null;
+  quiet?: boolean;
+  ask?: string;
+  onAsk?: () => void;
+}) {
   const [asked, setAsked] = useState(false);
   const [why, setWhy] = useState('');
   if (!item) return null;
@@ -21,7 +32,7 @@ export function Install({ item, quiet = true }: { item?: Item | null; quiet?: bo
     if (!saved.ok) {
       setAsked(false);
       setWhy(saved.why || 'That could not be started.');
-    }
+    } else onAsk?.();
     window.dispatchEvent(new Event('vs-look')); // the page looks again now, and keeps looking while it installs
   };
   const starting = asked && item.state !== 'running' && item.state !== 'failed' && !why;
@@ -63,14 +74,12 @@ export function Install({ item, quiet = true }: { item?: Item | null; quiet?: bo
         type="button"
         className="vs-act"
         data-quiet={quiet}
-        aria-label={`Install ${item.name}`}
+        aria-label={ask ? `${ask}, ${item.name} is installed first` : `Install ${item.name}`}
         onClick={start}
       >
         {failed
           ? 'Try again'
-          : item.size_gb
-            ? `Install · ${item.size_gb} GB`
-            : `Install ${item.name}`}
+          : ask || (item.size_gb ? `Install · ${item.size_gb} GB` : `Install ${item.name}`)}
       </button>
     </span>
   );

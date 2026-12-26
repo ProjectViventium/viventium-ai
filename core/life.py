@@ -498,34 +498,67 @@ def placed(passage: dict) -> tuple[str, int | None]:
     lines = _file_lines(passage.get("path", ""))
     if lines is None:
         return ("gone", None)
-    text = passage.get("text", "")
-    hits = [n for n, line in enumerate(lines, 1) if _same(line, text)]
+    return _place(passage, _positions(lines))
+
+
+def _positions(lines: list[str]) -> dict[str, list[int]]:
+    """All occurrences, in order, with the same whitespace rule as _same. Only for this read of this file."""
+    def made():
+        index = {}
+        for n, line in enumerate(lines, 1):
+            index.setdefault(" ".join(line.split()), []).append(n)
+        return lines, index  # keep the list alive: its id cannot be reused in this pass
+    return _once(("positions", id(lines)), made)[1]
+
+
+def _place(passage: dict, index: dict[str, list[int]]) -> tuple[str, int | None]:
+    hits = index.get(" ".join((passage.get("text") or "").split()), [])
     saved, nth, of = int(passage.get("line") or 0), passage.get("nth"), passage.get("of")
-    if saved in hits:
+    at = bisect.bisect_left(hits, saved)
+    if at < len(hits) and hits[at] == saved:
         return ("exact", saved)
     if hits and of and len(hits) == of and nth and 1 <= nth <= of:
         return ("exact", hits[nth - 1])
     if hits and (not of or len(hits) > of):
-        return ("exact", min(hits, key=lambda n: (abs(n - saved), n)))
+        nearest = hits[max(0, at - 1):at + 1]
+        return ("exact", min(nearest, key=lambda n: (abs(n - saved), n)))
     return ("moved", None)
 
 
-def _names(change: dict, path: str, line: str, number: int | None = None) -> bool:
-    """Whether a change is about this line (number: its line in the file, when known) of this Life file: the passage it
-    names, at its place now (placed); a named passage edited since: a line of the same file holding the change's words."""
-    for p in change.get("passages", []):
-        if p.get("path") != path:
-            continue
-        how, at = placed(p)
-        if how == "exact" and (number == at if number is not None else _same(p.get("text", ""), line)):
-            return True
-        if how == "moved" and holds(line, change.get("words", "")):
-            return True
-    if change.get("carry") and kind_of(path) == "summary" and all(p.get("path") != path for p in change.get("passages", [])):
-        older, rows = _stood(path)  # (a summary of hers written again from a stretch the change was carried onto)
-        if not older and rows & {ref.get("row") for ref in change["carry"] if isinstance(ref, dict)}:
-            return any(holds(line, words) for words in carry_words(change))
-    return False
+def line_changes(path: str, lines: list[str], changes: list[dict], first: int | None = 1, *,
+                 whole: bool = False) -> dict[int, list[dict]]:
+    """Resolve a numbered stretch once, in ledger order. For a whole file use exactly the lines being drawn:
+    even a concurrent replacement must not move a forget from the copy we read to a different line."""
+    by_line: dict[int, list[dict]] = {}
+    index = excerpt = None
+    for change in changes:
+        named = [p for p in change.get("passages", []) if p.get("path") == path]
+        numbers, words = set(), []
+        if named:
+            if index is None:
+                source_lines = lines if whole else _file_lines(path)
+                if source_lines is None:
+                    continue
+                index = _positions(source_lines)
+            for p in named:
+                _, n = _place(p, index)
+                if n is not None and first is None:
+                    if excerpt is None:
+                        excerpt = _positions(lines)
+                    numbers.update(excerpt.get(" ".join((p.get("text") or "").split()), []))
+                elif n is not None:
+                    numbers.add(n)
+                elif change.get("words"):
+                    words = [change["words"]]
+        elif change.get("carry") and kind_of(path) == "summary":
+            older, rows = _stood(path)
+            if not older and any(ref.get("row") in rows for ref in change["carry"] if isinstance(ref, dict)):
+                words = carry_words(change)
+        if words:  # an edited passage or a summary written again, never a guess at a line number
+            numbers.update(n for n, line in enumerate(lines, 1 if first is None else first) if any(holds(line, w) for w in words))
+        for n in numbers:
+            by_line.setdefault(n, []).append(change)
+    return by_line
 
 
 def carry_words(change: dict) -> list[str]:
@@ -690,6 +723,26 @@ def row_now(row: int, text: str | None = None, changes: list[dict] | None = None
     return tagged(out, fixes[-1]) if fixes else out
 
 
+def own_now(row: int, changes: list[dict] | None = None) -> str:
+    """What the person said themself in a message of the record, as it stands now: all of it (row_now), or, where they also
+    passed words on (forwarded, quoted), only their own pieces (its "own", core/relationship.append), without what a forget
+    took from them, a correction first. A line of theirs that no longer stands in the message is not here either."""
+    changes = in_force() if changes is None else row_changes(changes)
+    now, source = row_now(row, changes=changes), changes.record[row - 1] if 0 < row <= len(changes.record) else None
+    if not now.strip() or not source or "own" not in source:
+        return now
+    own, whole = "\n".join(source["own"]), str(source.get("text") or "")
+    for change in changes.by_row.get(row, []):
+        if change["kind"] == "forget":
+            whole, words = _drop(whole, change.get("words", "")) or "", change.get("words", "")
+            if holds(" ".join(own.split()), " ".join(words.split())):
+                own = _drop(own, words) or ""
+    whole = " ".join(whole.split())  # (a forget across lines leaves them one: compared by their words)
+    own = "\n".join(line for line in own.split("\n") if " ".join(line.split()) in whole)
+    fixes = [c for c in changes.by_row.get(row, []) if c["kind"] == "correct"]
+    return tagged(own, fixes[-1]) if fixes and own.strip() else own
+
+
 # What a reader shows before a line, never cut: the correction (what is true now) and a part left out. A line read with
 # its correction after it lost the correction to any shortening (a 307-character line came back with
 # the old town, without the correction naming the new one).
@@ -786,12 +839,18 @@ def units(text: str) -> list[str]:
     return out + ([open_unit] if open_unit is not None else [])
 
 
-def latest_fix(changes: list[dict], about) -> dict | None:
-    """The correction that holds for a passage: the newest one naming it (a later correction of the same passage, or of
-    an earlier correction by its id, holds over it; never one that merely shares words: one person's
-    correction had become another's)."""
-    fixes = [c for c in changes if c["kind"] == "correct" and about(c)]
-    return fixes[-1] if fixes else None
+def changed_line(line: str, named: list[dict]) -> tuple[str | None, dict | None]:
+    """The surviving words and latest correction, for just the changes naming this line."""
+    fix = None
+    for change in named:
+        if change["kind"] == "correct":
+            fix = change
+        elif change["kind"] == "forget":
+            words = change.get("words", "")
+            line = without(line, words) if words and holds(line, words) else None
+            if line is None:
+                return None, None
+    return line, fix
 
 
 def current(text: str, made: float = 0.0, changes: list[dict] | None = None, path: str = "",
@@ -817,17 +876,13 @@ def current(text: str, made: float = 0.0, changes: list[dict] | None = None, pat
     if not path:
         return text  # (a conversation message goes by its row: row_now, current_rows)
     out = []
-    for i, line in enumerate(text.split("\n")):
-        read, number = line, (first + i if first is not None else None)  # (matched to the line as read)
-        about = lambda c: _names(c, path, read, number)  # noqa: E731
-        for change in [c for c in changes if c["kind"] == "forget" and about(c)]:
-            words = change.get("words", "")
-            line = without(line, words) if words and holds(line, words) else None
-            if line is None:
-                break
+    lines = text.split("\n")
+    by_line = line_changes(path, lines, changes, first)
+    for n, line in enumerate(lines, 1 if first is None else first):
+        line, fix = changed_line(line, by_line.get(n, []))
         if line is None:
             continue
-        if fix := latest_fix(changes, about):
+        if fix:
             line = tagged(line, fix)
         out.append(line)
     return "\n".join(out)
@@ -931,9 +986,10 @@ def current_rows(rows: list[dict], keep_gone: bool = False) -> list[dict]:
         stale = row.get("digest") and not changes.matches(row)
         text = "" if stale else row_now(int(row["row"]), str(row.get("text") or ""), changes)
         if text.strip():
-            out.append({**row, "text": text})
+            out.append({**row, "text": text, **({"own": list(filter(None, [own_now(int(row["row"]), changes)]))}
+                                                 if "own" in row else {})})
         elif keep_gone:
-            out.append({**{k: v for k, v in row.items() if k not in ("files", "whole")},
+            out.append({**{k: v for k, v in row.items() if k not in ("files", "whole", "own")},
                         "text": LEFT_OUT, "left_out": True})
     return out
 
@@ -973,7 +1029,8 @@ def record_now(whose: str = "") -> Path:
             out_lines.append(json.dumps({"text": ""}))  # (a line that cannot be read is not passed on)
             continue
         text = row_now(n, str(row.get("text") or ""), changes) if changes else str(row.get("text") or "")
-        out_lines.append(json.dumps({**row, "text": text} if text.strip() else {
+        # (never "own", their own pieces as first said: what was forgotten would stand there still. The text has its marks)
+        out_lines.append(json.dumps({**{k: v for k, v in row.items() if k != "own"}, "text": text} if text.strip() else {
             **{k: row[k] for k in ("t", "role", "channel", "call_id") if k in row}, "text": ""}))
     from core import state
     temp = out.with_suffix(f".{os.getpid()}.tmp")
@@ -3714,8 +3771,14 @@ def _summaries() -> list[Path]:
     def walk() -> list[Path]:
         if not folder or not folder.is_dir():
             return []
-        return sorted(p for p in folder.rglob("*.md") if kind_of(str(p.relative_to(root))) == "summary")
+        return sorted(p for p in folder.rglob("*.md") if kind_of(_below(p, root)) == "summary")
     return _once(("summaries", str(folder)), walk)
+
+
+def _below(path: Path, root: Path) -> str:
+    """The place in Life of a path a walk of it gave: Path.relative_to's answer, cut from its text. (Asked for each summary
+    before each reply, relative_to itself took most of that look, and it grew with their number.)"""
+    return str(path)[len(str(root)) + 1:]
 
 
 def _file_text(path: Path) -> str:
@@ -3899,7 +3962,8 @@ def file_named(name: str) -> str | None:
     if not m or not root:
         return None
     date, short = m.group(1), m.group(2).lower()
-    found = [rel for p in _summaries() if _short_id(rel := str(p.relative_to(root))).startswith(short)]
+    ids = _once(("summary ids", str(root)), lambda: [(_short_id(rel := _below(p, root)), rel) for p in _summaries()])
+    found = [rel for its, rel in ids if its.startswith(short)]
     if len(found) > 1 and date:
         found = [rel for rel in found if source(rel, root)["date"] == date]
     return found[0] if len(found) == 1 else None
@@ -4069,15 +4133,22 @@ def _current_lines(root: Path, path: Path, lines: list[tuple[int, str]], changes
     return out
 
 
-def marked(text: str, rel: str, changes: list[dict], gone: str = "", part: str = "") -> str:
+def marked(text: str | list[str], rel: str, changes: list[dict], gone: str = "", part: str = "") -> str:
     """A Life file's text as it stands now (current, line by line), a line a forget took out said where it was
     (`gone`, after its list mark) and a line it took part of said after what is left of it (`part`): what the memory
     page shows of a summary, so a fact he asked not to bring up is never mistaken for one that was never said. Raises
     Unreadable."""
-    forgets, out = [c for c in changes if c["kind"] == "forget"], []
-    for n, line in enumerate(text.split("\n"), 1):
-        now = current(line, 0.0, changes, rel, first=n)
-        if forgets and current(line, 0.0, forgets, rel, first=n).strip() != line.strip():
+    if kind_of(rel) == "summary":
+        if issue := source(rel).get("unreadable"):
+            return f"This summary cannot be read: {issue}."
+    lines, out = text.split("\n") if isinstance(text, str) else text, []
+    by_line = line_changes(rel, lines, changes, whole=True)
+    for n, line in enumerate(lines, 1):
+        if line.startswith(("- **row digests:**", "- **rows:**")):
+            continue
+        left, fix = changed_line(line, by_line.get(n, []))
+        now = tagged(left, fix) if left is not None and fix else left or ""
+        if left is None or left.strip() != line.strip():
             lead = LEAD.match(line).group(0)
             now = lead + (gone or LEFT_OUT) if not now.strip() else f"{now} {part or PART_LEFT_OUT}"
         if now.strip() or not line.strip():
@@ -4490,13 +4561,17 @@ def related_hits(text: str) -> list[tuple[str, str]]:
     if not dirs:  # (ripgrep given no folder reads its input, and waited out SEARCH_WAIT on every turn)
         return []
     hits: dict[str, set[str]] = {}
-    for word in words:
-        try:
-            found = rg(["-i", "-l", "--fixed-strings", word, *dirs]).split("\n")
-        except Unreadable:
-            return []  # (her per-turn note, unasked: none this turn rather than a wait)
-        for path in filter(None, found):
-            hits.setdefault(path, set()).add(word)
+    # One search for all the words, each match told with its file: her reply waits for this, and a search for each word,
+    # one after another, took longer with every summary. The longest word first, or "gardener" is told as "garden".
+    asked = [part for word in sorted(words, key=len, reverse=True) for part in ("-e", word)]
+    try:
+        found = rg(["-i", "-o", "--null", "--no-line-number", "--with-filename", "--fixed-strings", *asked, *dirs])
+    except Unreadable:
+        return []  # (her per-turn note, unasked: none this turn rather than a wait)
+    for match in found.split("\n"):
+        path, _, held = match.partition("\0")
+        if held:
+            hits.setdefault(path, set()).update(word for word in words if word in held.lower())
     with one_pass():
         changes = in_force()
         gone = skipped(changes)
@@ -4799,6 +4874,10 @@ def _who(turn: dict) -> str:
     """Who said a line, as the summary's model is told: words only heard (Quiet, Listen) may be someone else's."""
     if turn.get("heard"):
         return "heard nearby (maybe not said to Viventium, maybe someone else)"
+    if turn.get("notice"):
+        return "a notice the app showed them"
+    if "own" in turn:
+        return "user (lines that begin with > are words they only passed on, forwarded or quoted)"
     return turn["role"]
 
 

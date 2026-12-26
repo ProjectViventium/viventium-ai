@@ -386,6 +386,8 @@ def first_use(*, route: str, granted=None, limit: int = 12, seconds: float = .25
                    route=route, size=identity[2], mtime=stamp)
         while len(_FIRST_TICKETS) >= 64:
             _FIRST_TICKETS.pop(next(iter(_FIRST_TICKETS)), None)
+        if report is not None and route == GROK:
+            report.setdefault("numbers", {})[key] = identity[1]  # inode for the Worker, never a file name
         _FIRST_TICKETS[key] = (started + FIRST_HOLDS, row.copy(), base, names, chain, identity, granted, os.getpid())
         rows.append(row)
     return rows
@@ -563,7 +565,7 @@ def holds_secret(text: str) -> bool:
 
 
 def _first_reader(route: str) -> bool:
-    """Who may be given the first look's notes: the reader on this Mac; or her own Grok, only where no other AI can read now
+    """Who may be given the first look's notes: the reader on this Mac; or her own chat under the conditions of setup
     (brain/first_look.alone, looked at each time: listed, read and sent, and before a line is kept)."""
     if route != GROK:
         return route == MAC

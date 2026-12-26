@@ -1624,7 +1624,7 @@ class Subconscious:
         event = fields.get("event")
         if event == "cortex":
             _remember(fields["id"], {k: v for k, v in fields.items()
-                                     if k in ("state", "ms", "where", "effort", "how", "words", "why", "chose", "route")})
+                                     if k in ("state", "ms", "where", "effort", "how", "words", "made_of", "why", "chose", "route")})
         elif event in ("coordinator", "round"):
             _remember(event, {k: v for k, v in fields.items()
                               if k in ("ms", "where", "effort", "how", "picked", "always", "asked", "chose", "route",
@@ -1980,7 +1980,8 @@ class Subconscious:
                 judging()  # (its searches are written: from here it finishes, whatever they say next)
             if how != "ok" or not looks:  # (nothing to look for ends the look: no finds, no second call)
                 self.record("subconscious", event="cortex", state="nothing" if how == "ok" else "failed", how=how,
-                            why="nothing to look for" if how == "ok" else "its question of what to look for failed",
+                            why="nothing to look for" if how == "ok" else "this Mac was too slow, nothing was asked"
+                            if how == "too_slow" else "its question of what to look for failed",
                             ms=round((time.monotonic() - began) * 1000), calls=calls, **fields,
                             **({"usage": ran0["usage"]} if ran0.get("usage") else {}), **failed_before(before, ran0))
                 return None
@@ -2045,6 +2046,11 @@ class Subconscious:
                       **({"owned": True} if ran.get("owned") else {}), **({"unframed": ran["unframed"]} if ran.get("unframed") else {}),
                       **({"room_ms": ran["room_ms"]} if "room_ms" in ran else {}),
                       **failed_before(before, ran0, ran))
+        # (a message it found is one of the rows it is made from: a forget of it since takes the thought back, here and from
+        # every page that shows its words: core/last_lines.quotable)
+        refs = read.get("refs", []) + [f["ref"] for f in (found or []) if isinstance(f.get("ref"), dict)] + rows
+        if words:
+            fields["made_of"] = sorted({ref["row"] for ref in refs if ref})
         self.record("subconscious", event="cortex", state="thought" if words else "nothing" if how == "ok" else "failed",
                     how=how, ms=ms, words=words[:300], calls=calls, **({"finds": len(found)} if found else {}), **fields, **({"usage": ran["usage"]} if ran.get("usage") else {}),
                     **({"why": "its thought named none of its finds", "unfound": unfound[:300]} if unfound else {}),
@@ -2066,8 +2072,6 @@ class Subconscious:
         if words and given:  # (by passage: what it was shown of a file, never the whole file)
             self.shown.update(key for f in given for key in f.get("keys") or [f["path"]])
         from core import brain_trace
-        # (a message it found is one of the rows it is made from: a forget of it since takes the thought back)
-        refs = read.get("refs", []) + [f["ref"] for f in (found or []) if isinstance(f.get("ref"), dict)] + rows
         return Thought(cortex["id"], cortex["name"], words, bool(cortex["linked"]), ms, fields["where"], turn.number,
                        refs=refs, turn_id=brain_trace.current.get()) if words else None
 

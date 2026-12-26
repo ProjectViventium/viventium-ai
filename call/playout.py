@@ -17,13 +17,25 @@ from livekit.agents.voice import io
 
 
 def resumes_call(history, now):
-    """A new room can still be the same conversation: their last exchange, typed, on Telegram or spoken, in any room,
-    inside Life's pause boundary. One continuous relationship across channels, so it goes on without a greeting."""
+    """A new room can still be the same conversation: their last words, typed, on Telegram or spoken, in any room, or hers
+    in a call, inside Life's pause boundary. One continuous relationship across channels, so it goes on without a greeting.
+    What she sends them unasked (a reminder, a result) is no talk; before they ever said a word all of hers is (her very
+    first hello). Her line written on a return is the next call's hello while it stands (brain/greeting.py); one that came
+    there within the pause and holds no more (its work has ended since) was that hello: no second is said behind it."""
     from core import life
 
-    return any(row.get("role") in ("assistant", "user")
-               and isinstance(row.get("t"), (int, float)) and 0 <= now - row["t"] < life.CHAT_PAUSE
-               for row in reversed(history))
+    from brain import greeting
+
+    def lately(t):
+        return isinstance(t, (int, float)) and 0 <= now - t < life.CHAT_PAUSE
+    met = any(row.get("role") == "user" or row.get("earlier") for row in history)  # (earlier: older ones are not carried)
+    if lately(greeting.heard()) or any(
+            lately(row.get("t")) and not row.get("opener")
+            and (row.get("role") == "user" or row.get("role") == "assistant" and (row.get("channel") == "call" or not met))
+            for row in reversed(history)):
+        return True
+    line = greeting.opener(history)
+    return line is not None and lately(line.get("t")) and not (greeting.waits() and greeting.kept())
 
 
 def visible(rows):

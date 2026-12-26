@@ -22,7 +22,7 @@ elif action == "first-run-key":  # the native window, before the page is running
         if service.speaks_with(name, os.environ):
             print("voice")  # (the window starts her again behind it: her agent took its keys when it started)
 elif action == "setup-accounts":
-    print(json.dumps(service.setup_accounts(os.environ)))
+    print(json.dumps(service.setup_accounts(os.environ, switches=True)))  # (the setup window's own look: its switches)
 elif action == "setup-connect":
     if sys.argv[3:] not in ([], ["--another"]) or len(sys.argv) < 3:
         sys.exit(1)

@@ -1,9 +1,10 @@
 'use client';
 
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { ChevronRight } from 'lucide-react';
 import { Expand, Pane, Segmented, Switch } from '../components/glass';
 import { Open, Prompt, Sheet, Sign, Thinking, Who, workers } from '../components/mind';
+import { useOnPhone } from '../components/on-phone';
 import { type Reminder, type Routine, type Run, type Scheduling, useKept } from '../lib/kept';
 import { useSettings } from '../lib/use-settings';
 
@@ -55,6 +56,8 @@ const moment = (iso: string, zone?: string) =>
 // Mac wherever it is.
 const zoned = (zone?: string) =>
   known(zone) ? ` · ${zone!.split('/').pop()!.replace(/_/g, ' ')} time` : '';
+const elsewhere = (zone?: string) =>
+  zone === Intl.DateTimeFormat().resolvedOptions().timeZone ? '' : zoned(zone);
 function when(item: Reminder) {
   const d = new Date(item.when);
   const at = `${clock(d, item.zone)}${zoned(item.zone)}`;
@@ -279,22 +282,38 @@ function Yours({
   );
 }
 
+// How often one can come, as settings/scheduling.py has it: the form stands before anything is read.
+const REPEATS: Scheduling['repeats'] = [
+  { id: '', name: 'Once' },
+  { id: 'daily', name: 'Every day' },
+  { id: 'weekdays', name: 'Weekdays' },
+  { id: 'weekly', name: 'Every week' },
+];
+
 function Add({
-  state,
+  repeats,
+  zone,
   save,
 }: {
-  state: Scheduling;
+  repeats: Scheduling['repeats'];
+  zone?: string; // its Mac's, as a phone is told it
   save: ReturnType<typeof useKept<Scheduling>>['save'];
 }) {
+  const phone = !!useOnPhone();
   const [what, setWhat] = useState('');
   const [at, setAt] = useState('');
+  const [typed, setTyped] = useState(false); // (a time half set by hand has no value yet)
   const [repeat, setRepeat] = useState('');
   const add = async () => {
     if (!what.trim() || !at) return;
-    const answer = await save({ add: { what: what.trim(), when: at, repeat } });
+    const when = phone ? new Date(at).toISOString() : at; // (a phone can be in another time zone than its Mac:
+    const here = Intl.DateTimeFormat().resolvedOptions().timeZone; // what comes round keeps the phone's own days there)
+    const away = phone && repeat && zone && zone !== here ? { zone: here } : {};
+    const answer = await save({ add: { what: what.trim(), when, repeat, ...away } });
     if (answer.ok) {
       setWhat('');
       setAt('');
+      setTyped(false);
       setRepeat('');
     }
   };
@@ -307,18 +326,24 @@ function Add({
       }}
     >
       <div className="vsx-addrow-when">
-        <input
-          className="vs-input"
-          type="datetime-local"
-          aria-label="When"
-          value={at}
-          onChange={(e) => setAt(e.target.value)}
-        />
+        {/* (empty, it says its word, as the box under it: a browser draws the time it is now there, as if it were set) */}
+        <span className="vsx-when">
+          <input
+            className="vs-input"
+            type="datetime-local"
+            aria-label="When"
+            data-empty={(!at && !typed) || undefined}
+            value={at}
+            onKeyDown={(e) => (e.key.length === 1 || e.key.startsWith('Arrow')) && setTyped(true)}
+            onChange={(e) => setAt(e.target.value)}
+          />
+          <span aria-hidden="true">When</span>
+        </span>
         <Segmented
           label="How often"
           size="sm"
           value={repeat || 'once'}
-          options={state.repeats.map((r) => ({ id: r.id || 'once', name: r.name }))}
+          options={repeats.map((r) => ({ id: r.id || 'once', name: r.name }))}
           onChange={(id) => setRepeat(id === 'once' ? '' : id)}
         />
       </div>
@@ -330,9 +355,15 @@ function Add({
         maxLength={2000}
         onChange={(e) => setWhat(e.target.value)}
       />
-      <button type="submit" className="vs-act" disabled={!what.trim() || !at}>
-        Add
-      </button>
+      <div className="vsx-addrow-end">
+        {/* (what is still missing once the rest is there, also of a time only half set) */}
+        <span className="vs-hint" role="status">
+          {what.trim() && !at ? 'Pick a day and a time.' : ''}
+        </span>
+        <button type="submit" className="vs-act" disabled={!what.trim() || !at}>
+          Add
+        </button>
+      </div>
     </form>
   );
 }
@@ -341,7 +372,9 @@ function BuiltIn({
   routine,
   save,
   settings,
+  elsewhere,
 }: {
+  elsewhere: string; // (its hours are its Mac's: said on a phone in another zone)
   routine: Routine;
   save: ReturnType<typeof useKept<Scheduling>>['save'];
   settings: NonNullable<ReturnType<typeof useSettings>['settings']>;
@@ -441,7 +474,7 @@ function BuiltIn({
                 />
               </span>
               <span className="vsx-set">
-                <span className="vsx-lab">Awake hours</span>
+                <span className="vsx-lab">Awake hours{elsewhere}</span>
                 <span className="vsx-times">
                   {time('awake_from', 'Awake from')}
                   <span className="vs-hint">to</span>
@@ -451,14 +484,14 @@ function BuiltIn({
             </>
           ) : (
             <span className="vsx-set">
-              <span className="vsx-lab">Every night at</span>
+              <span className="vsx-lab">Every night at{elsewhere}</span>
               <span className="vsx-times">{time('at', `${routine.name} every night at`)}</span>
             </span>
           )}
           {routine.runs_on === 'mind' ? (
             <span className="vsx-set">
               <span className="vsx-lab">Runs on</span>
-              <span className="vsx-plain">The conscious mind itself, so it is one voice</span>
+              <span className="vsx-plain">The model you talk with in Chat</span>
             </span>
           ) : (
             <>
@@ -478,7 +511,7 @@ function BuiltIn({
             </>
           )}
         </div>
-        <Open title="What it is told when it wakes">
+        <Open title="Its instructions">
           <div className="vsx-box vsx-opened">
             <Prompt
               label={`What ${routine.name} is told`}
@@ -505,7 +538,7 @@ function BuiltIn({
                 </tbody>
               </table>
             ) : (
-              <p className="vs-hint vsx-opened">It has not come round yet.</p>
+              <p className="vs-hint vsx-opened">Nothing yet.</p>
             )}
           </Open>
         )}
@@ -514,63 +547,93 @@ function BuiltIn({
   );
 }
 
+// How tall the list of yours stood, and whether any came earlier, kept in this browser (never what they say): until they are
+// read again their place is as tall as they were, so nothing under them moves when they come.
+const PLACE = 'viventium.scheduling';
+function usePlace(state: Scheduling | null) {
+  const list = useRef<HTMLDivElement>(null);
+  const [place, setPlace] = useState({ tall: 0, earlier: false });
+  useLayoutEffect(() => {
+    try {
+      if (state) {
+        const now = { tall: list.current?.offsetHeight ?? 0, earlier: state.earlier.length > 0 };
+        window.localStorage.setItem(PLACE, JSON.stringify(now));
+      } else {
+        const was = JSON.parse(window.localStorage.getItem(PLACE) ?? '{}');
+        setPlace({ tall: Math.min(Number(was.tall) || 0, 4000), earlier: was.earlier === true });
+      }
+    } catch {
+      /* (one line's place, then) */
+    }
+  }, [state]);
+  return { ...place, list };
+}
+
 export default function SchedulingPage() {
-  const { settings } = useSettings();
+  const phone = useOnPhone();
+  const { settings } = useSettings(!!phone, phone?.offline, phone?.covered);
   const { state, save, notice, saved } = useKept<Scheduling>('scheduling');
+  const place = usePlace(state);
   return (
     <Sheet
       title="Scheduling"
-      lede="What Viventium AI does at a set time. Yours on top. What it does by itself, to stay aware and to remember, below."
+      lede="What Viventium AI does at a set time: yours first, then what it does by itself."
       notice={notice}
       saved={saved}
     >
-      {settings && state && (
-        <>
-          <Pane
-            title="Yours"
-            aside={
-              <span className="vs-hint">Or just say it: “remind me at 5 to call the dentist”.</span>
-            }
-          >
-            {state.yours.length ? (
-              <div className="vsx-rows">
-                {state.yours.map((item) => (
-                  <Yours key={item.id} item={item} save={save} />
+      <Pane
+        title="Yours"
+        aside={
+          <span className="vs-hint">Or just say it: “remind me at 5 to call the dentist”.</span>
+        }
+      >
+        {state?.yours.length ? (
+          <div className="vsx-rows" ref={place.list}>
+            {state.yours.map((item) => (
+              <Yours key={item.id} item={item} save={save} />
+            ))}
+          </div>
+        ) : !state && place.tall ? (
+          <div aria-hidden="true" style={{ height: place.tall }} />
+        ) : (
+          // (not read yet: the line's place, and no word)
+          <p className="vsx-empty" aria-hidden={!state || undefined}>
+            {state ? 'Nothing is set.' : '\u00a0'}
+          </p>
+        )}
+        <Add repeats={state?.repeats ?? REPEATS} zone={state?.zone} save={save} />
+        {(state ? state.earlier.length > 0 : place.earlier) && (
+          <Open title="Earlier">
+            <table className="vsx-hist vsx-opened">
+              <tbody>
+                {state?.earlier.map((run) => (
+                  <Ran key={`${run.what}${run.due}`} run={run} named />
                 ))}
-              </div>
-            ) : (
-              <p className="vsx-empty">Nothing is set.</p>
-            )}
-            <Add state={state} save={save} />
-            {state.earlier.length > 0 && (
-              <Open title="Earlier">
-                <table className="vsx-hist vsx-opened">
-                  <tbody>
-                    {state.earlier.map((run) => (
-                      <Ran key={`${run.what}${run.due}`} run={run} named />
-                    ))}
-                  </tbody>
-                </table>
-              </Open>
-            )}
-            {state.clock === 'light' && (
-              <p className="vsx-yet vsx-backup" role="note">
-                xPerfect’s clock is not reachable. Viventium AI is keeping the time itself.
-              </p>
-            )}
-          </Pane>
-          <Pane
-            title="Built in"
-            aside={<span className="vs-hint">On the same clock as yours.</span>}
-          >
-            <div className="vsx-cards">
-              {state.builtin.map((routine) => (
-                <BuiltIn key={routine.id} routine={routine} save={save} settings={settings} />
-              ))}
-            </div>
-          </Pane>
-        </>
-      )}
+              </tbody>
+            </table>
+          </Open>
+        )}
+        {state?.clock === 'light' && (
+          <p className="vsx-yet vsx-backup" role="note">
+            xPerfect’s clock is not reachable. Viventium AI is keeping the time itself.
+          </p>
+        )}
+      </Pane>
+      <Pane title="Built in">
+        {settings && state && (
+          <div className="vsx-cards">
+            {state.builtin.map((routine) => (
+              <BuiltIn
+                key={routine.id}
+                routine={routine}
+                save={save}
+                settings={settings}
+                elsewhere={elsewhere(state.zone)}
+              />
+            ))}
+          </div>
+        )}
+      </Pane>
     </Sheet>
   );
 }

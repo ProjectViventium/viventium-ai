@@ -134,7 +134,9 @@ export function AgentTrackToggle({
     [isControlled, pressed, uncontrolledPressed]
   );
   const waits = useLate(pending && source !== Track.Source.Microphone, 2000); // (the microphone is simply on at the tap)
-  const IconComponent = getSourceIcon(source as Track.Source, resolvedPressed, waits);
+  // (off, and on its way by itself: neither crossed out nor lit)
+  const comes = pending && !resolvedPressed && source === Track.Source.Microphone;
+  const IconComponent = getSourceIcon(source as Track.Source, resolvedPressed || comes, waits);
   const handlePressedChange = (nextPressed: boolean) => {
     if (!isControlled) {
       setUncontrolledPressed(nextPressed);
@@ -149,6 +151,7 @@ export function AgentTrackToggle({
       pressed={isControlled ? pressed : undefined}
       defaultPressed={isControlled ? undefined : defaultPressed}
       aria-label={`Toggle ${source}`}
+      aria-busy={comes || undefined}
       onPressedChange={handlePressedChange}
       className={cn(
         agentTrackToggleVariants({

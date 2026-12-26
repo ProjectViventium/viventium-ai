@@ -71,24 +71,31 @@ def _coming_file(room: str):
     return _room_file(room).with_suffix(".coming")
 
 
+COMING = "coming"  # (what the mark of a room she is on her way to says; it goes along when the page route renames it: never_opened)
+
+
+def _put(file, says: str) -> None:
+    """A room's file, whole or not at all: written beside it, then put in its place, so nobody who looks at any moment finds
+    it empty or half written."""
+    fresh = file.with_name(f"{file.name}.{os.getpid()}.tmp")  # (never *.json: no reader takes it for a room)
+    with state.closed_file(fresh) as f:
+        f.write(says)
+    os.replace(fresh, file)
+
+
 def _write(room: str, ears: bool, mode: str, call: bool, here: bool = True,
            whose: str | None = None, speaking: bool = False) -> None:  # (under _locked, by write and take_call)
-    """Its own room's status, whole or not at all: a reader never sees it half written (written beside it, then put in
-    its place). With its agent's process, so a room whose agent died frees its place at once (_alive)."""
+    """Its own room's status, with its agent's process, so a room whose agent died frees its place at once (_alive)."""
     if room in _ENDED:
         return
     state.closed_dir(ROOMS)
-    file = _room_file(room)
-    fresh = file.with_name(f"{file.name}.{os.getpid()}.tmp")  # (never *.json: no reader takes it for a room)
     now, kept = round(time.time(), 3), _kept(room)
     # When the person last acted here: the room opening, or their microphone turned on or off in it. A refresh, or a
     # mode every open room follows from her settings, rewrites the status but is no act (the menu bar's Ears: ask_ears).
     acted = kept.get("acted", kept.get("t", now)) if kept and bool(kept.get("ears")) == bool(ears) else now
-    with state.closed_file(fresh) as f:
-        f.write(json.dumps({"room": room, "ears": bool(ears), "call": bool(call), "here": bool(here), "whose": whose,
-                            "mode": mode, "speaking": bool(speaking),
-                            "pid": os.getpid(), "t": now, "acted": acted}))
-    os.replace(fresh, file)
+    _put(_room_file(room), json.dumps({"room": room, "ears": bool(ears), "call": bool(call), "here": bool(here), "whose": whose,
+                                       "mode": mode, "speaking": bool(speaking),
+                                       "pid": os.getpid(), "t": now, "acted": acted}))
     _apart_file(room).unlink(missing_ok=True)
     _coming_file(room).unlink(missing_ok=True)
 
@@ -200,7 +207,7 @@ def coming(room: str | None) -> None:
     with contextlib.suppress(OSError):
         if room is not None:
             _apart_file(room).unlink(missing_ok=True)  # (that room, made again by its page's own line: she starts anew)
-            return state.closed_file(_coming_file(room)).close()
+            return _put(_coming_file(room), COMING)
         for old in ROOMS.glob("*.coming"):
             old.unlink(missing_ok=True)
 
@@ -227,8 +234,7 @@ def _set_apart(room: str) -> None:  # (under _locked, by apart and gone)
             if time.time() - old.stat().st_mtime > 3600:
                 old.unlink(missing_ok=True)
         if not _apart_file(room).exists():  # (its time is since when)
-            with state.closed_file(_apart_file(room)) as f:
-                f.write("{}")  # (never empty: never_opened)
+            _put(_apart_file(room), "{}")
 
 
 def left_alone(room: str) -> float | None:
@@ -241,9 +247,9 @@ def left_alone(room: str) -> float | None:
 
 def never_opened(room: str) -> bool:
     """Whether his page left that room while she was still on her way to it: the page route gave its place back, by renaming
-    her empty mark (coming; call/ui/app/api/token/ready.ts free)."""
+    her mark (coming; call/ui/app/api/token/ready.ts free), which still says so. An empty one says nothing."""
     try:
-        return _apart_file(room).stat().st_size == 0
+        return _apart_file(room).read_text() == COMING
     except OSError:
         return False
 

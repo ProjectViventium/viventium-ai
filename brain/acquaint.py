@@ -298,6 +298,11 @@ def not_now() -> str:
             return "a call is on"
         if _live_turn():
             return "a conversation is going on"
+    else:
+        from brain import first_context, first_look
+        if (first_context._setup_running() and first_look.setup_plan() and (new := first_look._new())
+                and acquaint._read(first_look._state()).get("folders") != new):
+            return "setup is choosing its first notes"
     for routine in night.NIGHT:
         if night._holds(routine):
             return f"{night.NAMES[routine]} is running"
@@ -421,12 +426,12 @@ def not_started(e: Exception) -> str:
     return f"its Worker could not start ({str(e)[:160] or kind})"
 
 
-def hold(route: str, why: str, now: float, until: float = 0.0) -> None:
+def hold(route: str, why: str, now: float, until: float = 0.0, away: bool = False) -> None:
     """A route whose Worker could not start sits out its turn until LOOK_AGAIN has passed (or until, when every
     account it may use rests: the first one's end), its reason kept for the status and the receipt; its next finished
-    pass lets it go (_finish)."""
+    pass lets it go (_finish). away: the first look found no xPerfect: it sits out only this pass (_answers)."""
     kept = _budget()
-    kept.setdefault("held", {})[route] = {"until": max(now + LOOK_AGAIN, until), "why": why}
+    kept.setdefault("held", {})[route] = {"until": now if away else max(now + LOOK_AGAIN, until), "why": why, "away": away}
     _write(acquaint.folder() / "budget.json", kept)
 
 
@@ -457,7 +462,16 @@ def batch_text(route: str, items: list[dict], context: list[dict], left: dict | 
     return "\n".join(lines) + "\n"
 
 
-def instruction(route: str, batch_file: Path, items: list[dict], now: dt.datetime | None = None) -> str:
+def _lessons() -> list[str]:
+    """Fingerprints of the observations in the standing view, after corrections and forgetting."""
+    from core import life
+    try:
+        return [life._sha(row.encode()) for row in life.learned(life.in_force()).splitlines() if row.startswith("- ")]
+    except (OSError, ValueError):
+        return []
+
+
+def instruction(route: str, batch_file: Path, items: list[dict], now: dt.datetime | None = None, *, attempt=None) -> str:
     """The prompt in force (how to read, what to change, how to hand back: the ledger's), then only where things are on
     this Mac and the facts of this pass (the date, the paths, the counts, what they changed)."""
     from brain import prompts as ledger
@@ -468,7 +482,19 @@ def instruction(route: str, batch_file: Path, items: list[dict], now: dt.datetim
              f"- What to read: {batch_file} ({len(items)} item(s), about "
              f"{sum(i.get('words', i['size']) for i in items) / 1024 ** 2:.1f} MB of words in all)."]
     if first:  # (the folders macOS was answered yes for at setup: no other asks)
-        opened = ", ".join(sorted(acquaint._first_grants(None))) or "none"
+        from brain import first_look as setup
+        numbers = [str(n) for n in acquaint._read(setup._state()).get("numbers", []) if type(n) is int]
+        if numbers:
+            where.append(f"- Check file numbers with ls -i before reading. Skip these covered at setup: {', '.join(numbers)}.")
+        allowed = sorted(acquaint._first_grants(None))
+        if attempt is not None and allowed:
+            base, share = acquaint.home(), .25 / len(allowed)
+            attempt["files"] = sum(1 for folder in allowed
+                                   for _, _, parts, _, key in acquaint._first_candidates(base, folder, time.monotonic() + share)
+                                   if str(key[1]) not in numbers and os.access(base.joinpath(*parts), os.R_OK))
+            attempt["known"] = _lessons() if attempt["files"] else []
+            where.append(f"- Readable files found in those folders, excluding those covered at setup: {attempt['files']}.")
+        opened = ", ".join(allowed) or "none"
         where.insert(0, f"- The person's own home folder: {acquaint.home()}. Folders of theirs open to you: {opened}.")
     try:
         note = life.changes_note(forgets=True)
@@ -923,10 +949,20 @@ def _line_of(attempt: dict) -> dict:
     left, left_said, unhanded = (_left_by_stopped(root, attempt, how, named, moved, now, inside, read, held)
                                  if looked and was is not None else (None, {}, False))
     wrote = sorted(p for p in moved if p in inside)
+    insight = ""
+    if how == "work" and (count := attempt.get("files")):
+        saved = read or (any(p.startswith(PLACES[1]) and p in now for p in wrote)
+                         and set(_lessons()).difference(attempt.get("known", ())))
+        result = (f"and checked {len(read)} of {len(given)} chats" if read else
+                  "and saved what I learned" if saved else "but learned nothing new")
+        insight = (f"On try {_first_tries() + 1} of {acquaint.TRIES}, I found {count} readable "
+                   f"file{'s' if count != 1 else ''} {result}.")
+        if not saved:
+            how, why = "failed", insight
     return {"how": how, "why": why if how != "work" else "", "read": read, "held": held, "limited": limited,
             **({"left": left} if left is not None else {}), "left_said": left_said, "unhanded": unhanded,
             "usage": outcome.get("usage") or {}, "refused": door, "self": self_guard, "outside": outside,
-            "looked": looked_in(text),
+            "looked": looked_in(text), "insight": insight,
             "unnamed": unnamed, "life": {k: v for k, v in (("wrote", wrote), ("not_named", unnamed),
                                                            ("named_outside", elsewhere[:20])) if v}}
 
@@ -1032,6 +1068,14 @@ def _finish(attempt: dict) -> str:
         _write(path, attempt)
     if not steps.get("receipt") and root:
         steps["receipt"] = _receipt(root, attempt, line)
+        rel = "Insights/Getting_to_know_you.md"
+        note = root / rel
+        try:
+            if line.get("insight") and not note.parent.is_symlink() and not note.is_symlink():
+                if not note.exists() or (note.is_file() and note.stat().st_size < 1024 and life.light_wrote(root, rel)):
+                    life._write_view(note, line["insight"] + "\n")
+        except OSError as e:
+            log.warning("Could not save the first look in Insights: %s", e)
         _write(path, attempt)
     if not steps.get("line"):
         aside = line.get("set_aside") or {}
@@ -1141,7 +1185,7 @@ async def _run(think, now) -> str:
         night._status(ID, state="waiting" if on() else "off", why=why)
         return "off" if not on() else "later"
     from brain import first_look
-    if first_look.due(now):  # (her own Grok, the only AI connected: it copies nothing, so it needs no room)
+    if first_look._mind() == "xai_plan" and first_look.due(now):  # (only Grok takes this pass by the clock)
         night._status(ID, state="running", route=acquaint.GROK)
         how = await first_look.start()
         night._status(ID, state="done" if how == "work" else "waiting", route=acquaint.GROK, why="" if how == "work" else
@@ -1236,7 +1280,7 @@ async def _attempt_kept(think, sources, route, local, harness, items, whys, tota
 
     night._caffeinate()
     watch = asyncio.create_task(_watch(attempt, xp))
-    outcome, why = None, ""
+    outcome, why, away = None, "", False
     from brain import xperfect
     try:  # (this provider's accounts in order: its own sign-in, then the ones they added; never another provider's)
         tokens = await night.accounts_of(local, harness) or [harness]
@@ -1252,7 +1296,8 @@ async def _attempt_kept(think, sources, route, local, harness, items, whys, tota
                 continue  # (tried as its probe, its try taken as it is tried, as in night._try_routes)
             account = xperfect.parts(token)[1] if token != harness else ""
             try:
-                outcome = await (think or xp.think)(f"Routine: {NAME}", instruction(route, batch_file, items), harness,
+                words = instruction(route, batch_file, items, attempt=attempt)
+                outcome = await (think or xp.think)(f"Routine: {NAME}", words, harness,
                                                     "", wait=WAIT, started=started, owned=True,
                                                     role=FIRST_ROLE if first_look(items) else ROLE,
                                                     **({"account": account} if account else {}))
@@ -1263,7 +1308,9 @@ async def _attempt_kept(think, sources, route, local, harness, items, whys, tota
                     night.accounts.up(token, alone=True)  # (nobody asked for it: core/accounts.ALONE)
                 break
             except Exception as e:  # noqa: BLE001 (no room now, xPerfect away, a refusal: it says why and comes again)
-                why = not_started(e)
+                # (refused at the door, nothing was asked: once one answers it asks again. Never behind a time-out,
+                # whose Worker may have been made)
+                why, away = not_started(e), type(e).__name__ == "ConnectError" and _none_ended()
                 if attempt.get("worker") or not night.refused_at_start(token, e, local) or token == tokens[-1]:
                     break  # (refused at its creation: the next account of the same provider at once, in the same go)
                 attempt["route_tried"] = [*attempt.get("route_tried", []), token]
@@ -1271,7 +1318,7 @@ async def _attempt_kept(think, sources, route, local, harness, items, whys, tota
     finally:
         watch.cancel()
     if outcome is None and not attempt.get("worker"):  # (no Worker made: this route waits, the pass goes on)
-        hold(route, why, time.time(), rests)
+        hold(route, why, time.time(), rests, away)
         attempt_file.unlink(missing_ok=True)
         return None
     if xp is not None and attempt.get("worker"):
@@ -1383,9 +1430,24 @@ def begun() -> bool:
     return setup_begun() or spoke
 
 
+def _answers() -> bool:
+    """The first look found no xPerfect (on a slow first start the clock can be up minutes before it), and one is there
+    now: its port is asked, nothing else."""
+    from brain.xperfect import XPerfect
+    for route, held in (_budget().get("held") or {}).items():
+        if held.get("away") and _none_ended() and isinstance(where := place(route), tuple):
+            try:
+                if not XPerfect(local=where[0]).gone():
+                    return True
+            except (KeyError, OSError, ValueError, RuntimeError):
+                continue
+    return False
+
+
 def due(now: float | None = None) -> bool:
     """Whether the clock's upkeep starts a pass now: a pass from before to take up; else it is on, its first-run start
-    has come, no pass is held, the last look is LOOK_AGAIN old, and nothing stops one now. Stat only while it is off."""
+    has come, no pass is held, the last look is LOOK_AGAIN old (the first look that found no xPerfect: one is there),
+    and nothing stops one now. Stat only while it is off."""
     if pending():
         return True
     if not on() or not begun():
@@ -1398,7 +1460,7 @@ def due(now: float | None = None) -> bool:
         since = 0.0
     if status.get("state") in ("waiting", "done", "off") and now - since < LOOK_AGAIN:
         from brain import first_look
-        if not first_look.due(now):  # (that one has its own pace: a folder just allowed is read at once)
+        if not first_look.due(now) and not _answers():  # (that one has its own pace: a folder just allowed is read at once)
             return False
     return not night._holds(ID) and not not_now()
 

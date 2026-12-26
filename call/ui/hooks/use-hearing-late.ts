@@ -12,6 +12,9 @@ export const LINES: Record<string, string> = {
   late: 'Still working out what you said. You can also type.',
   lost: 'That did not come through. Please type it, or say it again.',
 };
+/** The same where Talk is off by then: nobody would hear them say it. */
+export const LOST_DARK =
+  'That did not come through. Please type it, or press Talk and say it again.';
 
 export function watchHearing(
   room: Room,

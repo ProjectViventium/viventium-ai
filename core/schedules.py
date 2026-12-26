@@ -5,6 +5,9 @@ its recurring schedules (core/xclock.py), and when one comes due xPerfect sends 
 doorbell (core/doorbell.py), which puts it in a small inbox here. due() hands out what arrived, once; done() says
 how it ended, and that is the history the Scheduling page shows.
 
+A notice comes within a tenth of a second, or some seconds late on a busy Mac. An open conversation hears it ring; Telegram
+and the clock with no bot look again every second until a moment that has come was handed out (rest).
+
 The backup, declared: if no notice has come RING_AFTER seconds past a moment's time (xPerfect stopped, its notice
 refused), Light rings it itself. A notice that comes later for the same occurrence is ignored.
 
@@ -23,10 +26,11 @@ Mac slept has its own line, and so has each moment taken long after its time ("l
 Who takes it. due(now, taker): the channel the person is on takes their moments (core/jobs' one rule for where they
 are, once it has one; until then, a live call), or the channel a moment names; else the always-on channel (Telegram);
 with no bot and no call, her page that stands open in use, though nobody types there; with none of these, a moment is
-shown once on this Mac and waits for the next call, chat or page in use, which wakes her with it. One she tried to tell
+shown once on this Mac and waits for the next call, chat or page in use, which wakes her with it; so is one that names a
+call or the typed chat while nobody is there, with a bot too. One she tried to tell
 and could not (unsaid) is shown on this Mac too, and waits for the next typed words or call. The beat is the always-on
 channel's (on a call it passes); a night routine any always-on process starts (brain/night.py). No scheduler runs here:
-every channel asks due() every 20 s.
+every channel asks due() every 20 s, and as a moment comes (until_next).
 
 Settling is one write: the history line first, then the list, then the inbox, so a crash in between never wakes an
 occurrence again.
@@ -42,6 +46,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from core import processes
 from core.state import STATE_ROOT, call_live, closed_file
 
 FILE = STATE_ROOT / "core" / "schedules.json"
@@ -57,12 +62,13 @@ ASLEEP = 300  # s between two looks at the clock (every 20 s while it runs) past
 _looked: float | None = None  # this process's last look (due)
 
 
-def _process_started(pid) -> str:
-    """When a process started, as the system says it (with its pid, it names that process and no later one)."""
+def _process_started(pid) -> int | None:
+    """When a process started (with its pid, it names that process and no later one). The same in every time zone: a Mac that
+    travels does not take a living process for another."""
     try:
-        return subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True, timeout=5).stdout.strip()
-    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
-        return ""
+        return processes.began(int(pid))
+    except (OSError, ValueError, TypeError):
+        return None
 
 
 def me() -> dict:
@@ -74,9 +80,12 @@ def alive(who: dict) -> bool:
     """Whether that process lives: its pid, and the same start (a pid taken again after a restart is not it)."""
     try:
         os.kill(int(who["pid"]), 0)
+        if processes.ended(int(who["pid"])):  # (a night's process is asked for by nobody: ended, it keeps its number a while)
+            return False
     except (OSError, KeyError, TypeError, ValueError):
         return False
-    return not who.get("started") or _process_started(who["pid"]) == who["started"]
+    began = who.get("started") and _process_started(who["pid"])
+    return not began or began == who["started"]  # (no answer: it lives)
 
 
 def _file(kind: str) -> Path:
@@ -210,6 +219,39 @@ def _asleep(gap: float | None) -> str:
     return "this Mac was restarted" if booted and time.time() - booted < gap else "this Mac was asleep"
 
 
+_rested: dt.datetime | None = None  # (when this process last asked how long it may rest)
+
+
+def until_next(most: float) -> float:
+    """How long whoever looks for moments may rest, in seconds: `most`, or only until one comes before that. A look every 20 s
+    alone tells "in one minute" up to 20 s late. One that came since the last rest, perhaps just behind the look, gets one
+    more look at once, and no second one."""
+    global _rested
+    now = instant(dt.datetime.now())
+    since, _rested = (_rested or now) - now, now
+    try:
+        left = [(_at(item) - now).total_seconds() for item in _load() if not item.get("paused")]
+    except Exception:  # noqa: BLE001 (a list that cannot be read now: the look still comes)
+        return most
+    return min([most, *(max(seconds, 0) + 0.05 for seconds in left if seconds > min(since.total_seconds(), 0))])
+
+
+def rest(most: float) -> float:
+    """until_next, for a channel that hears no notice ring (Telegram, the clock with no bot): a second at most while a moment
+    of theirs has come and was handed to nobody yet, for its notice is late or came just behind the look. No longer than
+    until this Mac rings it itself (RING_AFTER); one somebody had is never hurried by it."""
+    soon = until_next(most)
+    try:
+        now = instant(dt.datetime.now())
+        come = [(i["id"], stamp(_at(i))) for i in _load() if not (i.get("paused") or i.get("routine"))
+                and 0 <= (now - _at(i)).total_seconds() < RING_AFTER + 2]
+        had = [e for e in _load("due") if "taker" in e or e.get("shown")] if come else []
+        waits = any(not any(e["id"] == name and same(e["occurrence"], at) for e in had) for name, at in come)
+    except Exception:  # noqa: BLE001 (as in until_next)
+        return soon
+    return min(soon, 1) if waits else soon
+
+
 # -- the list --
 
 def _clock():
@@ -249,9 +291,12 @@ def gone(when: dt.datetime, repeat: str = "", zone: str = "", now: dt.datetime |
     return at.astimezone(place) if place else at.astimezone()
 
 
-def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str = "") -> dict:
+def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str = "", words: str = "",
+        work: bool | None = None) -> dict:
     """A moment to keep. A one-off keeps its instant (the offset it was set with); a repeating one is a wall-clock
-    time, where this Mac is or in `zone`. to: the channel it was asked for (one of TAKERS), when it names one."""
+    time, where this Mac is or in `zone`. to: the channel it was asked for (one of TAKERS), when it names one.
+    words: what the person is told when no mind can word it then (`what` may be a note to herself). work: whether
+    something is to be done then, beyond telling them (None: not said, asks_work)."""
     repeat = _repeat(repeat)
     zone = zone if _zone(zone) else ""
     if repeat:
@@ -261,7 +306,8 @@ def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str 
         kept = stamp(instant(when, zone), zone)
     item = {"id": uuid.uuid4().hex[:6], "when": kept, "what": what, "repeat": repeat,
             "set": dt.datetime.now().isoformat(timespec="seconds"),
-            **({"zone": zone} if zone else {}), **({"to": to} if to in TAKERS else {})}
+            **({"zone": zone} if zone else {}), **({"to": to} if to in TAKERS else {}),
+            **({"words": words.strip()} if words.strip() else {}), **({} if work is None else {"work": work})}
     with _locked() as items:
         items.append(item)
     _tell_clock("push", item)
@@ -500,7 +546,7 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
     reply finished, even a no_reply): a restart or a busy moment never loses one, and an occurrence never finished
     is woken again after FIRING_RETRY, if it is still inside its window. Taken under the lock: once per moment.
     taker: who asks (TAKERS; see the top). The clock with no bot gets a moment of the person's once, to show it on
-    this Mac (`notify_only`); it waits for a call or chat."""
+    this Mac (`notify_only`); it waits for a call or chat. So does Telegram's, for one kept for a place nobody is at."""
     global _looked
     now_at = instant(now)
     import time as _time
@@ -572,21 +618,26 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
                 if alive(by):
                     continue
                 how, why = _after_crash(item, entry)
-                missed.append(_line(item, entry["occurrence"], how, now_local, why, entry.get("by", "")))
-                inbox.remove(entry)
-                if not any(e["id"] == item["id"] for e in inbox):
-                    _past(item, items, now_at)
-                continue
+                if how:
+                    missed.append(_line(item, entry["occurrence"], how, now_local, why, entry.get("by", ""))
+                                  | ({"unheard": True} if how == "failed" and not entry.get("shown") else {}))
+                    inbox.remove(entry)
+                    if not any(e["id"] == item["id"] for e in inbox):
+                        _past(item, items, now_at)
+                    continue
+                for key in ("presenting", "firing_at"):  # (woken once more, now)
+                    entry.pop(key, None)
+                entry["stopped"] = True
             at = instant(entry["occurrence"], item.get("zone", ""))
             if late_why and "late" not in entry and (now_at - at).total_seconds() > ASLEEP and not entry.get("firing_at"):
                 entry["late"] = late_why
             if now_at > _until(item, at) and not entry.get("running"):  # its window ended while it waited
                 if item["repeat"] != "every":
-                    missed.append(_line(item, entry["occurrence"], "missed", now_local,
+                    missed.append(_line(item, entry["occurrence"], "told" if entry.get("said") else "missed", now_local,
                                         entry.get("waiting") or entry.get("late") or
                                         ("no call or chat was open" if entry.get("shown") else "") or
                                         ("it found no moment before your day began" if item.get("routine") in NIGHT else ""),
-                                        entry.get("by", "")))
+                                        entry.get("by", "")) | {"shown": entry.get("shown", "")})
                 inbox.remove(entry)
                 if not item["repeat"]:
                     items.remove(item)
@@ -595,21 +646,24 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
                 inbox.remove(entry)
                 _past(item, items, now_at)
                 continue
-            takes = _takes(item, taker, here)
+            takes = _takes({**item, "to": "telegram"} if entry.get("said") else item, taker, here)  # (hand_on)
             if entry.get("unsaid"):  # (this Mac shows it, wherever they are; she tries again only where they type or talk)
                 takes = taker == "clock" or takes and not quiet
-            if not takes:
+            # (kept for a call or the typed chat, and nobody is there: with a bot too this Mac shows it, never Telegram)
+            empty = taker == "telegram" and not item.get("routine") and item.get("to") in ("call", "typed") and here != item["to"]
+            if not (takes or empty):
                 continue
-            if taker == "clock" and not item.get("routine"):  # no channel: shown once on this Mac, it waits for one
+            if (taker == "clock" or empty) and not item.get("routine"):  # no channel: shown once on this Mac, it waits for one
                 if not entry.get("shown") and (entry.get("unsaid") or not entry.get("firing_at")):
                     entry["shown"] = now_local.isoformat(timespec="seconds")
                     fired.append({**item, "occurrence": entry["occurrence"], "notify_only": True})
                 continue
             started = entry.get("firing_at")
-            if started and now_local - local(dt.datetime.fromisoformat(started)) < FIRING_RETRY:
+            if started and now_local - local(dt.datetime.fromisoformat(started)) < FIRING_RETRY \
+                    and (item.get("routine") or alive(entry)):  # (whoever took it is gone, nothing of it told: at once)
                 continue
-            entry.update(firing_at=now_local.isoformat(timespec="seconds"), taker=taker or "", pid=os.getpid())
-            fired.append({**item, "occurrence": entry["occurrence"], **({"late": entry["late"]} if entry.get("late") else {})})
+            entry.update(firing_at=now_local.isoformat(timespec="seconds"), taker=taker or "", **me())
+            fired.append({**item, "occurrence": entry["occurrence"], **{k: entry[k] for k in ("late", "said", "tries") if entry.get(k)}})
         runs.extend(missed)
         del runs[:-KEPT_RUNS]
     for run in missed:
@@ -620,18 +674,25 @@ def due(now: dt.datetime, taker: str | None = None) -> list[dict]:
 
 def _after_crash(item: dict, entry: dict) -> tuple[str, str]:
     """A moment whose telling was under way when its process ended: work accepted for it (the hand-off keeps the moment
-    with its job) settles it as work; else whether it reached them is not known, and it is never sent again by itself."""
+    with its job) settles it as work. Nothing of it was out yet (out_now): woken once more ("", ""). Else whether it reached
+    them is not known, and it is never sent again by itself."""
     from core import jobs
     if any(j.get("schedule") == item["id"] and same(str(j.get("occurrence", "")), entry["occurrence"], item.get("zone", ""))
            for j in jobs.open_jobs()):
         return "work", ""
+    if entry["presenting"].get("out") is False and not entry.get("stopped"):
+        return "", ""
+    if entry.get("said"):  # (heard on the call it was said on: hand_on)
+        return "told", ""
+    if entry["presenting"].get("out") is False:
+        return "failed", "Viventium AI stopped twice as this was about to be told"
     return "unknown", "its telling was under way when Viventium AI stopped: whether it reached you is not known"
 
 
 def presenting(schedule_id: str, occurrence: str, on: bool = True) -> bool:
     """A moment's telling is about to go out (on: written before anything is sent, with the process sending it), or
-    went nowhere (off). After a crash in between it is settled from what is known, else "unknown", never sent again.
-    False when it is not this process's to present: settled, gone, or another live process presents it."""
+    went nowhere (off). After a crash in between it is settled from what is known (_after_crash).
+    False when it is not this one's to present: settled, gone, or being presented already."""
     with _locked("runs", "due") as (runs, inbox):
         entry = next((e for e in inbox if e["id"] == schedule_id and same(e["occurrence"], occurrence)), None)
         if entry is None or _settled(schedule_id, occurrence, runs):
@@ -639,15 +700,38 @@ def presenting(schedule_id: str, occurrence: str, on: bool = True) -> bool:
         if not on:
             entry.pop("presenting", None)
             return True
-        by = entry.get("presenting")
-        if by and by.get("pid") != os.getpid() and alive(by):
+        if (by := entry.get("presenting")) and alive(by):  # (this process's other round too: both waited for one pause)
             return False
-        entry["presenting"] = {**me(), "at": dt.datetime.now().isoformat(timespec="seconds")}
+        entry["presenting"] = {**me(), "at": dt.datetime.now().isoformat(timespec="seconds"), "out": False}
+    return True
+
+
+def out_now(schedule_id: str, occurrence: str) -> None:
+    """Her words for this moment, or what she did for it, are on their way: after a crash it is never told again."""
+    with _locked("due") as inbox:
+        for e in inbox:
+            if e["id"] == schedule_id and same(e["occurrence"], occurrence) and e.get("presenting"):
+                e["presenting"]["out"] = True
+
+
+def hand_on(schedule_id: str, occurrence: str) -> bool:
+    """Said on a call they may have left (Queen.away): Telegram tells it too, at its next look, and only that settles it, as
+    with a result (core/jobs.spoken). False, and nothing changes, where no Telegram is there to take it."""
+    from core import jobs
+    if "telegram" not in jobs._live(others=True):
+        return False
+    with _locked("due") as inbox:
+        entry = next((e for e in inbox if e["id"] == schedule_id and same(e["occurrence"], occurrence)), None)
+        if entry is None:
+            return False
+        for key in ("presenting", "firing_at"):
+            entry.pop(key, None)
+        entry["said"] = dt.datetime.now().astimezone().isoformat(timespec="seconds")
     return True
 
 
 def unsaid(schedule_id: str, occurrence: str) -> None:
-    """She was woken with this moment and nothing whole reached the person (her mind failed, its work could not start):
+    """She was woken with this moment and nothing whole reached the person (nobody was there, its work could not start):
     the clock shows its own words on this Mac, once (due). She tries again after FIRING_RETRY where the person types or
     talks, or as soon as they do; never by herself on a page nobody types on."""
     nobody = where(page=False) is None
@@ -660,12 +744,18 @@ def unsaid(schedule_id: str, occurrence: str) -> None:
                     e.pop("firing_at", None)
 
 
-TRIES = 3  # a moment whose work could not start, or whose telling broke off, is tried this many times, then failed with why
+def asks_work(item: dict) -> bool:
+    """Whether something may be to be done at this moment, beyond telling the person: it was set so, or nobody said (one
+    written on the Scheduling page, or set before that was kept with it)."""
+    return item.get("work") is not False
 
 
-def retry(schedule_id: str, occurrence: str, why: str, now: dt.datetime | None = None) -> bool:
-    """A moment whose work could not start (no accepted job), or whose telling broke off: tried again after FIRING_RETRY, at
-    most TRIES times in all, then failed with why. Whether it will be tried again."""
+TRIES = 3  # a moment whose work could not start is tried this many times, then failed with why
+
+
+def retry(schedule_id: str, occurrence: str, why: str, now: dt.datetime | None = None, told: bool = False) -> bool:
+    """A moment whose work could not start (no accepted job, or her mind did not answer): tried again after FIRING_RETRY, at
+    most TRIES times in all, then failed with why. told: they are told of it all the same. Whether it will be tried again."""
     with _locked("due") as inbox:
         entry = next((e for e in inbox if e["id"] == schedule_id and same(e["occurrence"], occurrence)), None)
         if entry is None:
@@ -673,9 +763,10 @@ def retry(schedule_id: str, occurrence: str, why: str, now: dt.datetime | None =
         entry.pop("presenting", None)
         entry["tries"] = int(entry.get("tries") or 0) + 1
         entry["waiting"] = why
-        again_ = entry["tries"] < TRIES
+        again_, said, shown = entry["tries"] < TRIES, entry.get("said"), entry.get("shown")
     if not again_:
-        done(schedule_id, occurrence, now, "failed", why=f"{why} ({TRIES} tries)")
+        done(schedule_id, occurrence, now, "told" if said else "failed", why=f"{why} ({TRIES} tries)",
+             unheard=not (said or shown or told) or None)
     return again_
 
 
@@ -810,6 +901,26 @@ def runs(schedule_id: str | None = None, limit: int = 20) -> list[dict]:
     live = {i["id"] for i in _load()}
     kept = [r for r in _load("runs") if (r["id"] == schedule_id if schedule_id else r["id"] not in live and not r.get("routine"))]
     return list(reversed(kept))[:limit]
+
+
+NOTED = 600.0  # s: as long her turns are given what could not ring, from the first one that was (an answer may be cut off)
+
+
+def missed(peek: bool = False) -> list[dict]:
+    """The person's own moments that never reached them (not in time, or each try failed) and were shown nowhere, for her
+    to say when they next speak: for a week, until a turn of theirs was given them (NOTED). peek: a look that is no turn yet."""
+    now = dt.datetime.now().astimezone().timestamp()
+
+    def owed(r: dict) -> bool:  # (an older version kept no word of whether one that had waited here was shown: it may have been)
+        return (r["how"] == "missed" and ("shown" in r or not r.get("by")) or r.get("unheard")) and not r.get("shown") \
+            and not r.get("routine") and r["repeat"] != "every" and now - instant(r["at"]).timestamp() < 7 * 86400 and now - r.get("noted", now) < NOTED
+    found = [r for r in _load("runs") if owed(r)][-8:]
+    if not peek and any("noted" not in r for r in found):
+        with _locked("runs") as runs:
+            for r in runs:
+                if any((r["id"], r["due"]) == (f["id"], f["due"]) for f in found):
+                    r.setdefault("noted", now)
+    return found
 
 
 if __name__ == "__main__":  # python -m core.schedules: what is set, and what xPerfect has for it

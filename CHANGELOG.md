@@ -2,6 +2,44 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 173 · 26 December 2026
+
+In Quiet, finished work waits for you in the conversation. Viventium AI tells you about it once you speak to it or
+switch to Talk.
+
+- Close the window, and your jobs go on. You can check the results when you come back.
+- With your Mac’s default microphone, Viventium AI keeps your first words as you press Talk.
+- Turn Talk off and your microphone closes right away. An answer already playing can finish.
+- Say “Stop” to interrupt a spoken answer.
+- If you cough and Viventium AI hears no words, it picks up where it left off.
+
+### Also in this release
+
+- Viventium AI goes by the name on your Mac in every conversation, not only in the first hello.
+- A reminder can still reach you in its saved words if Viventium AI cannot write a fresh message.
+- With chat and Workers online, your conversation can start while the rest of the app gets ready.
+- During setup, you may see “Sign in for Workers” beside “Connected” when Workers need a separate sign-in.
+- In Listen, type a question to get a written reply.
+- While Viventium AI answers, press Command and Return to send your next message when the answer ends.
+- Reopen Viventium AI and you can still ask about photos and documents from your last few messages.
+- If your chat can read pictures, you can ask about the first pages of a scanned PDF.
+- On your Mac, click a finished file to open it or see it in Finder.
+- “Allow everything for this job” also covers commands and file edits waiting for your approval.
+- Messages Viventium AI forgets disappear from the conversation. Copies in Telegram, your notes and backups stay there.
+- In the iPhone app, Settings now also has Channels, Scheduling, Memory, Subconscious and Prompts. Sign in and add keys
+  on your Mac.
+- On Telegram, tell Viventium AI what work to start just before or after you forward a message.
+- Reply to a photo or file you sent on Telegram to show which one you mean.
+- Known limits:
+  - On Macs that hear with Whisper, Viventium AI understands spoken words in English for now. Typing works in any
+    language.
+  - On a Mac with 8 GB of memory, one conversation can be open at a time. Close the window on your Mac before you go on
+    with your iPhone.
+  - Let the first hello finish before you speak. On your Mac, what you say during it may not be heard yet.
+  - A reminder can come late when your Mac was asleep, or while you are talking.
+  - With ChatGPT as your only account on a Mac with less than 32 GB of memory, Feelings and the summaries of your talks
+    wait until you connect Claude or Grok.
+
 ## 0.5.3 · release 168 · 25 December 2026
 
 Connect your Claude or Grok plan, in setup or later, and it takes on longer jobs by itself.

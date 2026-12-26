@@ -7,7 +7,7 @@ page says why (brain/prompts entries(): set_aside) and that the shipped text is 
 here."""
 from brain import prompts as ledger
 
-INSTEAD = "Viventium AI uses the shipped text instead."
+INSTEAD = "Viventium AI uses the original text instead."
 
 
 def _why(set_aside: str) -> str:
@@ -61,8 +61,8 @@ def show() -> dict:
         prompts.append(item)
     aside = sum(1 for p in prompts if p["set_aside"])
     yours = sum(1 for p in prompts if p["yours"])
-    status = (f"{aside} of your saved texts cannot be used; the shipped text is used for {'it' if aside == 1 else 'them'}."
-              if aside else f"{yours} of your own in force; the rest as shipped." if yours else "Every text as shipped.")
+    status = (f"{aside} of your saved texts cannot be used; the original is used for {'it' if aside == 1 else 'them'}."
+              if aside else f"{yours} of your own in use; the rest are the originals." if yours else "Every text is the original.")
     return {"status": status, "categories": [c for c in found["categories"] if c["id"] != "code"], "prompts": prompts,
             "in_code": len(found["in_code"])}
 

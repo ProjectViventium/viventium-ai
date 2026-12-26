@@ -1,19 +1,17 @@
-"""Getting to know you, when Grok is the only AI connected: one small first look, by her own Grok, with no Worker. The same
-by her ChatGPT where only her chat is signed in to it, and only while the person sits at setup's window (_there).
+"""Getting to know you: a small first look by her chat, without a Worker. During setup her Claude and her ChatGPT
+can do it before their Workers. Where Grok is the only AI connected it can also come later, by the clock.
 
-The other first looks (brain/acquaint.py) are a Claude or a Codex Worker's, which reads this Mac by itself. A Grok Worker
-asks before most commands and nobody is there to answer, so Grok gets none. Here code picks and reads: at most MOST recent
+A Grok Worker asks before most commands and nobody is there to answer, so Grok gets none. Here code picks and reads: at most MOST recent
 notes and message exports of the folders macOS was answered yes for, by the same rules as the look on this Mac's own model
 (core/acquaint.first_use and first_use_text: its deny list, no link followed, no file with a password in it, each file
-checked again before its words count). Her Grok is sent that text, as a question of her helpers is, to up to three of the
-plan's models at once (core/helpers._grok): no tool, no command, no name of a file or a folder's path. It answers in fixed fields: which note, the
+checked again before its words count). Her chat is sent that text, as a question of her helpers is (on Grok, up to three of the
+plan's models at once): no tool, no command, no name of a file or a folder's path. It answers in fixed fields: which note, the
 day it is about, one short sentence. Code keeps only those of that form, writes the day itself, takes out links and markup, and
 writes them into Insights/Learned/, never into Self/. Mail, messages and other apps stay unread, and are said so.
 
 Each folder is looked at once: its first answer ends it for good, one allowed later is looked at by itself. A look that fails
 comes again, each time later (WAITS), at most TRIES times in all for the same folders. Her draft of her first line starts it, in setup's first minutes
-(brain/greeting.write_first), so it is mostly over before her page opens; the clock starts it else. Once a Claude or Codex
-Worker or one on this Mac is set up, this look is over and theirs comes, as before.
+(brain/greeting.write_first), beside her first words. A Worker can still look further as before.
 
 Setup starts it sooner still (vx look_at_signin), beside its other parts, in a process of its own that needs her Python alone:
 the moment her account is on and the folders are answered, so what it learned is there for her first turns.
@@ -52,7 +50,7 @@ LOOK_AGAIN = 600.0  # s before folders with nothing to read are looked at again
 ANSWERS = 10.0  # s: setup asks for the folders one after the other: after an answer, at most this long for the next one
 LINK, MARKUP = re.compile(r"(?i)\S*(?:://|\bwww\.)\S*"), str.maketrans("", "", "[]<>`*#|_~")
 SOURCES = {"document": "local-note", "message-export": "local-export"}
-READERS = {"xai_plan": "Grok", "chatgpt_plan": "ChatGPT"}  # the plans her chat runs on that look by themselves
+READERS = {"xai_plan": "Grok", "chatgpt_plan": "ChatGPT", "claude_plan": "Claude"}
 log = logging.getLogger("acquaint")
 
 
@@ -76,17 +74,27 @@ def _out(route: str) -> bool:
             and accounts.at_limit(harness) and not (accounts.states().get("added") or {}).get(PROVIDER[harness]))
 
 
-def alone() -> bool:
-    """Whether her chat runs on her own Grok, that is there (vx sign_in found it as she started; 0: only its Worker's program
-    is not), or on her ChatGPT with the person there and no Worker signed in (vx sign_in), and no Worker of any other AI, nor
-    one on this Mac, could take the look now. Asks no keychain: her greeting looks often."""
+def setup_plan() -> bool:
+    """Whether this setup has a reader on its own plan. Only the writer can see ChatGPT's open pipe."""
     from brain import acquaint as routine
-    from core import chatgpt_sign_in, grok_sign_in
+    from core import chatgpt_sign_in
     from core.provider_switch import turned_off
-    if _mind() == "chatgpt_plan":
-        return (os.environ.get("WORKER_SIGN_IN_REQUIRED") == "1" and isinstance(routine.place(acquaint.MAC), str) and (_there() or _sent)
-                and not turned_off(chatgpt_sign_in.NEEDS))
-    if not _mind() or not all(isinstance(routine.place(r), str) or _out(r) for r in routine.ROUTES):
+    if _mind() not in ("chatgpt_plan", "claude_plan") or not isinstance(routine.place(acquaint.MAC), str):
+        return False
+    if _mind() == "claude_plan":
+        return isinstance(routine.place(acquaint.CLAUDE), tuple)
+    codex = os.environ.get("WORKER_PROFILE") == routine.HARNESS[acquaint.CODEX] and isinstance(routine.place(acquaint.CODEX), tuple)
+    return (codex or os.environ.get("WORKER_SIGN_IN_REQUIRED") == "1") and not turned_off(chatgpt_sign_in.NEEDS)
+
+
+def alone() -> bool:
+    """Her own plan at setup, or Grok alone later. Asks no keychain: her greeting looks often."""
+    from brain import acquaint as routine
+    from core import grok_sign_in
+    from core.provider_switch import turned_off
+    if _mind() != "xai_plan":
+        return setup_plan() and (_there() or _sent)
+    if not all(isinstance(routine.place(r), str) or _out(r) for r in routine.ROUTES):
         return False
     return os.environ.get("WORKER_GROK_SIGN_IN") in ("0", "1") and not turned_off(grok_sign_in.NEEDS)
 
@@ -95,13 +103,16 @@ def _mind() -> str:
     return mind if (mind := os.environ.get("QUEEN", "")) in READERS else ""
 
 
-_sent = False  # this look's notes went to her ChatGPT with the person there: what comes back is kept, though setup's window closed since
+_sent = False  # this look's notes went to her chat with the person there: what comes back is kept, though setup's window closed since
 
 
 def _there() -> bool:
     """A ChatGPT plan is asked only with the person there. Of the three that start a look only the writer of her first line
     holds the setup window's open pipe (vx draft_first_greeting): to the clock and to vx first-look none is due, and no
     try is spent."""
+    if _mind() == "claude_plan":
+        from brain import first_context
+        return first_context._setup_running()
     from settings.probe import live_setup
     return live_setup()
 
@@ -157,10 +168,9 @@ def _asking() -> bool:
 
 
 def ahead() -> bool:
-    """Whether a look may still come in this setup: her Grok would take it, and a folder is new or not answered yet. With her
-    ChatGPT as long as they are there: macOS's answers come one by one, and nobody looks later."""
+    """Folder answers come one by one. Stay beside setup for those plans that cannot look later."""
     given = acquaint.permissions().get("folders")
-    return acquaint.on() and alone() and (_mind() == "chatgpt_plan" or _open() or not given and bool(acquaint._read(_state()).get("setup")))
+    return acquaint.on() and alone() and (_mind() != "xai_plan" or _open() or not given and bool(acquaint._read(_state()).get("setup")))
 
 
 def reading() -> float:
@@ -171,7 +181,7 @@ def reading() -> float:
 
 
 def takes_it() -> bool:
-    """Whether her Grok does the first look here, or has done it (the one on this Mac's own model then stays out)."""
+    """Whether her chat does the first look here, or has done it (the one on this Mac's own model then stays out)."""
     root = life.life()
     return bool(root and (root / life.LEARNED_FROM / FILE).exists()) or (
         acquaint.on() and _open() and _tried() < OTHERS and alone())
@@ -188,9 +198,9 @@ def due(now: float | None = None) -> bool:
 
 def _models() -> list[str]:
     """Her quick helper's model on this plan, then the others the plan offers for her chat, three in all (Grok's newest took
-    over a minute; ChatGPT is asked one)."""
+    over a minute; Claude and ChatGPT are asked one)."""
     from settings import catalog, models
-    if (mind := _mind()) == "chatgpt_plan":
+    if (mind := _mind()) != "xai_plan":
         return [models.first_mind(mind)]
     mine = next((m for kind, m in helpers.routes() if kind == "xai_plan" and m), "") or models.first_mind("xai_plan")
     rows = (o["env"] for o in catalog.PARTS["mind"]["options"] if o["where"] == "plan")
@@ -232,6 +242,8 @@ async def _ask(notes: list[dict], whole: bool = True) -> dict | None:
 
 
 async def _one(model: str, messages: list[dict]) -> str:
+    if _mind() == "claude_plan":
+        return await helpers._claude_plan(model, messages, 1200, WAIT, True, True, "")
     if _mind() != "chatgpt_plan":
         return await helpers._grok(model, messages, 1200, WAIT, True, True, "", False)
     from core import chatgpt_authorization as auth
@@ -329,7 +341,7 @@ def _receipt(root, began: float, new: list[str], how: str, items: list[dict], le
               else "read before" if name in given else "not allowed by macOS" for name in acquaint._FIRST_ROOTS}
     places = {**places, **{k: v for k, v in routine._answered(root).items() if k == "Calendar"},
               "Mail, messages and other apps": "not read (only a Claude or a Codex Worker looks there)"}
-    path = root / routine.RECEIPTS / f"{dt.datetime.now():%Y-%m-%dT%H%M%S}--acquaint--{who.lower()}.md"
+    path = root / routine.RECEIPTS / f"{dt.datetime.now():%Y-%m-%dT%H%M%S}--setup--acquaint--{who.lower()}.md"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join([
         f"# Getting to know you, one first look by {who}", "", f"- **when:** {routine._when(began)} to {routine._when(time.time())}",
@@ -358,8 +370,11 @@ async def run(ask=None) -> str:
     looked = [name for name in held.get("looked") or [] if name not in new]
     refused = list(held.get("refused") or [])  # (the marks of notes Grok would not read: never sent again)
 
+    numbers = held.get("numbers") or []
+
     def keep(how: str, done=False, **more) -> str:
-        acquaint._write(_state(), {"setup": held.get("setup") or 0, "folders": new, "looked": looked + new * done, "tries": tries,
+        acquaint._write(_state(), {"setup": held.get("setup") or 0, "folders": new, "looked": looked + new * done,
+                                   "tries": tries, "numbers": numbers,
                                    "at": time.time(), "how": how, "ms": int((time.time() - began) * 1000),
                                    **({"refused": refused} if refused else {}), **more})
         return how
@@ -378,7 +393,7 @@ async def run(ask=None) -> str:
 
     async def asked(part: list[dict]):  # (looked at once more right before anything is sent, each time)
         global _sent
-        if not may() or _mind() == "chatgpt_plan" and not _there():
+        if not may() or _mind() != "xai_plan" and not _there():
             raise helpers.Unavailable("it was no longer wanted")
         still = [n for n in part if acquaint.first_use_text(items[n["note"] - 1], route=acquaint.GROK, max_bytes=NOTE) == n["text"]]
         if part and not still:
@@ -388,7 +403,8 @@ async def run(ask=None) -> str:
     if not may():
         return keep("later")
     tries += 1
-    keep("reading")
+    covered = numbers + [report["numbers"][i["id"]] for i in items]
+    keep("reading", numbers=covered)
     out: list[dict] = []
     try:
         lines = await _through([{"note": n + 1, "changed": f"{dt.date.fromtimestamp(i['mtime']):%A %Y-%m-%d}", "text": t}
@@ -406,7 +422,7 @@ async def run(ask=None) -> str:
     if rows and not first_context._publish(root, rows, used, name=FILE, route=acquaint.GROK, bytes_=NOTE,
                                            busy=lambda: False):
         return keep("failed", why="a note changed while it was read")
-    keep("work", done=True, notes=len(items), learned=len(rows))
+    keep("work", done=True, numbers=covered, notes=len(items), learned=len(rows))
     _receipt(root, began, new, "done" if rows else "nothing in them to learn", items, len(rows), len(out))
     log.info("the first look by %s: %d note(s), %d not read by it, %d line(s), %.1f s", READERS[_mind()], len(items), len(out),
              len(rows), time.time() - began)

@@ -10,6 +10,7 @@ Reading never changes anything, and a change never edits your own notes.
 """
 import datetime as dt
 import json
+import os
 import re
 import sys
 
@@ -34,10 +35,13 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
         return []
     rel = f"Views/{life.CORE_NAME}"
     live = life.in_force() if live is None else live
-    forgets = [c for c in live if c["kind"] == "forget"]
     held = life.days_held_back(live)  # (My days ahead after a change of theirs: held back until written again, as she reads it)
     out, section = [], ""
-    for number, line in enumerate(path.read_text(errors="replace").split("\n"), 1):
+    lines = life._file_lines(rel)
+    if lines is None:
+        raise life.Unreadable("the notes kept in mind cannot be read")
+    by_line = life.line_changes(rel, lines, live, whole=True)
+    for number, line in enumerate(lines, 1):
         text = line.strip()
         if not text or text.startswith("<!--"):
             continue
@@ -46,17 +50,12 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
             continue
         if section == life.DAYS_TITLE and (held or not life.days_on()):  # (off: not shown, as before it existed)
             continue
-        if heading := re.match(r"#{1,6}\s+(.*)", text):
-            shown = life.current(line, 0.0, live, rel, first=number)
-            section = shown.lstrip("# ").strip().strip("*") if shown.strip() else ""
-            fix = life.latest_fix(live, lambda c: life._names(c, rel, line, number))
-            if fix and shown.strip():
-                section = fix["said"]
+        left, fix = life.changed_line(line, by_line.get(number, []))
+        if re.match(r"#{1,6}\s+(.*)", text):
+            section = fix["said"] if fix else (left or "").lstrip("# ").strip().strip("*")
             continue
-        left = life.current(line, 0.0, forgets, rel, first=number)
-        if not left.strip():
+        if not left or not left.strip():
             continue  # (forgotten)
-        fix = life.latest_fix(live, lambda c: life._names(c, rel, line, number))
         out.append({"id": f"{rel}:{number}", "section": SHOWN.get(section, section), "text": left.strip().lstrip("-*• ").strip(),
                     "mark": life.line_mark(line), **({"now": fix["said"], "corrected": fix["at"]} if fix else {})})
     return out
@@ -81,11 +80,14 @@ def _conversations(live: list[dict] | None = None) -> list[dict]:
         return []
     live = life.in_force() if live is None else live
     gone = life.skipped(live)
-    found = sorted((p for p in life._summaries() if str(p.relative_to(root)) not in gone),
-                   key=lambda p: p.name, reverse=True)[:CONVERSATIONS]  # (the folder walked once)
     out = []
-    for path in found:
-        rel = str(path.relative_to(root))
+    # Testing membership may read and hash a summary to recognize a renamed copy. Only do it until the page is full.
+    for path in sorted(life._summaries(), key=lambda p: p.name, reverse=True):
+        if len(out) == CONVERSATIONS:
+            break
+        rel = life._below(path, root)
+        if rel in gone:
+            continue
         source = life.source(rel, root)
         # (each by its name, its date and a short id, never its file's name, which came from its title)
         plain = source["label"].removeprefix("summary of a ").capitalize()
@@ -93,23 +95,38 @@ def _conversations(live: list[dict] | None = None) -> list[dict]:
             out.append({"id": life.name_of(rel, root), "title": plain, "source": source["label"], "date": source["date"],
                         "facts": [], "unreadable": issue})
             continue
-        text = life.marked(life._file_text(path), rel, live, gone=LEFT_OUT, part=PART_LEFT_OUT)
+        lines = life._file_lines(rel)
+        if lines is None:
+            raise life.Unreadable("a conversation summary cannot be read")
+        text = life.marked(lines, rel, live, gone=LEFT_OUT, part=PART_LEFT_OUT)
         title = next((l.lstrip("# ").strip() for l in text.split("\n") if l.startswith("# ")), plain)
         out.append({"id": life.name_of(rel, root), "title": title, "source": source["label"], "date": source["date"],
                     "facts": _facts(text)})
     return out
 
 
+def _status() -> dict:
+    """How memory runs right now (core/memory.status), and whether this Mac's setup has no search by meaning at all
+    (MEMORY_EMBED=off, as a Mac with 8 GB has it; core/memory.py reads the same switch): it finds things by their words
+    there, which is how it runs, never a fault."""
+    return {**memory.status(page=True), "meaning_off": os.environ.get("MEMORY_EMBED") == "off"}
+
+
 def show() -> dict:
     """The page's state. When the change list cannot be read nothing of memory is shown, only why (anything shown
     could be what you asked to forget)."""
     try:
-        with life.one_pass():  # (the change list, the record and the summary folder read once for all of it)
-            live = life.in_force()
-            return {"life": bool(life.life()), "status": memory.status(), "standing": _standing(live),
-                    "conversations": _conversations(live), "changes": _changes()}
+        for _ in range(2):
+            with life.one_pass():
+                rows = life.ledger()
+                live = life.in_force(rows)
+                page = {"life": bool(life.life()), "status": _status(), "standing": _standing(live),
+                        "conversations": _conversations(live), "changes": _changes()}
+                if life.ledger() is rows:  # a concurrent forget invalidates the entire answer
+                    return page
+        raise life.Unreadable("your changes are still being saved")
     except life.Unreadable as e:
-        return {"life": bool(life.life()), "status": memory.status(), "standing": [], "conversations": [],
+        return {"life": bool(life.life()), "status": _status(), "standing": [], "conversations": [],
                 "changes": [], "unreadable": str(e)}
 
 

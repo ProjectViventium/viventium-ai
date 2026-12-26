@@ -97,7 +97,8 @@ const topOf = (el: HTMLElement) => {
   return top;
 };
 export function restsAt(el: HTMLElement) {
-  const bar = document.querySelector('.vx-toolbar')?.getBoundingClientRect().height ?? 0;
+  const bar =
+    document.querySelector('.vx-toolbar, .vs-phone-jump')?.getBoundingClientRect().height ?? 0;
   if (el.id !== 'soulface') return Math.max(0, topOf(el) - bar - 12);
   // Centre the whole picker with its card's title and switch. Leave room to scroll on, even in a tall window.
   const top = topOf(el.closest<HTMLElement>('.vs-pane') ?? el);
@@ -172,36 +173,52 @@ function land(id?: string, route?: string, arriving = false, off = false) {
   }, 2400);
 }
 
-// Where a press on an AI that cannot run yet leads (nowhere for one that installs right there, or on a phone).
+// Where a press on an AI that cannot run yet leads (nowhere for one that installs right there; on a phone only to one
+// that is turned off: the rest is set up on the Mac).
 export function toItsAccount(option: Option, refused?: boolean, off = false) {
-  if ((!option.needs && !refused) || option.companion || option.needs === 'model') return;
+  if ((!option.needs && !refused) || option.needs === 'model' || (option.companion && !off)) return;
   const need = option.needs.slice(option.needs.indexOf(':') + 1);
   return () => goToAccount(option.account, option.where === 'key' ? 'key' : need, false, off);
 }
 
-// What it needs, in the words of its press; a tick's name says it too where only its company's first row shows the press.
-export const askFor = (option: Option, refused?: boolean) =>
-  refused ? 'Review key' : option.needs.startsWith('key') ? 'Needs your key' : 'Needs your login';
+// The line of its account that a sign-in belongs to, and whether what it needs is there and only turned off in Accounts.
+const lineOf = (option: Option, account?: Account) =>
+  [account?.mind, account?.plan].find(
+    (l) => l?.id === option.needs.slice(option.needs.indexOf(':') + 1)
+  );
+export function turnedOff(option: Option, account?: Account) {
+  if (option.needs.startsWith('key')) return !!account?.key.on && !account.key.use;
+  const line = lineOf(option, account);
+  return !!line?.on && !line.use && !(line === account?.plan && account?.plan?.removed);
+}
 
-// account: its company's, where the row may say that what it needs is there and only turned off, or that you are signed
-// in there for chat and this asks for one more.
+// What it needs, in the words of its press; a tick's name says it too where only its company's first row shows the press.
+export const askFor = (option: Option, refused?: boolean, off?: boolean) =>
+  refused
+    ? 'Review key'
+    : off
+      ? 'Off in Accounts'
+      : option.needs.startsWith('key')
+        ? 'Needs your key'
+        : 'Needs your login';
+
+// account: its company's, where the row may say that you are signed in there for chat and this asks for one more. off:
+// what it needs is there and only turned off.
 export function Missing({
   option,
   refused,
   account,
+  off = turnedOff(option, account),
 }: {
   option: Option;
   refused?: boolean;
   account?: Account;
+  off?: boolean;
 }) {
   if (!option.needs && !refused) return null;
-  if (option.companion) return <span className="vs-hint">Set up on Mac</span>;
-  if (option.needs === 'model') return <Install item={option.install} />; // one click gets it
-  const need = option.needs.slice(option.needs.indexOf(':') + 1);
-  const line = [account?.mind, account?.plan].find((l) => l?.id === need);
-  const off = option.needs.startsWith('key')
-    ? !!account?.key.on && !account.key.use
-    : !!line?.on && !line.use && !(line === account?.plan && account?.plan?.removed);
+  if (option.needs === 'model' && !option.companion) return <Install item={option.install} />; // one click gets it
+  const line = lineOf(option, account);
+  if (option.companion && (refused || !off)) return <span className="vs-hint">Set up on Mac</span>;
   const more = line === account?.plan && !line?.on && account?.mind?.on;
   return (
     <button
@@ -214,11 +231,9 @@ export function Missing({
         toItsAccount(option, refused, off)?.();
       }}
     >
-      {!refused && off
-        ? 'Off in Accounts'
-        : !refused && more && !option.needs.startsWith('key')
-          ? `One more ${account!.product || account!.name} sign-in`
-          : askFor(option, refused)}
+      {!refused && !off && more && !option.needs.startsWith('key')
+        ? `One more ${account!.product || account!.name} sign-in`
+        : askFor(option, refused, off)}
     </button>
   );
 }
@@ -237,6 +252,10 @@ export function Mark({ mark, size }: { mark: string; size?: 'lg' | 'sm' }) {
   );
 }
 
+// A row of a model that runs on this Mac carries its maker's own mark: Whisper is OpenAI's, as Parakeet is NVIDIA's.
+const MAKER: Record<string, string> = { whisper: 'openai' };
+const markOf = (o: Option) => MAKER[o.id] ?? o.mark;
+
 // One option where only one may be chosen (ears, voice, photos, videos): what it is, in a few plain words; hear
 // it; tick it. The whole tile is the control.
 export function OptionTile({
@@ -244,19 +263,22 @@ export function OptionTile({
   on,
   bench,
   settings,
+  silent,
+  onSilent,
   onChoose,
 }: {
   option: Option;
   on: boolean;
   bench?: boolean;
   settings: Settings;
+  silent: string;
+  onSilent: (id: string) => void;
   onChoose: (voice?: string) => void;
 }) {
   const refused = refusedKey(option, settings);
   const ready = !option.needs && !option.cannot;
   const account = settings.accounts.find((a) => a.id === option.account);
   const [few, setFew] = useState<string[] | null>(null); // (Grok's row: its voices open in it, the few shown first)
-  const [silent, setSilent] = useState(false); // (its recording was pressed and nothing came)
   const others = useId();
   const voice = voiceOf(option);
   const model = voice?.name ?? option.model;
@@ -271,7 +293,7 @@ export function OptionTile({
       data-cannot={option.cannot}
       onClick={() => ready && !on && onChoose()}
     >
-      <Mark mark={option.mark} />
+      <Mark mark={markOf(option)} />
       <span className="vs-opt-main">
         <span className="vs-opt-name">
           {opens ? (
@@ -308,7 +330,7 @@ export function OptionTile({
             ].join(' · ')}
           </span>
         )}
-        {silent && (
+        {silent === option.id && (
           <small className="vs-warn" role="status">
             {name} could not be played just now.
           </small>
@@ -321,7 +343,7 @@ export function OptionTile({
             sample={voice?.sample ?? option.sample}
             by={voice && option.id}
             name={voice?.name ?? option.title ?? option.model}
-            onSilent={setSilent}
+            onSilent={(none) => onSilent(none ? option.id : '')}
           />
         )}
         {refused &&
@@ -330,7 +352,7 @@ export function OptionTile({
           ) : (
             <Missing option={option} refused />
           ))}
-        {on && outOfCredit(account) && <AddCredit />}
+        {on && !option.companion && outOfCredit(account) && <AddCredit />}
         {ready || option.cannot ? (
           <Check
             role="radio"
@@ -350,7 +372,17 @@ export function OptionTile({
           ))
         )}
       </span>
-      {opens && <Voices option={option} on={on} few={few} id={others} onPick={onChoose} />}
+      {opens && (
+        <Voices
+          option={option}
+          on={on}
+          few={few}
+          id={others}
+          silent={silent}
+          onSilent={onSilent}
+          onPick={onChoose}
+        />
+      )}
     </div>
   );
 }
@@ -373,7 +405,7 @@ function Folded({
   children: ReactNode;
 }) {
   const inside = useId();
-  const marks = [...new Set(options.map((o) => o.mark))];
+  const marks = [...new Set(options.map(markOf))];
   const whose = [...new Set(options.map((o) => o.provider))].join(', ');
   // (a sign-in waiting for its answer in the browser stays in sight when the page is opened again)
   const waits = options.some(
@@ -425,6 +457,8 @@ export function Pair({
   // A row once in sight stays there for this visit, also when its account is turned off below or another is chosen:
   // nothing moves away under the finger.
   const met = useRef(new Set<string>());
+  // Whose recording was pressed and nothing came, until the next one is played or chosen: one for both lists.
+  const [silent, setSilent] = useState('');
   const near = (c: Column) => {
     if (!folds) return c.options;
     const seen = c.options.filter((o) => met.current.has(o.id) || inSight(o, c.chosen, settings));
@@ -432,12 +466,11 @@ export function Pair({
     if (!seen.length) return c.options; // (nothing works yet: nothing to put first)
     return [...seen.filter((o) => !o.cannot), ...seen.filter((o) => o.cannot)];
   };
-  const shown = new Set(near(left).map((o) => o.where)); // (a group's facts are said once: in the left column)
   const keys = { left: useChoiceKeys<HTMLDivElement>(), right: useChoiceKeys<HTMLDivElement>() };
-  const groups = (c: Column, options: Option[], said: (where: Where) => boolean) =>
+  const groups = (c: Column, options: Option[]) =>
     ORDER.filter((where) => options.some((o) => o.where === where)).map((where) => (
       <div key={where} className="vs-grp">
-        <GroupHead where={where} place={settings.where[where]} said={said(where)} />
+        <GroupHead where={where} place={settings.where[where]} />
         <div className="vs-pair-cell">
           {options
             .filter((o) => o.where === where)
@@ -448,7 +481,12 @@ export function Pair({
                 on={option.id === c.chosen}
                 bench={bench}
                 settings={settings}
-                onChoose={(voice) => c.choose(option, voice)}
+                silent={silent}
+                onSilent={setSilent}
+                onChoose={(voice) => {
+                  setSilent('');
+                  c.choose(option, voice);
+                }}
               />
             ))}
         </div>
@@ -457,7 +495,6 @@ export function Pair({
   const column = (c: Column, side: 'left' | 'right') => {
     const seen = near(c);
     const rest = c.options.filter((o) => !seen.includes(o));
-    const above = (where: Where) => side === 'right' && shown.has(where);
     return (
       <div
         className="vs-pair-col"
@@ -470,10 +507,10 @@ export function Pair({
           <span className="vs-h3">{c.name}</span>
           <span className="vs-hint">{c.hint}</span>
         </div>
-        {groups(c, seen, above)}
+        {groups(c, seen)}
         {folds && rest.length > 0 && (
           <Folded label={folds} options={rest} settings={settings}>
-            {groups(c, rest, (where) => above(where) || seen.some((o) => o.where === where))}
+            {groups(c, rest)}
           </Folded>
         )}
       </div>
