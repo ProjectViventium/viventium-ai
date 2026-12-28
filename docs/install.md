@@ -49,7 +49,7 @@ Using a saved API key can incur charges.
 If Codex already has a compatible ChatGPT subscription, setup shows **ChatGPT** once.
 You can start without another sign-in. At a plan limit, the reset time appears when the provider supplies it.
 You can choose another available plan. Codex can also run worker tasks.
-On a Mac with 32 GB of memory or more, you can run fully on the Mac with no account.
+Any supported Mac runs with one account. With 32 GB of memory or more it can also run fully on the Mac, with no account.
 If setup says **Optional**, you can skip sign-in.
 
 To add an account, click **Connect** beside it.

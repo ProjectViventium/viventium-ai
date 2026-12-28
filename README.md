@@ -22,7 +22,7 @@
 
 <p align="center">
   Free. Runs on the AI subscription you already have, or fully on your Mac.<br>
-  Apple silicon Mac, macOS 15 or later, and one account with Claude, ChatGPT or Grok. With 32 GB of memory, none is needed.<br>
+  Any Mac with Apple silicon (M1 or later) and 8 GB of memory or more, macOS 15 or later, and one account with Claude, ChatGPT or Grok.<br>
   <a href="#what-you-need">The free space it needs</a>.
 </p>
 
@@ -156,8 +156,8 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 
 ## What you need
 
-- A Mac with Apple silicon (M1 or later) and macOS 15 or later.
-- One AI account you already have. A Mac with 32 GB of memory or more can also run fully on its own, with no account.
+- A Mac with Apple silicon (M1 or later), 8 GB of memory or more, and macOS 15 or later.
+- One AI account you already have: Claude, ChatGPT or Grok.
 - Free disk space for the first setup:
 
 | Memory | What runs on this Mac | Free space |
@@ -165,7 +165,7 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 | 8 GB | Talking, typing and word search | About 14 GB |
 | 16 GB | Adds meaning search and a small local model for Deep Memory | About 14 GB |
 | 24 GB | Adds a local voice that can laugh and sigh, for one call at a time | About 15 GB |
-| 32 GB and up | All of this, with chat online or fully on this Mac | About 35 GB |
+| 32 GB and up | All of this. Chat can also run fully on this Mac, with no account | About 35 GB |
 
 <a name="what-stays-on-your-mac"></a>
 
