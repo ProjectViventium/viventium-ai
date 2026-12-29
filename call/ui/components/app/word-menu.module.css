@@ -1,0 +1,191 @@
+:global(.vx-composer):has(> .menu) {
+  z-index: 20;
+}
+.menu {
+  position: absolute;
+  /* Keep the list on its own layer. Otherwise the glass behind it can
+     lift the insertion point into the first row on a phone. */
+  transform: translateZ(0);
+  bottom: calc(100% + 8px);
+  left: 0;
+  width: min(420px, 100%);
+  max-height: min(274px, 45dvh); /* six places, or five commands */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  background: var(--chat-ground); /* (a blur inside the glass of the message box sees no chat) */
+  color: var(--chat-ink);
+  box-shadow:
+    inset 0 1px 1px var(--chat-shine),
+    0 14px 48px -14px var(--chat-shadow);
+  border-radius: 22px;
+  padding: 5px;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: pan-y;
+}
+.menu [role='option'] {
+  display: flex;
+  align-items: center;
+  position: absolute;
+  width: 100%;
+  gap: 5px;
+  padding: 0 12px;
+  cursor: pointer;
+  border-radius: 17px;
+}
+.menu [aria-selected='true'] {
+  background: var(--chat-line);
+}
+.menu [role='option']:active {
+  background: var(--chat-edge-focus);
+}
+.symbol {
+  flex: none;
+  width: 28px;
+  color: var(--chat-soft);
+  font-size: 20px;
+  text-align: center;
+}
+.label {
+  min-width: 0;
+  flex: 1;
+  margin-inline: 4px;
+}
+.label strong,
+.label small {
+  overflow: hidden;
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.label strong {
+  font-size: 15px;
+  font-weight: 550;
+  line-height: 20px;
+}
+.label small {
+  font-size: 13px;
+  line-height: 17px;
+  color: var(--chat-soft);
+}
+.provider {
+  width: 20px;
+  height: 20px;
+  padding: 3px;
+  background: white;
+  border-radius: 50%;
+}
+@media (hover: hover) {
+  .menu [aria-selected='false']:hover {
+    background: var(--chat-hover);
+  }
+}
+.leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .menu {
+    animation: enter 120ms ease-out;
+  }
+  .leaving {
+    animation: leave 120ms ease-in;
+  }
+  .menu [role='option'] {
+    transition: background-color 90ms;
+  }
+}
+
+@keyframes enter {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+@keyframes leave {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}
+
+.mark {
+  display: inline-block;
+  width: 1.17em;
+  height: 1.17em;
+  vertical-align: -0.2em;
+}
+img.mark {
+  width: 1.4em;
+  height: 1.4em;
+}
+.at {
+  color: var(--chat-soft);
+  font-weight: 400;
+}
+.place {
+  color: #745932; /* the sand, deep enough to read on a message's own ground (4.8 to 1) */
+  font-weight: 550;
+}
+:global(.dark) .place {
+  color: #e2c69c;
+}
+.place .mark {
+  margin-inline: 0.15em 0.24em;
+  width: 1.05em;
+  height: 1.05em;
+  vertical-align: -0.14em;
+}
+
+/* Match the native line breaks. No extra space, second editor or hit area. */
+.ink {
+  position: absolute;
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  overflow: hidden;
+  color: var(--chat-ink);
+}
+:global(.vx-typing) textarea:has(+ .ink) {
+  color: transparent;
+  caret-color: var(--chat-ink);
+}
+:global(.vx-typing) textarea:has(+ .ink)::selection {
+  color: transparent;
+  background: color-mix(in srgb, var(--chat-ink) 22%, transparent);
+}
+.ink .place {
+  font-weight: inherit;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, currentColor 10%, transparent);
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+}
+.logo {
+  position: relative;
+  -webkit-text-fill-color: transparent;
+}
+.logo .mark {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  translate: 0 -50%;
+  margin: 0;
+  width: 0.83em;
+  height: 0.83em;
+}
+@media (forced-colors: active) {
+  .ink {
+    display: none;
+  }
+  :global(.vx-typing) textarea:has(+ .ink) {
+    color: CanvasText;
+  }
+}

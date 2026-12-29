@@ -11,15 +11,23 @@ import {
 } from 'react';
 import {
   type ByteStreamReader,
+  ConnectionState,
+  type Participant,
   ParticipantKind,
   type Room,
   RoomEvent,
   RpcError,
 } from 'livekit-client';
+import { ExternalLink } from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
+import { GifButton, useGifMotion } from '@/components/app/attached-files';
+import { awaitingHistory } from '@/components/app/earlier';
 import { FileText, textOf } from '@/components/app/file-text';
+import { type Clip, LiveAudio, NoteActions } from '@/components/app/note-actions';
+import { whenHere } from '@/lib/native-call';
 import {
   ASK,
+  ASK_HISTORY,
   NOT_YET,
   type Offered,
   add,
@@ -30,11 +38,12 @@ import {
   unknown,
 } from '@/lib/offered-files';
 import { type ReplyFiles, repeatsDownload } from '@/lib/offered-once';
+import { isGif, pickedGif } from '@/lib/outbox';
 
 // One handler per file's topic, shared by every link to that file. LiveKit allows one per topic and throws on a second,
 // so a reply that showed the same file twice (her retelling a reply that was only its link) took the page down.
 // The bytes go to the link that asked for them.
-// (show: its bytes are for drawing a picture on the page, not a requested download; read: for reading its text here)
+// A picture transfer can serve both a preview (show) and a requested save (label).
 type DownloadRequest = {
   id: number;
   reading: boolean;
@@ -86,6 +95,77 @@ function listen(room: Room, topic: string, waiter: Waiter): () => void {
   };
 }
 
+// Blob snapshots the views, including their offsets. Avoid another full copy of the recording.
+function received(parts: Uint8Array[], type: string) {
+  const ordinary = (part: Uint8Array): part is Uint8Array<ArrayBuffer> =>
+    part.buffer instanceof ArrayBuffer;
+  return new Blob(parts.every(ordinary) ? parts : parts.map((part) => new Uint8Array(part)), {
+    type,
+  });
+}
+
+/** A recording is a private replay on the current page. Require the exact request even on older rooms. */
+export function fetchNote(
+  room: Room,
+  id: string,
+  type: string,
+  signal: AbortSignal
+): Promise<Blob> {
+  const agent = [...room.remoteParticipants.values()].find((p) => p.kind === ParticipantKind.AGENT);
+  if (!agent || signal.aborted) return Promise.reject();
+  const request = { id: ++nextRequest, reading: false };
+  let clean = () => {};
+  return new Promise<Blob>((resolve, reject) => {
+    const abort = () => reject();
+    signal.addEventListener('abort', abort, { once: true });
+    const read = new AbortController();
+    let deadline: number;
+    const progress = () => {
+      window.clearTimeout(deadline);
+      deadline = window.setTimeout(abort, 60_000);
+    };
+    progress();
+    const off = listen(room, 'viv.note.' + id, {
+      waiting: () => (request.reading ? undefined : request),
+      retry: abort,
+      receive: async (reader) => {
+        if (
+          reader.info.attributes?.request_id !== String(request.id) ||
+          reader.info.mimeType !== type
+        )
+          return abort();
+        request.reading = true;
+        reader.onProgress = progress;
+        try {
+          const parts = await reader.readAll({ signal: read.signal });
+          const blob = received(parts, type);
+          if (!blob.size || (reader.info.size && reader.info.size !== blob.size)) return abort();
+          resolve(blob);
+        } catch {
+          abort();
+        }
+      },
+    });
+    clean = () => {
+      read.abort();
+      window.clearTimeout(deadline);
+      signal.removeEventListener('abort', abort);
+      off();
+    };
+    void room.localParticipant
+      .performRpc({
+        destinationIdentity: agent.identity,
+        method: 'viv.note',
+        payload: JSON.stringify({ id, request_id: String(request.id) }),
+        responseTimeout: 60_000,
+      })
+      .catch((error) => {
+        // The Mac answers the RPC after sending the last byte.
+        if (!request.reading || error?.code !== RpcError.ErrorCode.RESPONSE_TIMEOUT) reject(error);
+      });
+  }).finally(() => clean());
+}
+
 // Which files she offered, per room, as her agent tells this page (lib/offered-files.ts: how a link is drawn).
 const offeredIn = new WeakMap<Room, Offered>();
 const healers = new WeakMap<Room, ReturnType<typeof healer>>();
@@ -95,6 +175,33 @@ function watch(changed: () => void) {
   return () => {
     watching.delete(changed);
   };
+}
+
+// The agent registers note and edit before announcing the file list. Joining the room alone is too early.
+const ready = new WeakSet<Room>();
+/** The last conversation may already be editable before this room has its RPCs. Hold that one Save. */
+export async function editPeer(room: Room, signal: AbortSignal) {
+  const peer = () =>
+    room.state === ConnectionState.Connected &&
+    [...room.remoteParticipants.values()].find((p) => p.kind === ParticipantKind.AGENT);
+  if (!peer()) return;
+  const by = Date.now() + 12_000;
+  if (
+    await whenHere(
+      () => ready.has(room) || !peer(),
+      signal,
+      () => by
+    )
+  )
+    return peer();
+}
+
+export function useChatReady(room?: Room) {
+  return useSyncExternalStore(
+    watch,
+    () => !!(room && ready.has(room)),
+    () => false
+  );
 }
 
 /** Her agent's word on which files she offered, for this page's room: asked for once the page listens (again until she
@@ -107,6 +214,7 @@ export function useOfferedFiles(on: boolean) {
     let here = true;
     const update = (ids: unknown, whole: boolean, pictures?: unknown) => {
       offeredIn.set(room, add(offeredIn.get(room) ?? NOT_YET, ids, whole, pictures));
+      if (whole) ready.add(room);
       watching.forEach((changed) => changed());
     };
     room.registerTextStreamHandler('viv.files', async (reader, sender) => {
@@ -120,7 +228,7 @@ export function useOfferedFiles(on: boolean) {
         // (only her agent's list of ids: anything else is left alone)
       }
     });
-    const answer = async () => {
+    const answer = async (payload = ASK) => {
       const agent = [...room.remoteParticipants.values()].find(
         (person) => person.kind === ParticipantKind.AGENT
       );
@@ -128,7 +236,7 @@ export function useOfferedFiles(on: boolean) {
       return room.localParticipant.performRpc({
         destinationIdentity: agent.identity,
         method: 'viv.files',
-        payload: ASK,
+        payload,
         responseTimeout: 10_000,
       });
     };
@@ -142,17 +250,41 @@ export function useOfferedFiles(on: boolean) {
       )
     );
     healers.set(room, heal);
-    const reconnected = () => heal.fresh();
+    const reset = (participant?: Participant) => {
+      if (participant && participant.kind !== ParticipantKind.AGENT) return;
+      ready.delete(room);
+      watching.forEach((changed) => changed());
+    };
+    const reconnected = (participant?: Participant) => {
+      if (!participant || participant.kind === ParticipantKind.AGENT) heal.fresh();
+    };
+    room.on(RoomEvent.Reconnecting, reset);
+    room.on(RoomEvent.ParticipantDisconnected, reset);
+    room.on(RoomEvent.ParticipantConnected, reconnected);
     room.on(RoomEvent.Reconnected, reconnected);
+    // Only the subscription requests history. A file lookup must never move the chat.
+    const opening = () => answer(awaitingHistory.has(room) ? ASK_HISTORY : ASK);
+    let retry: number | undefined;
     void ask(
-      answer,
+      opening,
       (ids, pictures) => update(ids, true, pictures),
       () => here
-    );
+    ).then((ok) => {
+      // The files reply can arrive while a previous page is still receiving the opening.
+      if (!ok || !here || !awaitingHistory.has(room)) return;
+      retry = window.setTimeout(() => {
+        if (here && awaitingHistory.has(room)) void opening().catch(() => {});
+      }, 1000);
+    });
     return () => {
       here = false;
+      window.clearTimeout(retry);
       heal.stop();
+      reset();
       if (healers.get(room) === heal) healers.delete(room);
+      room.off(RoomEvent.Reconnecting, reset);
+      room.off(RoomEvent.ParticipantDisconnected, reset);
+      room.off(RoomEvent.ParticipantConnected, reconnected);
       room.off(RoomEvent.Reconnected, reconnected);
       room.unregisterTextStreamHandler('viv.files');
     };
@@ -167,6 +299,54 @@ const READ_HERE = /\.(md|markdown|txt)$/i;
 const THIS_MAC = 'voice_assistant_user_mac_'; // (app/api/token/route.ts MAC_PAGE)
 
 export const OfferedInReply = createContext<ReplyFiles | 'only' | undefined>(undefined);
+
+type Picture = Clip & { name: string; gif: boolean };
+
+// Keep this inline inside a Markdown paragraph. An offer can also open on its own Mac.
+function OfferedGif({
+  clip,
+  onError,
+  open,
+  opening,
+  error,
+  retry,
+}: {
+  clip: Picture;
+  onError: (src: string) => void;
+  open?: () => void;
+  opening: boolean;
+  error: string;
+  retry: () => void;
+}) {
+  const motion = useGifMotion();
+  const live = useContext(LiveAudio);
+  return (
+    <span className="vx-note" data-kind="gif" onClickCapture={error ? retry : undefined}>
+      <NoteActions clip={clip} busy={opening} downloadOnly={live}>
+        <GifButton
+          src={clip.url}
+          bytes={clip.bytes}
+          title={clip.name}
+          motion={motion}
+          onError={onError}
+        />
+        {open && (
+          <button
+            type="button"
+            aria-label={`Open GIF ${clip.name}`}
+            disabled={live || opening}
+            aria-busy={opening}
+            className="vx-more right-auto! left-0"
+            onClick={open}
+          >
+            <ExternalLink aria-hidden />
+          </button>
+        )}
+      </NoteActions>
+      {error && <span role="status">{error}</span>}
+    </span>
+  );
+}
 
 /** A reference in the conversation, downloaded through LiveKit, never an arbitrary HTTP file path. A picture she offered
  *  is drawn as itself above its link once it is in view (its bytes by the same download, kept on the page), and the
@@ -183,7 +363,8 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   const files = useContext(OfferedInReply);
   const how = drawn(href, offered);
   const id = how === 'file' ? href?.slice('#viv-file-'.length) : undefined;
-  const isPicture = picture(href, offered);
+  const [shown, setShown] = useState<Picture>();
+  const isPicture = !!shown || picture(href, offered);
   const alone = (rest as Record<string, unknown>)['data-alone'] !== undefined;
   const missing = unknown(href, offered);
   useEffect(() => {
@@ -191,7 +372,6 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   }, [missing, room]);
   const [busy, setBusy] = useState<false | 'read' | 'save' | 'open'>(false);
   const [error, setError] = useState('');
-  const [shown, setShown] = useState<{ url: string; name: string }>();
   const [undrawn, setUndrawn] = useState(''); // (its bytes are no picture after all: its link alone, as for any other file)
   // A valid old ID can be reused under a different filename. Only the agent's
   // byte stream identifies this file. Never save an alias without showing its name.
@@ -202,6 +382,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   const readable = !!id && !isPicture && READ_HERE.test(name);
   const onThisMac = !!id && !!name && !!room?.localParticipant.identity?.startsWith(THIS_MAC);
   const pending = useRef<DownloadRequest | undefined>(undefined);
+  const lifetime = useRef<AbortSignal>(undefined);
   function save(url: string, name: string, label?: string) {
     if (label !== name && label !== 'Download ' + name) {
       setActual({ url, name });
@@ -218,33 +399,42 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     if (!id || !room) return;
     const topic = `viv.file.${id}`;
     const abort = new AbortController();
+    lifetime.current = abort.signal;
     let url: string | undefined;
     let drawnUrl: string | undefined;
     const stop = listen(room, topic, {
       waiting: () => (pending.current?.reading ? undefined : pending.current),
       retry: () => {
-        const show = pending.current?.show;
+        const request = pending.current;
         pending.current = undefined;
-        setBusy(false);
-        if (!show) setError('Download failed. Try again.');
+        if (request?.label !== undefined) {
+          setBusy(false);
+          setError('Download failed. Try again.');
+        }
       },
       receive: async (reader, request) => {
         request.reading = true;
         try {
           const chunks = await reader.readAll({ signal: abort.signal });
           if (abort.signal.aborted || pending.current !== request) return;
-          const blob = new Blob(
-            chunks.map((chunk) => chunk.slice().buffer),
-            { type: reader.info.mimeType }
-          );
-          if (request.show) {
-            // (drawn only when the bytes came as a picture; else the link alone, as before)
-            if (!reader.info.mimeType?.startsWith('image/')) return;
+          const blob = received(chunks, reader.info.mimeType);
+          // A download can beat the list of picture IDs. Keep the verified image on this page.
+          if (
+            blob.type.startsWith('image/') &&
+            (request.show || blob.type === 'image/gif' || blob.type === 'image/webp')
+          ) {
+            const gif =
+              blob.type === 'image/gif' ||
+              (blob.type === 'image/webp' &&
+                isGif(await pickedGif(new File([blob], reader.info.name, { type: blob.type }))));
+            if (abort.signal.aborted || pending.current !== request) return;
             if (drawnUrl) URL.revokeObjectURL(drawnUrl);
             drawnUrl = URL.createObjectURL(blob);
-            setShown({ url: drawnUrl, name: reader.info.name });
+            setShown({ url: drawnUrl, bytes: blob, name: reader.info.name, gif });
+            if (request.label !== undefined) save(drawnUrl, reader.info.name, request.label);
             return;
           }
+          if (request.show && request.label === undefined) return;
           // (read only under its own name: an alias is told as such below, as for any other file)
           if (request.read && request.label === 'Download ' + reader.info.name) {
             const words = await textOf(blob);
@@ -258,12 +448,12 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
           url = URL.createObjectURL(blob);
           save(url, reader.info.name, request.label);
         } catch {
-          if (!abort.signal.aborted && pending.current === request && !request.show)
+          if (!abort.signal.aborted && pending.current === request && request.label !== undefined)
             setError('Download failed. Try again.');
         } finally {
           if (pending.current === request) {
             pending.current = undefined;
-            setBusy(false);
+            if (request.label !== undefined) setBusy(false);
           }
         }
       },
@@ -285,15 +475,32 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     async () => {}
   );
   fetchBytes.current = async (show: boolean, label?: string, read?: boolean) => {
-    if (pending.current || !room || !id) return;
+    if (!room || !id) return;
+    // A tap during the automatic preview reuses that verified transfer.
+    if (!show && !read && label !== undefined) {
+      if (shown) return save(shown.url, shown.name, label);
+      if (pending.current?.show && pending.current.label === undefined) {
+        pending.current.label = label;
+        setBusy('save');
+        setError('');
+        return;
+      }
+    }
+    if (pending.current) return;
     const agent = [...room.remoteParticipants.values()].find(
       (person) => person.kind === ParticipantKind.AGENT
     );
     if (!agent) {
-      if (!show) setError('Reconnect to Viventium AI to download this file.');
+      if (!show) setError('Viventium AI is reconnecting. Try again in a moment.');
       return;
     }
-    const request: DownloadRequest = { id: ++nextRequest, reading: false, show, read, label };
+    const request: DownloadRequest = {
+      id: ++nextRequest,
+      reading: false,
+      show: show || isPicture,
+      read,
+      label,
+    };
     pending.current = request;
     if (!show) {
       setBusy(read ? 'read' : 'save');
@@ -309,19 +516,21 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     } catch (error) {
       if (pending.current === request) {
         pending.current = undefined;
-        setBusy(false);
-        if (!show)
+        if (request.label !== undefined) {
+          setBusy(false);
           setError(
             error instanceof RpcError && error.code === 2000
               ? error.message
               : 'File unavailable. Ask Viventium AI to send it again.'
           );
+        }
       }
     }
   };
 
   async function openThere() {
-    if (busy || pending.current || !room || !id) return;
+    if (busy || (pending.current && !pending.current.show) || !room || !id) return;
+    const signal = lifetime.current;
     const agent = [...room.remoteParticipants.values()].find(
       (person) => person.kind === ParticipantKind.AGENT
     );
@@ -339,10 +548,10 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
     } catch {
       // (it cannot be opened there: downloaded below, which says why where that fails too)
     }
+    if (signal?.aborted) return;
     setBusy(false);
     if (how) return;
-    if (shown) save(shown.url, shown.name, label);
-    else await fetchBytes.current(false, label);
+    await fetchBytes.current(false, label);
   }
 
   // A picture is drawn once it is in view (a long history's pictures are not all fetched when the page opens).
@@ -382,9 +591,21 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
       </a>
     );
   const opens = (readable || onThisMac) && !actual;
+  // Only replace a matching file label. An alias must still reveal the actual filename before saving.
+  if (shown?.gif && shown.url !== undrawn && !actual && name === shown.name)
+    return (
+      <OfferedGif
+        clip={shown}
+        onError={setUndrawn}
+        open={opens ? openThere : undefined}
+        opening={busy === 'open'}
+        error={error}
+        retry={() => setError('')}
+      />
+    );
   return (
     <span ref={holder} className={isPicture ? 'inline-block max-w-full' : undefined}>
-      {shown && shown.url !== undrawn && (
+      {shown && !shown.gif && shown.url !== undrawn && (
         // eslint-disable-next-line @next/next/no-img-element -- (her file's own bytes, on this page only)
         <img
           src={shown.url}
@@ -421,11 +642,11 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
           'underline underline-offset-2' + (opens ? ' text-muted-foreground ml-1 text-sm' : '')
         }
         onClick={async (event) => {
+          if (busy) return event.preventDefault();
           if (actual) return;
           event.preventDefault();
           const words = opens ? label : event.currentTarget.textContent?.trim();
-          if (shown) save(shown.url, shown.name, words);
-          else await fetchBytes.current(false, words);
+          await fetchBytes.current(false, words ?? '');
         }}
       >
         {busy === 'save' ? 'Downloading…' : (actual?.name ?? (opens ? 'Download' : children))}

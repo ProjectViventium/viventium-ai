@@ -274,15 +274,38 @@ export function Prompt({
 }) {
   const { text, change } = useTyped(value, async (words) => (await onSave(words)).ok);
   const box = useRef<HTMLTextAreaElement>(null);
+  const measured = useRef({ text: '', width: 0, height: 0 });
   const fit = (all: boolean) => {
     const el = box.current;
-    if (!el?.offsetWidth) return; // (on a page another stands over: it has no height)
-    el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight + 2, all || whole ? 4000 : 264)}px`;
+    const width = el?.offsetWidth;
+    if (!el || !width) return; // (on a page another stands over: it has no height)
+    const around = el.parentElement!; // (it keeps its height meanwhile: WebKit moves a page that gets shorter for a moment)
+    if (measured.current.text !== text || measured.current.width !== width) {
+      around.style.minHeight = `${around.offsetHeight}px`;
+      el.style.height = 'auto';
+      measured.current = { text, width, height: el.scrollHeight + 2 };
+    }
+    el.style.height = `${Math.min(measured.current.height, all || whole ? 4000 : 264)}px`;
+    around.style.minHeight = '';
   };
   useEffect(() => {
-    fit(document.activeElement === box.current);
-  });
+    const el = box.current!;
+    const size = () => fit(document.activeElement === el);
+    size();
+    // (also as a page that was covered is back; a height given by hand stays)
+    const observer = new window.ResizeObserver(() => {
+      if (measured.current.text !== text || measured.current.width !== el.offsetWidth) size();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [text, whole]);
+  useEffect(() => {
+    // (its letters came after the first look: the same words may stand on other lines now)
+    void document.fonts.ready.then(() => {
+      measured.current.width = 0;
+      fit(document.activeElement === box.current);
+    });
+  }, []);
   return (
     <textarea
       ref={box}
@@ -292,18 +315,33 @@ export function Prompt({
       placeholder={placeholder}
       data-field={field}
       onChange={(e) => change(e.target.value)}
-      onFocus={() => fit(true)}
-      onBlur={() => fit(false)}
+      onFocus={whole ? undefined : () => fit(true)}
+      onBlur={whole ? undefined : () => fit(false)}
     />
   );
 }
 
 // More of the same thing, opened in place by its own name.
-export function Open({ title, children }: { title: string; children: ReactNode }) {
+export function Open({
+  title,
+  onOpen,
+  children,
+}: {
+  title: string;
+  onOpen?: (open: boolean) => void;
+  children: ReactNode;
+}) {
   const [open, setOpen] = useState(false);
   return (
     <div className="vsx-open">
-      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => {
+          setOpen(!open);
+          onOpen?.(!open);
+        }}
+      >
         <ChevronRight />
         {title}
       </button>

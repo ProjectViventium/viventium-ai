@@ -200,7 +200,7 @@ def hear(names, most: float) -> list[str]:
 def ask_one(program: str) -> bool:
     """This program alone asked, and its answer kept as soon as nobody else is writing the list. Whether it is there."""
     found = asker()
-    path = found and found.installed(_not_connected() if program == "grok-build" else None).get(program)
+    path = found and found.installed(_commands(program)).get(program)
     if not path:
         return False
     until = time.monotonic() + 2 * found.WAIT  # (who asks them all holds the list for no longer than that)
@@ -224,23 +224,31 @@ def how_old(seconds: float) -> float:
         return seconds
 
 
-def _not_connected() -> dict:
-    """The programs that are left alone now, as the asker takes it. Grok's, until its plan or its key is connected here: it
+def _commands(only: str = "") -> dict:
+    """Use the commands that passed setup. Leave Grok alone until its plan or its key is connected here: it
     has no way to say whether anyone is signed in (core/harness_status), and to ask it anything is to start it on the
     person's own sign-in. Not known is not connected."""
+    paths = {}
+    if data("logs/.programs-missing", ROOT).exists():
+        from settings.install import tool_path
+        for program, name in (("claude-code", "claude"), ("codex-cli", "codex")):
+            if not only or only == program:
+                paths[program] = tool_path(name) or os.devnull
+    if only and only != "grok-build":
+        return paths
     try:
         from settings import runtime
         if runtime.own_signed_in("grok_mind") or runtime.has_key("XAI_API_KEY", dict(os.environ)):
-            return {}
+            return paths
     except Exception:  # noqa: BLE001
         pass
-    return {"grok-build": os.devnull}
+    return {**paths, "grok-build": os.devnull}
 
 
 def ask(older_than: float = 0.0) -> dict:
     """Every program here asked for its models, and the list kept: {program: "" or why it gave no list}."""
     begin(file())
-    return found.refresh(file(), programs=_not_connected(), local=_local(), older_than=older_than) if (found := asker()) else {}
+    return found.refresh(file(), programs=_commands(), local=_local(), older_than=older_than) if (found := asker()) else {}
 
 
 def _local() -> str:

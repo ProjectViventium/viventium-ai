@@ -32,18 +32,21 @@ import {
   someoneAsked,
 } from '@/components/app/conversation-state';
 import { ConversationToolbar } from '@/components/app/conversation-toolbar';
+import { useHelp } from '@/components/app/help';
 import { useHearing } from '@/components/app/mind-line';
+import { LiveAudio } from '@/components/app/note-actions';
 import { usePresence } from '@/components/app/presence';
 import { Tip } from '@/components/ui/tooltip';
 import { LINES, LOST_DARK, useHearingLate } from '@/hooks/use-hearing-late';
 import { useJoining } from '@/hooks/use-joining';
 import { useMoves } from '@/hooks/use-moves';
 import { useSaid } from '@/hooks/use-said';
-import { usePaused, useThought } from '@/hooks/use-thought';
+import { usePaused, useSaying, useThought } from '@/hooks/use-thought';
+import { HELLO_BUSY } from '@/lib/first-hello';
 import { KEEPS } from '@/lib/first-words';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { TOO_LATE, nativePair } from '@/lib/native-call';
-import { amongst, elsewhere, offeredOnce, shownInHistory } from '@/lib/offered-once';
+import { amongst, elsewhere, offeredOnce, saidOnce, shownInHistory } from '@/lib/offered-once';
 import { isSpoken, isWhole, oneBubble } from '@/lib/one-bubble';
 import { atNow } from '@/lib/outbox';
 import { boxGlass, phoneGlass } from '@/lib/phone-glass';
@@ -237,8 +240,8 @@ export function AgentSessionView_01({
   const paired = !!nativePair();
   const joined =
     (paired ? session.connectionState === 'connected' : session.isConnected) && agent.isConnected;
-  const { message, files, unsent, outbox } = useConversationDraft();
-  const keepingDraft = paired && Boolean(message || files.length || unsent.length);
+  const { writing, files, unsent, outbox, recording } = useConversationDraft();
+  const keepingDraft = paired && Boolean(writing || files.length || unsent.length);
   const reachable = useDraftLink(
     session.room,
     keepingDraft,
@@ -285,7 +288,9 @@ export function AgentSessionView_01({
           ? 'Reconnecting to your Mac…'
           : says;
   const byItself =
-    paired && !onCall && [SAY.away, SAY.awayOpen, SAY.starting].includes(waitingForRoom);
+    paired &&
+    !onCall &&
+    [SAY.away, SAY.awayOpen, SAY.starting, SAY.unpairedKept].includes(waitingForRoom);
   const identity = joined ? agent.identity : undefined;
   const { room } = session;
   useEffect(() => {
@@ -299,26 +304,33 @@ export function AgentSessionView_01({
   // (what the page had received when the history came: read then, not again with every new line)
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const held = useMemo(() => shownInHistory(earlier ?? [], lines), [earlier]);
+  // (their newest line, not the talk's: her thinking can be told before the words it is about)
+  const voice = useIsSpeaking(room.localParticipant);
+  const paused = usePaused(agent.state, voice);
+  const saying = useSaying(lines, agent.state === 'speaking' || paused);
   const shown = useMemo(
     () =>
       amongst(
         oneBubble(
-          offeredOnce(
-            earlier?.length ? [...earlier, ...lines.filter((line) => !held.has(line.id))] : lines
+          saidOnce(
+            offeredOnce(
+              earlier?.length ? [...earlier, ...lines.filter((line) => !held.has(line.id))] : lines
+            ),
+            saying
           )
         ),
-        oneBubble(offeredOnce(beside ?? []))
+        oneBubble(saidOnce(offeredOnce(beside ?? [])))
       ),
-    [earlier, held, lines, beside]
+    [earlier, held, lines, beside, saying]
   );
   // (what is said in another window neither moves the face here nor is a question she thinks about here)
   const own = useMemo(() => shown.filter((line) => !elsewhere(line)), [shown]);
   // The face and thread share vertical space. Resizing never tears down the transcript or
   // changes the stream. Only Auto lets a new turn bring the words back into focus.
   const turns = useMemo(() => messages.filter((line) => speechStatus(line) !== 'live'), [messages]);
-  // (their newest line, not the talk's: her thinking can be told before the words it is about)
-  const voice = useIsSpeaking(room.localParticipant);
-  const paused = usePaused(agent.state, voice);
+  // Text generation can report “speaking” even when the room is silent.
+  const output = agent.microphoneTrack?.participant;
+  const readingAloud = useIsSpeaking(output ?? room.localParticipant) && !!output;
   const agentState = useThought(
     agent.state,
     isSpoken(turns.findLast((line) => line.from?.isLocal && !line.attributes?.['viv.later'])),
@@ -374,9 +386,15 @@ export function AgentSessionView_01({
   }, [inline, chooseSize]);
   const [toolbar, setToolbar] = useState<HTMLElement | null>(null);
   // (a window opened again keeps the place its words had, until that conversation is over: app.tsx; tools/menubar/main.swift)
+  const {
+    card: helpCard,
+    face,
+    theme,
+  } = useHelp(paired, turns.at(-1)?.id, { joined, mode, talking });
+  const shownSize = face ?? size;
   const compact =
-    preferThread(turns, aloud(talking, onCall, own), size) ||
-    (size === 'auto' && !!window.vivAsLeft);
+    preferThread(turns, aloud(talking, onCall, own), shownSize) ||
+    (!face && size === 'auto' && (!!helpCard || !!window.vivAsLeft));
   useMoves(thread, !paired && compact);
   // (what they sent last, which can stand above a line kept for later: the talk goes to its end at that, and at no other)
   const localSendId =
@@ -388,6 +406,12 @@ export function AgentSessionView_01({
   // Why the microphone could not be turned on (blocked for this page, none found, held by another app), in one plain
   // sentence above the bar until it works; typing goes on meanwhile.
   const [micProblem, setMicProblem] = useState('');
+  const [micBusy, setMicBusy] = useState(false);
+  useEffect(() => {
+    const changed = (event: Event) => setMicBusy((event as CustomEvent<boolean>).detail);
+    window.addEventListener(HELLO_BUSY, changed);
+    return () => window.removeEventListener(HELLO_BUSY, changed);
+  }, []);
   const hearing = useHearing();
   const [late, over] = useHearingLate();
   // (what was said here has waited too long for its words: this page says so itself, however busy her Mac is)
@@ -399,6 +423,7 @@ export function AgentSessionView_01({
   const theirs = turns.findLast((line) => line.type === 'userTranscript');
   // (the words of a whole sentence: while only its beginning stands there, the rest is still waited for)
   const whole = turns.findLast(isWhole);
+  const noteStill = agentState === 'speaking';
   const waits = useSaid(
     hers ?? early,
     mode === 'talk' && (!!early || (talking && ready)),
@@ -409,6 +434,7 @@ export function AgentSessionView_01({
     !hers
   );
   const notice =
+    (micBusy && 'Your microphone is in use by another app. Close it there.') ||
     micProblem ||
     (supportsAudioInput && ready ? hearing || late : '') ||
     (supportsAudioInput ? (LINES[waits] ?? '') : '');
@@ -460,9 +486,9 @@ export function AgentSessionView_01({
       ref={ref}
       className={cn('vx-conversation', className)}
       data-compact={compact}
-      data-size={size}
+      data-size={shownSize}
       // (the room for her first words is there before them, so her face keeps its place as they come)
-      data-thread={!paired || shown.length > 0 || size === 'large'}
+      data-thread={!paired || shown.length > 0 || shownSize === 'large'}
       {...props}
     >
       <header ref={setToolbar} className="vx-phone-tools" aria-label="Conversation controls" />
@@ -470,12 +496,13 @@ export function AgentSessionView_01({
         toolbar={paired ? toolbar : null}
         inline={inline}
         compact={compact}
-        size={size}
+        size={shownSize}
         hasSettings={hasSettings}
         onSize={chooseSize}
       >
         <TileLayout
           presence={presence}
+          trialTheme={theme}
           joined={session.isConnected}
           isChatOpen={isChatOpen}
           talking={talking}
@@ -492,20 +519,23 @@ export function AgentSessionView_01({
         />
       </ConversationOrbit>
       <div className="vx-thread" ref={thread}>
-        <AgentChatTranscript
-          agentState={onCall || someoneAsked(turns, own) ? state : undefined}
-          messages={shown}
-          waiting={atLine}
-          localSendId={localSendId}
-          localSpokenId={theirs?.id}
-          onApprovalReply={(text, code) =>
-            room.localParticipant.sendText(text, {
-              topic: 'lk.chat',
-              attributes: { 'viv.approval.choice': code },
-            })
-          }
-          className="mx-auto"
-        />
+        <LiveAudio.Provider value={readingAloud || talking || onCall || recording || away}>
+          <AgentChatTranscript
+            localCard={helpCard}
+            agentState={onCall || someoneAsked(turns, own) ? state : undefined}
+            messages={shown}
+            waiting={atLine}
+            localSendId={localSendId}
+            localSpokenId={theirs?.id}
+            onApprovalReply={(text, code) =>
+              room.localParticipant.sendText(text, {
+                topic: 'lk.chat',
+                attributes: { 'viv.approval.choice': code },
+              })
+            }
+            className="mx-auto"
+          />
+        </LiveAudio.Provider>
         {ready &&
           talking &&
           shown.length === 0 &&
@@ -526,7 +556,7 @@ export function AgentSessionView_01({
               data-late={joinsLate || undefined}
             >
               <p role="status">{!quiet && waitingForRoom}</p>
-              {/* (the phone's page tries again by itself all the time: nothing to press) */}
+              {/* (the phone's page tries again by itself all the time, and one put out needs a new code: nothing to press) */}
               {problem && onRetry && !quiet && !byItself && (
                 <button type="button" onClick={onRetry}>
                   Try now
@@ -567,8 +597,10 @@ export function AgentSessionView_01({
             isConnected={session.isConnected}
             waiting={!ready}
             failed={failed}
+            onCall={onCall}
             closed={problem === SAY.unpaired}
             busy={answers || stoppable}
+            noteStill={noteStill}
             onStop={onStop}
             callMode={mode}
             modes={modes}

@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
-import { ROOT, settings } from './carry';
+import { ROOT, settings, surroundings } from './carry';
 
 // The pages of their own (Subconscious, Scheduling, Prompts, Memory): each is read and changed by its own module of the
 // settings package. Asked by the Mac's own page (./[page], ./memory) and by a paired phone (app/api/token/settings).
@@ -12,7 +12,7 @@ export function memory(args: string[], input = ''): Promise<unknown> {
     const child = execFile(
       path.join(ROOT, '.venv', 'bin', 'python'),
       ['-m', 'settings.memory', ...args],
-      { cwd: ROOT, timeout: 20_000, maxBuffer: 4_000_000 },
+      { cwd: ROOT, env: surroundings(input), timeout: 20_000, maxBuffer: 4_000_000 },
       (error, stdout) => {
         try {
           resolve(JSON.parse(stdout));

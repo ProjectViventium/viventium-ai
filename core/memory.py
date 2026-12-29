@@ -989,11 +989,11 @@ def _match(words: list[str]) -> str:
     return " OR ".join('"' + w.replace('"', '""') + ('"' if life.whole_word(w) else '"*') for w in words if w.strip())
 
 
-def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0) -> list[tuple] | None:
+def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0, beside: tuple[str, ...] = ()) -> list[tuple] | None:
     """The passages of her index holding any of these words, best first by BM25: (path, line, text, the file's time),
     at most WORD_ROWS, never a message of the record (said_words reads those as they stand). `within`: only below
-    those Life folders. None when the index has no words of this Life yet, or not all of them (the caller searches the
-    files themselves)."""
+    those Life folders. `beside`: only those that hold one of these words too. None when the index has no words of this
+    Life yet, or not all of them (the caller searches the files themselves)."""
     root = life.life()
     if not root or not words or not INDEX.exists() or _owed() == "all":
         return None
@@ -1005,7 +1005,7 @@ def word_rows(words: list[str], within: tuple[str, ...] = (), wait: float = 1.0)
         meta = dict(db.execute("SELECT key, value FROM meta WHERE key IN ('life', 'text')").fetchall())
         if meta.get("life") != str(root) or meta.get("text") != TEXT_FORM:
             return None
-        where, args = "", [_match(words)]
+        where, args = "", [f"({_match(words)}) AND ({_match(beside)})" if beside else _match(words)]
         if within:
             where = " AND (" + " OR ".join("substr(c.path, 1, ?) = ?" for _ in within) + ")"
             for folder in within:
@@ -1435,7 +1435,7 @@ def _per_turn(text: str, limit_chars: int, below: int | None = None) -> tuple[st
     return "\n\n".join(blocks), named
 
 
-def said_words(text: str, below: int = 0, least: int = 1, most: int = 3, skip=(), last=()) -> list[tuple[int, int, str]]:
+def said_words(text: life.Query, below: int = 0, least: int = 1, most: int = 3, skip=(), last=()) -> list[tuple[int, int, str]]:
     """The messages of her conversation record that hold the most of these words (life._keywords), as they stand now
     (a word a forget took out is not found), before row `below` (0: all), never the rows in `skip` (his words this
     turn): (how many of the words, row, its words), at least `least` of them, the most first, then his words and
@@ -1445,17 +1445,17 @@ def said_words(text: str, below: int = 0, least: int = 1, most: int = 3, skip=()
     if len(words) < least:
         return []
     pattern = re.compile(r"(?<!\w)(" + "|".join(map(life.word_regex, words)) + ")", re.IGNORECASE)
+    exact = life._exact(text)
     said, found = searched(), []
     for n, (row, text) in said.items():
         if (below and n >= below) or n in skip:
             continue
         if len(held := {m.lower() for m in pattern.findall(text)}) >= least:
-            found.append((len(held), n, text))
-    found.sort(key=lambda hit: (-hit[0], hit[1] in last, _later(said[hit[1]][0]), -hit[1]))
-    return found[:most]
+            found.append((held, (n in last, _later(row), -n), (len(held), n, text)))
+    return life._ranked(found, exact)[:most]
 
 
-def said_block(n: int, room: int, ref: bool = True, heard: bool = True, words: str = "", piece: str = "",
+def said_block(n: int, room: int, ref: bool = True, heard: bool = True, words: life.Query = "", piece: str = "",
                below: int = 0) -> str:
     """One message of the record as she is shown it, never longer than `room`: who said it, where and when, its words as
     they stand now (a long one around what was found: `piece`, the part found by meaning, else the first of `words`;
@@ -1493,9 +1493,9 @@ def said_block(n: int, room: int, ref: bool = True, heard: bool = True, words: s
     return out if body and len(out) <= room else ""
 
 
-def _found_in(text: str, room: int, words: str = "", piece: str = "") -> str:
+def _found_in(text: str, room: int, words: life.Query = "", piece: str = "") -> str:
     """A message within `room`, around what was found in it: whole when it fits; else its correction (whole, first) and
-    the part around the piece found by meaning, or around the first of the words, each cut said by "…". "" when even
+    the part around the piece found by meaning, or around the matched words, each cut said by "…". "" when even
     its correction does not fit."""
     if len(text) <= room:
         return text
@@ -1506,6 +1506,10 @@ def _found_in(text: str, room: int, words: str = "", piece: str = "") -> str:
         return ""
     at = rest.find(piece) if piece else -1
     if at < 0 and (keys := life._keywords(words)):
+        if isinstance(words, tuple):
+            around = word_pattern(keys), frozenset(map(_fold, life._exact(words)))
+            if shown := life._around(rest, room + 2, around):
+                return lead + shown
         found = re.search(r"(?<!\w)(" + "|".join(map(life.word_regex, keys)) + ")", rest, re.IGNORECASE)
         at = found.start() if found else -1
     start = max(0, min(max(at, 0) - room // 3, len(rest) - room))
@@ -1637,7 +1641,7 @@ def search(question: str, only: tuple[str, ...] = (), wait: float | None = None,
     then the nearest passages by meaning from files it did not already show, each with where it comes from and when;
     and, unless it is limited to folders, the messages of her conversation record that hold its words or are nearest
     in meaning, each with who said it, when and where, and the messages around it. The search by meaning reads the
-    question; the word search its exact words (`words`), else the question's. now: the rows of his words this turn
+    question; the word search uses the question and any extra exact words. now: the rows of his words this turn
     (never a find: they are the question); the messages her conversation carries weigh a little less (in_view: she
     has them in front of her); the messages it finds are weighed by how long before the question they were said
     (_said_near), each with its date. She asked for it, so she reads and judges the result; what it could not search
@@ -1651,7 +1655,7 @@ def search(question: str, only: tuple[str, ...] = (), wait: float | None = None,
     if only and not within:
         return f"There is no folder called {', '.join(only)} in their Life: nothing was searched."
     with life.one_pass():  # (one recall: the change list, the record and each summary read once)
-        return _search(question, within, end, words or question, set(now), far)
+        return _search(question, within, end, (words, question) if words else question, set(now), far)
 
 
 def in_view() -> frozenset[int]:
@@ -1667,7 +1671,7 @@ def in_view() -> frozenset[int]:
         return frozenset()
 
 
-def _by_words(words: str, within: tuple[str, ...], issues: set[str], until: float | None = None) -> tuple[list[dict], int]:
+def _by_words(words: life.Query, within: tuple[str, ...], issues: set[str], until: float | None = None) -> tuple[list[dict], int]:
     hits, matched = life.search_hits(words, only=within, issues=issues, until=until)
     _with_answers(hits)
     return hits, matched
@@ -1689,14 +1693,13 @@ def _viewed(fn, *args):
     return fn(*args, in_view())
 
 
-def _search(question: str, within: tuple[str, ...], end: float | None = None, words: str = "",
+def _search(question: str, within: tuple[str, ...], end: float | None, words: life.Query,
             now: set[int] = frozenset(), far_s: float | None = None) -> str:
     """Her recall's halves at once, each in its own thread on this recall's pass: the word search over all of Life, the
     word search over her conversation record, and the search by meaning (of both). In sequence, a word search slowed
     by a busy Mac took all of recall's time, and the search by meaning (tens of milliseconds) never ran. With `wait`,
     what each half found by then is given, and a half that did not finish says so (never "nothing there"); it may
     still finish in its own thread, unread."""
-    words = words or question
     issues: set[str] = set()
     record = not within  # (a limit to the user's folders leaves the conversation out)
     halves = None if end is None else end - RENDER_ROOM  # (the meaning half ends in time for the result to be written)
@@ -1909,7 +1912,39 @@ def _key(change: dict) -> tuple:
             refs("messages"), refs("rows"))
 
 
-def _keep(entry: dict) -> dict:
+STALE_EDIT = "This memory changed, so your earlier edit was not saved."
+
+
+def _shown_now(entry: dict, view: str, changes: list[dict]) -> tuple[str, dict | None]:
+    """The words a fresh page would show and the correction now in force at that place."""
+    places, messages = entry["passages"], entry["messages"]
+    if len(places) + len(messages) != 1:
+        return "", None
+    if messages:
+        ref = messages[0]
+        rows = life.row_changes(changes)
+        if not rows.matches(ref):
+            return "", None
+        row = ref["row"]
+        text = life.row_now(row, changes=rows)
+        if rows.record[row - 1].get("role") == "worker":
+            text = work_words(text)
+        fix = next((c for c in reversed(rows.by_row.get(row, [])) if c["kind"] == "correct"), None)
+        return life.cut(text, 400).strip(), fix
+    place = places[0]
+    path, number = place["path"], place["line"]
+    lines = life._file_lines(path)
+    if not lines or number > len(lines) or lines[number - 1] != place["text"]:
+        return "", None
+    named = life.line_changes(path, lines, changes, whole=True)
+    left, fix = life.changed_line(place["text"], named.get(number, []))
+    standing = fix["said"] if fix else (left or "").strip().lstrip("-*• ").strip()
+    if view == "standing" or (view == "page" and path == f"Views/{life.CORE_NAME}" and entry["words"] == standing):
+        return standing, fix
+    return _look_text(life.current(place["text"], 0.0, changes, path, first=number)).strip(), fix
+
+
+def _keep(entry: dict, later: str = "", after: str | None = None) -> dict:
     """The change, kept: its one line in the change list, written whole or not at all (core/life.record_change), under
     the list's lock. The same change already in force is not written twice (three tries left three
     identical forgets, and one "put it back" left it forgotten). When the disk did not confirm a line written, it may
@@ -1917,8 +1952,19 @@ def _keep(entry: dict) -> dict:
     try:
         with life.change_lock():
             if entry.get("kind") in ("forget", "correct"):
-                same = next((c for c in life.in_force() if _key(c) == _key(entry)), None)
-                if same is not None:
+                changes = life.in_force()
+                if later:
+                    text, fix = _shown_now(entry, later, changes)
+                    if text and fix and _key(fix) == _key(entry):
+                        return {"ok": True, "already": True, **fix}
+                    # A search shows the full passage. After a save the row shows just the words on its receipt.
+                    current, revision = (fix["said"], fix["id"]) if fix else (text, "")
+                    matches = (entry["words"] == text if after is None else
+                               (after, entry["words"]) == (revision, current))
+                    if not text or not matches:
+                        return {"ok": False, "why": STALE_EDIT,
+                                "look": [{"text": current, "change": revision}] if text else []}
+                elif same := next((c for c in changes if _key(c) == _key(entry)), None):
                     return {"ok": True, "already": True, **same}
             # Keep non-content source coordinates with identity, so a later restore can
             # retire legacy prose even if its original row is no longer in the record.
@@ -2183,7 +2229,7 @@ def _look_first(about: str, what: str, now=()) -> dict:
 
 
 def correct(old: str, new: str, passages=(), by: str = "voice", call: str = "", replaces: str = "",
-            shown: dict | None = None, now=()) -> dict:
+            shown: dict | None = None, now=(), *, later: str = "", after: str | None = None) -> dict:
     """From now on she goes by `new` (what he says is true, in his words): every reader shows it first on the passages
     it names (as recall or a look showed them), and every model told of his Life is told it. replaces: the id of an
     earlier correction it corrects again (its places are this one's too). With no linked places, a look comes back
@@ -2195,7 +2241,7 @@ def correct(old: str, new: str, passages=(), by: str = "voice", call: str = "", 
         return {"ok": False, "why": "That is already what it says."}
     found, messages, why = _passages(passages, shown)
     if why:
-        return {"ok": False, "why": why}
+        return {"ok": False, "why": STALE_EDIT if later else why}
     if replaces:
         try:
             earlier = next((c for c in life.in_force() if c["id"] == replaces and c["kind"] == "correct"), None)
@@ -2208,9 +2254,11 @@ def correct(old: str, new: str, passages=(), by: str = "voice", call: str = "", 
         old = old or earlier.get("words", "")
     if not found and not messages:
         return _look_first(old or new, new, now)
+    if by == "page" and not later and len(found) + len(messages) == 1:
+        later = "page"  # Older pages omitted the view when saving online.
     done = _keep({"id": _new_id(), "at": time.time(), "kind": "correct", "said": new, "words": old, "passages": found,
                   "messages": messages, "by": by, "call": call, **({"replaces": replaces} if replaces else {}),
-                  **_carry(found)})
+                  **_carry(found)}, later=later, after=after)
     return _after_change(done, old, old or new, found, messages, now)
 
 
@@ -2436,7 +2484,7 @@ def changes(limit: int = 30) -> list[dict]:
     undone = {r.get("of") for r in rows if r.get("kind") == "undo"}
     out = []
     for row in reversed(rows):
-        if row.get("kind") not in ("correct", "forget"):
+        if row.get("edit") or row.get("kind") not in ("correct", "forget"):
             continue
         out.append({"id": row["id"], "at": row["at"], "kind": row["kind"], "by": row.get("by", ""),
                     "said": row.get("said", ""), "words": row.get("words", ""), "title": row.get("title", ""),
@@ -2506,6 +2554,10 @@ def _worded(rel: str, number: int, line: str) -> bool:
         and not line.startswith(("- **row digests:**", "- **rows:**"))
 
 
+def _look_text(text: str) -> str:
+    return life.cut(life.LEAD.sub("", text.strip(), count=1).strip() or text.strip(), 400)
+
+
 def _inspect(root: Path, about: str, limit: int, now: set[int], whole: bool = False,
              issues: set[str] | None = None) -> list[dict]:
     words, items, changes_now, also = life._keywords(about), {}, life.in_force(), set()
@@ -2563,12 +2615,11 @@ def _inspect(root: Path, about: str, limit: int, now: set[int], whole: bool = Fa
         text = life.current(raw, 0.0, changes_now, rel, first=line)
         if not text.strip():
             continue
-        bare = life.LEAD.sub("", text.strip(), count=1).strip() or text.strip()  # (its words, without a list mark)
         place = _place(root, rel, line)
         if head := life.HEADING.match(raw):  # (a title or a heading its words found: said to be one, never alone)
             place["source"] = (("the title of " if len(head.group(1)) == 1 else "a heading in ")
                                + ("a " if kind == "summary" else "") + place["source"])
-        out.append({"id": f"{life.name_of(rel, root)}:{line}", **place, "text": life.cut(bare, 400),
+        out.append({"id": f"{life.name_of(rel, root)}:{line}", **place, "text": _look_text(text),
                     "mark": life.line_mark(raw), "score": round(score, 3), **({"also": True} if (rel, line) in also else {})})
     said = _said_words(words, now)
     out += [i for i in said if not i.get("now")][:10]
@@ -2623,7 +2674,7 @@ def _said(row: dict, text: str, score: float) -> dict:
     """One message as a look shows it: its full reference (row:<n>:<digest>), who said it, where and when, its words as
     they stand now; a Worker's result as a result of background work, in plain words (work_words)."""
     import datetime as dt
-    who = "a notice the app showed" if row.get("notice") else {
+    who = "a notice the app showed" if row.get("notice") else "heard nearby" if row.get("heard") else {
         "user": "you said", "assistant": "Viventium AI said", "worker": "a result of background work"}.get(row.get("role"), "said")
     where = {"telegram": "on Telegram", "typed": "in the chat", "call": "on a call"}.get(row.get("channel"), "")
     when = dt.datetime.fromtimestamp(float(row.get("t") or 0))
@@ -2748,7 +2799,7 @@ def status(*, page: bool = False) -> dict:
 
 def _list_state() -> dict:
     try:
-        return {"changes": len([c for c in life.ledger() if c.get("kind") in ("correct", "forget")])}
+        return {"changes": len([c for c in life.ledger() if not c.get("edit") and c.get("kind") in ("correct", "forget")])}
     except life.Unreadable as e:
         return {"changes": 0, "unreadable": str(e)}
 

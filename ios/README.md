@@ -23,9 +23,10 @@ separate Viventium AI account.
    `~/Library/Developer/Xcode/DerivedData/Light-Receiver/Build/Build/Products/Debug-iphoneos`.
 3. Keep both devices on the same Wi-Fi. In Viventium AI on the Mac, open
    **Settings → Channels → Phone** and select **Connect your phone** if shown.
-4. Open Viventium AI on the iPhone and scan the code on the Mac. Allow local
-   network access when asked. Chat opens after pairing. Tap **Talk**, **Quiet** or
-   **Listen** in the top bar to start voice. Allow microphone access when asked.
+4. Open Viventium AI on the iPhone. During setup, allow the camera to scan,
+   the microphone for calls and notes, and Local Network to reach your Mac.
+   Scan the code on the Mac. Chat opens after pairing. You can chat by text
+   with the microphone off. Tap **Talk**, **Quiet** or **Listen** to start voice.
 
 ## The experience
 
@@ -44,7 +45,7 @@ separate Viventium AI account.
    the bar keeps its own look.
    Open **Settings** once. The Mac's settings come first: scanning its code
    opens them too. **This iPhone** stands at the end of the same sheet with
-   appearance, Soulface size (**Auto**, **Small**, **Large**) and permissions. A
+   appearance, Soulface size (**Auto**, **Small**, **Medium**, **Large**) and permissions. A
    phone paired before that, or removed on the Mac, scans the code once more.
    The sheet keeps the room and draft open. **Soulface** is in the shared settings. The phone remembers its
    own size for each paired Mac.
@@ -55,7 +56,9 @@ separate Viventium AI account.
    A temporary call visit does not include settings.
 3. Tap **Talk**, **Quiet** or **Listen** to start voice in chat. Tap another
    mode to switch. Tap the selected mode again to stop, including while it
-   starts. Mute the microphone or playback in the top bar. The voice plays from
+   starts. Mute the microphone or playback in the top bar. Mute during
+   connection discards the opening words and blocks input until you unmute.
+   The voice plays from
    the iPhone's loud speaker, or in the headphones or car that are connected. The
    icon beside Settings shows which one. Tap it and pick another in Apple's own
    list. If you pick the iPhone, at the ear, the next call starts there too. The Mac confirms
@@ -76,14 +79,44 @@ separate Viventium AI account.
    Without both it asks a compatible agent to confirm the mode. A conflicting
    signed mode stops the start. A replacement voice agent requires a fresh
    selection so the first mode cannot overwrite a later choice.
-5. When the Mac is unreachable the phone retries automatically. Tap or drag
-   the waiting field to light it up. Reduce Motion disables the effect.
-   A brief connection notice waits for the conversation to be usable.
-   While typing in the foreground, the paired page checks whether the Mac
-   can respond. You can press Send at any time. What you send stands in the
-   conversation and goes to the Mac by itself once it answers. Text you have
-   not sent stays in the open page and is never sent for you.
-   Closing the app or losing the web process can discard unsent work.
+5. Chat opens on the saved conversation while the iPhone looks for the Mac.
+   A line by the message box tells you when the Mac is away. You can still
+   press **Send**. Saved text messages go once when the same Mac returns,
+   even after you close the app. A draft or an unfinished edit waits for you.
+   Choose an unsent file or GIF again after reopening. The app saves voice
+   and video recordings separately. A note for another Mac cannot be retried
+   on this one.
+
+   If the Mac no longer knows the phone, open **Settings → Scan a new code**.
+   The app checks that the waiting text is saved before it opens the scanner.
+   If the check fails, the text stays in chat. Save or discard an unsaved
+   recording before scanning.
+
+   The same address and certificate restore the original queue. A different
+   address or certificate, even on the same Mac, starts a separate pairing.
+   The new pairing cannot read or send the old messages. If words were left
+   behind, **Unsent messages** opens on the iPhone. You can also open it in
+   **Settings** to copy a draft, a changed message or a waiting line.
+
+   The phone keeps the page, recent history and waiting text in one protected
+   file. Each list the page sends to the app must be **under 900,000 UTF-8
+   bytes** as JSON, including metadata. History and waiting text have separate
+   limits. Drafts and edits count toward the waiting list.
+
+   A separate picture shows the conversation until chat draws it. A call, a
+   selected file, an earlier scroll position or a missing Mac prevents a new
+   picture. The previous picture lasts only while the conversation matches.
+   iOS locks both files with the phone and excludes them from backups. Losing
+   the pairing clears the old history and picture. A message removed on the
+   Mac while offline can stay visible until the next connection.
+
+   Without a saved page, a paired phone shows the message box and Settings
+   for 8 seconds before it explains the wait. After a scan it does so after
+   2.5 seconds. Tap or drag the field to light it up. Reduce Motion disables the effect.
+
+When the app goes to the background, it pauses playback in the conversation.
+Return and press Play to continue. A partly rendered video is never offered as
+a complete movie. The original voice remains available.
 
 ## Calls in the background
 
@@ -238,8 +271,22 @@ package directories, then exercise the signed app over both interfaces.
 - The relay checks an enrolled Mac and a paired group's proof for each
   stream. The Mac checks the proof again. Page, signaling and media have
   fixed destinations. The original TLS pin and WebRTC protection still apply.
-- The paired page uses the existing editor and transcript. WebKit capture is
-  denied. The native call accepts a handoff only from its paired main frame.
+- The paired page uses the same editor and transcript as the Mac. Only a voice
+  or video note started in the paired, visible main conversation can use WebKit
+  capture. Permission must still belong to that note when the system answers.
+  Settings and other sheets cannot record. Putting the app away, opening
+  Settings or starting a call stops capture. The page keeps a valid take
+  until you send it, discard it or reload the page. Send waits until the
+  call ends and requires a new tap. Calls keep their own native
+  audio session and accept a handoff only from the paired main frame.
+  Hold a note or tap its menu. Download opens Files for a local copy.
+  Share or forward opens the system chooser. A new video note receives speech
+  and text. A previously rendered video reply can still be played and saved.
+  The project key `ViventiumVoiceNoteGlass` in the app's `Info.plist` enables
+  native Liquid Glass behind voice players on iOS 26 and later. Set it to
+  false to keep the original design. Older devices, older paired pages and
+  Reduce Transparency use the original surfaces automatically. Only the
+  positions, sizes and corner radii of settled, visible players cross this bridge.
   The token route checks the page and its owner before minting the voice leg.
   The native audio metadata is a routing hint. It grants no access.
 - Call setup waits for both room and audio readiness. After a media drop, the
@@ -278,7 +325,8 @@ package directories, then exercise the signed app over both interfaces.
   text budget. Longer text stays in Chat. The agent uses LiveKit RPC first.
   A short-lived notice can route the same request through the paired page.
   A changed track, generation, phone, or call invalidates a stale response.
-- The app obscures the conversation when inactive. Store recordings, codes,
+- The app covers the conversation once it is in the background, so iOS keeps no
+  picture of it for the app switcher. Store recordings, codes,
   logs, test profiles and screenshots outside the source checkout.
 
 ## Checks

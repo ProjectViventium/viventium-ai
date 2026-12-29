@@ -139,7 +139,7 @@ TELL_AGAIN = ("You began telling the user this Worker result and were cut off, s
 TELL_ENDED = ("Tell the user now, in a few words of your own, that this work {ended} and why. No new try can start from "
               "this reply; you may offer one. If they asked you to hold it: no_reply, until they ask or the time they "
               "gave. Use fresh words and any humor from a new idea. Keep requested literal text exact:")
-PRESENTING = {"put_in_chat", "send_file", "resend_file", "send_voice_note"}  # a result reply may use these, never new work
+PRESENTING = {"put_in_chat", "send_gif", "send_file", "resend_file", "send_voice_note"}  # a result reply may use these, never new work
 TRIES = jobs.TRIES  # failed tellings of a result on one channel before another may take it (core/jobs)
 UNREACHABLE_RETRY = 30.0  # s between tries to follow a job while xPerfect does not answer
 FOLLOW_FAULTS = 3  # errors in a row, none of them xPerfect away (_away), before following a job ends as its failure
@@ -581,8 +581,9 @@ def _chain(minds: list) -> "lk_llm.FallbackAdapter":
 # EmptyFinish) is a hung request, not a slow mind: asked again, fresh, it
 # answers in a few seconds. For a reply that is read (typed, Telegram), that same mind is asked once more alongside
 # the backup, and the backup's words are held for FRESH_GRACE seconds: the fresh ask's first word in that time is the
-# reply; else the backup's, as before. The worst case grows by at most FRESH_GRACE over the backup's own first word.
-FRESH_GRACE = float(os.environ.get("FRESH_GRACE") or 12)
+# reply; else the backup's, as before. The worst case grows by at most FRESH_GRACE over the backup's own first word:
+# as long as 19 in 20 of their plans' first words take.
+FRESH_GRACE = float(os.environ.get("FRESH_GRACE") or 6)
 
 # Her backup on this Mac is loaded before it is needed, only when her chain is really heading to it: on a call, the
 # call's mind and the cloud mind asked beside it have both given no word BACKUP_PRELOAD seconds after the hedge (a cold
@@ -939,6 +940,10 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
                 elif getattr(error, "plan_state", "") == "timeout" and "first_token_seconds" not in data and mind not in RETIRED \
                         and (mark is not None and not mark["later"] or elapsed >= min(NEXT_WAIT, QUEEN_BACKUP_WAIT)):
                     _HUNG[data["provider"]] = time.monotonic()  # (her plan's own word wait, which ends it first: silent, no fault)
+                # This step keeps the refusal even when its account write missed the deadline.
+                if data["provider"] in accounts.PLAN_NAMES and (step := _STEP.get()) is not None and (
+                        failure := accounts.failure_of(getattr(error, "status_code", -1), subscription=True)):
+                    step.setdefault("refusal", {})[data["provider"]] = accounts.out_or(failure)
                 if mark is not None and "first_token_seconds" not in data:  # (its caller reads why: _WAITING)
                     mark.update(failed=error, failed_by=[*mark.get("failed_by", []), data["provider"]])
                     if data["provider"] == "xai_plan" and (cls := accounts.failure_of(getattr(error, "status_code", -1), subscription=True)):
@@ -975,6 +980,12 @@ def _observed_mind(mind, record, provider, model, *, backup="", primary_skipped=
             if not finished:
                 finished = True
                 row["outcome"] = outcome
+                if outcome == "error" and is_fallback and getattr(speech, "_woken", None):
+                    # The adapter can replace every provider error with one connection error.
+                    codes = [row[name]["error"].get("status") for name in slots if (row.get(name) or {}).get("error")]
+                    if codes and all(code in (401, 404) or accounts.failure_of(code, subscription=True) in accounts.LIMITED
+                                     for code in codes):
+                        speech._mind_status = next((code for code in reversed(codes) if code != 401), 401)
                 if outcome == "cancelled":
                     given_up(row)
                 task = asyncio.create_task(keep())
@@ -1946,6 +1957,35 @@ def _plan_channel(channel: str) -> bool:
         channel == "call" and os.environ.get("CALL_QUEEN") == "chatgpt_plan")
 
 
+def _key_found(mind, key: str) -> None:
+    """A mind on a key with nothing behind it: its provider's own no (its limit, a key it refuses) is kept with that
+    account, and goes with its next answer, as a chain keeps its minds' (_text_mind). Before, the talk said it and the page
+    did not. What the voice found of the same key is the voice's to clear (call/voice_key.py), and one that LiveKit asks
+    again by itself is no news yet. The transports of their plans keep their own."""
+    if not key or key in accounts.OWN or key == fastmind.NEEDS:
+        return
+
+    def keep(failure: str) -> None:
+        seen = time.time()
+
+        def found() -> None:
+            try:
+                if failure:
+                    accounts.down(key, failure, seen=seen)
+                elif (last := accounts.states().get(accounts.route(key), {})).get("state") and last.get("by") != "voice":
+                    accounts.up(key, seen=seen)
+            except Exception:  # noqa: BLE001 (how it was found is the page's; never her answer's)
+                log.debug("her key's state was not kept", exc_info=True)
+        threading.Thread(target=found, name="key-found", daemon=True).start()
+
+    def errored(event) -> None:
+        failure = accounts.failure_of(getattr(getattr(event, "error", None), "status_code", -1))
+        if failure and not getattr(event, "recoverable", False):
+            keep(failure)
+    mind.on("error", errored)
+    mind.on("metrics_collected", lambda _: keep(""))  # (LiveKit's own word that a request ended with an answer)
+
+
 def _call_mind(record=None):
     """The chain that answers a call when one is configured: the call's mind, her chosen mind (when it is online and
     usable), her declared backup. None when none is configured, when it is her chosen mind itself, or when its key is
@@ -1974,6 +2014,7 @@ def _call_mind(record=None):
         if type(first) is _OnlineMind:  # (nothing behind it: asked once more after her word wait, as her text mind alone)
             first._backed = False
         first._alone = True  # (a plan's or another key's mind: waited for while it thinks, _waited_while_quiet)
+        _key_found(first, key)
         return _observed_mind(first, record, provider, model)
     slots = ("primary", *(("sibling",) if after is not None else ()), *(("backup",) if second is not None else ()))
     return _observed_mind(_chain(chain), record, provider, model, backup=backup if second is not None else "",
@@ -2021,6 +2062,7 @@ def _text_mind(record=None):
     if alone:
         if key == "grok_mind" and not _usable(key):  # (no backup declared: she says so at each turn, nothing is sent)
             log.warning("her mind's Grok subscription is off or not signed in, and no backup is declared: she cannot answer")
+        _key_found(first, key)
         return _observed_mind(first, record, provider, model)
     first._nobodys_behind = second is None and NEXT == [fastmind.PROVIDER]
     chain = [first, *others, *([second] if second is not None else [])]
@@ -2107,10 +2149,15 @@ def _text_mind(record=None):
                     # Nobody sits at this turn, and their other subscriptions have no sign-in: the plan's own no stands
                     # (plan_auth.standing). The chain's "all failed" would hide it, and a reminder would wait in silence.
                     # (with a record the plan is passed over before it is asked, _observed_mind: its no is made here)
-                    if second is None and plan_auth.current.get() is None and all(
-                            getattr(failed_by(each), "status_code", -1) == 401 for each in others):
-                        from core import chatgpt_responses
-                        raise (failed_by(first) if state else chatgpt_responses._plan_error("authorization_required", 401)) from None
+                    if second is None and plan_auth.current.get() is None:
+                        refused = [failed_by(each) for each in others]
+                        if all((code := getattr(e, "status_code", -1)) in (401, 404)
+                               or accounts.failure_of(code, subscription=True) in accounts.LIMITED for e in refused):
+                            for error in reversed(refused):
+                                if error.status_code != 401:
+                                    raise error from None
+                            from core import chatgpt_responses
+                            raise (failed_by(first) if state else chatgpt_responses._plan_error("authorization_required", 401)) from None
                     raise
 
             stream._try_generate = attempt
@@ -2292,6 +2339,13 @@ def given_up(row: dict) -> dict:
     return row
 
 
+def _refused_backups(by: str) -> dict:
+    refused = (_STEP.get() or {}).get("refusal", {})
+    return {name: why for name, why in refused.items()
+            if name in NEXT and not (by == "sibling" and name == SIBLING["provider"])
+            and not (name == fastmind.PROVIDER and why == "sign_in" and fastmind.nobodys())}
+
+
 def mind_notice(by: str, why: str, where: str = "") -> str:
     """What the person is told when the mind answering them changes, from facts only ("" when they already know). A
     notice that another mind answers is about the mind chosen then and the reason given then: once another mind is
@@ -2300,18 +2354,22 @@ def mind_notice(by: str, why: str, where: str = "") -> str:
     said = _told(where)
     told, about, given = said.get("told", "chosen"), said.get("mind"), said.get("why")
     reason = WHY_NOW.get(why, WHY_NOW["down"])
-    if by == told and (by == "chosen" or ((about is None or about == _chosen_now())
-                                          and (by != "sibling" or said.get("who") in (None, SIBLING["provider"]))
-                                          and (not given or WHY_NOW.get(given, WHY_NOW["down"]) == reason))):
+    refused = _refused_backups(by)
+    same = ((about is None or about == _chosen_now())
+            and (by != "sibling" or said.get("who") in (None, SIBLING["provider"]))
+            and (not given or WHY_NOW.get(given, WHY_NOW["down"]) == reason))
+    if by == told and (by == "chosen" or same) and (not refused or refused == said.get("refusal")):
         return ""
     if chosen_since_told(by, where):  # (the mind answering was chosen after that notice: it never stood aside, so
         return ""                     # nothing answers "again"; it once said "again" of a mind just chosen)
     chosen, backup = mind_names()
+    extra = " ".join(f"Your {accounts.PLAN_NAMES[name]} {words}." for name, why in refused.items()
+                     for state, words, _ in accounts.PLANS_SAID if state == why)
     if by == "chosen":
-        return f"{chosen} is answering again."
+        return extra or f"{chosen} is answering again."
     answers = connection_name(SIBLING["provider"], SIBLING["model"]) if by == "sibling" else backup
     end = _resets(os.environ.get("QUEEN", "ollama")) if why == "limited" else ""
-    return f"{answers} is answering for now: {chosen} {reason}{end}."
+    return f"{answers} is answering for now: {chosen} {reason}{end}. {extra}".rstrip()
 
 
 def _resets(provider: str) -> str:
@@ -2355,6 +2413,7 @@ def mind_told(by: str, why: str = "", where: str = "") -> None:
     with contextlib.suppress(OSError):
         TOLD.parent.mkdir(parents=True, exist_ok=True)
         entry = {"told": by, "mind": _chosen_now(), **({"why": why} if why else {}),
+                 **({"refusal": refused} if (refused := _refused_backups(by)) else {}),
                  **({"who": SIBLING["provider"]} if by == "sibling" else {}), "at": round(time.time(), 1)}
         try:
             saved = json.loads(TOLD.read_text())
@@ -2487,7 +2546,7 @@ def written_call(text: str | None, names=(), his: str = "") -> bool:
     return False
 
 
-def code_pieces(text: str) -> list[tuple[str, bool]]:
+def code_pieces(text: str, *, unfinished: bool = False) -> list[tuple[str, bool]]:
     """Her text in pieces, each marked code or not: fenced blocks (closed only by a fence of the same character at least
     as long, so a longer outer fence holds a shorter one) and inline code (a run of backticks closed by the same run).
     The one boundary between authored literal text and what a channel may transform (voice tags, the message marker)."""
@@ -2511,18 +2570,23 @@ def code_pieces(text: str) -> list[tuple[str, bool]]:
             close = line.find(run.group(0), run.end())
             while close != -1 and (line[close - 1:close] == "`" or line[close + len(run.group(0)):close + len(run.group(0)) + 1] == "`"):
                 close = line.find(run.group(0), close + 1)
-            if close == -1:
+            if close == -1 and (not unfinished or line.endswith(("\r", "\n"))):
                 continue
+            end = len(line) if close == -1 else close + len(run.group(0))
             pieces.append((line[at:run.start()], False))
-            pieces.append((line[run.start():close + len(run.group(0))], True))
-            at = close + len(run.group(0))
+            pieces.append((line[run.start():end], True))
+            at = end
         pieces.append((line[at:], False))
     return [(piece, code) for piece, code in pieces if piece]
 
 
-def outside_code(text: str, change) -> str:
+def outside_code(text: str, change, *, voice: bool = False) -> str:
     """`change` applied to her text outside code only: code is literal on every surface."""
-    return "".join(piece if code else change(piece) for piece, code in code_pieces(text))
+    cut = cut_length(text) if voice else 0
+    pieces = code_pieces(text, unfinished=bool(cut))
+    if cut and not pieces[-1][1]:
+        pieces[-1] = pieces[-1][0][:-cut], False
+    return "".join(piece if code else change(piece) for piece, code in pieces)
 
 
 # Main's Telegram delivery control: a standalone {MSG_BREAK} line splits one reply into
@@ -2815,6 +2879,17 @@ def for_model(chat_ctx: ChatContext, *, call: bool = False) -> ChatContext:
     return chat
 
 
+def _file_lines(message: dict, changes: list[dict] | None = None, *, text: str | None = None) -> list[str]:
+    """The neutral lines of the files that came with a message of theirs, then of the older ones it answers to (core/relationship
+    meant): never as sent with it, and only while the message such a file came in stands (one they asked to forget)."""
+    try:
+        message = life.visible_files(message, changes, text=text)
+    except life.Unreadable:
+        return []
+    return attachments.lines(message.get("files")) + [
+        attachments.line(ref, "the older file this answers") for ref in message.get("meant") or []]
+
+
 def _as_it_stands(item, changes: list[dict]) -> str | None:
     """A chat message as it stands now by her memory's change list, from the record's own words of its row (never a
     text already shown otherwise): their words for their (with their files' lines), a Worker's result as one. None: not a
@@ -2832,7 +2907,7 @@ def _as_it_stands(item, changes: list[dict]) -> str | None:
     extra = getattr(item, "extra", None) or {}
     if item.role == "user":
         original = changes.record[row - 1] or {}
-        return (HEARD if extra.get("heard") else "") + "\n".join(filter(None, [now, *attachments.lines(original.get("files"))]))
+        return (HEARD if extra.get("heard") else "") + "\n".join(filter(None, [now, *_file_lines(original, changes, text=now)]))
     return "Worker result: " + attachments.result_view(now) if extra.get("worker_result") else now
 
 
@@ -2922,8 +2997,11 @@ def _stand(chat: ChatContext) -> bool:
             continue
         digest = (getattr(item, "extra", None) or {}).get("memory_digest")
         stale = digest and not changes.matches({"row": _row(item), "digest": digest}) if not broken else False
-        if not broken and not stale and _row(item) not in named and not (getattr(item, "extra", None) or {}).get("memory_shown"):
-            continue
+        if not broken and not stale and _row(item) not in named and not extra.get("memory_shown"):
+            source = changes.record[_row(item) - 1] if 0 < _row(item) <= len(changes.record) else None
+            if not source or (not any(ref.get("row") in named for ref in source.get("meant") or [])
+                              and life.visible_files(source, changes) == source):
+                continue
         now = None if broken else _as_it_stands(item, changes)
         # A message a change left out keeps its place, empty: never a word of it, and never a mark that something
         # was left out ("the user asked not to bring this back" told her the fact existed); no model
@@ -2934,12 +3012,16 @@ def _stand(chat: ChatContext) -> bool:
             continue
         extra = {**(getattr(item, "extra", None) or {}), "memory_row": _row(item), "memory_shown": True}
         if item.role == "user":
+            extra.pop("meant", None)
             stands = "" if broken or stale or extra.get("heard") else life.row_now(_row(item), changes=changes)
             extra["said"] = life.own_now(_row(item), changes) if stands else ""  # (never what they only passed on)
-            if not stands:
-                extra.pop("files", None)
-            elif files := (changes.record[_row(item) - 1] or {}).get("files"):
+            source = changes.record[_row(item) - 1] if stands else None
+            if source and (files := life.visible_files(source, changes, text=stands).get("files")):
                 extra["files"] = files
+            else:
+                # A reopened file can have derived frames and labels without the original note marker.
+                for key in ("files", "note", "fold", "plain", "of"):
+                    extra.pop(key, None)
         chat.items[i] = item.model_copy(update={"content": [shown] if shown else [], "extra": extra})
         changed = True
     return changed
@@ -2975,7 +3057,7 @@ def _conversation_lines(agent: Agent) -> tuple[list[tuple[str, float | None]], s
             continue
         now = _as_it_stands(item, changes)
         if item.role == "user":  # their words; the files they sent as their lines (what a file says is not their words)
-            text = now if now is not None else "\n".join(filter(None, [attachments.said(item), *attachments.lines((getattr(item, "extra", None) or {}).get("files"))]))
+            text = now if now is not None else "\n".join(filter(None, [attachments.said(item), *_file_lines(getattr(item, "extra", None) or {}, changes)]))
             prefix = "user: "
         elif item.role == "assistant":
             text = now if now is not None else item.text_content
@@ -3020,9 +3102,10 @@ def _conversation_text(lines: list[tuple[str, float | None]], unreadable: str, r
     return "\n".join(kept) or "(no earlier conversation)"
 
 
-# A link to a service on this Mac (xPerfect's download links) reaches no one outside it: its words stay, so she
-# sends the file itself (before, a PDF arrived as a 127.0.0.1 link the phone could not open).
-LOCAL_LINK = re.compile(r"\[([^\[\]]*)\]\(https?://(?:127\.0\.0\.1|localhost)[:/][^)]*\)|https?://(?:127\.0\.0\.1|localhost)[:/]\S*")
+# She sends the file itself for xPerfect's local download links. A preview address can be the whole answer.
+_LOCAL_FILE = (r"https?://(?:127\.0\.0\.1|localhost)(?::\d+)?/v1/"
+               r"(?:link-refs/ghr_[A-Za-z0-9_-]{12,96}(?![\w/-])|workers/[^/\s)]+/artifacts/download\?path=[^\s)]+)")
+LOCAL_LINK = re.compile(rf"\[([^\[\]]*)\]\({_LOCAL_FILE}\)|{_LOCAL_FILE}")
 
 
 def worker_step() -> str:
@@ -3291,7 +3374,8 @@ def _outcome_words(job: str, current: dict, request: str, outcome: dict) -> str:
 
 
 HAND_OFF = """Raise this flag to start background work, done by a capable clone of you, whenever the user explicitly
-asks for a Worker, even if the same work was done earlier. Also raise it for work they asked for that you cannot do by
+asks for a Worker, even if the same work was done earlier. A skill named as /name or a choice of @Computer, @App
+or @website counts as asking for a Worker. Also raise it for work they asked for that you cannot do by
 talking: using this computer, making or changing files, looking something up live on the web, writing code,
 or anything that takes more than a minute. Otherwise, never raise it for what you can do
 by talking (answers, ideas, advice, stories, conversation), by read_file, or from what you
@@ -3359,12 +3443,16 @@ async def _asked_before(queen, speech) -> list[dict]:
     stands between. behind: this turn."""
     if not _turn_passed(queen, speech)[1] or queen.turn_words(speech):
         return []
+    return await _message_before(queen, queen._words.get("turn_id") or getattr(speech, "_brain_trace_turn_id", ""))
+
+
+async def _message_before(queen, turn: str) -> list[dict]:
+    """_asked_before for the turn itself, also before any reply answers it (its check: Queen._check)."""
     try:
         rows = await asyncio.to_thread(life.record_rows)
         started = await asyncio.to_thread(jobs.peek, strict=True)
     except (OSError, ValueError):  # (not readable: what was started from it is not known, so nothing is)
         return []
-    turn = queen._words.get("turn_id") or getattr(speech, "_brain_trace_turn_id", "")
     row = next((row for row in reversed(rows) if row and row.get("role") in ("user", "worker")
                 and not (turn and row.get("item") == turn)), {})
     if not turn or row.get("role") != "user" or not row.get("item") \
@@ -3490,7 +3578,7 @@ CHANGE_CHECK = ("Change check (hands=change, tool_calls=0): your last reply chan
 KEPT_CHECK = ("Change check: {} Call the tool now, without a word before it. Do not claim a change without its tool. If it was passed "
               "on since, or is no longer wanted, call no_reply.")
 # Her own tools that only look: a reply that called no other has begun nothing and changed nothing (Queen._behind_looks).
-LOOKS = ("recall", "read_file", "read_viventium_guide", "list_workers", "list_schedules")
+LOOKS = ("recall", "read_file", "read_viventium_guide", "list_workers", "list_schedules", "search_gifs")
 CHANGES = ("update_worker", "cancel_job", "list_workers", "no_reply")  # what can answer it, where a call is asked for
 MODE_CHECK = ("Mode check (hands=mode, switch_mode=0): {now} is still on. Your last reply switched nothing, whatever it says: only "
               "switch_mode does. Call it now, with the mode they asked for or said yes to. If they asked for none, or you told "
@@ -4114,15 +4202,20 @@ class Workers(Toolset):
                         woken=None, asked_under: str = "") -> ToolResult:
             """One job saved, then picked and admitted in the background: the flag (their words) and her own work at a
             moment (a look) both end here."""
+            # (a moment's work is tried again by itself: they hear of it at the first refusal and at the last)
+            moment = woken and next((e for e in schedules.inbox(woken[0]) if schedules.same(e["occurrence"], str(woken[1]))), {})
+            again = woken is not None and schedules.again_after(moment)
+            silent = again and bool(moment.get("told"))
+            tried = {"tried_again": "by itself, in ten minutes"} if again else {}
             if not worker_harnesses():
-                return ToolResult({"state": "refused", "reason": "worker_unavailable"}, reply_required=True)
+                return ToolResult({"state": "refused", "reason": "worker_unavailable", **tried}, reply_required=not silent)
             if await self.sign_in_required(anew=True):
-                if (speech := getattr(ctx, "speech_handle", None)) is not None:
+                if not silent and (speech := getattr(ctx, "speech_handle", None)) is not None:
                     self._sign_in_notices.setdefault(speech, WorkerSignInNotice()).refused = True
                 # The channel shows the action when this reply ends.
-                # (at a moment of hers nobody waits for an answer: she says it, once)
-                return ToolResult({"state": "refused", "reason": "worker_sign_in_required", "action": connect_worker()},
-                                  reply_required=woken is not None)
+                # (at a moment of hers nobody waits for an answer: she says it)
+                return ToolResult({"state": "refused", "reason": "worker_sign_in_required", "action": connect_worker(), **tried},
+                                  reply_required=woken is not None and not silent)
             job, queen = ctx.function_call.call_id, ctx.session.current_agent
             by = "check" if job in getattr(queen, "made_for_her", ()) else "mind"
             told = {"quiet": True} if quiet else {}
@@ -4135,6 +4228,8 @@ class Workers(Toolset):
             # never waits for either). Its failure to start reaches her as its result.
             job, fresh = jobs.accept(job, revision, request=request, asked=asked, channel=getattr(queen, "channel", ""),
                                      decided=by, state="starting", **told)
+            if woken:
+                schedules.handed(woken[0], str(woken[1]), job)
             # How they asked to hear of it, if she kept it in this turn before the flag (how_to_tell): now its job's.
             speech_id = getattr(getattr(ctx, "speech_handle", None), "id", None)
             self._turn_jobs = {**dict(list(self._turn_jobs.items())[-200:]), speech_id or job: job}
@@ -4217,8 +4312,8 @@ class Workers(Toolset):
             if behind and any(job.get("input_revision") == revision for job in jobs.peek().values()):
                 queen._taken(words)
             return result
-        hand_off_to.__doc__ = HAND_OFF
-        hand_off_to = function_tool()(hand_off_to)
+        # (its description as it stands: read as a docstring, a line that begins with "@App" is a tag and ends it there)
+        hand_off_to = function_tool(description=HAND_OFF.strip())(hand_off_to)
 
         async def look(ctx: RunContext, what: str, quiet: bool = False) -> ToolResult:
             queen, speech = ctx.session.current_agent, getattr(ctx, "speech_handle", None)
@@ -5031,22 +5126,30 @@ class Workers(Toolset):
 
     def _failed(self, queen: "Queen", job: str, request: str, why: str) -> None:
         """Work that could not start, told as its outcome (never for a job cancelled meanwhile). A moment's work that
-        never started is not done: the moment comes again (core/schedules.retry)."""
+        never started is not done: the moment comes again (core/schedules.retry). They hear so at the first failure, and at
+        the last that it did not work."""
         # (a backup refused after the routes before it were found down: those stay on its record and go to her mind
         # with it, never the refusal alone: given_her)
         before = jobs.get(job) or {}  # (as it stands now: what they changed while it started is in it)
         text, version = f'The background work for "{before.get("request") or request}" {why}.', f"failed:{time.time():.3f}"
-        if before and not before.get("quiet") and (said := account_notices()):
+        if said := account_notices() if before and not before.get("quiet") else "":
             text += " " + said  # (an account that needs them: once, with a result they are told)
+        moment = jobs.unstarted(before) and next((e for e in schedules.inbox() if e.get("job") == job), None)
+        again = bool(moment) and schedules.again_after(moment)
+        if again:
+            text += " I'll try again in ten minutes."
         if not jobs.amend(job, result=text, result_at=round(time.time(), 1), state="failed", version=version, error_text=None):
             return
         self.record("worker", event="failed", job=job, why=why)
         saved = jobs.get(job)
-        if saved.get("schedule") and hasattr(schedules, "retry"):
+        if saved.get("start_failed") and hasattr(schedules, "retry"):
             try:
-                schedules.retry(saved["schedule"], saved.get("occurrence", ""), why, told=True)
+                schedules.retry(saved["schedule"], saved.get("occurrence", ""), why, told=True, job=job)
             except Exception as e:  # noqa: BLE001 (never in the way of telling them)
                 log.warning("the moment of job %s could not be woken again: %s", job, e)
+        if again and moment.get("told") and not said:
+            jobs.drop(job)
+            return
         queen.tell(job, text, version)
 
     async def _follow(self, queen: "Queen", job: str, conversation: str, request: str) -> None:
@@ -6409,6 +6512,9 @@ async def schedule(ctx: RunContext, when: str, what: str, repeat: str = "once", 
                     **({"words": words} if words.strip() else {}), work=work)
     if zone.strip() and "zone" not in kept:  # (this Mac keeps no zone with a moment yet: core/schedules)
         raise ToolError("A moment in another place's time cannot be kept yet: set it in this Mac's local time instead.")
+    if not schedules.known(repeat):  # (it would be kept as a one-off, and they would hear "every month" and get one)
+        raise ToolError(f"Not set: '{repeat}' is not a way a moment can repeat here. It comes once, daily, weekdays (Monday to "
+                        "Friday) or weekly. If one of these is what they meant, set it so; if not, tell them and offer the nearest.")
     # A one-off whose time is not after now would never ring (core/schedules gone(): a year or a day misread, or
     # "today" for an hour gone): nothing is kept, and the current time, read where her `when` is read, goes back.
     now = schedules.gone(moment, repeat, kept.get("zone", ""))
@@ -6416,9 +6522,10 @@ async def schedule(ctx: RunContext, when: str, what: str, repeat: str = "once", 
         raise ToolError(f"Not set: {when} has already passed. It is now {now:%Y-%m-%d %H:%M:%S} ({now:%A})"
                         + (f" in {kept['zone']} time" if kept.get("zone") else " on this Mac's clock")
                         + ". Set it again for the moment they meant.")
+    moment = schedules.ahead(moment, repeat, kept.get("zone", ""))  # (a repeating one whose hour is gone today: its next turn)
     item = await asyncio.to_thread(schedules.add, moment, what, repeat, **kept)  # (it tells xPerfect, which keeps the time)
-    await asyncio.to_thread(jobs.ring, True)  # (whoever looks for moments rests only until this one: schedules.until_next)
     memory_tools.stands(ctx)
+    await asyncio.to_thread(jobs.ring, True)  # (whoever looks for moments rests only until this one: schedules.until_next)
     return f"Set (id {item['id']}): {item['what']} at {item['when']}" + (f", {item['repeat']}" if item["repeat"] else "") \
         + (f" ({item.get('zone') or zone} time)" if "zone" in kept else "") + (
             f", told on {to.strip().lower()}" if "to" in kept else
@@ -6581,6 +6688,7 @@ class Queen(Agent):
     # Whether they may have left this channel though it still counts them there (call/agent.py away: a call page hidden, or
     # muted with nothing from them for a while): a result told then is never marked told on that guess. None: never.
     away = None
+    only_written = None  # whether a moment told now is only a line in her window on this Mac (call/agent.py). None: never
     # Her greeting, being written since her page opened (call/agent.py greeting_ready), for greet. None: nothing is.
     opening: asyncio.Task | None = None
 
@@ -6650,6 +6758,7 @@ class Queen(Agent):
         self._mind_up = 0.0  # when her own mind last gave a plain word (Queen._said_started): it may be asked once more
         self._change_reply: tuple[int, str, str, str] | None = None  # (its turn, its id, which of CHECKS, the mode on then)
         self._bound: dict[str, list[dict]] = {}  # a reply's id -> their turns its hand-off is for (hand_off_in_place)
+        self.writing_notes: set[asyncio.Task] = set()
         self._voiced: list[tuple[str, str, str, str]] = []  # speech id, visible copy, voiced words, private direction
 
         LISTENERS.append(weakref.WeakMethod(self._mind_moved))
@@ -6746,11 +6855,12 @@ class Queen(Agent):
         instructions = self._compose_instructions()
         if instructions != getattr(self, "instructions", None):
             await self.update_instructions(instructions)
-        await self._as_it_stands()  # (every time: the change list is read again, unreadable or not)
-        if turn_ctx is not None:
-            await self._as_it_stands(turn_ctx)
-            from livekit.agents.voice.generation import update_instructions
-            update_instructions(turn_ctx, instructions=self.instructions, add_if_missing=False)
+        with life.one_pass():  # Both copies of the talk share this turn's read.
+            await self._as_it_stands()
+            if turn_ctx is not None:
+                await self._as_it_stands(turn_ctx)
+                from livekit.agents.voice.generation import update_instructions
+                update_instructions(turn_ctx, instructions=self.instructions, add_if_missing=False)
         record = life.record_rows()
         anchor = getattr(self, "_synced_ref", None) or next(
             ({"row": self.synced, "digest": (getattr(i, "extra", None) or {})["memory_digest"]}
@@ -6945,9 +7055,12 @@ class Queen(Agent):
         from livekit.agents import tts as lk_tts, utils
         voice = self.tts if isinstance(self.tts, lk_tts.TTS) else self.session.tts  # (one chosen during the call)
         silent, voice_failed = getattr(self, "silent", None), getattr(self, "voice_failed", None)  # (none outside a call)
-        if silent is not None and silent():  # (it did not answer last time: written, below, if a page is still there when
-            pieces = [piece async for piece in text]  # she has ended, else said)
-            if silent():
+        # A call can open during preparation. A recorded reply goes only to its play button.
+        on_page = getattr(_speech_now(self), "_page_only", False) is True
+        if on_page or (silent is not None and silent()):
+            pieces = [piece async for piece in text]
+            # Recheck a failed voice when the words are ready. A note stays private throughout.
+            if on_page or silent():
                 yield _hush(voice.sample_rate)
                 return
             text = _each(pieces)
@@ -7028,6 +7141,12 @@ class Queen(Agent):
         same for a request and what is read ahead of it, so that reading is of use."""
         out = set() if getattr(self, "_worker_sign_in_required", False) else {"worker_sign_in_told"}
         ids = {getattr(tool, "id", "") for tool in tools or ()}
+        if ids & {"send_gif", "search_gifs"}:
+            from settings import store
+            if store.remembered().get("gif_replies") is not True:
+                out.update(("send_gif", "search_gifs"))
+                if any(t.id == "search_gifs" for t in getattr(self, "_tools_sent", None) or ()):
+                    fastmind.warm(self)  # Claude keeps the previous tool list until its schema changes.
         if "resend_file" in ids and not attachments.recent_offers():
             out.add("resend_file")
         return [tool for tool in tools or () if getattr(tool, "id", "") not in out]
@@ -7055,10 +7174,13 @@ class Queen(Agent):
                 chat = for_model(self.chat_ctx, call=self.channel == "call")  # (as her next answer's own step will: the same messages, the same
                 attachments.settle(chat)         # pictures, so the same start)
                 update_instructions(chat, instructions=self.instructions, add_if_missing=True)
-                # Her full tools, as an answer to your words gets them (a greeting is sent with fewer, and what
-                # the server read with other tools is of no use to the next answer).
+                # In the chat, warm the tools for the next direct request, including a recorded one.
+                # A different tool list breaks the prefix before the conversation even begins.
                 activity = getattr(self, "_activity", None)
-                tools = self._can_use(lk_llm.ToolContext(activity.tools).flatten() if activity is not None else self._tools_sent)
+                available = lk_llm.ToolContext(activity.tools).flatten() if activity is not None else self._tools_sent
+                tools = self._can_use(available)
+                if self.channel == "typed":
+                    tools = [tool for tool in tools if getattr(tool, "id", "") not in {"no_reply", "look_into"}]
                 if not own and self._near is None:
                     self._near = _mind_backup("local")
                 async with (self.session.llm if own else self._near).chat(chat_ctx=chat, tools=tools, extra_kwargs={"max_tokens": 1}) as stream:
@@ -7201,6 +7323,12 @@ class Queen(Agent):
         attachments.settle(chat_ctx)
         if speech is not None:
             self._bind_results(speech, chat_ctx)
+            if sheets := getattr(speech, "_gif_sheets", None):
+                if any(t.id == "search_gifs" for t in tools):
+                    chat_ctx.add_message(role="user", content=["GifSnap results", *sheets], extra={"call_id": getattr(last, "call_id", "")})
+                else:
+                    sheets.clear()
+                    speech._gif_choices.clear()
         # VX_TRACE_CONTEXT=1: what the model is actually sent each step (logs/turns.jsonl, kind "context"); of their
         # messages, their words and file names only, never what was read from a file
         if os.environ.get("VX_TRACE_CONTEXT"):
@@ -7340,6 +7468,8 @@ class Queen(Agent):
                 note = greeting.first_answer({}, controls, written=False)
                 self._first_answer = (turn, note, ())
                 self.record("greeting", tour="dropped", why="not written yet" if late else "not written")
+        if not self._more_later:
+            note += greeting.FIRST_ANSWER_PRIVACY
         return note
 
     def _offer_more(self, later: bool = False) -> None:
@@ -7627,6 +7757,38 @@ class Queen(Agent):
         self.record("hands", late="change call", made=[c.name for chunk in made for c in chunk.delta.tool_calls], text=text)
         return made
 
+    @staticmethod
+    def _same_delivery(speech, reply):
+        # Follow-ups share the original destination. Only the first reply owns a recording.
+        if getattr(speech, "_page_only", False) is True:
+            reply._page_only = True
+        return reply
+
+    def _correct(self, speech, words):
+        # A spoken correction in chat is a separate message. Never offer the superseded note for replay.
+        if getattr(speech, "_note_kind", None):
+            speech._note_withheld = True
+        return self._same_delivery(speech, self.session.say(words))
+
+    @staticmethod
+    def _note_verdict(speech, word: str) -> None:
+        # Only the final status verdict counts. An unanswered check can finish normally after its retries.
+        if getattr(speech, "_note_kind", None) and word not in ("yes", "no"):
+            speech._note_withheld = True
+
+    async def note_confirmed(self, speech) -> bool:
+        """A later turn can silence a correction. Only publish after this turn's checks finish in time."""
+        of = getattr(speech, "_note_turn", {})
+        own = await turn_checks(of)
+        carried = of.get("carried")
+        if carried is not None:
+            await asyncio.wait({carried})  # This check in turn waits for the verdicts, so keep it separate.
+        checks = [task for task in (own, carried, *of.get("judged", ())) if task is not None]
+        if checks and (self._words is not of or of.get("turn") != self.turn
+                       or any(t.cancelled() or t.exception() for t in checks)):
+            return False
+        return not speech.interrupted and not getattr(speech, "_note_withheld", False)
+
     async def _late(self, gate: dict, watch: dict, choice: str = "act", mind: bool = False) -> None:
         """The turn's late check. A "change" with no call, or a "mode" without the switch, gets one model reply, which may
         choose no_reply (CHECKS).
@@ -7686,8 +7848,12 @@ class Queen(Agent):
             began = time.time()
             reply = self._own(self._reply(instructions=check, chat_ctx=context,  # (its own admission: the same mind)
                                           plan=getattr(self, "_plan_speeches", {}).get(speech)))
+            self._same_delivery(speech, reply)
             self._change_reply = gate["turn"], reply.id, choice, self.call_mode
-            self._words["late"] = reply
+            turn = self._words
+            turn["late"] = reply
+            if choice == "change":
+                turn["checking_change"] = reply, gate
             if kept:  # (their words of then go with it to its Worker, never those of this turn)
                 self._bound[reply.id] = [{"text": words} for words in kept]
             self.record("hands", late=f"{choice} check", speech=reply.id)
@@ -7695,15 +7861,24 @@ class Queen(Agent):
                 await _ended(reply)
             finally:
                 self._bound.pop(reply.id, None)
+                if choice == "change":
+                    if reply.interrupted or self.turn != gate["turn"]:
+                        self._cut_change(turn)
+                    handled = turn.pop("checking_change", None) is None
+            if choice == "change" and handled:
+                return
             failed = not reply.chat_items and MIND_FAILED["at"] >= began and not reply.interrupted and self.turn == gate["turn"]
-            if failed and not kept:
+            correct = failed and not kept
+            if correct:
                 # (her mind failed, by the rule both channels tell by: her words that it is passed on may stand untrue. Said,
                 # never left: the work goes on as it was asked before. An empty reply alone is her silence: a no_reply
                 # she wrote out as text leaves nothing in it)
                 self.record("hands", late="corrected", why=f"the {choice} check gave nothing: nothing was changed")
+            if correct and getattr(speech, "_page_only", False) is True:
+                await self._correct(speech, untrue)
+            elif correct:
                 await self.session.say(untrue)
-            if choice == "change" and (reply.interrupted or self.turn != gate["turn"]) and not getattr(reply, "_person_stopped", False) \
-                    and not any(i.type == "function_call" and i.name not in LOOKS for i in reply.chat_items):
+            if choice == "change" and (reply.interrupted or self.turn != gate["turn"]):
                 self._keep_change(gate, "they spoke again before the change check was through")
             elif kept and not failed:  # (her mind failed: it waits for their next turn, as one they talked over does)
                 jobs.had(kept)
@@ -7713,11 +7888,11 @@ class Queen(Agent):
             return
         if speech is None or not speech.done() or speech.interrupted or self.turn != gate["turn"]:
             if choice == "act":
-                self._owe(gate["words"], "dropped", judged=True)
+                self._owe(gate, "dropped", judged=True)
             elif not choice and hers and not calls and not watch.get("called") and speech.done() and not speech.interrupted:
                 # (her words ended whole with no call, and they spoke again before anyone judged them: kept, never said
                 # over their new words; talked over, the ask goes on in their next words by itself)
-                self._owe(gate["words"], "he spoke again before her words were judged")
+                self._owe(gate, "he spoke again before her words were judged")
             return
         if choice in ("", "answer") and calls:
             return await self._behind_looks(gate, choice, speech, calls)
@@ -7733,14 +7908,15 @@ class Queen(Agent):
                 if still := [job for job in jobs.open_jobs() if "result" not in job]:
                     word = await self._said_started(gate["words"], hers, retry=again or mind, what=FINISHED,
                                                     about=_still_running(still))
+                    self._note_verdict(speech, word)
                     if word == "yes" and not speech.interrupted and self.turn == gate["turn"]:
                         self.record("hands", late="corrected", why="her words gave their running work as finished")
-                        await self.session.say(NOT_DONE)
+                        await self._correct(speech, NOT_DONE)
                         return
                 self.record("hands", late="kept", why="their work was running: her words may speak of it")
                 return
         if not hers:  # (only an "act" comes here without words: no promise to keep)
-            return self._owe(gate["words"], "she said nothing", judged=True)
+            return self._owe(gate, "she said nothing", judged=True)
         running = [job for job in jobs.open_jobs() if "result" not in job]
         # (with no word while their work runs, as where a check said act: her words may be about that work, and only new
         # work promised counts: "Still on it" is no promise of new work)
@@ -7752,16 +7928,17 @@ class Queen(Agent):
         word = await self._said_started(gate["words"], hers, retry=again or mind or not choice, what=what, about=about)
         if choice == "act" and not word and not speech.interrupted and self.turn == gate["turn"]:
             word = await self._said_started(gate["words"], hers, retry=True, what=what, about=about)  # (no answer: once more)
+        self._note_verdict(speech, word)
         if speech.interrupted or self.turn != gate["turn"]:  # (they spoke again, or talked over her, while it was asked)
             if choice == "act" or word == "yes" and choice == "answer" or not choice and word != "no":  # (her words took it
-                self._owe(gate["words"], "he spoke again meanwhile", choice == "act")  # up, or nobody said: kept, never
+                self._owe(gate, "he spoke again meanwhile", choice == "act")  # up, or nobody said: kept, never
                 # said over their new words)
             return
         if choice == "answer":
             if word == "yes":
                 self.record("hands", late="corrected", why="the check said answer; her words said it started")
-                self._owe(gate["words"], "her words said it started; the check said answer")
-                await self.session.say(NOT_STARTED)
+                self._owe(gate, "her words said it started; the check said answer")
+                await self._correct(speech, NOT_STARTED)
             return
         if not choice:
             if word == "yes" and self._mind_up >= asked:  # (her reply has ended whole: only their next words change it)
@@ -7769,7 +7946,7 @@ class Queen(Agent):
                 # its "act" starts the work, as behind her looks; without it a wish is lost where both checks are empty)
                 second = await self._hands_again(gate, THIRD)
                 if self.turn != gate["turn"]:  # (they spoke again meanwhile: kept, never taken back over their words)
-                    return self._owe(gate["words"], "he spoke again meanwhile", second == "act")
+                    return self._owe(gate, "he spoke again meanwhile", second == "act")
                 if second == "act":
                     return self._start_late(gate)
                 if second in ("answer", *CHECKS):  # (its clear word goes where that word goes: an answer to its own guard,
@@ -7777,25 +7954,27 @@ class Queen(Agent):
                     return await self._late(gate, watch, second, mind=True)
             if word == "yes":  # (no check could say what they asked: taken back, and kept for their next words)
                 self.record("hands", late="corrected", why="no hand-off")
-                self._owe(gate["words"], "her words said it started; no check could say what they asked")
-                await self.session.say(NOT_STARTED)
+                self._owe(gate, "her words said it started; no check could say what they asked")
+                await self._correct(speech, NOT_STARTED)
             elif not word:  # (nobody could judge her words either: kept, and nothing said of what nobody knows)
-                self._owe(gate["words"], "nobody could say what they asked, nor what her words said")
+                self._owe(gate, "nobody could say what they asked, nor what her words said")
             return
         if not word.startswith("y"):  # (never started unjudged: her words may have asked "Are you sure?")
-            self._owe(gate["words"], "her words did not start it" if word else "nobody could say if her words started it",
+            self._owe(gate, "her words did not start it" if word else "nobody could say if her words started it",
                       judged=True)
             if not word and not calls and not at_work(gate.get("running") or ""):  # (she may have promised it: said, never left in
                 # silence; while work of theirs runs, her words may have been about that)
-                await self.session.say(NOT_STARTED)
+                await self._correct(speech, NOT_STARTED)
             return
         self._start_late(gate)
 
     def _start_late(self, gate: dict) -> None:
         reply = self._reply()  # (it answers the same turn: turn_words gives their words to its hand-off)
-        self._late_hand, self._late_why, self._late_for = gate["words"], "late", reply.id
+        self._same_delivery((gate.get("of") or self._words).get("speech"), reply)
+        # (a file sent with no words has none: the hand-off's own line for it, else it would read as no hand-off at all)
+        self._late_hand, self._late_why, self._late_for = gate["words"] if gate["words"].strip() else FILES_ONLY, "late", reply.id
         self._words["late"] = reply
-        reply.add_done_callback(lambda done: self._late_unrun(done, gate["words"]))
+        reply.add_done_callback(lambda done: self._late_unrun(done, gate))
         self.record("hands", late="started")
 
     async def _behind_looks(self, gate: dict, choice: str, speech, calls: list) -> None:
@@ -7815,26 +7994,28 @@ class Queen(Agent):
         word = await self._said_started(gate["words"], hers, retry=not choice, what=PROMISED, about=about)
         if not word and choice:
             word = await self._said_started(gate["words"], hers, retry=True, what=PROMISED, about=about)  # (no answer: once more)
+        self._note_verdict(speech, word)
         if word != "yes" or speech.interrupted or self.turn != gate["turn"]:
             return
         again = await self._hands_again(gate)
         if speech.interrupted or self.turn != gate["turn"]:
             if again in ("act", ""):  # (the judge told of the work running said new work: kept, as without that work)
-                self._owe(gate["words"], "he spoke again meanwhile", again == "act")
+                self._owe(gate, "he spoke again meanwhile", again == "act")
         elif again == "act":
             self._start_late(gate)
         elif at_work(gate.get("running") or ""):
             # (her words may speak of the work that runs, so nothing is said; but the judge, told of it, said they promise new
             # work: with no word from the check it is kept, as without that work; an answer stays as it is)
             if not again:
-                self._owe(gate["words"], "her words behind her looks promised new work while other work ran; no check said")
+                self._owe(gate, "her words behind her looks promised new work while other work ran; no check said")
             self.record("hands", late="kept", why="their work was running: her words may speak of it")
         else:
-            self._owe(gate["words"], "her words behind her looks promised it; the check said " + (again or "nothing"))
+            self._owe(gate, "her words behind her looks promised it; the check said " + (again or "nothing"))
             word = await self._said_started(gate["words"], hers, retry=not choice, what=UNDER_WAY, about=about)
+            self._note_verdict(speech, word)
             if word == "yes" and not speech.interrupted and self.turn == gate["turn"]:
                 self.record("hands", late="corrected", why="her words behind her looks said it started")
-                await self.session.say(NOT_STARTED)
+                await self._correct(speech, NOT_STARTED)
 
     async def _said_started(self, words: str, reply: str, *, retry: bool, what: str = "", about: str = "") -> str:
         system, talk = said_question(what or STARTED, f'They asked: "{words}"' + (f"\n\n{about}" if about else ""), reply)
@@ -7861,12 +8042,12 @@ class Queen(Agent):
             log.debug("a quick question to her own mind had no answer: %s", type(error).__name__)
             return ""
 
-    def _late_unrun(self, reply, words: str) -> None:
+    def _late_unrun(self, reply, gate: dict | str) -> None:
         """A late hand-off's own reply ended before its first step ran (they spoke, it was cut): it is never left for
         another reply, and their ask stays owed."""
         if self._late_hand and self._late_for == getattr(reply, "id", None):
             self._late_hand, self._late_for = "", None
-            self._owe(words, "its reply ended before it ran", judged=True)
+            self._owe(gate, "its reply ended before it ran", judged=True)
 
     def _expired(self, gate: dict, *, recover: bool = False) -> None:
         """A check whose reply came after LATE: an "act" from it, now or when it comes, is owed, never lost."""
@@ -7877,7 +8058,7 @@ class Queen(Agent):
         def owe_if_act(done) -> None:
             choice = _verdict(done)
             if choice == "act":
-                self._owe(gate["words"], "its check came too late for her reply", judged=True)
+                self._owe(gate, "its check came too late for her reply", judged=True)
             elif recover and (choice in CHECKS or not choice):
                 self._verdict_late(gate, done, {"handed": False}, when="after its time")
         if task.done():
@@ -7890,6 +8071,21 @@ class Queen(Agent):
         """Their asks still owed (core/jobs.owed): in their next turn's notes and in the next check."""
         return jobs.owed()
 
+    def _cut_change(self, turn: dict) -> None:
+        """The next turn can read its notes before the interrupted check ends. Hand over an action once."""
+        if not (checking := turn.get("checking_change")):
+            return
+        reply, gate = checking
+        acted = _calls(reply).difference(LOOKS)
+        stopped = getattr(reply, "_person_stopped", False)
+        if not acted and not stopped:
+            return
+        turn.pop("checking_change")
+        if kept := gate.get("kept"):
+            jobs.had(kept)
+        if not stopped and acted != {"no_reply"}:
+            self.inputs.append({"words": gate["words"], "item": _ask_item(gate), "state": "untold", "at": time.time()})
+
     def _keep_change(self, gate: dict, why: str) -> None:
         """A change of theirs to work that runs, which no Worker was told of, kept for their next turn (changed_note): a word
         of hers that took it ("Got it.") is never all that comes of it."""
@@ -7897,16 +8093,13 @@ class Queen(Agent):
             return
         now = self._words if self._words.get("turn") == self.turn != gate["turn"] else {}
         if not _ask_in(gate["words"], "\n".join(p["text"] for p in now.get("pieces") or ())):  # (else it goes on in their words of this turn)
-            self._owe(gate["words"], why, change=True)
+            self._owe(gate, why, change=True)
 
     async def _change_again(self, speech, of: dict, kept: list[str]) -> None:
         """Her reply to their next words has ended, and kept changes still wait: she is asked for them by itself, as the change
         check asks (_late), also where she passed something on in it: that can have been another change. What that turn's own
         check has to say comes first, whole; behind a mode they asked for there, these wait for the next turn."""
-        if (own := of.get("check")) is not None:
-            await asyncio.wait({own})
-        while waits := [judged for judged in of.get("judged") or () if not judged.done()]:
-            await asyncio.wait(waits)
+        own = await turn_checks(of)
         if "mode" in (own is not None and _verdict(own), of.get("change_checked")):
             return
         for words in kept:  # (one by one, as they were said: their own words go with each, and two can be meant for two Workers)
@@ -7918,13 +8111,19 @@ class Queen(Agent):
                 if words in jobs.changes() or getattr(self._words.get("late"), "_person_stopped", False):
                     return  # (nothing came of it, or they pressed Stop on it: those behind it wait for the next turn too)
 
-    def _owe(self, words: str, why: str, judged: bool = False, change: bool = False) -> None:
+    def _owe(self, gate: dict | str, why: str, judged: bool = False, change: bool = False) -> None:
         """Their ask kept as no work started (core/jobs.owe); judged: a check said act for it, so their next hand-off
         carries it (work_owed); change: for work already there (_keep_change)."""
-        asked = next((e for e in reversed(self.inputs) if e.get("request", e["words"]).strip() == words.strip()), None)
+        if isinstance(gate, str):
+            gate = {"words": gate}
+        words, item = gate["words"], _ask_item(gate)
+        if not (words.strip() or change):  # (a file sent with no words, forwards alone: nothing said that could be told or carried)
+            return
+        asked = gate["of"].get("input") if item and not gate.get("pieces") else next(
+            (e for e in reversed(self.inputs) if e.get("request", e["words"]).strip() == words.strip()), None)
         if asked and (asked.get("stopped") or asked.get("job") or asked["state"] == "taken"):  # (they pressed Stop on it:
             return  # closed, never started later by itself; or a job has it, job_has; or one of the turn behind it, _taken)
-        jobs.owe(words, why, judged, change)
+        jobs.owe(words, why, judged, change, item=item)
         self.record("hands", late="owed", why=why, words=words[:200], judged=judged)
 
     def _taken(self, words: str) -> None:
@@ -7963,7 +8162,10 @@ class Queen(Agent):
         if speech is not None and getattr(speech, "id", None) in self._bound:
             return list(self._bound[speech.id])
         if self.answers_turn(speech):
-            return list(self._words.get("pieces") or [])
+            pieces = self._words.get("pieces") or []
+            asks = [{"words": p["text"], "item": p.get("item")} for p in pieces]
+            now = jobs.refresh_asks(asks)  # (while the list of changes cannot be read, what they just said still counts, whole)
+            return [{**p, "text": a["words"]} for p, a in zip(pieces, now if len(now) == len(asks) else asks) if a["words"]]
         return []
 
     def answers_turn(self, speech) -> bool:
@@ -8129,7 +8331,7 @@ class Queen(Agent):
             # files never become their words again after a reload.
             sent = "" if item.get("files") and item["text"] == attachments.reference_text(item["files"]) else item["text"]
             his = "\n".join(item["own"]) if "own" in item else sent  # (what they forwarded or quoted is shown, never their order)
-            if text := "\n".join(filter(None, [sent, *attachments.lines(item.get("files"))])):
+            if text := "\n".join(filter(None, [sent, *_file_lines(item)])):
                 chat_ctx.add_message(role="user", content=text, extra={
                     "said": his, **row, **({"own": []} if item.get("own") == [] else {}),  # (nothing in it is theirs: core/routines)
                     **({"files": item["files"]} if item.get("files") else {})}, **when)
@@ -8521,6 +8723,10 @@ class Queen(Agent):
             return False  # (nothing of the Worker's to write: her own telling writes it, where there is a screen)
         return mark == answered or (job != told and version != self.untold_v.get(job))
 
+    def _mid_answer(self) -> bool:
+        """Whether a reply of hers is under way."""
+        return (speech := self.session.current_speech) is not None and not speech.done()
+
     async def _write_quiet(self) -> None:
         """Each result waiting in Quiet, looked at once (its outcome: a newer one is looked at again): held, and written on
         their screen with its link (the Worker's own words, as a result given verbatim is shown), never spoken; or on its
@@ -8559,6 +8765,8 @@ class Queen(Agent):
                 held[job] = (version, answered if at == version else getattr(self, "_answered", 0))
             if (job, version) in written or not self.quiet_holds(job) or not self.screen():
                 continue  # (no screen yet: looked at again each round, written once one is there)
+            if self._mid_answer():
+                continue  # (her reply under way is written to its end first: a line never lands below half a sentence)
             saved = await asyncio.to_thread(jobs.get, job)
             if saved.get("version") != version:
                 continue
@@ -8570,10 +8778,10 @@ class Queen(Agent):
                 written[(job, version)] = False
                 continue
             try:
-                offers = await self._offer_result(saved, ahead=True)
+                offers = await self._offer_result(saved, ahead=True, between=True)
                 now = await asyncio.to_thread(jobs.get, job)
-                if now.get("version") != version or now.get("state") != saved.get("state"):
-                    continue
+                if now.get("version") != version or now.get("state") != saved.get("state") or self._mid_answer():
+                    continue  # (she began to answer meanwhile: its words come behind that, its files are not read again)
                 if now.get("state") == "needs_input":
                     jobs.mark(job, version, asking=True)
                 await self.show(shown := attachments.result_view(words, offers))
@@ -8730,9 +8938,10 @@ class Queen(Agent):
     def _worker_links(self, saved: dict) -> dict[str, dict]:
         return {digest: candidates[0] for digest, candidates in self._worker_refs(saved).items()}
 
-    async def _offer_result(self, saved: dict, *, ahead: bool = False) -> dict[str, dict]:
+    async def _offer_result(self, saved: dict, *, ahead: bool = False, between: bool = False) -> dict[str, dict]:
         """Verify and publish the page's offers. Telegram uploads after the reply. ahead: before its telling (_file_ahead):
-        that a file is gone or changed is left to the telling, which says it once."""
+        that a file is gone or changed is left to the telling, which says it once. between (_write_quiet): only between
+        her replies, also where one began while a file was read; that file stays owed."""
         if not self.offer_worker_file:
             return self._worker_links(saved)
         refs = self._worker_refs(saved)
@@ -8746,6 +8955,7 @@ class Queen(Agent):
                 current["dest"] = None
             return (current.get("version") == version and current.get("owner") == os.getpid()
                     and current.get("dest") in (None, "", self.channel) and self.present() and self.screen()
+                    and not (between and self._mid_answer())
                     and not (self.mode == "call" and self.call_mode == "listen" and self.result_voice is None))
 
         async with self._offering:
@@ -8913,7 +9123,8 @@ class Queen(Agent):
         given, marked, held = result.partition(HELD)
         shown = attachments.result_view(given_her(saved, given), offers)
         if offers:
-            shown += ("\nThese files go to Telegram as documents after your reply." if self.queue_worker_files else
+            shown += ("\nThese files go to Telegram after your reply, a picture as a photo, which Telegram makes smaller."
+                      if self.queue_worker_files else
                       "\nA link to each of these files already stands in the chat, not what is in them.")
             shown += (" Name each file they asked for as a person would say its name, and where it lies, as the list of files "
                       "made or changed has it, when that is a folder of theirs (a hidden, working or temporary one is not): by "
@@ -9020,10 +9231,14 @@ class Queen(Agent):
                 and self.session.current_speech is None and self.session.user_state != "speaking")
 
     @staticmethod
-    def _verbatim(saved: dict) -> bool:
-        """A result said as it is written, no mind asked."""
-        return bool(saved.get("plain_result")) or (os.environ.get("QUEEN") == "chatgpt_plan"
-                                                   and not _mind_backup_available("chatgpt_plan"))
+    def _verbatim(saved: dict, plan=None) -> bool:
+        """A result said as it is written, no mind asked. Talked over twice, her mind tells it from then on, where one can be
+        asked (plan: that of their own turn): only she can hold it as their words ask ("not now")."""
+        no_mind = os.environ.get("QUEEN") == "chatgpt_plan" and not _mind_backup_available("chatgpt_plan")
+        telling = saved.get("telling") or {}
+        if telling.get("version") == saved.get("version") and telling.get("cuts", 0) >= AGAIN_AT_ONCE and (plan or not no_mind):
+            return False
+        return bool(saved.get("plain_result")) or no_mind
 
     def _step_ended(self, speech, step: list) -> None:
         """A step of hers came to its end: whether a further step comes behind it, a tool she called other than told (told
@@ -9294,9 +9509,16 @@ class Queen(Agent):
         ask = await self._asking(saved, version)
         ended, on_plan, plan, declares, tools, mark = (ask[k] for k in ("ended", "on_plan", "plan", "declares", "tools", "mark"))
         # (its room is this one's, never an earlier telling's: a restart's resettle judges her words as said here)
-        presenting = {**(telling if ask["same"] else {}), "version": version, "channel": self.channel, "state": "presenting",
+        as_written = self._verbatim(saved, plan)
+        if as_written and ask["same"] and telling.get("cuts", 0) >= AGAIN_AT_ONCE:
+            # (no mind can be asked, so none can hold it for them when they say "not now": two cuts hold it, as in 173)
+            if jobs.mark(job, version, held="talked over"):
+                self.record("held", job=job, why="talked over twice")
+            return
+        presenting = {**({k: v for k, v in telling.items() if k != "verbatim"} if ask["same"] else {}),
+                      "version": version, "channel": self.channel, "state": "presenting",
                       "at": time.time(), "decides": declares, "screen": self.screen(),
-                      **({"plan_asked": on_plan + 1} if plan is not None else {})}
+                      **({"plan_asked": on_plan + 1} if plan is not None and not as_written else {})}
         if not (saved := await self._retry_publications(saved)):
             return
         # (what was said elsewhere since this channel last heard, as their turn gets it: their latest words on any channel,
@@ -9309,7 +9531,7 @@ class Queen(Agent):
         if plain and (not self.present() or (self.mode == "call" and self.call_mode == "listen")):
             self.tell(job, result, version)  # (Listen, or nobody there, since it was taken: it waits, _deliver)
             return
-        if self._verbatim(saved):
+        if as_written:
             presenting["verbatim"] = True
         # (spoken or shown as the channel says for this one telling: on a call, by its mode, never their microphone. Marked
         # as being told only once its way out is ready: a wait there, for a reply already under way or a place to talk,
@@ -9584,14 +9806,11 @@ class Queen(Agent):
                 cuts -= 1
         if not stopped and self.quiet_holds(job) and self._away(saved):  # (cut by a room they may have left: nobody here has it)
             return self._spoken(job, version, {**telling, "version": version, "heard": heard})
-        # (one said as written asks no mind, so none can hold it for them when they say "not now": the second cut holds
-        # it, as before)
-        as_written = telling.get("version") == version and telling.get("verbatim") and cuts >= AGAIN_AT_ONCE
         telling.update(version=version, channel=self.channel, state="cut", heard=heard, cuts=cuts)
-        if stopped or as_written:
-            asks = {"asking": True} if stopped and saved.get("state") == "needs_input" else {}  # (open for their answer)
-            if jobs.mark(job, version, telling=telling, held="stopped" if stopped else "talked over", **asks):
-                self.record("held", job=job, why="stopped" if stopped else "talked over twice")
+        if stopped:
+            asks = {"asking": True} if saved.get("state") == "needs_input" else {}  # (open for their answer)
+            if jobs.mark(job, version, telling=telling, held="stopped", **asks):
+                self.record("held", job=job, why="stopped")
             return
         if jobs.mark(job, version, telling=telling):
             self.__dict__.setdefault("_cuts", {})[job] = (version, cuts)  # (more than AGAIN_AT_ONCE: it waits for a pause)
@@ -10097,7 +10316,7 @@ class Queen(Agent):
                         "nothing said" if not _said(speech) else "her answer used a tool")
 
     def _tool_ids(self) -> list[str]:
-        return [getattr(tool, "id", "") for tool in self.tools]
+        return [tool.id for tool in lk_llm.ToolContext(self.tools).flatten()]
 
     def _reply(self, *, plan=None, **options):
         speech = self.session.generate_reply(**options)
@@ -10123,15 +10342,9 @@ class Queen(Agent):
         now = time.time()
         back = [told for told in self.lately if now - told[0] <= within]
         self.lately = [told for told in self.lately if now - told[0] > within]
-        for _, job, result, version in back:
-            if (now_saved := jobs.get(job)) and (now_saved.get("version") != version
-                                                or now_saved.get("owner") not in (None, os.getpid())):
-                continue  # (a newer outcome came meanwhile, or another channel has it: that one stands)
-            jobs.forget(job, "finished")  # (back in her notes, where she can raise it)
-            jobs.update(job, request=jobs.get(job).get("request", ""), result=result, version=version, owner=None,
-                        told={"version": version, "how": "unknown", "why": "the call dropped as it was told"})
-        if back:
-            self.record("unknown", jobs=[told[1] for told in back], why="the call dropped")
+        unknown = [job for _, job, result, version in back if jobs.reowe(job, version, result)]
+        if unknown:
+            self.record("unknown", jobs=unknown, why="the call dropped")
 
     def begun(self, speech) -> bool:
         """Whether words of a reply still being written are with them already, where the channel sends as she writes
@@ -10252,11 +10465,11 @@ class Queen(Agent):
         self._answering = (time.monotonic(), text, owed)
         # (Said in pieces, the request is every piece no reply has covered yet, in order: before, a research ask
         # said in three pieces became a job of the last piece alone.)
-        pieces = said_in_pieces(self.inputs, text)
         from core import brain_trace
+        pieces = _ask_pieces(self.inputs, text, brain_trace.current.get())
         self._words = {"turn": self.turn, "turn_id": brain_trace.current.get(), "text": text, "running": running, "owed": unstarted,
                        "changes": jobs.changes(),
-                       "pieces": [{"text": p} for p in pieces], "request": " ".join(pieces),
+                       "pieces": pieces, "request": " ".join(p["text"] for p in pieces),
                        **{k: v for k, v in (getattr(getattr(self, "_came", None), "extra", None) or {}).items()
                           if k in ("passed", "forwarded")}}  # (_came: their whole message, as prepare was handed it)
         # Her mind decides its own tools where it can (mind_decides); else the check (is this work for her hands, or
@@ -10352,6 +10565,14 @@ class Queen(Agent):
         # "one current reply covering every message". Last, right before their words.
         if (answer := self._first_answer) and answer[0] == self.turn + (1 if peek else 0):
             add(self._first_note())  # (their first words after her first line: her answer's note, this turn only)
+        if not peek and self._words.get("turn") != self.turn:
+            self._cut_change(self._words)
+            entry = self._words.get("input")
+            if entry and entry["state"] == "waiting" and not entry.get("stopped") and _outcome(self._words["speech"]) == "untold":
+                entry["state"] = "untold"
+        with life.one_pass():
+            jobs.refresh_asks([e for e in self.inputs if e["state"] in ("cut", "lost", "untold", "stopped")])
+            pending = jobs.owed()
         owed = [entry for entry in self.inputs if entry["state"] in ("cut", "lost")][-3:]
         untold = [entry for entry in self.inputs if entry["state"] == "untold"][-3:]
         closed = [entry for entry in self.inputs if entry["state"] == "stopped"]
@@ -10360,12 +10581,12 @@ class Queen(Agent):
         if open_ := [entry for entry in owed if not asked_again(entry["words"], text)]:
             add(unanswered_note([entry["words"] for entry in open_], text if self.mode == "call" and open_[-1]["state"] == "lost" else "",
                                 [entry.get("heard", "") for entry in open_]))
-        if untold:  # (work started, but their next words cut in before she said so)
+        if untold:
             add(untold_note([entry["words"] for entry in untold]))
         owed += untold + closed
         # Their asks a late check could not start: said once, here and in this turn's check (Queen._late).
         kept = jobs.changes()
-        unstarted = [ask for ask in jobs.owed() if ask not in kept]  # (gone once a reply has had them: replying's settle)
+        unstarted = [ask for ask in pending if ask not in kept]  # (gone once a reply has had them: replying's settle)
         if unstarted:
             add(unstarted_note(unstarted))
         if kept and changes:  # (changes to that work, no Worker told of them: hers to pass on, never work to start)
@@ -10445,7 +10666,7 @@ class Queen(Agent):
         gate = {"at": time.monotonic(), "turn": turn["turn"], "text": turn["text"], "words": turn["request"], "of": turn,
                 "running": turn["running"], "owed": turn["owed"], "before": self._talk(8),
                 "files": attachments.at_hand(self.chat_ctx, getattr(self, "_came", None))}
-        gate["task"] = self._track_aside(asyncio.ensure_future(self._hands(turn["request"], turn["running"], turn["owed"], gate)))
+        gate["task"] = self._track_aside(asyncio.ensure_future(self._check(turn, gate)))
         turn["check"] = gate["task"]  # (its verdict, kept for every step of the reply to this turn: llm_node)
         if mid:
             def unconsulted(done) -> None:
@@ -10455,10 +10676,13 @@ class Queen(Agent):
             gate["task"].add_done_callback(unconsulted)
         self._gate = gate
 
-    @staticmethod
-    def _check_system(extra: str = "", later: bool = False) -> str:
-        """The check's own question; with their first words, or their answer to her question, one word more, this once."""
+    def _check_system(self, extra: str = "", later: bool = False) -> str:
+        """The check's own question; where she can look for a GIF herself, that a found one is hers to send (Telegram has no
+        such look: a Worker does it there); with their first words, or their answer to her question, one word more, this once."""
         system = (HERE / "modes" / "hands_gate.md").read_text().split("\n---\n", 1)[-1].strip()
+        if "search_gifs" in self._tool_ids():
+            from core import gifs
+            system += "\n" + gifs.CHECK_WORD
         return system + ("\n" + (greeting.OWN_WORD if extra == "own" else greeting.MORE_WORD_LATER if later
                                  else greeting.MORE_WORD) if extra else "")
 
@@ -10479,6 +10703,18 @@ class Queen(Agent):
         if not word and (kept := self._checked) and kept[2] is asked:  # (their next words' check may have let go of it meanwhile)
             self._checked = None
         return asked.result()
+
+    async def _check(self, turn: dict, gate: dict) -> str:
+        """This turn's check, asked about what the turn may start: their words of it; for forwarded messages alone their own
+        message right before, as the hand-off takes it (_asked_before), so a late "act" starts it and a missed one is owed by
+        its words. Without one nothing of such a turn can start: "answer", and nobody is asked."""
+        if turn.get("forwarded") and not turn["request"].strip():
+            asked = await _message_before(self, turn.get("turn_id") or "")
+            if not asked:
+                return "answer"
+            gate["words"] = asked[0]["text"]
+            gate["pieces"] = [{"text": asked[0]["text"], "item": asked[0]["id"]}]  # (kept as owed, it is that message still)
+        return await self._hands(gate["words"], turn["running"], turn["owed"], gate)
 
     async def _hands(self, words: str, running: str, owed: list[str], gate: dict | None = None) -> str:
         """Whether their words call for work, the product guide, or an answer: one word from the existing check,
@@ -10508,9 +10744,8 @@ class Queen(Agent):
         words of hers that say a change went ("Told it to switch the story") have a call behind them. Their answer to her question whether they want more is asked
         with the same line as the quick check had: its "more" lights what she told of, and the next ask gets the next part.
         Silence alone never counts it as given."""
-        system = (HERE / "modes" / "hands_gate.md").read_text().split("\n---\n", 1)[-1].strip()
-        if more := gate.get("more"):
-            system += "\n" + (greeting.MORE_WORD_LATER if more[1] else greeting.MORE_WORD)
+        more = gate.get("more")
+        system = self._check_system("more" if more else "", bool(more and more[1]))
         talk = await asyncio.to_thread(lambda: hands_talk(gate.get("before") or [], gate.get("running") or "", gate["words"],
                                                           gate.get("owed") or [], check_first(), gate.get("files") or ()))
         word = await self._own_word(system, talk, AGAIN if wait is None else wait)  # (THIRD behind her judged words)
@@ -10537,16 +10772,21 @@ class Queen(Agent):
                 await self.heard(text)  # Quiet: words meant for someone else are kept, and she stays quiet
                 await _tell_quiet(self, "wing", text, new_message.id)
                 raise StopResponse()
-            if came := await self.in_the_box(new_message.id):  # (a photo beside their words: one turn)
+            ended = (getattr(new_message, "metrics", None) or {}).get("stopped_speaking_at") or new_message.created_at
+            if came := await self.in_the_box(new_message.id, ended):  # (a photo beside their words, also one put there as they spoke: one turn)
                 attachments.joined(new_message, came)
             before = {item.id for item in turn_ctx.items}
             await self.prepare(turn_ctx, text, new_message.created_at, turn_id=new_message.id,
                                attended=mode is not None, message=new_message if came else None)  # (said to her: a turn of theirs)
             self._adopt(turn_ctx, before, new_message)
+        except BaseException:
+            if release := getattr(self, "release_box", None):
+                release(new_message.id)
+            raise
         finally:
             feelings._end_speech(self.call_id)
 
-    async def in_the_box(self, turn: str):
+    async def in_the_box(self, turn: str, ended: float | None):
         """The files that lie unsent in the box of their page as they speak, as one message (call/agent.py); None: none."""
         return None
 
@@ -10641,17 +10881,19 @@ class Queen(Agent):
         speech._brain_trace_turn_id = turn_id
         speech._person_words = True  # (a reply to the person's own words: read when typed or on Telegram, _WAITING)
         self.record("reply_source", speech=speech.id, turn_id=turn_id, turn=turn)
-        entry = {"words": words, "state": "waiting", "at": began or time.time(),  # (request: with the lines it was taken with)
-                 "request": self._words.get("request", words) if self._words.get("turn") == turn else words}
+        entry = {"words": words, "item": turn_id, "state": "waiting", "at": began or time.time()}
         self.inputs = [e for e in self.inputs if e["state"] != "done"][-9:] + [entry]
         if self._words.get("turn") == self.turn:  # (the reply that answers this turn: its hand-offs carry their words)
-            self._words["speech"] = speech
+            if len(self._words.get("pieces") or []) > 1:
+                entry["request"] = self._words.get("request", words)  # (with the other lines it was taken with)
+            self._words.update(speech=speech, input=entry)
         unstarted = list(self._words.get("owed") or []) if self._words.get("turn") == self.turn else []
         of = self._words if self._words.get("turn") == self.turn else {}
 
         def settle(done) -> None:
             feelings._end_turn(self.call_id, turn)
             sounded = False
+            covered = entry["state"] == "done"
             entry["state"] = _outcome(done)
             if entry["state"] == "lost" and (sounded := self._sounded(done)):  # (a laugh asked for is that answer)
                 entry["state"] = "done"
@@ -10659,16 +10901,18 @@ class Queen(Agent):
                 entry["heard"] = " ".join((i.text_content or "").strip() for i in done.chat_items
                                           if i.type == "message" and i.role == "assistant" and _words(i.text_content))
             stopped = entry.get("stopped") and (entry["state"] != "done" or done.interrupted)
-            if entry["state"] not in ("lost", "cut"):  # (a reply that did not come, or was talked over with nothing
-                jobs.had(unstarted, shown=True, said=words)  # begun, has not had them: they stay owed, with their time and their
-                # place; one judged to be work stays one turn more, as its job may come behind a yes: hand_off_to)
+            if entry["state"] not in ("lost", "cut"):
+                jobs.had(unstarted, shown=True, said=words, item=turn_id)
                 if left := [ask for ask in jobs.changes() if ask in (of.get("changes") or [])]:
-                    self._track_aside(asyncio.ensure_future(self._change_again(done, of, left)))
+                    of["carried"] = self._track_aside(asyncio.ensure_future(self._change_again(done, of, left)))
             if stopped:  # (work it had begun goes on, and is in her notes as such)
                 entry["state"], self._stopped_turn = "stopped", turn  # (no thought of hers about it either: _continue)
             if self.declared.get(getattr(done, "id", "")) or self.untold or self._given_untold():  # (it may have given
                 # them a result: _covered)
                 done._looked = self._track_aside(asyncio.get_running_loop().create_task(self._covered(done)))
+            if covered and entry["state"] == "untold":
+                entry["state"] = "done"
+                return
             if entry["state"] == "done" and not sounded:  # a reply that saw the owed words and completed has handled them, and
                 # every older one still cut or lost: its note names only the last three, the talk it answered holds them all
                 # (a laugh answers its own ask alone)
@@ -10901,10 +11145,23 @@ class Queen(Agent):
         return "said" if spoke else "kept"
 
 
+def _ask_item(gate: dict) -> str | list[dict]:
+    """Keep each message number when several messages make one request."""
+    pieces = gate.get("pieces") or (gate.get("of") or {}).get("pieces")
+    if gate.get("kept") or not pieces:
+        return ""
+    return pieces if len(pieces) > 1 else pieces[0].get("item", "")
+
+
 def said_in_pieces(inputs, text: str) -> list[str]:
     """Their request as they said it, in its pieces: every one no reply has covered yet, in order, and these words."""
-    return [piece for piece in ([entry["words"].strip() for entry in inputs if entry["state"] in ("cut", "lost")
-                                 and not asked_again(entry["words"], text)] + [text.strip()]) if piece]
+    return [p["text"] for p in _ask_pieces(inputs, text, "")]
+
+
+def _ask_pieces(inputs, text, item):
+    open_ = [e for e in inputs if e["state"] in ("cut", "lost") and not asked_again(e["words"], text)]
+    return [{"text": e["words"].strip(), "item": e.get("item", "")}
+            for e in [*open_, {"words": text, "item": item}] if e["words"].strip()]
 
 
 def asked_again(older: str, now: str) -> bool:
@@ -10954,8 +11211,9 @@ def stopped_note(words: list[str]) -> str:
 
 
 def untold_note(words: list[str]) -> str:
-    return ("A tool was called for " + "; ".join(f'"{w}"' for w in words) + " before they heard your reply. "
-            "Use its result or current status to tell them what happened.")
+    return ("A tool was called for " + "; ".join(f'"{w}"' for w in words) + ". Your reply was cut short. "
+            "Use the calls and their results or current status to tell them what happened. "
+            "If they still want anything that no call has covered yet, pass on only that part now.")
 
 
 def unstarted_note(words: list[str]) -> str:
@@ -11154,6 +11412,15 @@ def _verdict(question: asyncio.Future) -> str:
         return ""
 
 
+async def turn_checks(of: dict):
+    """Wait only for this turn's existing check and its verdicts, never cancel them with the caller."""
+    if (own := of.get("check")) is not None:
+        await asyncio.wait({own})
+    while waits := [judged for judged in of.get("judged") or () if not judged.done()]:
+        await asyncio.wait(waits)
+    return own
+
+
 async def _ended(speech) -> None:
     await speech
 
@@ -11322,11 +11589,14 @@ def _outcome(speech) -> str:
     items = speech.chat_items
     said = [item for item in items if item.type == "message" and item.role == "assistant" and (item.text_content or "").strip()]
     broke, calls = getattr(speech, "_broke_off", False) is True, {item.name for item in items if item.type == "function_call"}
-    if calls and not (broke and calls <= set(LOOKS)):  # it acted; cut off before a word, they never heard it
-        return "untold" if speech.interrupted and not said else "done"
+    cut = speech.interrupted or any(getattr(item, "interrupted", False) for item in said)
+    if "send_gif" in calls and not any(i.type == "function_call_output" and i.name == "send_gif" and not i.is_error for i in items):
+        calls.remove("send_gif")
+    if calls and not (calls <= set(LOOKS) and (broke or "search_gifs" in calls)):
+        return "untold" if cut and (not said or calls.difference(LOOKS, {"no_reply"})) else "done"
     if not said:
         return "lost"
-    return "cut" if speech.interrupted or broke or any(getattr(item, "interrupted", False) for item in said) else "done"
+    return "cut" if cut or broke else "done"
 
 
 def _offered(fn, **kw) -> dict:
@@ -11577,6 +11847,12 @@ def _here() -> str:
     return f"This Mac's time zone: {xclock.zone()}" + (f"; its region setting: {region}." if region else ".")
 
 
+def _profile_tags() -> str:
+    """Only a voice without a declared capability takes its controls from the profile."""
+    tags = os.environ.get("TTS_TAGS", "")
+    return tags if tags and sounds.voice() not in sounds.INLINE and not feelings._voice() else ""
+
+
 def voice_controls() -> set[str]:
     """The active voice's allowed native bracket controls, with Chatterbox's best-effort exception.
     Feelings and the speech boundary use the same typed capability."""
@@ -11587,9 +11863,7 @@ def voice_controls() -> set[str]:
         return set(local["exact_tokens"])
     if feelings.nature() != "off":
         return {tag.lower() for tag in re.findall(r"\[[^\]\s]+\]", feelings._voice_controls())}
-    if sounds.voice() in sounds.INLINE:
-        return {f"[{tag}]" for tag in sounds.heard()}
-    return {tag.lower() for tag in re.findall(r"\[[^\]\s]+\]", os.environ.get("TTS_TAGS", ""))} | \
+    return {tag.lower() for tag in re.findall(r"\[[^\]\s]+\]", _profile_tags())} | \
         {f"[{tag}]" for tag in sounds.heard()}
 
 
@@ -11602,7 +11876,7 @@ def wrapping_controls() -> set[str]:
         return set(sounds.xai_tags()["wrapping"])
     if feelings.nature() != "off":
         return {name.lower() for name in re.findall(r"<([a-z][a-z-]*)>words</\1>", feelings._voice_controls())}
-    return {name.lower() for name in re.findall(r"<([a-z][a-z-]*)>", os.environ.get("TTS_TAGS", ""))}
+    return {name.lower() for name in re.findall(r"<([a-z][a-z-]*)>", _profile_tags())}
 
 
 # An angle tag as a voice control is written (<soft>, </soft>), and the start of one still streaming in.
@@ -11623,17 +11897,37 @@ TAG = re.compile(r"\[/?[A-Za-z][A-Za-z_ -]{0,19}\]|</?[a-z][a-z-]{0,24}>|(?i:" +
 CLOSES = {"[": "]", "<": ">"}
 
 
-def _documented() -> re.Pattern:
+def _documented() -> tuple[re.Pattern, set[str]]:
     """Every control her voices document (each provider's capability data) and her face's own marks (call/soul.py), and
     nothing else in brackets."""
     folder = Path(__file__).parent / "prompts" / "feelings"
     inline = set(sounds.xai_tags()["inline"])
     for provider in json.loads((folder / "tts_provider_capabilities.json").read_text())["providers"].values():
         inline |= set(provider.get("inline_controls", {}).get("exact_tokens", []))
-    return re.compile("|".join([*sorted(map(re.escape, inline), key=len, reverse=True), soul.MARK, WRAPPING.pattern]), re.I)
+    tags = "|".join(sorted(map(re.escape, inline), key=len, reverse=True))
+    complete = re.compile(rf"(?:{tags})(?!\()|{soul.MARK}|{WRAPPING.pattern}", re.I)
+    pairs = {f"<{slash}{name}>" for name in sounds.xai_tags()["wrapping"] for slash in ("", "/")}
+    partial = {tag[:i] for tag in inline | pairs for i in range(3 + tag.startswith("</"), len(tag))}
+    partial.update("[[" + name[:i] for name in mac_commands.LIMITS for i in range(2, len(name)))
+    return complete, partial
 
 
-CONTROLS = _documented()
+CONTROLS, CUT_CONTROLS = _documented()
+CUT_CONTEXT = max(map(len, CUT_CONTROLS)) + 1
+
+
+def cut_control(before: str, tail: str) -> bool:
+    """An interrupted control at a word boundary, or a closing tag after its words."""
+    return tail.lower() in CUT_CONTROLS and (tail.startswith("</") or not before[-1:].isalnum())
+
+
+def cut_length(text: str) -> int:
+    start = max(text.rfind("<", -CUT_CONTEXT), text.rfind("[", -CUT_CONTEXT))
+    if start > 0 and text[start - 1:start + 1] == "[[":
+        start -= 1
+    if start >= 0 and cut_control(text[start - 1:start], text[start:]):
+        return len(text) - start
+    return 0
 
 
 def words_only(text: str) -> str:
@@ -11643,7 +11937,7 @@ def words_only(text: str) -> str:
     sentence; three and it was 45 % (her exact model). LiveKit's own call transcript has none;
     this is for replies stored before that, and for voice notes. A stray "[" that opens a reply and never closes
     goes too (she had copied the shape of a memory note, and then copied herself)."""
-    words = outside_code(text, lambda piece: re.sub(r"[ \t]{2,}", " ", CONTROLS.sub("", mac_commands.clean(piece, allow=False, display=True)))).strip()
+    words = outside_code(text, lambda piece: re.sub(r"[ \t]{2,}", " ", CONTROLS.sub("", mac_commands.clean(piece, allow=False, display=True))), voice=True).strip()
     if mind_decides():  # (the bracket habit is this Mac's model's: a mind that decides keeps every bracket)
         return words
     headline = HEADLINE.match(words)
@@ -11688,7 +11982,7 @@ def plan_resting_words(failed=0, now=None, asked=True) -> str:
     now, found, known = now or {}, {}, accounts.states()
     for name in dict.fromkeys((provider, *NEXT)):
         need = fastmind.next_route() if name == fastmind.PROVIDER else KEY_OF.get(name, "")
-        if name in now:
+        if name in now and not (fastmind._off(need) if name == fastmind.PROVIDER else _turned_off(need)):  # (off needs no sign-in)
             found[name] = now[name]
         elif need and accounts.resting(need):
             last = known.get(accounts.route(need), {})
@@ -11783,7 +12077,7 @@ def mind_silent_words(streak: int, *, speech=None, asked: bool = True, late: boo
     if typed := plan_resting_words(failed=streak, asked=asked):  # (her backup did not answer again either)
         return typed if asked or streak < 3 else ""  # (said once)
     offline = mind != "ollama" and _mind_backup_available(mind) != "local" and mac_offline()
-    if offline and not late:
+    if offline and not late and not done:
         return ("This Mac is not online, and Viventium AI's mind needs a connection, so there is no reply. Ask again "
                 "once this Mac is back online.") if asked else ""
     if not asked:
@@ -11836,9 +12130,9 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
             except Exception as error:  # (her model's own error, after its retries)
                 MIND_FAILED["at"] = time.time()
                 MIND_FAILED["from"] = began
-                alone = (_WAITING.get() or {}).get("later") is False  # (a check-in: nobody asked, so its failure is no
-                # message of hers; the next one is asked, core/routines.py)
-                if record_mind and not alone and plan_auth.current.get() is not None and (
+                # A check-in tries its next account. The clock delivers the saved reminder itself.
+                explain = record_mind and (_WAITING.get() or {}).get("later") is not False and not getattr(_speech_now(), "_woken", None)
+                if explain and plan_auth.current.get() is not None and (
                         notice := chatgpt_sign_in.STOP_WORDS.get(getattr(error, "plan_state", ""))):
                     accounts.mind_first_failure(error)
                     # Preserve any text already spoken. The provider error is
@@ -11846,11 +12140,17 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                     # nothing behind it, is said in the words every channel says it in.)
                     backup_outcome = getattr(error, "backup_outcome", "")
                     if no := "out" if getattr(error, "status_code", -1) == 402 else PLAN_NO.get(error.plan_state):
-                        notice = await asyncio.to_thread(plan_resting_words, 2 if backup_outcome else 0, {"chatgpt_plan": no}) or notice
+                        now = {**step.get("refusal", {}), "chatgpt_plan": no}
+                        notice = await asyncio.to_thread(plan_resting_words, 2 if backup_outcome else 0, now) or notice
                     _broke_off(False)  # (said right here)
                     yield ("\n\n" if worded else "") + " ".join(filter(None, (notice, backup_outcome)))
                     return
-                _broke_off(standing=plan_auth.standing(error))
+                if explain and not worded and (now := step.get("refusal")) and (
+                        notice := await asyncio.to_thread(plan_resting_words, now=now)):
+                    _broke_off(False)
+                    yield notice
+                    return
+                _broke_off(standing=plan_auth.standing(error), status=getattr(error, "status_code", None))
                 raise
             if not worded:
                 delta = None if isinstance(chunk, str) else getattr(chunk, "delta", None)
@@ -11869,13 +12169,15 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                 await close()
 
 
-def _broke_off(failed: bool = True, standing: bool = False) -> None:
+def _broke_off(failed: bool = True, standing: bool = False, status: int | None = None) -> None:
     """How the reply's last step ended, kept on the reply itself: words of hers before a step that failed are no answer
     (the line lost in the middle of a sentence, or behind "Let me look"), and it is said (mind_silent_words). Before, any
     word of hers counted as one, and half a sentence was followed by silence, with every mind. A step of the program's own
     beside her answer (nobody_waiting, later=False) says nothing of it. standing: refused for good, not just this time."""
     if (_WAITING.get() or {}).get("later") is not False and (speech := _speech_now()) is not None:
         speech._broke_off, speech._standing_no = failed, standing
+        if status is not None or not failed:
+            speech._mind_status = status
 
 
 def broke_off(speech) -> bool:
@@ -12223,6 +12525,7 @@ async def unvoiced(text, heard=None, spoken=True):
     where no voice says it: only a control her voices document goes, and the blanks of a letter ("from [day]") stay."""
     held, scan, control = "", Scan(), TAG if spoken else CONTROLS
     trim_after_command = False
+    ending = ""
     async for chunk in text:
         if not isinstance(chunk, str):  # (a timed transcript piece: passed on as it is)
             if held:
@@ -12233,6 +12536,7 @@ async def unvoiced(text, heard=None, spoken=True):
                 held = ""
             yield chunk
             continue
+        ending = (ending + chunk[-CUT_CONTEXT:])[-CUT_CONTEXT:]
         held += chunk
         while held:
             if trim_after_command:
@@ -12269,10 +12573,11 @@ async def unvoiced(text, heard=None, spoken=True):
                     trim_after_command = not scan.line or scan.line.endswith(" ")
                 continue
             end = held.find(CLOSES[held[0]])
-            if end == -1:
-                if len(held) <= 26:
+            nested = held.find("<", 1, end) >= 0 or held.find("[", 1, end) >= 0
+            if nested or end == -1:
+                if not nested and len(held) <= 26:
                     break  # maybe a tag: wait for the rest
-                yield held[0]  # too long for a tag: plain text
+                yield held[0]  # a literal opener must not consume the next control
                 scan.feed(held[0])
                 held = held[1:]
                 continue
@@ -12286,6 +12591,8 @@ async def unvoiced(text, heard=None, spoken=True):
             else:
                 yield piece
                 scan.feed(piece)
+    if spoken and held and not scan.code() and cut_control(ending[:-len(held)], held):
+        return
     if held and (scan.code() or not control.fullmatch(held)):
         yield held if scan.code() else mac_commands.clean(held, allow=False, display=True)
     elif held and heard:
@@ -12563,7 +12870,10 @@ def own_setup(*, worker_sign_in_required: bool = False) -> str:
         if ears := named("listen", STT=hears({"STT": "", **env})["STT"]):
             said.append(f"Your ears: {ears.get('title') or ears['model']} ({where(ears)}).")
         if voice := named("talk", TTS=env.get("TTS", ""), TTS_THROUGH=env.get("TTS_THROUGH", "")):
-            one = env.get("TTS_VOICE", "").title() if sounds.xai_selected() else ""  # (Grok has more voices than Eve)
+            one = env.get("TTS_VOICE", "").title() if sounds.xai_selected() else ""
+            if env.get("TTS") == "phonon":
+                from core import phonon_voices
+                one = phonon_voices.VOICES[phonon_voices.picked(env.get("TTS_VOICE"))]["name"]
             said.append(f"Your voice: {one or voice.get('title') or voice['model']} ({where(voice)}).")
         if worker_sign_in_required:
             said.append("No Worker can run background jobs or create files on this Mac yet. To enable Workers, "
@@ -12583,6 +12893,6 @@ def voice_rules() -> str:
     if feelings._voice():
         rules = feelings.voice_usage()
         return "\n\n" + rules if rules else ""
-    tags = os.environ.get("TTS_TAGS", "").strip()
+    tags = _profile_tags().strip()
     return (f"\nYour voice can perform {tags} for real, inline, at most one per reply; it is heard, never read "
             "aloud." + feelings.voice_usage()) if tags else ""

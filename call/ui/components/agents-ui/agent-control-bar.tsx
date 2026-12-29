@@ -4,6 +4,7 @@ import {
   type ComponentProps,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -11,9 +12,10 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { usePathname } from 'next/navigation';
-import { ConnectionState, type LocalAudioTrack, Track } from 'livekit-client';
+import { ConnectionState, type LocalAudioTrack, RpcError, Track } from 'livekit-client';
 import {
   ArrowUp,
+  Check,
   Loader,
   MessageSquareTextIcon,
   Paperclip,
@@ -22,18 +24,29 @@ import {
   Square,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
 import { type MotionProps, motion } from 'motion/react';
 import { useRemoteParticipants, useRoomContext } from '@livekit/components-react';
 import { AgentDisconnectButton } from '@/components/agents-ui/agent-disconnect-button';
-import { AgentTrackControl } from '@/components/agents-ui/agent-track-control';
+import { AgentTrackControl, microphoneName } from '@/components/agents-ui/agent-track-control';
 import {
   AgentTrackToggle,
   agentTrackToggleVariants,
 } from '@/components/agents-ui/agent-track-toggle';
 import { AttachedFiles, MAX_FILE_BYTES, fileSize } from '@/components/app/attached-files';
-import { stopHer, useConversationDraft } from '@/components/app/conversation-draft';
+import {
+  placeCaret,
+  stopHer,
+  useConversationDraft,
+  useDraftText,
+} from '@/components/app/conversation-draft';
+import { Expressions } from '@/components/app/expressions';
+import { editPeer } from '@/components/app/file-link';
+import type { FirstGif } from '@/components/app/gif-picker';
 import { HEARING_COMES, cannotHear, useHearing } from '@/components/app/mind-line';
+import { NoteButton } from '@/components/app/note-button';
+import { useWordMenu } from '@/components/app/use-word-menu';
 import { Button } from '@/components/ui/button';
 import { Toggle } from '@/components/ui/toggle';
 import { Tip } from '@/components/ui/tooltip';
@@ -45,8 +58,9 @@ import {
 import { setSpeakerOff, useSpeakerOff } from '@/hooks/use-speaker';
 import { HELLO_ASKED, HELLO_MS, HELLO_OVER, HELLO_SAID_MS, helloOver } from '@/lib/first-hello';
 import { type FirstWords, appLetsGo, firstWords, pressTalk } from '@/lib/first-words';
+import { gifCommand } from '@/lib/gif-search';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
-import { cameOnByItself, meantOn, wishMicrophone, wishedOn } from '@/lib/microphone-wish';
+import { cameOnByItself, meantOn, pressing, wishMicrophone, wishedOn } from '@/lib/microphone-wish';
 import { MODES, tapMode } from '@/lib/mode-tap';
 import {
   type InlineDial,
@@ -61,9 +75,11 @@ import {
   stands,
   whenHere,
 } from '@/lib/native-call';
+import { NOT_SAVED, isGif, noteName, pickedGif } from '@/lib/outbox';
 import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
 import { StartProblem, macWindow } from '@/lib/start-call';
+import type { GifRange } from '@/lib/word-menu';
 
 // Their phone's own bar (a narrow row): the same three modes, the third one short.
 const PHONE_MODES = [
@@ -117,10 +133,12 @@ const MOTION_PROPS: MotionProps = {
 };
 
 interface AgentChatInputProps {
+  inCall: boolean;
+  noteStill: boolean;
   chatOpen: boolean;
   /** Viventium has not joined yet (a typed chat): what is sent stands in the conversation and goes to her when she is. */
   waiting?: boolean;
-  /** This page can no longer reach their Mac by itself (its pairing was removed): nothing is sent from it. */
+  /** Pairing was removed. Only words can wait in the phone's outbox. */
   closed?: boolean;
   /** She is thinking or answering: Stop takes Send's place, and stands left of it once there is a draft. */
   busy?: boolean;
@@ -132,6 +150,8 @@ interface AgentChatInputProps {
 }
 
 function AgentChatInput({
+  inCall,
+  noteStill,
   chatOpen,
   waiting = false,
   closed = false,
@@ -143,12 +163,186 @@ function AgentChatInput({
   // The room stays mounted behind Settings. Only the visible conversation may take focus or files.
   const here = usePathname() === '/';
   const pickerRef = useRef<HTMLInputElement>(null);
-  const { message, setMessage, files, setFiles, notice, setNotice, outbox, caret, inputRef } =
-    useConversationDraft();
-  const isDisabled = closed || (message.trim().length === 0 && files.length === 0);
+  const fileCommand = useRef<string | undefined>(undefined);
+  function pick(gif = false) {
+    const picker = pickerRef.current;
+    if (!picker) return;
+    cancelChoice();
+    fileCommand.current = gif && inlineGif && !adding ? message : undefined;
+    picker.accept = gif ? 'image/gif,.gif,image/webp,.webp' : '';
+    picker.multiple = !gif;
+    picker.click();
+  }
+  const message = useDraftText();
+  const [actionNotice, setActionNotice] = useState('');
+  const [command, setCommand] = useState<string | { picked?: string; local?: AbortController }>();
+  const adding = typeof command === 'object';
+  const local = adding ? command.local : undefined;
+  useLayoutEffect(() => () => local?.abort(), [local]);
+  const firstGif = useRef<FirstGif>(null);
+  const cancelChoice = useCallback(() => {
+    firstGif.current?.cancel();
+    setCommand((now) => (typeof now === 'object' ? undefined : now));
+  }, []);
+  const room = useRoomContext();
+  const [saving, setSaving] = useState(false);
+  const waitingToSave = useRef<AbortController | null>(null);
+  const editSent = useRef(false);
+  const {
+    setMessage,
+    files: draftFiles,
+    setFiles,
+    setAddingGif,
+    notice,
+    setNotice,
+    outbox,
+    unsent,
+    caret,
+    inputRef,
+    recording,
+    edit,
+    setEdit,
+  } = useConversationDraft();
+  const unsaved = unsent.findLast((line) => line.note && line.saved === false);
+  const unsentNotes = unsent.filter((line) => line.note && line.failed);
+  const failed = unsentNotes.at(-1);
+  const more = unsentNotes.length - 1; // (each comes into the line as the one after it is settled)
+  const lastRetry = useRef(-Infinity);
+  const [discarding, setDiscarding] = useState('');
+  const asks = !!failed && discarding === failed.key;
+  if (discarding && !asks) setDiscarding('');
+  const files = edit ? [] : draftFiles;
+  const [reading, setReading] = useState(0);
+  const choosing = adding || reading > 0;
+  useLayoutEffect(() => {
+    if (!choosing) return;
+    setAddingGif(true);
+    return () => setAddingGif(false);
+  }, [choosing, setAddingGif]);
+  const hint = adding || files.some(isGif) ? 'Add a caption' : 'What’s on your mind?';
+  // Text insertion can move the caret without React firing onSelect.
+  function rememberSelection({ currentTarget }: React.SyntheticEvent<HTMLTextAreaElement>) {
+    caret.current = { start: currentTarget.selectionStart, end: currentTarget.selectionEnd };
+  }
+  const canPick = !edit && here && chatOpen && !closed;
+  const words = useWordMenu();
+  const [range, setRange] = useState<GifRange>();
+  const matchGif = range?.match ?? gifCommand;
+  const active = range ? range.query(message) : message;
+  const query = adding ? command.picked : command === message ? active : undefined;
+  const inlineGif = canPick && query !== undefined;
+  const searching = inlineGif && !adding;
+  const composingSearch = useRef(false);
+  if (range && typeof command !== 'string' && !composingSearch.current) setRange(undefined);
+  const returnHint = useId();
+  // A choice seals the search. Typing during a slow download belongs to the caption.
+  function caption(error?: string, request?: AbortController) {
+    if (request) {
+      setCommand({ local: request });
+      request.signal.onabort = () =>
+        setCommand((now) => (typeof now === 'object' && now.local === request ? undefined : now));
+    } else if (!error && !adding) {
+      setCommand({ picked: query });
+      if (inlineGif) {
+        setMessage(range?.caption ?? '');
+        caret.current = null;
+      }
+    } else if (error && query === undefined) {
+      setCommand(undefined);
+    } else if (error && inputRef.current?.value) {
+      setNotice('GIF not added. ' + error);
+      setCommand(undefined);
+    } else if (error && query !== undefined) {
+      setMessage(query);
+      setCommand(query);
+    }
+  }
+  function search(next?: string) {
+    if (adding && next === undefined) return;
+    if (adding) firstGif.current?.cancel();
+    setCommand(next);
+  }
+  useLayoutEffect(() => {
+    if (!adding) return;
+    if (!canPick) setCommand(undefined);
+    else inputRef.current?.focus({ preventScroll: true });
+  }, [adding, canPick, inputRef]);
+  useLayoutEffect(() => {
+    if (!edit?.turn) return;
+    const field = inputRef.current;
+    if (field) placeCaret(field, field.value.length);
+  }, [edit?.turn, inputRef]);
+  useEffect(() => () => waitingToSave.current?.abort(), [edit?.turn, room]);
+  const isDisabled =
+    (closed && (!window.vivKeeps || !!edit || files.length > 0)) ||
+    edit?.conflict === null ||
+    saving ||
+    choosing ||
+    (message.trim().length === 0 && files.length === 0);
   // While she thinks or answers she can be stopped, with a draft or without; a draft can be sent meanwhile too.
   const stops = busy && !!onStop && !waiting;
-  const drafted = message.trim().length > 0 || files.length > 0;
+  const drafted = !!edit || choosing || message.trim().length > 0 || files.length > 0;
+  // Recorder and edit guidance leave the draft's attachment warning intact.
+  useEffect(() => setActionNotice(''), [drafted, inCall]);
+  const status =
+    edit?.conflict === null
+      ? 'That message is no longer editable.'
+      : (edit && actionNotice) || notice || actionNotice;
+  // Once the Mac has the edit it may already be saved: its answer closes the box then, never a Cancel that was too late.
+  const cancelEdit = () => {
+    if (!editSent.current) closeEdit();
+  };
+  const closeEdit = () => {
+    waitingToSave.current?.abort();
+    waitingToSave.current = null;
+    setSaving(false);
+    setActionNotice('');
+    setEdit(undefined);
+    setMessage('');
+    inputRef.current?.focus({ preventScroll: true });
+  };
+  async function saveEdit() {
+    if (!edit) return;
+    if (!edit.conflict && edit.text === message.trim()) return closeEdit();
+    const payload = JSON.stringify({
+      turn: edit.turn,
+      revision: edit.conflict ?? edit.revision,
+      text: message.trim(),
+    });
+    if (
+      new TextEncoder().encode(payload).length > 14_000 ||
+      new TextEncoder().encode(message.trim()).length > 12_000
+    )
+      return setActionNotice('This edit is too long. Shorten it to save.');
+    setSaving(true);
+    const pending = new AbortController();
+    waitingToSave.current = pending;
+    try {
+      const peer = await editPeer(room, pending.signal);
+      if (pending.signal.aborted) return;
+      if (!peer) return setActionNotice('Viventium AI is reconnecting. Try again in a moment.');
+      editSent.current = true;
+      await room.localParticipant.performRpc({
+        destinationIdentity: peer.identity,
+        method: 'viv.edit',
+        payload,
+      });
+      if (!pending.signal.aborted) closeEdit();
+    } catch (error) {
+      if (pending.signal.aborted) return;
+      setActionNotice(
+        error instanceof RpcError && error.code === 2000
+          ? error.message
+          : 'Could not confirm this edit. Try again.'
+      );
+    } finally {
+      editSent.current = false;
+      if (waitingToSave.current === pending) {
+        waitingToSave.current = null;
+        setSaving(false);
+      }
+    }
+  }
   // Once Stop has stood beside a draft its place stays free until the draft is gone, so the words do not wrap anew.
   const [besides, setBesides] = useState(false);
   const beside = drafted && (stops || besides);
@@ -167,7 +361,7 @@ function AgentChatInput({
   // drawn are sent. (Before the page is seen: a letter between the two would take the place of the kept ones.)
   useLayoutEffect(() => {
     if (!here) return;
-    if (closed || !chatOpen) return window.vxBox?.(null);
+    if (closed || !chatOpen || recording || edit) return window.vxBox?.(null);
     window.vxBox?.((typed) => {
       if (typed === ' ' && !inputRef.current?.value) return false; // (nothing begun: the page's own, it scrolls)
       const lines = typed.split('\n');
@@ -178,22 +372,31 @@ function AgentChatInput({
       return true;
     });
     return () => window.vxBox?.();
-  }, [here, closed, chatOpen, outbox, setMessage, inputRef]);
+  }, [here, closed, chatOpen, outbox, setMessage, inputRef, recording, edit]);
 
   const add = useCallback(
     (picked: Iterable<File> | ArrayLike<File>) => {
+      if (closed) return 0;
       const fits: File[] = [];
       const over: string[] = [];
       for (const file of Array.from(picked)) {
         if (file.size > MAX_FILE_BYTES) over.push(file.name);
         else fits.push(file);
       }
-      if (fits.length) setFiles((now) => [...now, ...fits]);
+      const attach = () => setFiles((now) => [...now, ...fits]);
+      // A saved reaction comes back as a new File. Until its header settles, speech cannot take this batch.
+      if (fits.some((file) => file.type === 'image/webp' && !isGif(file))) {
+        setReading((n) => n + 1);
+        void Promise.all(fits.map(pickedGif))
+          .then(attach, () => setNotice('Could not read the files. Choose them again.'))
+          .finally(() => setReading((n) => n - 1));
+      } else if (fits.length) attach();
       setNotice(
         over.length ? `${over.join(', ')}: over the ${fileSize(MAX_FILE_BYTES)} chat limit.` : ''
       );
+      return fits.length;
     },
-    [setFiles, setNotice]
+    [closed, setFiles, setNotice]
   );
 
   // Drop files anywhere on the page: they join the next message (and the chat opens).
@@ -207,7 +410,8 @@ function AgentChatInput({
     const drop = (event: DragEvent) => {
       if (!carriesFiles(event)) return;
       event.preventDefault();
-      if (!event.dataTransfer?.files.length) return;
+      if (closed || edit || recording || !event.dataTransfer?.files.length) return;
+      cancelChoice();
       add(event.dataTransfer.files);
       onWantOpen?.();
       if (!touchScreen()) inputRef.current?.focus();
@@ -218,16 +422,24 @@ function AgentChatInput({
       window.removeEventListener('dragover', over);
       window.removeEventListener('drop', drop);
     };
-  }, [add, here, onWantOpen, inputRef]);
+  }, [add, here, onWantOpen, inputRef, recording, edit, closed, cancelChoice]);
 
   // (`later`, with Command and Return: it waits until what she says now is over)
-  const handleSend = (later = false) => {
-    if (isDisabled) return;
+  const handleSend = async (later = false) => {
+    if (isDisabled || recording) return;
+    if (inlineGif) return firstGif.current?.click();
+    if (edit) return void saveEdit();
     setNotice('');
     helloOver(); // (she answers this first)
-    outbox.add(message.trim(), files, undefined, later);
+    const text = message.trim();
+    if (closed) {
+      setSaving(true);
+      const kept = await outbox.add(text, [], undefined, later, undefined, undefined, true);
+      setSaving(false);
+      if (!kept) return setNotice(NOT_SAVED);
+    } else outbox.add(text, files, undefined, later);
     setMessage('');
-    setFiles([]);
+    if (files.length) setFiles([]);
     caret.current = null;
   };
 
@@ -235,34 +447,115 @@ function AgentChatInput({
   // pressed it: on a touch screen only a Shift key that went down makes a new line)
   const shift = useRef(false);
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    // (one that closed the open emoji tray does not end the edit too)
+    if (edit && e.key === 'Escape') return void (e.defaultPrevented || cancelEdit());
+    if (inlineGif && !adding && e.key === 'ArrowDown' && firstGif.current) {
+      e.preventDefault();
+      firstGif.current.focus();
+      return;
+    }
+    if (
+      !edit &&
+      !adding &&
+      !message &&
+      !files.length &&
+      e.key === 'ArrowUp' &&
+      !e.shiftKey &&
+      !e.metaKey
+    ) {
+      const buttons = document.querySelectorAll<HTMLButtonElement>('.vx-thread .vx-edit');
+      if (buttons.length) e.preventDefault();
+      buttons[buttons.length - 1]?.click();
+      return;
+    }
     if (e.key === 'Shift') shift.current = true;
     const newLine = e.shiftKey && (shift.current || !touchScreen());
-    if (e.key === 'Enter' && !newLine && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !newLine) {
       e.preventDefault();
-      handleSend(e.metaKey);
+      // Holding Return to pick a GIF must never send it as soon as it arrives.
+      if (!e.repeat && !edit?.conflict) handleSend(e.metaKey);
     }
   };
-
-  useEffect(() => {
-    if (!here) return;
-    if (chatOpen || touchScreen()) return;
-    // when not disabled refocus on input
-    inputRef.current?.focus();
-  }, [chatOpen, here, inputRef]);
 
   return (
     <div className={cn('vx-draft flex min-w-0 grow flex-col gap-2 text-sm', className)}>
       <AttachedFiles
         files={files}
-        onRemove={(index) => setFiles((now) => now.filter((_, n) => n !== index))}
-        onClear={() => setFiles([])}
+        onRemove={(index) => {
+          setFiles((now) => now.filter((_, n) => n !== index));
+          inputRef.current?.focus({ preventScroll: true });
+        }}
+        onClear={() => {
+          setFiles([]);
+          inputRef.current?.focus({ preventScroll: true });
+        }}
       />
-      {notice && (
-        <p role="status" className="text-muted-foreground px-1 text-xs">
-          {notice}
+      {unsaved && (
+        <p role="status" className="flex items-center gap-1 px-1 text-xs">
+          {`Your ${noteName(unsaved)} is not saved. Keep this page open.`}
+          <button
+            type="button"
+            className="min-h-11 min-w-11 px-2 underline"
+            onClick={() => outbox.retrySave(unsaved.key)}
+          >
+            Retry save
+          </button>
         </p>
       )}
-      <div className="flex grow items-end gap-2 rounded-md">
+      {failed && (
+        <p role="status" className="flex items-center gap-1 px-1 text-xs">
+          {asks
+            ? `Discard the ${noteName(failed)}?`
+            : `Your ${noteName(failed)} was not sent.` +
+              (more ? ` ${more} more ${more > 1 ? 'wait' : 'waits'}.` : '')}
+          {(asks || !failed.otherMac) && (
+            <button
+              type="button"
+              className={cn(
+                'min-h-11 min-w-11 px-2 underline disabled:opacity-50',
+                asks && 'mr-6 ml-auto'
+              )}
+              disabled={inCall && !asks}
+              onClick={(event) => {
+                if (asks) {
+                  setDiscarding('');
+                  return void outbox.discard(failed.key);
+                }
+                // Two taps can both have a click count of one.
+                const at = event?.timeStamp ?? Date.now();
+                const repeat = event?.detail > 1 || at - lastRetry.current < 500;
+                lastRetry.current = at;
+                if (!repeat) outbox.retry(failed.key);
+              }}
+            >
+              {asks ? 'Discard' : 'Retry'}
+            </button>
+          )}
+          {/* A second tap in the same place keeps the only copy, and one after the answer hits nothing. */}
+          <button
+            type="button"
+            className={cn('min-h-11 min-w-11 px-2 underline', !asks && 'ml-auto')}
+            onClick={() => setDiscarding(asks ? '' : failed.key)}
+          >
+            {asks ? 'Keep' : 'Discard'}
+          </button>
+        </p>
+      )}
+      {edit?.conflict && (
+        <p role="status" className="px-1 text-xs">
+          Changed on another screen. Tap Replace to use your version.
+        </p>
+      )}
+      {status && (
+        <p role="status" className="text-muted-foreground px-1 text-xs">
+          {status}
+        </p>
+      )}
+      <div
+        className="vx-typing flex grow items-end rounded-md"
+        data-recording={recording || undefined}
+      >
         <input
           ref={pickerRef}
           type="file"
@@ -271,70 +564,175 @@ function AgentChatInput({
           aria-hidden
           tabIndex={-1}
           onChange={(e) => {
-            if (e.target.files) add(e.target.files);
+            if (e.target.files && add(e.target.files) && fileCommand.current === message) {
+              setMessage(range?.caption ?? '');
+              setCommand(undefined);
+              caret.current = null;
+            }
+            fileCommand.current = undefined;
             e.target.value = ''; // (the same file can be chosen again)
           }}
         />
-        <Tip text="Attach files, or drop them anywhere">
+        {edit ? (
           <Button
-            size="icon"
             type="button"
+            size="icon"
             variant="ghost"
-            disabled={!chatOpen}
-            aria-label="Attach files"
-            onClick={() => pickerRef.current?.click()}
-            className="self-end disabled:cursor-not-allowed"
+            aria-label="Cancel edit"
+            onClick={cancelEdit}
           >
-            <Paperclip />
+            <X />
           </Button>
-        </Tip>
+        ) : !closed ? (
+          <Tip text="Attach files, or drop them anywhere">
+            <Button
+              size="icon"
+              type="button"
+              variant="ghost"
+              disabled={!chatOpen}
+              aria-label="Attach files"
+              onClick={() => pick()}
+              className="self-end disabled:cursor-not-allowed"
+            >
+              <Paperclip />
+            </Button>
+          </Tip>
+        ) : null}
+        {words?.providerMarks}
+        {words && canPick && !recording && !adding && !searching && !range && (
+          <words.WordMenu setRange={setRange} setCommand={setCommand} />
+        )}
+        {searching && (
+          <span id={returnHint} hidden>
+            Return picks the highlighted GIF. You can add a caption before sending.
+          </span>
+        )}
         <textarea
           ref={inputRef}
-          aria-label="What’s on your mind?"
+          data-editing={!!edit || undefined}
+          autoCorrect={searching ? 'off' : undefined}
+          autoCapitalize={searching ? 'none' : undefined}
+          spellCheck={searching ? false : undefined}
+          aria-label={edit ? 'Edit message' : searching ? 'Search GIFs' : hint}
+          aria-describedby={searching ? returnHint : undefined}
           value={message}
-          disabled={!chatOpen}
-          placeholder="What’s on your mind?"
+          readOnly={saving}
+          disabled={!chatOpen || recording}
+          placeholder={hint}
           onKeyDown={handleKeyDown}
           onKeyUp={(e) => {
             if (e.key === 'Shift') shift.current = false;
           }}
-          onSelect={(e) => {
-            const { selectionStart, selectionEnd } = e.currentTarget;
-            caret.current = { start: selectionStart, end: selectionEnd };
+          onSelect={rememberSelection}
+          onCompositionStart={() => {
+            composingSearch.current = !edit && !adding && (inlineGif || '/gif'.startsWith(message));
           }}
-          onChange={(e) => setMessage(e.target.value)}
+          onCompositionEnd={(e) => {
+            search(matchGif(e.currentTarget.value, composingSearch.current, '', null));
+            composingSearch.current = false;
+          }}
+          onChange={(e) => {
+            rememberSelection(e);
+            const value = e.target.value;
+            setMessage(value);
+            const ev = e.nativeEvent as InputEvent;
+            search(
+              edit || ev.isComposing ? undefined : matchGif(value, searching, ev.inputType, ev.data)
+            );
+          }}
           onPaste={(e) => {
             if (!e.clipboardData.files.length) return;
+            cancelChoice();
             e.preventDefault(); // (a pasted screenshot or file joins the message as a file)
-            add(e.clipboardData.files);
+            if (!edit) add(e.clipboardData.files);
           }}
           className="field-sizing-content max-h-16 min-h-8 flex-1 resize-none [scrollbar-width:thin] py-2 focus:outline-none disabled:cursor-not-allowed disabled:opacity-50 supports-[-webkit-touch-callout:none]:text-base"
         />
-        {/* (no native title on either: such a tip stays on the screen when its button goes) */}
-        {(stops || beside) && (
+        {words && !recording && !searching && message.includes('@') && (
+          <words.DraftPlaces text={message} />
+        )}
+        {!recording && (
+          <Expressions
+            command={inlineGif ? query.slice(4).trim() : undefined}
+            filter={(word) => {
+              const command = '/gif ' + word;
+              const value = range?.wrap(command) ?? command;
+              setMessage(value);
+              search(value);
+            }}
+            caption={caption}
+            adding={adding}
+            first={firstGif}
+            endCommand={() => setCommand(undefined)}
+            editing={!!edit}
+            empty={!drafted}
+            add={add}
+            browse={() => pick(true)}
+            disabled={!here || closed || !chatOpen || saving}
+          />
+        )}
+        {!recording && (stops || beside) && (
           <Button
             size="icon"
             type="button"
             variant="default"
             aria-label="Stop"
             onClick={onStop}
-            className={cn('self-end', !stops && 'invisible transition-none')}
+            className={cn('vx-primary self-end', !stops && 'invisible transition-none')}
           >
             <Square className="fill-current" />
           </Button>
         )}
-        {(drafted || !stops) && (
+        {drafted && !recording ? (
           <Button
             size="icon"
             type="button"
             disabled={isDisabled}
+            data-pick-gif={inlineGif || adding || undefined}
             variant={isDisabled ? 'secondary' : 'default'}
-            aria-label="Send"
-            onClick={() => handleSend()}
-            className="self-end disabled:cursor-not-allowed"
+            aria-label={
+              adding
+                ? 'Adding GIF'
+                : inlineGif
+                  ? 'Choose highlighted GIF'
+                  : edit?.conflict
+                    ? 'Replace'
+                    : edit
+                      ? 'Save edit'
+                      : 'Send'
+            }
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => {
+              inputRef.current?.focus({ preventScroll: true });
+              handleSend();
+            }}
+            className={cn(
+              'vx-primary self-end disabled:cursor-not-allowed',
+              // A press on the spinner must not pass through and dismiss the picker.
+              adding && 'disabled:pointer-events-auto',
+              edit?.conflict && 'vx-replace'
+            )}
           >
-            <ArrowUp />
+            {saving || adding ? (
+              <Loader />
+            ) : edit?.conflict ? (
+              'Replace'
+            ) : edit || inlineGif ? (
+              <Check />
+            ) : (
+              <ArrowUp />
+            )}
           </Button>
+        ) : (
+          !closed &&
+          (!stops || recording) && (
+            <NoteButton
+              blocked={inCall}
+              still={noteStill}
+              disabled={!here || !chatOpen}
+              setNotice={setActionNotice}
+            />
+          )
         )}
       </div>
     </div>
@@ -420,10 +818,13 @@ export interface AgentControlBarProps extends UseInputControlsProps {
   waiting?: boolean;
   /** ...and the page says that she could not come. */
   failed?: boolean;
-  /** This page can no longer reach their Mac by itself: nothing is sent from it. */
+  /** The native phone call can outlast the pending dial in the page. */
+  onCall?: boolean;
+  /** The phone needs to pair again before anything can leave. */
   closed?: boolean;
   /** She is thinking or answering: she can be stopped from the message box. */
   busy?: boolean;
+  noteStill?: boolean;
   /** Stop was pressed. */
   onStop?: () => void;
   /**
@@ -482,8 +883,10 @@ export function AgentControlBar({
   isConnected = false,
   waiting = false,
   failed = false,
+  onCall = false,
   closed = false,
   busy = false,
+  noteStill = false,
   onStop,
   leaveLabel = 'End call',
   saveUserChoices = true,
@@ -540,6 +943,7 @@ export function AgentControlBar({
   }, [inline]);
   const startInline = useCallback(
     async (mode: InlineDial['mode'], left?: number) => {
+      window.dispatchEvent(new Event('viv:pause-note'));
       onAsked?.();
       const why = await inline?.select(mode, left);
       if (why) onDeviceError?.({ source: Track.Source.Microphone, error: new StartProblem(why) });
@@ -691,13 +1095,15 @@ export function AgentControlBar({
   const comes = !!hello && !failed && !on && !deaf && callMode === 'talk';
   const toggleMicrophone = useCallback(
     async (on: boolean, pressed?: string) => {
-      if (!on && meantOn(room.localParticipant)) return; // (it was on its way as Talk lit by itself)
+      if (!on && meantOn(room.localParticipant)) return; // (it began before Talk lit by itself)
       helloOver(); // (theirs now)
       if (on && deaf) return;
       if (!on) back.current = false;
       if (!on || pressed) endPress();
-      if (on && !bridge && pressed === 'talk') press.current = pressTalk(microphoneChoice);
       wishMicrophone(room.localParticipant, on); // (the last choice wins over a start in flight)
+      // Release private note tracks before opening the native first-word mic.
+      const mic = microphoneChoice;
+      if (on && !bridge && pressed === 'talk') press.current = pressTalk(mic, microphoneName(mic));
       const waited = kept.current;
       waited?.abort();
       kept.current = null;
@@ -815,7 +1221,12 @@ export function AgentControlBar({
   }
 
   const actions = (
-    <div className="vx-call-controls flex items-center gap-1">
+    <div
+      className="vx-call-controls flex items-center gap-1"
+      onPointerDownCapture={() => pressing(room.localParticipant, Date.now())}
+      onKeyDownCapture={(e) => !e.repeat && pressing(room.localParticipant, Date.now())}
+      onClick={() => pressing(room.localParticipant)}
+    >
       {/* Mode: Talk, Quiet, Listen, as in the menu bar. A tap turns her voice on in it, another changes it, the lit one
           turns it off (lib/mode-tap.ts). Their phone's app has its own buttons below. */}
       {visibleControls.microphone && !bridge && onMode && (
@@ -1060,6 +1471,8 @@ export function AgentControlBar({
         className="flex w-full items-start overflow-hidden"
       >
         <AgentChatInput
+          inCall={onCall || on || !!dial || comes}
+          noteStill={noteStill}
           chatOpen={isChatOpen || isChatOpenUncontrolled}
           waiting={waiting}
           closed={closed}

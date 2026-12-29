@@ -1,15 +1,22 @@
 """python -m settings show | apply < JSON | menu [apply < JSON] | applier | sample [voice] | install ID | recognize
-                      | phone-off | own-sign-in NAME | worker-sign-in NAME
-                      | subconscious show|apply | scheduling show|apply | prompts show   (the pages of their own)"""
+                      | phone-off | own-sign-in NAME | worker-sign-in NAME | setup-accounts [voice] | setup-hear ID VOICE
+                      | subconscious show|apply | scheduling show|apply | prompts show|apply   (the pages of their own)"""
 import contextlib
 import json
 import os
 import sys
 
-from settings import runtime, service
+if sys.argv[1:2] not in (["subconscious"], ["scheduling"], ["prompts"], ["orbit"], ["suggestions"]):  # (these need only their own module)
+    from settings import runtime, service
 
 action = sys.argv[1] if len(sys.argv) > 1 else "show"
-if action == "applier":
+if action == "help":
+    from core import help as cards
+    try:
+        print(json.dumps(cards.page(json.load(sys.stdin))))
+    except cards.Refused as e:
+        print(json.dumps({"error": str(e)}))
+elif action == "applier":
     runtime.applier()
 elif action == "first-run-key":  # the native window, before the page is running
     name = sys.argv[2] if len(sys.argv) > 2 else "OPENAI_API_KEY"
@@ -22,7 +29,18 @@ elif action == "first-run-key":  # the native window, before the page is running
         if service.speaks_with(name, os.environ):
             print("voice")  # (the window starts her again behind it: her agent took its keys when it started)
 elif action == "setup-accounts":
-    print(json.dumps(service.setup_accounts(os.environ, switches=True)))  # (the setup window's own look: its switches)
+    rows = service.setup_accounts(os.environ, switches=True)  # (the setup window's own look: its switches)
+    if sys.argv[2:3] != ["voice"]:
+        print(json.dumps(rows))
+        sys.exit(0)
+    voice = None
+    with contextlib.suppress(Exception):  # (the accounts are said, whatever the voice's own look meets)
+        voice = service.setup_voice(rows, os.environ)
+    print(json.dumps({"accounts": rows, "voice": voice}))
+elif action == "setup-hear":  # (the recording that row plays)
+    print(service.setup_hear(*sys.argv[2:4]))
+elif action == "plan-found":  # (vx plan_found)
+    sys.exit(0 if service.plan_found(os.environ) else 1)
 elif action == "setup-connect":
     if sys.argv[3:] not in ([], ["--another"]) or len(sys.argv) < 3:
         sys.exit(1)
@@ -78,10 +96,28 @@ elif action == "recognize":  # at each start (vx up): photo and video models alr
     from settings import install
     for item in install.recognize():
         print(f"{install.name(item)} was already on this Mac: its files are checked, and it is ready.", flush=True)
-elif action in ("subconscious", "scheduling", "prompts"):  # a page of its own: its own two calls (prompts: shown only)
+elif action in ("subconscious", "scheduling", "prompts"):  # a page of its own: its own two calls
     import importlib
     page = importlib.import_module(f"settings.{action}")
     print(json.dumps(page.apply(json.load(sys.stdin)) if sys.argv[2:3] == ["apply"] else page.show()))
+elif action == "suggestions":
+    from settings import suggestions
+    if sys.argv[2:] == ["icons"]:
+        print(json.dumps(suggestions.icons(set(json.load(sys.stdin)))))
+    elif sys.argv[2:] == ["sites"]:
+        import signal
+        # Let the private snapshot unwind even if the page server times out.
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+        if os.getpriority(os.PRIO_PROCESS, 0) < 10:
+            os.setpriority(os.PRIO_PROCESS, 0, 10)
+        try:
+            answer = json.dumps(suggestions.browser_sites())
+        except Exception:  # A history error can contain the address itself. Never print its traceback.
+            answer = "[]"
+        print(answer)
+    else:
+        watch = {}
+        print(json.dumps({"body": suggestions.show(watch), "watch": watch}))
 elif action == "orbit":  # the open conversation shortcut, read only
     from settings import orbit
     print(json.dumps(orbit.show(sys.argv[2])))

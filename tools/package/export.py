@@ -24,6 +24,7 @@ COMMUNITY = {".github/pull_request_template.md", ".github/ISSUE_TEMPLATE/config.
 DOCS = {"docs/licences.md", "docs/dependencies.csv", "docs/distribution.md", "docs/downloads.md", "docs/notices/LobeHub-MIT.txt",
         "docs/notices/Project-Viventium-FSL.txt", "docs/notices/Viventium-LibreChat-fork-MIT.txt",
         "docs/notices/Viventium-Feelings-Apache-2.0.txt", "docs/notices/Ashima-Arts-simplex-noise-MIT.txt",
+        "docs/notices/emojilib-MIT.txt", "docs/notices/mediabunny-MPL-2.0.txt",
         # (the notices of the copied parts: docs/licences.md)
         "docs/install.md"}  # (the README and the install guide are written for the public; their pictures: BINARY)
 WORKER_TOOLS = {"tools/grok-build-pin.json", "tools/grok-worker-auth", "brain/keychain-guard/security"}
@@ -32,6 +33,7 @@ IPHONE_PROJECT = {
     "ios/Light.xcodeproj/project.xcworkspace/contents.xcworkspacedata",
     "ios/Light.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
     "ios/Light.xcodeproj/xcshareddata/xcschemes/Light.xcscheme", "ios/LightCore/Package.swift",
+    "ios/Light/PrivacyInfo.xcprivacy",
     "ios/Light/Info.plist", "ios/Light/Sources/Settings.bundle/Root.plist", "ios/Light/Sources/Fonts/InterTight-OFL.txt",
 }
 # (the phone's build tools, each read whole: build-device.sh keeps its execute bit, recovery_stats.py is what the build
@@ -64,10 +66,13 @@ PRODUCT = {"brain", "call", "chat", "core", "life-template", "settings", "speech
 PROFILES = {"cloud", "hybrid", "local", "small-8", "small-16", "small-24"}
 TEXT_SUFFIXES = {".css", ".csv", ".env", ".example", ".json", ".lock", ".md", ".mjs", ".patch",
                  ".py", ".rb", ".sh", ".svg", ".swift", ".toml", ".ts", ".tsx", ".txt", ".yaml"}
+SPEAKERS = "|".join(map(re.escape, json.loads((ROOT / "core/phonon_voices.json").read_text())))
 BINARY = re.compile(
+    r"core/hearing\.wav|"
+    r"call/ui/public/reactions/(?:heart|laugh|night|party|thanks|thinking|wave|wow|yes)\.gif|"
     r"call/ui/(?:lib/soul/bodies/(?:colin27\.glb|brie-coat\.webp)|app/icon\.png|fonts/(?:CommitMono-(?:400|700)-(?:Italic|Regular)\.otf|"
     r"InterTight-Variable\.woff2|PublicSans-Variable\.ttf)|public/(?:"
-    r"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:alloy|chatterbox|eve|phonon)\.wav))|"
+    rf"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:alloy|chatterbox|eve|phonon|phonon-(?:{SPEAKERS}))\.wav))|"
     r"speech/sounds/(?:chatterbox-turbo-8bit-default|xai-eve)/(?:chuckle|gasp|laugh|sigh)-[1-6]\.wav|"
     r"ios/Light/Sources/(?:Fonts/InterTight-Variable\.woff2|Assets\.xcassets/(?:"
     r"AppIcon\.appiconset/AppIcon-1024|Glass\.imageset/Glass|Mark\.imageset/Mark)\.png)|"
@@ -543,7 +548,7 @@ def export(destination, *, payload):
                 if not private_relay_kept(payload, source.read_bytes()):
                     continue
             elif target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | IPHONE_PROJECT | {
-                "profiles/resources.tsv", "call/ui/app/api/token/settings/reason.js", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
+                "profiles/resources.tsv", "call/ui/app/api/token/settings/reason.js", "call/ui/lib/mac-key.js", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
             }:
                 raise SystemExit(f"Unreviewed file type: {name}")
             contents = source.read_bytes()

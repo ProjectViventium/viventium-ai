@@ -20,7 +20,7 @@ export type Option = {
   efforts?: string[];
   effort?: string;
   sample?: string;
-  voices?: GrokVoice[]; // (Grok's row: which of its voices there are, and the one picked in it)
+  voices?: VoiceChoice[];
   voice?: string;
   backup_name?: string;
   alone?: boolean;
@@ -60,10 +60,12 @@ export type Part = {
   options: Option[];
 };
 export type One = { id: string; effort?: string };
-export type GrokVoice = {
+export type VoiceChoice = {
+  failed?: boolean;
   id: string;
   name: string;
   says?: string;
+  character?: boolean;
   sample?: string;
   more?: boolean;
 };
@@ -212,6 +214,7 @@ export type Settings = {
   workers_note: string;
   call_mode: string;
   call_modes: { id: string; name: string; hint: string }[];
+  gif_replies?: boolean;
   // Both views are built in. Only the enabled face loads its renderer.
   presence: {
     chosen: 'dots' | 'soulface';
@@ -279,6 +282,7 @@ export type Settings = {
   system: {
     login: boolean;
     menubar: boolean;
+    update_count?: boolean;
     blocked: boolean;
     refused?: { id: string; asking: boolean }[]; // what macOS was told no to, and whether it asks again now
     update?: { version: string; reason: string };
@@ -329,6 +333,7 @@ export type Change = Partial<{
   telegram_token: string;
   telegram_revoke: boolean;
   telegram_disconnect: boolean;
+  gif_replies: boolean;
   feelings: boolean;
   nature: string;
   band: { id: string; rest?: number; on?: boolean; now?: number; pace?: number };
@@ -344,10 +349,11 @@ export type Change = Partial<{
   workers_note: string;
   login: boolean;
   menubar: boolean;
+  update_count: boolean;
   key: { name: string; value: string };
   sign_in: string;
   chatgpt: {
-    action: 'connect' | 'cancel' | 'disconnect';
+    action: 'connect' | 'again' | 'cancel' | 'disconnect'; // again: its page was closed or lost, and opens anew
     account?: string;
   };
   grok: { action: 'disconnect' }; // her chat's own Grok sign-in ended from its row's Remove

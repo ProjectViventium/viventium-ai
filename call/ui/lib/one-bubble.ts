@@ -9,6 +9,9 @@ type Line = {
   from?: { isLocal?: boolean };
   attributes?: Record<string, string>;
   attachedFiles?: unknown[];
+  note?: unknown;
+  noteError?: string;
+  preparing?: string;
 };
 
 const PAUSE = 8_000; // ms without a word: what is said then is something new
@@ -37,8 +40,14 @@ export const isSpoken = (line?: Line): boolean =>
 export const isWhole = (line: Line): boolean =>
   line.type === 'userTranscript' && line.attributes?.['lk.transcription_final'] !== 'false';
 
+// A recording owns its own words and replay. Removing the line between two notes cannot join them.
 const hers = (line: Line) =>
-  !line.from?.isLocal && line.type === 'agentTranscript' && !line.attributes?.['viv.approval'];
+  !line.from?.isLocal &&
+  line.type === 'agentTranscript' &&
+  !line.attributes?.['viv.approval'] &&
+  !line.note &&
+  !line.noteError &&
+  !line.preparing;
 const goesOn = (before: Line, line: Line, until: number) =>
   hers(before) &&
   hers(line) &&

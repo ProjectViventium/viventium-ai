@@ -432,12 +432,12 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
             break  # (what follows the first unread line is gone through next night, with it)
         # (its line in the record is its one identity: what they asked to forget is left out, a correction said first,
         # from the record's own words; never matched by its words or its time)
-        text = life.row_now(n, str(row.get("text") or ""), changes) if changes else str(row.get("text") or "")
+        text = life.row_now(n, str(row.get("text") or ""), changes)
         if not text.strip():
             continue
         if row.get("role") == "worker" and len(text) > LONG:
             text = text[:LONG] + f"\n(cut here: the whole result is line {n} of {life.record_where(routine)})"
-        files = row.get("files") or []
+        files = life.visible_files(row, changes, text=text).get("files") or []
         who = "a notice the app showed" if row.get("notice") else row.get("role") or "-"  # (never her own words)
         entries.append((at, n, row.get("channel") or "-", who, text, files))
     part.pop("unread", None)

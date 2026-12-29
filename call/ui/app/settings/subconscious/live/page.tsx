@@ -24,7 +24,7 @@ import {
 import { Block, defaultRemarkPlugins } from 'streamdown';
 import { useOnPhone } from '../../components/on-phone';
 import { askPage, pageAt } from '../../lib/api';
-import { recall, remember } from '../../lib/last';
+import { OLD, letGo, recall, remember } from '../../lib/last';
 import {
   COLORS,
   CORE,
@@ -147,10 +147,10 @@ export default function LivePage() {
   const away = !!phone;
   const macAway = !!phone?.offline; // (its Mac does not answer: known before this page's own look gives up)
   // (at once what was read a moment ago, also ahead on a phone; never older: they may have asked to forget it since)
-  const [traces, setTraces] = useState(() => {
-    const read = recall<{ traces: Trace[]; now: number }>('brain');
-    return read && Math.abs(Date.now() / 1000 - read.now) < 60 ? read.traces : null;
-  });
+  const read = recall<{ traces: Trace[]; now: number }>('brain');
+  const age = read ? Math.abs(Date.now() - read.now * 1000) : OLD;
+  const confirmed = useRef(read ? Date.now() - age : 0);
+  const [traces, setTraces] = useState(read && age < OLD ? read.traces : null);
   const [heard, setHeard] = useState(false); // (an answer came since this page opened)
   const [skew, setSkew] = useState(0); // the server's clock minus this one, in seconds
   const [failed, setFailed] = useState(false);
@@ -287,6 +287,27 @@ export default function LivePage() {
     let snapshot = true;
     let current: AbortController | null = null;
     let next: number;
+    let expiry: number;
+    const expire = () => {
+      clearTimeout(expiry);
+      if (!confirmed.current) return;
+      const left = OLD - Math.abs(Date.now() - confirmed.current);
+      if (left > 0) {
+        expiry = window.setTimeout(expire, left);
+        return;
+      }
+      confirmed.current = 0;
+      revision = null; // The next answer must include the words again.
+      snapshot = true;
+      letGo('brain');
+      setTraces(null);
+      setHeard(false);
+      setFailed(true);
+    };
+    const confirm = () => {
+      confirmed.current = Date.now();
+      expire();
+    };
     const look = async () => {
       if (document.hidden || current) return;
       const controller = new AbortController();
@@ -300,6 +321,7 @@ export default function LivePage() {
           headers: revision ? { 'X-Brain-Revision': revision } : undefined,
         });
         if (!reply.ok) throw new Error();
+        if (reply.status === 204 && !revision) return;
         if (reply.status !== 204) {
           const data = (await reply.json()) as {
             traces: Trace[];
@@ -312,6 +334,7 @@ export default function LivePage() {
             revision = data.revision;
             remember('brain', data);
             setTraces((held) => held && stillTold(held, data.traces));
+            confirm();
             return;
           }
           if (snapshot) played.current = null;
@@ -324,6 +347,7 @@ export default function LivePage() {
           setSkew(data.now - Date.now() / 1000);
         }
         if (current === controller) {
+          confirm();
           setFailed(false);
           setHeard(true);
         }
@@ -345,6 +369,7 @@ export default function LivePage() {
     };
     const visibility = () => {
       cancel();
+      expire();
       if (!document.hidden) {
         snapshot = true;
         revision = null;
@@ -352,9 +377,11 @@ export default function LivePage() {
       }
     };
     document.addEventListener('visibilitychange', visibility);
+    expire();
     void look();
     return () => {
       cancel();
+      clearTimeout(expiry);
       document.removeEventListener('visibilitychange', visibility);
     };
   }, [following, away]);
@@ -673,8 +700,8 @@ export default function LivePage() {
     showing && traces?.find((t) => t.id === showing.id || t.replyTrace === showing.id);
   const shownLabel = shownTrace && activityLabel(shownTrace);
   useEffect(() => {
-    if (!following && showing && traces && !shownTrace) follow(); // (it was forgotten meanwhile)
-  }, [following, showing, traces, shownTrace, follow]);
+    if (!following && showing && !shownTrace) follow(); // (it was forgotten meanwhile)
+  }, [following, showing, shownTrace, follow]);
   const upto =
     shownTrace && showing?.id !== shownTrace.id
       ? shownTrace.steps.length - 1

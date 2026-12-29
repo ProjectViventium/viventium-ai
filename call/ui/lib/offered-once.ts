@@ -19,8 +19,10 @@ export function fileLabel(text: string): string {
 }
 
 type Said = {
+  id?: string;
   message: string;
   timestamp?: number;
+  type?: string;
   from?: { isLocal?: boolean };
   attributes?: Record<string, string>;
 };
@@ -57,6 +59,39 @@ export function offeredOnce<T extends Said>(messages: T[]): T[] {
       if ((later.message ?? '').replace(CODE, '').includes(row)) return false;
     }
     return true;
+  });
+}
+
+/** The mark of a line of her record that was put in the chat, not said (components/app/earlier.ts). */
+export const PUT_THERE = 'viv.put_there';
+const putThere = (line: Said) =>
+  !line.attributes?.['viv.approval'] &&
+  (line.type === 'chatMessage' || !!line.attributes?.[PUT_THERE]);
+const bareWords = (line: Said) => line.message.replace(/\s+/g, '');
+
+/** The messages as shown: a result written in the chat and said aloud later, word for word, is that same line being said, as
+ * far as she is with it, so no second one stands for it, whatever was said between. Only what comes behind a line of hers: an
+ * answer to them always stands. Said to its end once, the same words later are something new. Fewer words are the same line
+ * only while she still says them (`saying`, its id: hooks/use-thought.ts useSaying): "Done." is a line of its own. */
+export function saidOnce<T extends Said>(messages: T[], saying = ''): T[] {
+  const written: string[] = [];
+  return messages.filter((line, n) => {
+    const words = bareWords(line);
+    if (line.from?.isLocal || !words) return true;
+    if (putThere(line)) {
+      written.push(words);
+      return true;
+    }
+    const before = messages[n - 1];
+    const answers = !before || !!before.from?.isLocal;
+    const begun = !!saying && line.id === saying;
+    const at = answers
+      ? -1
+      : written.findLastIndex((one) => one === words || (begun && one.startsWith(words)));
+    if (at >= 0 && written[at] === words) written.splice(at, 1);
+    // (her record keeps an offered file as its bare link, with no mark: it stands there as well)
+    if (at < 0 && OFFER.test(line.message.trim())) written.push(words);
+    return at < 0;
   });
 }
 

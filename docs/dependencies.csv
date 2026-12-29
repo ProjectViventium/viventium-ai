@@ -422,6 +422,8 @@ npm: call page (production),@types/d3-zoom,3.0.8,MIT
 npm: call page (production),@types/d3,7.4.3,MIT
 npm: call page (production),@types/debug,4.1.12,MIT
 npm: call page (production),@types/dom-mediacapture-record,1.0.22,MIT
+npm: call page (production),@types/dom-mediacapture-transform,0.1.12,MIT
+npm: call page (production),@types/dom-webcodecs,0.1.13,MIT
 npm: call page (production),@types/estree-jsx,1.0.5,MIT
 npm: call page (production),@types/estree,1.0.8,MIT
 npm: call page (production),@types/geojson,7946.0.16,MIT
@@ -525,6 +527,7 @@ npm: call page (production),dompurify,3.4.1,(MPL-2.0 OR Apache-2.0)
 npm: call page (production),embla-carousel-react,8.6.0,MIT
 npm: call page (production),embla-carousel-reactive-utils,8.6.0,MIT
 npm: call page (production),embla-carousel,8.6.0,MIT
+npm: call page (production),emojilib,4.0.3,MIT
 npm: call page (production),entities,6.0.1,BSD-2-Clause
 npm: call page (production),es-toolkit,1.46.1,MIT
 npm: call page (production),escape-string-regexp,5.0.0,MIT
@@ -602,6 +605,7 @@ npm: call page (production),mdast-util-to-hast,13.2.1,MIT
 npm: call page (production),mdast-util-to-markdown,2.1.2,MIT
 npm: call page (production),mdast-util-to-string,4.0.0,MIT
 npm: call page (production),media-chrome,4.17.2,MIT
+npm: call page (production),mediabunny,1.66.8,MPL-2.0
 npm: call page (production),mermaid,11.15.0,MIT
 npm: call page (production),meshoptimizer,1.1.1,MIT
 npm: call page (production),micromark-core-commonmark,2.0.3,MIT
@@ -901,7 +905,7 @@ model,mflux-community/z-image-turbo-mflux-q8,4ccff28,"Apache-2.0 (its model card
 model,mflux-community/qwen-image-2-1-mflux-q8,f5c8cc7 (not installed),Qwen Research License (research and evaluation only without commercial licence)
 model,unsloth/MiniMax-H3-GGUF,babc040 (not installed),"MiniMax H3 Community License (territory, attribution and commercial terms)"
 model,MIT/ast-finetuned-audioset-10-10-0.4593,f826b80,BSD-3-Clause (test download excluded from the release)
-vendored: xPerfect (brain/xperfect),xPerfect,07dac78 + brain/patches 0001 0002 0004-0007 0011-0016 0018-0064 0067-0091,Apache-2.0
+vendored: xPerfect (brain/xperfect),xPerfect,07dac78 + brain/patches 0001 0002 0004-0007 0011-0016 0018-0064 0067-0094,Apache-2.0
 vendored: call page,agent-starter-react (LiveKit),9e1fc2f,MIT
 vendored: font,Inter Tight,variable,SIL OFL 1.1 (licence file beside it)
 vendored: font,Public Sans,variable,SIL OFL 1.1 (licence file beside it)

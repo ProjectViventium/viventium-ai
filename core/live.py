@@ -17,7 +17,8 @@ Typed state only, never words of his:
   never replayed on a reconnect or a page opened later, and dropped once it is too old.
 
 Her agent tells the page on the room's own text stream (topic "viv.live"): the page turns its microphone on or off (her
-agent then follows the microphone, as always), shows the mode, or looks again at how she is shown.
+agent then follows the microphone, as always), shows the mode, or looks again at how she is shown, or at what the line
+under the message box says of the mind chosen (an account met its limit or was refused, or answers again).
 """
 import asyncio
 import contextlib
@@ -29,7 +30,7 @@ import time
 import uuid
 from typing import Literal, get_args
 
-from core import state
+from core import accounts, state
 
 ROOMS = state.STATE_ROOT / "core" / "conversations"
 ASKS = state.STATE_ROOT / "core" / "asks"
@@ -417,25 +418,36 @@ def _stamp(name: str):
 async def follow(tell, room: str, opened: float, every: float = 1.0, presence=None) -> None:
     """Her agent, while its room is open: `await tell(changes)` whenever the menu bar (or Settings) changed what an open
     conversation follows, and when an ask for her ears is this room's. While Soulface is on, notice atomic Feelings
-    writes in this same check. The call sends the current levels directly, without a Settings read."""
+    writes in this same check. The call sends the current levels directly, without a Settings read. An account that did
+    not answer, or answers again, is told too ({"accounts": True}): the page's own look, each minute, came too late."""
     def stamps():
-        return _stamp("settings.json"), _stamp("feelings/feelings.json") if watching else None
+        return (_stamp("settings.json"), _stamp(accounts.FILE),
+                _stamp("feelings/feelings.json") if watching else None)
+
+    def found():  # (each account that did not answer, how and when; an ordinary reply writes there too and moves none of it)
+        return {key: (row["state"], row.get("seen")) for key, row in accounts.states().items()
+                if isinstance(row, dict) and row.get("state")}
 
     before = asks(await asyncio.to_thread(state.setting_all))
     watching = presence is not None and before["presence"] == "soulface"
     if presence:
         presence(watching)
-    last, felt = await asyncio.to_thread(stamps)
+    last, kept, felt = await asyncio.to_thread(stamps)
+    ill = await asyncio.to_thread(found)
     fades = time.monotonic() + 60  # (her levels come back to rest by themselves, with no write: told each minute too)
     while True:
         if ask := await asyncio.to_thread(claim, room, opened):
             await tell({"ears": bool(ask["on"])})
-        stamp, current = await asyncio.to_thread(stamps)
+        stamp, account, current = await asyncio.to_thread(stamps)
         told = {}
+        if account != kept:
+            kept, was, ill = account, ill, await asyncio.to_thread(found)
+            if ill != was:
+                told["accounts"] = True
         if stamp != last:
             last = stamp
             now = asks(await asyncio.to_thread(state.setting_all))
-            told = changes(before, now)
+            told |= changes(before, now)
             before = now
             if presence and "presence" in told:
                 watching = now["presence"] == "soulface"

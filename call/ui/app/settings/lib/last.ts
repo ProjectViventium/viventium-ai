@@ -2,13 +2,14 @@
 // a page opened again from the toolbar shows its values at once and refreshes them behind. A new window starts
 // empty and shows the server's last look, which the page server keeps the same way.
 const last = new Map<string, unknown>();
+let closed = false; // (this phone was turned off: nothing is kept here until its Mac answers it again)
 
 export function recall<T>(page: string): T | null {
   return (last.get(page) as T | undefined) ?? null;
 }
 
 export function remember<T>(page: string, value: T | null): T | null {
-  if (value) last.set(page, value);
+  if (value && !closed) last.set(page, value);
   return value;
 }
 
@@ -17,19 +18,67 @@ export function remember<T>(page: string, value: T | null): T | null {
 export const OLD = 60_000;
 const told = new Map<string, number>();
 export const toldAt = (page: string) => told.get(page) ?? 0;
-export const tell = (page: string) => void told.set(page, Date.now());
+export const tell = (page: string) => {
+  closed = false;
+  told.set(page, Date.now());
+};
+
+// Words that were not saved (prompts/page.tsx) outlast a reload too, and a phone that drops its page: this window keeps
+// them, with the reason, until they are let go. Nothing else of a page is kept there.
+const UNSAVED = 'viventium.unsaved:';
+export function recallUnsaved<T>(name: string): T | null {
+  try {
+    return recall(name) ?? JSON.parse(window.sessionStorage.getItem(UNSAVED + name) ?? 'null');
+  } catch {
+    return null;
+  }
+}
+
+export function keepUnsaved(name: string, value: unknown) {
+  if (closed) return;
+  last.set(name, value);
+  try {
+    window.sessionStorage.setItem(UNSAVED + name, JSON.stringify(value));
+  } catch {
+    /* (this page's memory has them) */
+  }
+}
 
 // (what they just asked to forget is not drawn once more by a page that had it)
-export const letGo = (page: string) => void last.delete(page);
+export function letGo(page: string) {
+  last.delete(page);
+  try {
+    window.sessionStorage.removeItem(UNSAVED + page);
+  } catch {
+    /* (nothing was kept there) */
+  }
+}
 
 // A choice on its way to the Mac, or kept since an answer was asked for: that answer is older than the choice.
 let going = 0;
 let kept = 0;
+// A paired phone may replace this page on a route change. Share completion only, never the edits.
+declare global {
+  interface Window {
+    vivSettingsSaved?: Promise<void>;
+  }
+}
+let finish: (() => void) | undefined;
 export function sending(): () => void {
+  if (!going && typeof window !== 'undefined') {
+    window.vivSettingsSaved = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+  }
   going += 1;
   return () => {
     going -= 1;
     kept = Date.now();
+    if (!going && finish) {
+      finish();
+      finish = undefined;
+      delete window.vivSettingsSaved;
+    }
   };
 }
 export const chosenSince = (asked: number) => going > 0 || kept >= asked;
@@ -57,10 +106,14 @@ export function recallHere<T>(): T | null {
 }
 
 export function keepHere(value: unknown) {
+  closed = !value;
   if (!value) last.clear();
   try {
     if (value) window.localStorage.setItem(HERE, JSON.stringify(value));
-    else window.localStorage.removeItem(HERE);
+    else {
+      window.localStorage.removeItem(HERE);
+      window.sessionStorage.clear();
+    }
   } catch {
     /* (this page then shows what its Mac answers) */
   }

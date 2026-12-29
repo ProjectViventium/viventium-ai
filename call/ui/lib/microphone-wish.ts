@@ -18,9 +18,11 @@ type Owner<E> = {
 
 const wishes = new WeakMap<object, boolean>();
 const itself = new WeakMap<object, number>(); // (when it went on without a press)
+const presses = new WeakMap<object, number>(); // (when the press under way on its controls began)
 
 /** The person (or the menu bar for them) chose the microphone on or off on this page. */
 export function wishMicrophone(owner: object, on: boolean): void {
+  if (on && typeof window !== 'undefined') window.dispatchEvent(new Event('viv:pause-note'));
   wishes.set(owner, on);
   itself.delete(owner);
   // (the Mac's app keeps it as it is chosen, so it is on again however the app ends: tools/menubar/main.swift keepsTalking)
@@ -41,12 +43,19 @@ export function cameOnByItself(owner: object, at = Date.now(), again = false): v
   if (!again || itself.has(owner)) itself.set(owner, at);
 }
 
-/** Whether this press that would turn it off was on its way before it lit: they reached for Talk while it was off, so it stays on.
- * One press, and only within a second: to see it light, decide against it and press takes longer. Any other turns it off. */
+/** A press on its controls begins, by the pointer or a key; without a time it has had its click. */
+export function pressing(owner: object, at?: number): void {
+  if (at === undefined) presses.delete(owner);
+  else presses.set(owner, at);
+}
+
+/** Whether this press that would turn it off began before it lit: they reached for Talk while it was off, so it stays on, once.
+ * Any other turns it off at once. */
 export function meantOn(owner: object, now = Date.now()): boolean {
-  const at = itself.get(owner);
+  const lit = itself.get(owner);
+  const began = presses.get(owner);
   itself.delete(owner);
-  return at !== undefined && now - at < 1000;
+  return lit !== undefined && began !== undefined && began < lit && now - began < 2000; // (dragged away, a press has no click)
 }
 
 /** Whether the microphone was chosen on this page at all, on or off. */

@@ -1,0 +1,1 @@
+Decide by the work the person wants done and its target. For another product, a document, quoted text or a passing complaint, do the ordinary job without opening Help. Only if they want Viventium AI itself fixed, changed or reported to its creator, read {skill} (last argument "{job}"). If the target is unclear, ask.

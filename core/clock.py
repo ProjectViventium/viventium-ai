@@ -10,8 +10,8 @@ channel's; the night any always-on process starts (brain/night.py).
 The same Queen decides what a moment needs (woken): she tells it, starts the work it asks for, or says nothing.
 
 Execution apart from delivery (work started for a moment ran again when her "started" was not sent):
-work her reply starts for a moment settles that moment at once, as work, by its accepted job's receipt, whatever
-happens to the message that says so; a hand-off that started nothing, or a mind that did not answer where something was
+work her reply hands off for a moment settles that moment, as work, once a Worker has its job, whatever
+happens to the message that says so; a job that could not start, a hand-off that started nothing, or a mind that did not answer where something was
 to be done, is tried again, at most three times; only a message that was not sent is tried again, at the next pause when
 she was talked over. A telling is marked as under way
 before anything is sent: after a crash it is settled from what is known (its job), woken once more when nothing of it
@@ -141,13 +141,18 @@ def show(text: str) -> bool:
     notification, with the reminder's own words and nothing else: a Mac that never allowed its script tool shows none.
     The words travel as an argument, never inside the script, so nothing in them can be run."""
     if app_shows():
-        return True
+        return False  # (queued for the panel. Its own record says which ones were seen.)
     try:
         return subprocess.run(["osascript", "-e", "on run argv", "-e",
                         'display notification (item 1 of argv) with title "Viventium AI" subtitle "Reminder"',
                         "-e", "end run", text[:240]], stdin=subprocess.DEVNULL, capture_output=True, timeout=15).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def _notify(item: dict, notify) -> None:
+    if notify(item.get("words") or item["what"]) is not False:
+        schedules.shown(item)
 
 
 def wake(queen, item: dict):
@@ -180,7 +185,7 @@ def wake_due(queen, taker: str, now: dt.datetime | None = None) -> list[dict]:
     fired = schedules.due(now or dt.datetime.now(), taker)
     for item in fired:
         if item.get("notify_only"):  # (off the channel's own loop: macOS may take seconds over it)
-            threading.Thread(target=show, args=(item.get("words") or item["what"],), daemon=True).start()
+            threading.Thread(target=_notify, args=(item, show), daemon=True).start()
         else:
             queen.wake(item)
     return fired
@@ -276,15 +281,16 @@ def woken(queen, item: dict) -> asyncio.Task:
     """A moment they asked her to keep has come: the same Queen, with her full context, decides (tell them, start the
     work it asks for, or say nothing). Its telling is marked as under way before anything is sent, and as out once
     something is (a crash after that is never a second telling, one before it is no lost one: core/schedules). Work
-    settles it only by its accepted job's receipt; a hand-off that started nothing is tried again only while nothing was said about it (core/schedules.retry): once
-    she told them, or may have, it ends failed with why, never another message; a message settles it once delivered; a
+    settles it only once a Worker has its job, or may have it: until then the moment stays open under that job, and a start that
+    failed is one try (core/schedules.starting). So is a hand-off that made no job (core/schedules.retry): once
+    she told them, or may have, only the work comes again, never another message about it; a message settles it once delivered; a
     message cut short is tried again at the next pause; one whose delivery is unknown (a reply that raised after it
     began too) is never sent again by itself. Where her mind gave no telling of it, whichever mind and whatever the
     reason (none at all, half of one, or only a look), the words kept with it go out in its place the way hers would have
     (own_words), and their receipt settles it like hers. Where something may be to be done (schedules.asks_work) it is
-    tried again first, as work that could not start, and the words go out as that is given up: at once where her mind takes
-    no request nobody sits at, as no later one goes better. A call that went to Listen, before or after the telling is
-    marked, gives it back to the channel he is on."""
+    tried again first, unless an older reminder has no model or hits a limit. Then only its work waits, even if its
+    line's receipt is uncertain. A permanent refusal sends the line at once. If the call switches to Listen, the reminder goes
+    back to their current channel."""
     from brain.queen import LOOKS, _words
 
     from core import chatgpt_authorization as auth
@@ -302,19 +308,21 @@ def woken(queen, item: dict) -> asyncio.Task:
 
     @auth.unattended
     async def run() -> None:
-        from core import jobs
-        from core.routines import _delivery, accepted
+        from core import accounts, jobs
+        from core.routines import _calls, _delivery, _id, _job, accepted
         occurrence = item["occurrence"]
 
-        def begun() -> bool:
+        def begun(starting: bool = False) -> bool:
             return any(j.get("schedule") == item["id"] and schedules.same(str(j.get("occurrence", "")), occurrence)
-                       for j in jobs.open_jobs())
+                       for j in jobs.open_jobs() if not j.get("start_failed") and (starting or not jobs.unstarted(j)))
         if begun():  # (its work was accepted before a restart: settled as work, never run twice)
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work")
             return
 
         def listens() -> bool:
             return getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") == "listen"
+
+        only_written = queen.only_written or (lambda: False)
 
         def back() -> None:
             schedules.presenting(item["id"], occurrence, on=False)
@@ -323,12 +331,15 @@ def woken(queen, item: dict) -> asyncio.Task:
         async def line(make) -> tuple:
             """One line of hers from its making to its end (None: none was made), and what became of one that raised, by its
             receipt: it may have gone out ("" for one that ended by itself)."""
-            speech = None
+            speech, unheard = None, only_written()  # (a talk that goes on while she writes it does not read it to them)
             try:
                 speech = queen._own(make())
+                speech._unheard = unheard
                 # (its hand-off keeps the moment with the job, never run twice, and takes its words. It is this reply's own, not
                 # hers: two may be under way at once, and what they ask for meanwhile belongs to none)
                 speech._woken = (item["id"], occurrence, str(item.get("what") or ""))
+                if queen._receipt is not None:  # (before yielding to the sender, even for a line said as written)
+                    schedules.telegram_reply(item["id"], occurrence, speech.id)
                 going = asyncio.create_task(goes_out(speech))
                 try:
                     await speech  # (a failed model reply also ends here: it produced nothing)
@@ -343,7 +354,14 @@ def woken(queen, item: dict) -> asyncio.Task:
             return {getattr(i, "name", "") for i in speech.chat_items if i.type == "function_call"}
 
         def worded(speech) -> bool:
-            return any(i.type == "message" and _words(i.text_content) for i in speech.chat_items)
+            return "send_voice_note" in called(speech) or \
+                any(i.type == "message" and _words(i.text_content) for i in speech.chat_items)
+
+        async def final_failure() -> None:
+            notice, broke = await line(lambda: queen.session.say(f'I could not start the work for "{item["what"]}".'))
+            got = broke or (await _delivery(queen, notice) if notice is not None else "refused")
+            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "failed",
+                                    why=f"the work could not start ({schedules.TRIES} tries)", unheard=got == "refused" or None)
 
         def cannot(speech) -> bool:
             """Whether her mind gave no telling of it: none was made, it failed (half a reminder is none), or it only looked.
@@ -374,7 +392,10 @@ def woken(queen, item: dict) -> asyncio.Task:
         act = "Act on it now: tell the user, start a Worker if it needs work, or call no_reply."
         if item.get("said"):  # (core/schedules.hand_on: whatever else it asked for was done there)
             act = "You said it on a call they may have left: only tell them here too."
-        given_up = False
+        if item.get("notified"):
+            act = "Do not repeat the reminder. Do only the work it asks for. If there is none, call no_reply."
+        given_up = notify = False
+        last_try = item.get("told") and int(item.get("tries") or 0) + 1 >= schedules.TRIES
         speech, broke = await line(lambda: queen._reply(instructions=(
             f"It is {_now_text()}. A moment you scheduled has come: \"{item['what']}\" (set for {item['when']}).{late} {act}")))
         if cannot(speech):  # (the words kept with it, as they are)
@@ -383,9 +404,20 @@ def woken(queen, item: dict) -> asyncio.Task:
                 return
             # (what is to be done at it may begin yet, unless something of it was done already)
             if not item.get("said") and schedules.asks_work(item) and (speech is None or called(speech) <= set(LOOKS)):
+                if last_try and speech is not None:
+                    return await final_failure()
+                if item.get("notified") or item.get("told"):
+                    if speech is None:
+                        back()
+                    else:
+                        await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off")
+                    return
                 given_up = speech is not None and (int(item.get("tries") or 0) + 1 >= schedules.TRIES
-                                                   or getattr(speech, "_standing_no", False) is True)  # (no later try goes better)
-                if not given_up:  # (with no way out here it was no try)
+                                                   or getattr(speech, "_standing_no", False) is True)
+                status = getattr(speech, "_mind_status", None)
+                notify = not given_up and item.get("work") is None and (
+                    status == 404 or accounts.failure_of(status, subscription=True) in accounts.LIMITED)
+                if not given_up and not notify:
                     await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                     if speech is not None:  # (nobody said there is work in it: only what is known)
                         await asyncio.to_thread(schedules.retry, item["id"], occurrence,
@@ -395,21 +427,33 @@ def woken(queen, item: dict) -> asyncio.Task:
             if speech is None:  # (no way out: nothing was sent, woken again)
                 await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                 return
+        said = worded(speech)
+        stopped = said and getattr(speech, "_person_stopped", False)
+        # Its work has a job: the moment stays open under it until a Worker has it, whatever becomes of the message.
+        held = await asyncio.to_thread(schedules.starting, item["id"], occurrence)
+        started = accepted(speech)
+        refused = any(_job(_id(call)).get("start_failed") for call in _calls(speech)) or any(  # (counted already: Workers._failed)
+            (e.get("tries") or 0) > (item.get("tries") or 0) for e in schedules.inbox(item["id"]) if schedules.same(e["occurrence"], occurrence))
+        if not stopped and (held or refused):
+            if said:  # (only the work may come again, also while her words are still on their way)
+                await asyncio.to_thread(schedules.waiting, item["id"], occurrence, notified="unknown")
+                got = await _delivery(queen, speech)
+                await asyncio.to_thread(schedules.waiting, item["id"], occurrence,
+                                        notified={"delivered": "told", "refused": ""}.get(got, "unknown"))
+            return
+        if started:
+            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work", jobs=started)
+            return
         if broke == "refused":  # (it raised, and nothing of it went out)
             await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
             return
-        if broke:  # (it raised after it began: it may have gone out, never resent)
+        if broke and not notify:  # (it raised after it began: it may have gone out, never resent)
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told" if item.get("said") else "unknown",
                                     why="the reply broke after it began")
             return
         calls = called(speech)
-        started = accepted(speech)
-        if started:  # its work is accepted (its receipt): settled now, whatever becomes of the message
-            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work", jobs=started)
-            return
-        said = worded(speech)
-        if said and getattr(speech, "_person_stopped", False):  # (they pressed Stop on it: told, never begun again)
-            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work" if begun() else "told",
+        if stopped:  # (they pressed Stop on it: told, never begun again; its job goes on, also one still being started)
+            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "work" if begun(starting=True) else "told",
                                     why="you pressed Stop on it")
             return
         if speech.interrupted:  # talked over, or stopped before a word of it: tried again at the next pause, on this path
@@ -421,27 +465,39 @@ def woken(queen, item: dict) -> asyncio.Task:
                 await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "failed", unheard=True,
                                         why="the work could not start, only its line went out")
                 return
-            if got in ("delivered", "unknown"):  # (she told them, or may have: never another message about it)
-                await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "failed",
-                                        why="the work could not start; " + ("you were told" if got == "delivered" else
-                                                                             "whether you were told is not known"))
+            if got in ("delivered", "unknown"):  # (she told them, or may have: only the work comes again)
+                await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the work could not start", told=True,
+                                        notified="told" if got == "delivered" else "unknown")
                 return
-            await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)  # (nothing was said)
+            if last_try:
+                return await final_failure()
+            if not item.get("told"):  # (nothing was said)
+                await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
             await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the work could not start")
             return
-        if said:
+        if said or broke:
             await asyncio.to_thread(schedules.out_now, item["id"], occurrence)
-            got = await _delivery(queen, speech)
+            got = broke or await _delivery(queen, speech)
             if got == "refused":
                 await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                 return  # (stays: woken again; nothing was sent)
             if got == "delivered" and not item.get("to") and queen.away is not None and queen.away() \
-                    and await asyncio.to_thread(schedules.hand_on, item["id"], occurrence):
+                    and await asyncio.to_thread(schedules.hand_on, item["id"], occurrence, pending=notify):
                 return  # (played whole into a room they may have left: Telegram tells it too, as with a result)
-            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told" if got == "delivered" or item.get("said") else "unknown")
+            how = "told" if got == "delivered" or item.get("said") else "unknown"
+            if notify:
+                await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off", notified=how)
+            else:
+                # (a line in her open window is easily passed over; one the panel had already is not shown there again)
+                beside = how == "told" and (getattr(speech, "_unheard", False) or only_written()) and not any(
+                    "shown" in e for e in schedules.inbox(item["id"]) if schedules.same(e["occurrence"], occurrence))
+                await asyncio.to_thread(schedules.done, item["id"], occurrence, None, how)
+                if beside:
+                    await asyncio.to_thread(jobs.beside, f"{item['id']} {occurrence}", item.get("words") or item["what"])
             return
         if calls or getattr(speech, "_silent", False) is True:  # (no_reply, called or written, or another tool: nothing to tell)
-            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told" if item.get("said") else "quiet")
+            how = "failed" if item.get("told") else item.get("notified") or ("told" if item.get("said") else "quiet")
+            await asyncio.to_thread(schedules.done, item["id"], occurrence, None, how, why=item.get("told") and "the work could not start")
             return
         await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)  # (nothing came out: woken again)
     return asyncio.create_task(run())
@@ -463,7 +519,7 @@ def tick(now: dt.datetime, notify=None) -> list[dict]:
             schedules.done(item["id"], item["occurrence"], now, "nochannel")
             continue
         if item.get("notify_only"):
-            notify(item.get("words") or item["what"])
+            _notify(item, notify)
     return fired
 
 

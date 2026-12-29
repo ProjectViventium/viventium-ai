@@ -3,6 +3,20 @@ import XCTest
 @testable import LightCore
 
 final class CallReadinessTests: XCTestCase {
+    func testJoiningMutedRequiresAudioButForbidsAnOpenMicrophone() {
+        let id = UUID()
+        var state = CallReadiness(id)
+        state.roomConnected(id)
+        state.audioActive(true, for: id)
+        XCTAssertTrue(state.beginPublishing(id))
+        XCTAssertFalse(state.connected(id, engineRunning: true, microphonePublished: true, muted: true))
+        XCTAssertTrue(state.connected(id, engineRunning: true, microphonePublished: false, muted: true))
+        XCTAssertFalse(state.connected(id, engineRunning: false, microphonePublished: false, muted: true))
+        XCTAssertFalse(state.connected(UUID(), engineRunning: true, microphonePublished: false, muted: true))
+        state.end()
+        XCTAssertFalse(state.connected(id, engineRunning: true, microphonePublished: false, muted: true))
+    }
+
     func testEitherOrderAndOnePublication() {
         let id = UUID()
         for roomFirst in [true, false] {

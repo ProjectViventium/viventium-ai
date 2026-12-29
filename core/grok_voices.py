@@ -67,12 +67,13 @@ def stays(plain: dict, block: dict, running: dict, saved: dict) -> str:
 
 
 def gone(voice: str, saved: dict) -> bool:
-    """Whether xAI's list has lost the one they picked from it."""
-    return voice == saved.get("grok_voice") and bool(listed()) and not there(voice)
+    """Whether xAI's list has lost the one they picked from it, or Eve."""
+    return voice in (EVE, saved.get("grok_voice")) and bool(listed()) and not there(voice)
 
 
 def there(voice, through: str = "") -> bool:
-    return voice == EVE or voice in (openrouter.voices() if through else [v["id"] for v in listed()])
+    ids = openrouter.voices() if through else [v["id"] for v in listed()]
+    return voice in ids or voice == EVE and (bool(through) or not ids)
 
 
 def name(voice: str) -> str:
@@ -85,14 +86,14 @@ def spoken(voice: str, through: str) -> str:
 
 
 def choices(voice: str, through: str = "") -> list[dict]:
-    """The voices to choose from: Eve, the few that stand first, then xAI's order: [{"id", "name", "sample", "says"?,
+    """The voices to choose from: Eve while xAI has her, the few that stand first, then xAI's order: [{"id", "name", "sample", "says"?,
     "more"?}]. more: one that waits behind More choices. through: those OpenRouter has."""
     words = _json(WORDS)
     first, says = [EVE, *words.get("first", ())], words.get("says", {})
     if through:
         names = {i: name(i) for i in openrouter.voices() if NAME.fullmatch(i)}
     else:
-        names = {EVE: "Eve", **{v["id"]: v["name"] for v in listed()}}
+        names = {v["id"]: v["name"] for v in listed()} or {EVE: "Eve"}
     names.setdefault(voice, name(voice))
     return [{"id": i, "name": names[i], "sample": sample(i), **({"says": says[i]} if i in says else {}),
              **({"more": True} if i not in (*first, voice) else {})}
@@ -182,7 +183,11 @@ def refresh_soon() -> bool:
 
 def sample(voice: str) -> str:
     """The name of its recording. Eve's came with Viventium AI; another's is made the first time it is played."""
-    return EVE if voice == EVE else f"grok-{voice}"
+    return EVE if voice == EVE else f"grok-line-{voice}"
+
+
+def line(voice: str) -> str:
+    return _json(WORDS)["lines"].get(voice, f"If you need me, just call out for {name(voice)}.")
 
 
 def recording(voice: str) -> Path:
@@ -200,7 +205,7 @@ def _whole(sound: bytes) -> bytes:
 
 def record(voice: str, row: str) -> bool:
     """It says her sample line itself, once, through the connection of the row it is played in. Whether it is there."""
-    from settings.catalog import SAMPLE_LINE, option
+    from settings.catalog import option
     path, env = recording(voice), (option("talk", row) or {"env": {}})["env"]
     route, through = env.get("TTS"), env.get("TTS_THROUGH", "")
     if route not in ROUTES or not there(voice, through):
@@ -210,10 +215,10 @@ def record(voice: str, row: str) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     fresh = path.with_name(f".{path.name}.{os.getpid()}")
     if through:
-        if not openrouter.record(SAMPLE_LINE, voice, fresh):
+        if not openrouter.record(line(voice), voice, fresh):
             return False
     else:
-        status, sound = _ask(route, "/tts", {"text": SAMPLE_LINE, "voice_id": voice, "language": "en",
+        status, sound = _ask(route, "/tts", {"text": line(voice), "voice_id": voice, "language": "en",
                                              "output_format": {"codec": "wav", "sample_rate": 24000}})
         sound = _whole(sound) if status == 200 else b""
         if not sound:

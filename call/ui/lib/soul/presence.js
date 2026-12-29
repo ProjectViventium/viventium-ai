@@ -26,6 +26,7 @@ export async function mount(element, initial = {}) {
   // A media change owns the transition. No media query reads in the draw loop.
   let prefersReduced = query.matches;
   const reduced = () => options.reduced ?? prefersReduced;
+  const initialBody = options.body ?? 'field';
   const state = createState({ motion, world: 'water', bands: noMood() });
   const expr = createExpression({ motion, reduced: reduced() });
   const hand = createHand();
@@ -98,9 +99,24 @@ export async function mount(element, initial = {}) {
     wake();
   }
   let fitted = '';
-  function fit(w, h) {
-    // Bound fragment cost on Retina displays, including a transiently oversized layout.
-    const ratio = Math.min(pixelCap, devicePixelRatio || 1, 1000 / Math.max(w, h));
+  const phone = !!element.closest('[data-viv-phone]');
+  let pointRatio;
+  let supersampled = false,
+    sampleCap = 400,
+    sampled = 0,
+    late = 0;
+  function fit(w = Math.max(1, canvas.clientWidth), h = Math.max(1, canvas.clientHeight)) {
+    const side = Math.max(w, h);
+    // The phone's 335px canvas frames the same pose. Scale screen-space marks with the short axis.
+    const scale = phone ? 1 : Math.min(1, Math.min(w, h) / 335);
+    const body = shape ? state.body : initialBody;
+    const strands = body === 'field' || body === 'filament';
+    const density = devicePixelRatio || 1;
+    // Three floors the buffer but rounds the viewport. Keep both on the same pixel.
+    const detail = strands && pixelCap === 2 && scale < 1 ? sampleCap / side + Number.EPSILON : 0;
+    const ratio = Math.min(pixelCap, Math.max(density, detail), 1000 / side);
+    pointRatio = scale < 1 ? ratio * scale : undefined;
+    supersampled = ratio > density;
     if (fitted === `${w} ${h} ${ratio}`) return false;
     fitted = `${w} ${h} ${ratio}`;
     width = w;
@@ -110,7 +126,7 @@ export async function mount(element, initial = {}) {
   }
   function resize() {
     if (disposed) return;
-    const emptied = fit(Math.max(1, canvas.clientWidth), Math.max(1, canvas.clientHeight));
+    const emptied = fit();
     touch();
     // (back from Settings it has its room again a picture before it is said to be in sight)
     if (!emptied || !shape || !canvas.clientWidth || document.hidden) return;
@@ -244,7 +260,7 @@ export async function mount(element, initial = {}) {
         world.bodyRoot.add(corona.object);
       }
       canvas.dataset.body = id;
-      touch();
+      resize();
     } catch {
       if (next && next !== shape) release(next);
       if (local === generation) fail();
@@ -295,6 +311,7 @@ export async function mount(element, initial = {}) {
     const env = {
       dark,
       pixelRatio: renderer.getPixelRatio(),
+      pointRatio,
       camera: world.camera,
       dt,
       reduced: reduced(),
@@ -346,6 +363,14 @@ export async function mount(element, initial = {}) {
       const dt = last ? Math.max(0, Math.min(0.1, (now - last) / 1000)) : 1 / 60;
       last = now;
       try {
+        // Give up only the extra samples. Idle delays must not lower detail on a larger screen.
+        if (supersampled && !reduced() && gap > 0) {
+          if (gap > (busy ? 27 : 44) && ++late === 15) {
+            sampleCap = 0;
+            fit();
+          }
+          if (++sampled === 45) sampled = late = 0;
+        }
         draw(dt);
         if (pixelCap > 1.25 && !reduced() && gap > 0 && busy) {
           if (gap > 27) slow++;
@@ -426,7 +451,7 @@ export async function mount(element, initial = {}) {
         for (let n = 0; n < 60; n++) expr.step(state, 0.1);
         expr.clear(true);
       }
-      await setBody(options.body ?? 'field', art);
+      await setBody(initialBody, art);
     }
   } catch {
     fail();

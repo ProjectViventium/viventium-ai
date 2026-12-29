@@ -11,7 +11,7 @@ Using Terminal? [Install from source](#install-from-source).
 Open the downloaded disk image and drag **Viventium AI** into **Applications**. Apple has not notarized the app yet,
 so the first time you open it macOS says **Not Opened**. Choose **Done**, not Move to Trash. Then go to
 **System Settings › Privacy & Security**, scroll down, click **Open Anyway** and enter your Mac password if prompted.
-macOS asks this once.
+macOS asks this once. If you are not an administrator of this Mac, it asks for an administrator's name and password.
 
 <img src="images/install-1-download.png" alt="Drag Viventium AI from the left to Applications on the right, along a ribbon of glass. Under it, the Open Anyway step." width="524">
 
@@ -19,10 +19,9 @@ Open **Viventium AI** from Applications. Its icon is a **V** in coloured glass.
 
 ## 2. Let the Mac get ready
 
-Viventium AI uses the tools already on your Mac. If your account cannot add tools to a shared
-Homebrew installation, Viventium AI gets its own verified tools in your user folder.
+On Apple silicon, a new installation downloads its own tools. You do not need to install Python or Homebrew.
 Stay online while it downloads what it needs.
-If **This Mac is not online** appears, reconnect to the internet. Setup resumes automatically.
+If **Viventium AI cannot reach the internet** appears, check your connection, VPN or proxy. Setup resumes automatically.
 Viventium AI retries interrupted downloads automatically. If the service asks you to wait, setup shows when
 it will resume, even if you reopen the app. If the connection keeps dropping at the same point,
 setup tries a fresh transfer and then waits for a reconnect. You can also click **Try again**.
@@ -31,7 +30,7 @@ Setup resumes when you reconnect. If it cannot save a file, check that you can s
 folder and click **Try again**. If you need more space, setup resumes when you make room.
 You can connect your AI while setup continues. If setup closes before the first answer,
 open the app again to continue. If a speech file has to wait, you can still
-type in a ready conversation. Only that download waits for its service to allow another attempt.
+type in a ready conversation.
 
 ## 3. Connect your AI
 
@@ -39,11 +38,14 @@ You can press **Connect** right away. If something still has to be prepared, the
 One account is enough. Connect the others here too, if you like: this screen stays until you press **Done**.
 Everything else gets ready behind it.
 One account answers in chat, and the others stand by. You can change which one in Settings.
+Once an account can chat, **Voice** names the voice that speaks. You can leave it as it is.
+Press play to hear it, or its name to choose another one. A voice you choose stays when you connect more accounts.
 **Subscription** or an enabled switch means the account is already connected.
 If a plan is off or unavailable, you can choose a different plan.
 If the first plan cannot answer, connect another one. Setup can use it and keeps your saved preferences.
 While a plan check or approval is pending, setup can use another ready plan. It waits before using a saved API key.
-If your saved sign-in was rejected, choose **Reconnect**. If only a key is saved, **Connect plan** adds a subscription.
+If your saved account was rejected, choose **Reconnect** or **Another account**.
+If only a key is saved, **Connect plan** adds a subscription.
 Using a saved API key can incur charges.
 
 If Codex already has a compatible ChatGPT subscription, setup shows **ChatGPT** once.
@@ -65,8 +67,9 @@ You can also add accounts later in Settings.
 <img src="images/connect.png" alt="Your AI accounts: Claude is on, ChatGPT and Grok each have a Connect button, and Done goes on" width="460">
 
 Viventium AI can save the files you ask for in the folders you allow.
-During setup, macOS asks for your folders, your calendar and your microphone, one after the other. Choose **Allow** for
-the microphone to talk by voice. You can also type.
+During setup, macOS asks for access to your folders, calendar and microphone.
+It asks for camera access only if you allow microphone access and your Mac has a camera.
+Choose **Allow** for the microphone to talk by voice and for the camera to send video notes. You can also type.
 
 ## 4. Say hello
 
@@ -86,6 +89,7 @@ Open **Settings** to follow the system appearance or choose a light or dark them
 
 The Mac window uses the microphone answer you gave macOS, and asks nothing more.
 To change it, use **System Settings → Privacy & Security → Microphone**. A browser manages its own microphone permission.
+Recording a video note also needs Camera access. You can change it in the same Privacy & Security panel.
 
 If a browser shows **Turn on sound**, click it to hear the greeting. If you muted playback, press the speaker again.
 
@@ -127,7 +131,7 @@ file is skipped where the part it reads seems to hold a password, a key or a car
 earlier release reads and sends nothing here. This look leaves messages, mail, other apps and your Claude Code and
 Codex conversations unread. If Viventium AI runs on your Claude or ChatGPT plan, the same smaller look can go to one of
 that plan's models, and only during setup. A signed-in Claude or ChatGPT Worker can still take its own first look, as
-described above. Browser history stays on this Mac and is read only when Viventium AI runs fully on this Mac.
+described above. This first look uses browser history only when Viventium AI runs fully on this Mac.
 
 ## Install from source
 

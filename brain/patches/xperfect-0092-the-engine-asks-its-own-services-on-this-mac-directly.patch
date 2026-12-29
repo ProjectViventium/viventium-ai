@@ -1,0 +1,13 @@
+diff --git a/scripts/host.py b/scripts/host.py
+index 27b6a31..9ce5003 100644
+--- a/scripts/host.py
++++ b/scripts/host.py
+@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
+ PROJECTS = {"runtime": ROOT / "runtime_phase1", "ui": ROOT / "frontends/glass-drive-ui"}
+ DEFAULT_PORTS = {"api": 8766, "ui": 8780, "mcp": 8767}
+ PORT_LABELS = {"api": "API", "ui": "web UI", "mcp": "MCP server"}
++# These services are asked on this computer: never through a proxy that its network settings name.
++urllib.request.install_opener(urllib.request.build_opener(urllib.request.ProxyHandler({})))
+ 
+ 
+ def _launcher():

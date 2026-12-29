@@ -87,6 +87,7 @@ enum TestVoice {
     static let heard: URL? = nil
     static let scanned: String? = nil
     static let typed = false
+    static let pageHeld: Double? = nil
     static let backdrop: String? = nil
     static let show: String? = nil
 

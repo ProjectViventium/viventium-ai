@@ -92,7 +92,7 @@ PARTS = {
             {"id": "mac-speech", "provider": "Apple", "model": "macOS voice", "mark": "waveform", "where": "mac",
              "env": {"TTS": "mac_say", "TTS_VOICE": "", "TTS_TAGS": "", "TTS_FALLBACK": ""}},
             {"id": "openai-voice", "provider": "OpenAI", "model": "Alloy", "mark": "openai", "where": "key",
-             "needs": "OPENAI_API_KEY", "backup": "mac-speech", "tried": False,
+             "needs": "OPENAI_API_KEY", "sample": "alloy", "backup": "mac-speech", "tried": False,
              "env": {"TTS": "openai", "TTS_VOICE": "alloy", "TTS_TAGS": "", "TTS_FALLBACK": "mac_say"}},
         ]},
     "mind": {
@@ -207,7 +207,11 @@ CALL_MODES = [
     {"id": "listen", "name": "Listen", "hint": "Hears and remembers. Never speaks."},
 ]
 
-SAMPLE_LINE = "Hi, it's me. This is how I sound when we talk."
+SAMPLE_LINES = {
+    "mac": "The library closes at six. Shall I put these books aside?",
+    "alloy": "I found a pressed violet in the back of the dictionary.",
+    "chatterbox": "I tried to whistle with a mouthful of crackers. Big mistake.",
+}
 
 KEY_NAMES = {"ASSEMBLYAI_API_KEY": "AssemblyAI", "XAI_API_KEY": "SpaceXSI", "OPENAI_API_KEY": "OpenAI", "ANTHROPIC_API_KEY": "Anthropic",
              "OPENROUTER_API_KEY": "OpenRouter"}

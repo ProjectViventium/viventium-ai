@@ -154,6 +154,14 @@ precondition(rtc.peerConnectionFactory.changes == 4)
         with self.assertRaises(SystemExit):
             adapter.republish("func republishAllTracks() {}")
 
+    def test_first_announcement_uses_the_microphone_state(self):
+        flag = 'populator.disableDtx = !audioPublishOptions.dtx'
+        adapted = adapter.starting_mute(flag)
+        self.assertEqual(adapted.split(), ['populator.muted', '=', 'track.isMuted', *flag.split()])
+        for changed in ('', flag + flag, adapted):
+            with self.assertRaises(SystemExit):
+                adapter.starting_mute(changed)
+
     def test_a_track_published_again_no_longer_says_words_come_first(self):
         # Run the adapter's own lines on small types: only a microphone's options change.
         swift = """
@@ -197,7 +205,7 @@ def check_copy(resolved, adapted):
     assert "guard companionMedia.read({ $0 == nil }) else { return }" in source
     speaker = Path("Participant/LocalParticipant.swift")
     assert not (new / speaker).samefile(old / speaker)
-    assert (new / speaker).read_text() == adapter.republish((old / speaker).read_text())
+    assert (new / speaker).read_text() == adapter.starting_mute(adapter.republish((old / speaker).read_text()))
     assert (new / "Core/CompanionMedia.swift").read_text() == adapter.COMPANION
     assert (new / "Track/ReceiverSnapshot.swift").read_text() == adapter.EXTRA
 

@@ -21,7 +21,7 @@ const place = (route: unknown) =>
   typeof route === 'string' ? route.replace(/@.+$/, '@another') : route;
 
 const line = (item: Row) =>
-  pick(item, 'id', 'kind', 'change', 'source', 'date', 'text', 'whole', 'mark');
+  pick(item, 'id', 'kind', 'change', 'source', 'date', 'text', 'whole', 'fixed', 'mark');
 const memory = (m: Row): Row => ({
   ...pick(m, 'life', 'standing', 'conversations'),
   status: pick(
@@ -114,6 +114,10 @@ const prompts = (p: Row): Row => ({
       'text',
       'yours',
       'set_aside',
+      'mine',
+      'original',
+      'editable',
+      'revision',
       'edited_on',
       'edited_at',
       'instead'
@@ -154,7 +158,7 @@ const CHANGES: Record<string, string[]> = {
   memory: ['look', 'older', 'still', 'correct', 'forget', 'undo'],
   scheduling: ['add', 'remove', 'pause', 'routine'], // (a held night is let go at the Mac, where its run is seen)
   subconscious: ['coordinator', 'card', 'add', 'remove', 'every_cortex', 'surfacing'],
-  prompts: [],
+  prompts: ['keep', 'reset'],
   brain: [],
 };
 export const LONGEST = 64 * 1024; // (a long line of memory goes twice in its correction)

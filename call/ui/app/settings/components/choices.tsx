@@ -278,9 +278,10 @@ export function OptionTile({
   const refused = refusedKey(option, settings);
   const ready = !option.needs && !option.cannot;
   const account = settings.accounts.find((a) => a.id === option.account);
-  const [few, setFew] = useState<string[] | null>(null); // (Grok's row: its voices open in it, the few shown first)
+  const [few, setFew] = useState<string[] | null>(null);
   const others = useId();
   const voice = voiceOf(option);
+  const sample = voice ? voice.sample : option.sample;
   const model = voice?.name ?? option.model;
   const name = option.title ? (voice?.name ?? option.title) : `${option.provider} ${model}`;
   const opens = ready && (option.voices?.length ?? 0) > 1;
@@ -330,17 +331,17 @@ export function OptionTile({
             ].join(' · ')}
           </span>
         )}
-        {silent === option.id && (
+        {(silent === option.id || (on && voice?.failed)) && (
           <small className="vs-warn" role="status">
             {name} could not be played just now.
           </small>
         )}
       </span>
       <span className="vs-opt-side">
-        {option.sample && (
+        {sample && (
           <Play
             key={voice?.id}
-            sample={voice?.sample ?? option.sample}
+            sample={sample}
             by={voice && option.id}
             name={voice?.name ?? option.title ?? option.model}
             onSilent={(none) => onSilent(none ? option.id : '')}

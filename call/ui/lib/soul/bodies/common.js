@@ -205,6 +205,7 @@ export function makeUniforms(THREE) {
     'uAlien',
     'uDark',
     'uPixelRatio',
+    'uLineCoverage',
     'uFade',
     'uBlink',
     'uJoy',
@@ -267,6 +268,7 @@ export function colours(frame, dark) {
 // spacing proportional and compensate for the GPU minimum point size.
 export function applyParticles(u, f, env) {
   applyFrame(u, f, env);
+  if (env.pointRatio != null) return;
   const span = (env.viewH ?? 300 * env.pixelRatio) / (300 * env.pixelRatio);
   u.uPixelRatio.value *= Math.min(1, span);
 }
@@ -296,7 +298,9 @@ export function applyFrame(u, f, env) {
   u.uSquash.value = f.squash;
   u.uAlien.value = f.alien;
   u.uDark.value = env.dark ? 1 : 0;
-  u.uPixelRatio.value = env.pixelRatio;
+  u.uPixelRatio.value = env.pointRatio ?? env.pixelRatio;
+  // WebGL lines occupy one buffer pixel. Match the coverage of a hairline on a 2x canvas.
+  u.uLineCoverage.value = env.pointRatio == null ? 1 : env.pointRatio / 2;
   u.uJoy.value = f.joy;
   u.uSorrow.value = f.sorrow;
   u.uAnger.value = f.anger;

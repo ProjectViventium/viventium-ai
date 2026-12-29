@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { nativeCall, nativePair } from '@/lib/native-call';
 
@@ -23,13 +23,31 @@ function unavailable(setSeen: (seen: Seen) => void, fallback: Seen = 'away') {
   setSeen('looking');
 }
 
-const spend = (code: string) =>
-  fetch('/api/token/pair', {
+// The code this phone was let in with. It works once, so the same link opened again is known here, not refused.
+const USED = 'viventium.pair.used';
+
+async function spend(code: string) {
+  const reply = await fetch('/api/token/pair', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code }),
     signal: AbortSignal.timeout(WAIT_MS),
   });
+  try {
+    if (reply.status === 204) localStorage.setItem(USED, code);
+  } catch {
+    /* (a private page keeps nothing) */
+  }
+  return reply;
+}
+
+function letIn(code: string) {
+  try {
+    return localStorage.getItem(USED) === code;
+  } catch {
+    return false;
+  }
+}
 
 // The app keeps waiting and retries a stalled navigation itself. Only older versions need a fallback link.
 function open(setSeen: (seen: Seen) => void) {
@@ -63,7 +81,10 @@ export default function PairPage() {
   // (scanned from this Mac's Phone panel: the code came after # in the address; it is taken from the address at once,
   // so reloading never spends a try on a later code. The page fills in the scanned code automatically.)
   const [linked, setLinked] = useState(false);
+  const started = useRef(false);
   useEffect(() => {
+    if (started.current) return;
+    started.current = true;
     const given = new URLSearchParams(window.location.hash.slice(1)).get('code') ?? '';
     const scanned = given.toUpperCase().replace(LETTERS, '').slice(0, 8);
     if (window.location.hash)
@@ -74,9 +95,13 @@ export default function PairPage() {
         if (r.status >= 500) return unavailable(setSeen);
         const said = r.ok ? await r.json() : {};
         if (said.here === 'mac') return setSeen('mac');
-        // (a paired phone that scans is let into Settings again, where it was removed from them; it stays paired whatever
-        // the answer to its code is)
-        if (r.ok && scanned.length === 8) await spend(scanned).catch(() => {});
+        // Chat access can outlive Settings access. The existing cookie cannot
+        // confirm a new scan and a rejected scan must not remove that cookie.
+        if (r.ok && scanned.length === 8 && !letIn(scanned)) {
+          const reply = await spend(scanned);
+          if (reply.status >= 500) return unavailable(setSeen);
+          if (reply.status !== 204) return setSeen('wrong');
+        }
         if (r.ok && nativeCall()) return open(setSeen);
         if (r.status === 403 && scanned.length === 8) return pair(scanned, true);
         setSeen(r.ok ? 'paired' : r.status === 403 ? 'unpaired' : 'away');
@@ -113,7 +138,7 @@ export default function PairPage() {
     return (
       <main className="mx-auto flex min-h-svh max-w-md flex-col justify-center gap-6 px-6 py-16">
         <h1 className="text-3xl font-semibold tracking-tight">
-          {seen === 'wrong' ? 'That code didn’t work' : 'Pair this iPhone again'}
+          {seen === 'wrong' ? 'That code expired or is no longer valid' : 'Pair this iPhone again'}
         </h1>
         <p>Get a new code in Phone settings on your Mac.</p>
         <button

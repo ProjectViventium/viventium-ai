@@ -28,10 +28,11 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from core.paths import data
+from core.paths import cached, data
 
 ROOT = Path(__file__).resolve().parents[1]
-SAMPLE = ROOT / "call/ui/public/samples/chatterbox.wav"
+SAMPLE = Path(__file__).with_name("hearing.wav")
+SAMPLE_LINE = "Hi, it's me. This is how I sound when we talk."
 # Seconds from the end of a sentence to its words: past this, somebody who has spoken thinks they were not heard. Written
 # down before anything was measured with it. Whisper on an ordinary Mac with 16 GB takes 1 to 2 s and stays allowed; without
 # a graphics chip it took 7 s and more.
@@ -49,7 +50,8 @@ NEEDS_MEMORY, NEEDS_CHIP = "Needs 16 GB of memory", "Needs a real graphics chip"
 
 
 def whisper_file() -> Path:
-    return Path.home() / ".cache/whisper/ggml-large-v3-turbo.bin"
+    name = "whisper/ggml-large-v3-turbo.bin"
+    return next(iter(cached(name)), Path.home() / ".cache" / name)
 
 
 def record(root=ROOT) -> Path:
@@ -165,8 +167,6 @@ def ask(port: int, wait: float) -> tuple:
 
 def heard_right(text: str) -> bool:
     """Whether these are the recording's words, give or take one: an empty answer is quick too."""
-    from settings.catalog import SAMPLE_LINE
-
     def plain(line):
         return re.findall(r"[a-z]+", line.lower().replace("'", ""))
     return difflib.SequenceMatcher(None, plain(SAMPLE_LINE), plain(text)).ratio() >= .7

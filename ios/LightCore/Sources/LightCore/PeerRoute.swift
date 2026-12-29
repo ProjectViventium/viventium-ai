@@ -274,6 +274,12 @@ public final class PeerRoute: @unchecked Sendable {
         }
     }
 
+    /// Whether `find` comes back at once, whether the Mac is there or not: this iPhone has the Mac's other way in already.
+    public static func atOnce(origin: URL, scanned: Data?, root: Data?) -> Bool {
+        (scanned ?? root.map(TrustPin.digest)).flatMap { CompanionRelay.account(origin: origin, pin: $0) }
+            .flatMap(CompanionRelay.credential) != nil
+    }
+
     public static func find(origin: URL, scanned: Data?, root: Data?,
                             preferNearby: Bool = false, pairing: Bool = false,
                             observe: @escaping @Sendable (String) -> Void = { _ in }) async throws -> PeerRoute? {
@@ -506,13 +512,21 @@ public final class PeerRoute: @unchecked Sendable {
         paths.start(queue: queue)
     }
 
+    /// The Mac was seen at home: looked for there now, not at the next turn (checkLocal looks every 30 s).
+    public func lookAgain() {
+        queue.async { [weak self] in
+            guard let self, !stopped, localChoice == nil else { return }
+            retryProbe?()
+        }
+    }
+
     private func checkLocal(scanned: Data?, root: Data?, preferNearby: Bool) {
         guard !stopped, probeTask == nil else { return }
         let epoch = generation
         checkingLocal = true
         retryAt = .now() + 30
         // One shared grace interval per network. Never add this delay to each page resource.
-        queue.asyncAfter(deadline: .now() + .milliseconds(550)) { [weak self] in
+        queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self] in
             guard let self, generation == epoch else { return }
             finishCheck()
         }
@@ -594,21 +608,35 @@ public final class PeerRoute: @unchecked Sendable {
         pipe.start()
     }
 
+    /// Proof from this app session only. The account covers the exact host, port and full root pin.
+    public struct DirectPage: Sendable {
+        let account: String
+
+        func matches(_ current: String, awaitingEnrollment: Bool, idle: Bool) -> Bool {
+            awaitingEnrollment && idle && current == account
+        }
+    }
+
     /// A Mac which turned off relay access may stop sending the voice header. Only a pinned
     /// direct page may return to ordinary LAN handling. The caller must clear the WebKit proxy.
     /// Missing data never authorizes a new port or credential and never relaxes a forced test.
-    @MainActor public func resumeDirectPage() -> Bool {
-        guard !CompanionRelay.forced, account != nil else { return false }
-        if !usesCompanion { return true }
-        guard ports.withLock({ $0 == nil }) else { return false }
+    @MainActor public func resumeDirectPage(rescanning previous: DirectPage?) -> DirectPage? {
+        guard !CompanionRelay.forced, let account else { return nil }
+        let page = DirectPage(account: account)
+        if !usesCompanion { return page }
+        guard ports.withLock({ $0 == nil }) else { return nil }
         return queue.sync {
-            guard !stopped, directPage, localChoice?.direct == true, pipes.isEmpty else { return false }
+            guard !stopped, localChoice?.direct == true, pipes.isEmpty else { return nil }
+            // WebKit can reuse its existing connection for a new code. Require a fresh direct
+            // TLS probe above even when no socket reached this attempt's loopback listener.
+            guard directPage || previous?.matches(account, awaitingEnrollment: awaitingEnrollment,
+                                                  idle: streams.isEmpty && opening.isEmpty) == true else { return nil }
             localOnly.withLock { $0 = true }
             startMonitoring = nil
             monitor?.cancel()
             monitor = nil
             retryProbe = nil
-            return true
+            return page
         }
     }
 

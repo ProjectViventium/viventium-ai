@@ -3,7 +3,9 @@
 import {
   type ButtonHTMLAttributes,
   type ReactNode,
+  type SyntheticEvent,
   createContext,
+  useCallback,
   useContext,
   useEffect,
   useId,
@@ -21,7 +23,8 @@ import { watchWork } from '@/hooks/use-soul-work';
 import { nativePair } from '@/lib/native-call';
 import { SOUL_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
 import { catalog } from '@/lib/soul/bodies/catalog.js';
-import { type FaceSize, faceSize } from './conversation-state';
+import { ACTIVITIES } from '@/lib/soul/state.js';
+import { type FaceSize, faceSize, faceSizes } from './conversation-state';
 import { onThisMac } from './earlier';
 import './soul.css';
 
@@ -148,36 +151,73 @@ function WorkerCount({ count }: { count: number }) {
 function FaceTap({
   onClick,
   onHold,
+  onPress,
   ...props
-}: ButtonHTMLAttributes<HTMLButtonElement> & { onHold?: () => void }) {
-  const down = useRef<{ x: number; y: number; at: number; moved: boolean } | null>(null);
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  onHold?: () => void;
+  onPress?: (face: HTMLButtonElement) => void;
+}) {
+  const down = useRef<{ x: number; y: number; at: number; used: boolean } | null>(null);
+  const press = useRef<number | undefined>(undefined);
+  const cancel = () => clearTimeout(press.current);
+  const consume = () => {
+    if (down.current) down.current.used = true;
+  };
+  const menu = onPress && !nativePair();
+  const openMenu = (e: SyntheticEvent<HTMLButtonElement>) => {
+    if (!onPress) return;
+    e.preventDefault();
+    cancel();
+    consume();
+    onPress(e.currentTarget);
+  };
+  useEffect(() => cancel, []);
   return (
     <button
+      type="button"
+      onContextMenu={openMenu}
       {...props}
-      onPointerDown={(e) => {
-        if (e.isPrimary && e.button === 0)
-          down.current = { x: e.clientX, y: e.clientY, at: e.timeStamp, moved: false };
+      aria-haspopup={menu ? 'menu' : undefined}
+      onKeyDown={(e) => {
+        if (menu && (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10'))) openMenu(e);
       }}
+      onPointerDown={(e) => {
+        cancel();
+        if (!e.isPrimary || e.button !== 0) return;
+        // (a press that put the menu away has done its work: soul-options.tsx)
+        const start = { x: e.clientX, y: e.clientY, at: e.timeStamp, used: e.defaultPrevented };
+        down.current = start;
+        if (!onPress || onHold || start.used) return;
+        const face = e.currentTarget;
+        press.current = window.setTimeout(() => {
+          if (down.current === start && !start.used && face.isConnected && !document.hidden) {
+            consume(); // Releasing the button also sends a click.
+            onPress(face);
+          }
+        }, 430);
+      }}
+      onPointerUp={cancel}
       onPointerMove={(e) => {
         // A circle can end exactly where it began. Only a tap should open shortcuts.
         const start = down.current;
         if (e.isPrimary && start && Math.hypot(start.x - e.clientX, start.y - e.clientY) > 9)
-          start.moved = true;
+          consume();
       }}
       onPointerLeave={(e) => {
         // Touch releases implicit capture before dispatching a click.
-        if (e.isPrimary && e.buttons && down.current) down.current.moved = true;
+        if (e.isPrimary && e.buttons) consume();
       }}
       onPointerCancel={() => {
+        cancel();
         down.current = null;
       }}
       onClick={(e) => {
         const start = down.current;
         down.current = null;
         if (e.detail && start) {
-          if (start.moved || Math.hypot(start.x - e.clientX, start.y - e.clientY) > 9) return;
+          if (start.used || Math.hypot(start.x - e.clientX, start.y - e.clientY) > 9) return;
           if (onHold && e.timeStamp - start.at >= 520) {
-            onHold?.();
+            onHold();
             return;
           }
         }
@@ -187,7 +227,7 @@ function FaceTap({
   );
 }
 
-function Destinations({ report }: { report: Report }) {
+function Destinations({ report, options }: { report: Report; options: () => void }) {
   const [open, setOpen] = useState<Topic>();
   const [item, select] = useState<string>();
   const items = useItems(open, open === 'Life' ? 0 : (report?.workload ?? 0));
@@ -228,15 +268,15 @@ function Destinations({ report }: { report: Report }) {
     >
       {report && (
         <FaceTap
-          type="button"
           className="vx-soul-touch"
           aria-label={
             detail ? 'Return one level' : open ? 'Close shortcuts' : 'Open Viventium AI shortcuts'
           }
-          title="Hold to go home"
+          title={open ? 'Hold to go home' : undefined}
           aria-expanded={!!open}
           aria-controls={open ? panel : undefined}
-          onHold={() => go()}
+          onPress={options}
+          onHold={open ? () => go() : undefined}
           onClick={(e) => {
             if (open) back();
             else {
@@ -374,8 +414,18 @@ export function ConversationOrbit({
   onSize: (size: FaceSize) => void;
 }) {
   const [report, setReport] = useState<Report>(null);
-  // (their phone's: in the app's toolbar, or beside the face in the phone's own browser, which has neither that nor Settings.
-  // On the Mac the size is chosen in Settings, under Soulface)
+  const [Menu, setMenu] = useState<typeof import('./soul-options').default>();
+  const close = useCallback(() => setMenu(undefined), []);
+  const show = () => import('./soul-options').then((m) => setMenu(() => m.default));
+  const options = (face: HTMLButtonElement) => {
+    const box = face.getBoundingClientRect();
+    nativePair()?.postMessage({
+      soulMenu: ACTIVITIES.find((activity) => activity.id === report?.activity)?.word ?? 'here',
+      center: box.top + box.height / 2 - (window.visualViewport?.offsetTop ?? 0),
+      diameter: box.height,
+    });
+  };
+  // In the phone app's toolbar, or beside the face in the phone's browser.
   const phoneBrowser = !nativePair() && !onThisMac();
   const sizeMenu = (
     <label className="vx-thread-size" title="Choose a size to keep while chatting">
@@ -385,9 +435,11 @@ export function ConversationOrbit({
         value={size}
         onChange={(e) => onSize(faceSize(e.currentTarget.value))}
       >
-        <option value="auto">Auto</option>
-        <option value="large">Large</option>
-        <option value="small">Small</option>
+        {faceSizes.map(({ id, name }) => (
+          <option key={id} value={id}>
+            {name}
+          </option>
+        ))}
       </select>
       <ChevronDown aria-hidden size={13} />
     </label>
@@ -397,7 +449,19 @@ export function ConversationOrbit({
       <Filaments compact />
       <div className="vx-locus">
         <OrbitReport.Provider value={setReport}>{children}</OrbitReport.Provider>
-        {hasSettings && !compact && <Destinations report={report} />}
+        {inline && report && (
+          <FaceTap
+            className="vx-face-options"
+            aria-haspopup="dialog"
+            aria-label="Soulface options"
+            onPress={options}
+            onClick={(event) => {
+              if (!event.detail) options(event.currentTarget);
+            }}
+            onContextMenu={(event) => event.preventDefault()}
+          />
+        )}
+        {hasSettings && !compact && <Destinations report={report} options={show} />}
         {!compact && <Status activity={report?.activity} />}
         {compact && !!report?.workload && (
           <span className="vx-active-work">
@@ -408,12 +472,12 @@ export function ConversationOrbit({
         {!inline && compact && report && (
           <FaceTap
             className="vx-compact-touch"
-            type="button"
+            onPress={hasSettings ? show : undefined}
             onClick={() => onSize('large')}
             aria-label="Keep Soulface large"
-            title="Keep Soulface large"
           />
         )}
+        {Menu && <Menu size={size} onSize={onSize} activity={report?.activity} close={close} />}
       </div>
       {!inline &&
         toolbar &&

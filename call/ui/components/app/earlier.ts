@@ -2,10 +2,10 @@
 
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname } from 'next/navigation';
-import type { LocalParticipant } from 'livekit-client';
+import type { LocalParticipant, Room } from 'livekit-client';
 import { type ReceivedMessage, useSessionContext } from '@livekit/components-react';
 import { type Said, nativePair } from '@/lib/native-call';
-import { ELSEWHERE, elsewhere, heldInHistory } from '@/lib/offered-once';
+import { ELSEWHERE, PUT_THERE, elsewhere, heldInHistory } from '@/lib/offered-once';
 import { useAway } from '@/lib/put-away';
 
 // A typed chat opens on the last of the one conversation, from any channel: when her agent joins it sends
@@ -67,11 +67,28 @@ const told = (lines: Said[]): Told => ({
 type Held = Said & { left?: string | null };
 const standing = (held: Held[]): Said[] =>
   held.flatMap(({ left, ...line }) =>
-    left === null ? [] : [left === undefined ? line : { ...line, text: left }]
+    left === null
+      ? []
+      : [
+          left === undefined
+            ? line
+            : {
+                ...line,
+                text: left,
+                note: undefined,
+                preparing: undefined,
+                noteError: undefined,
+                edit: undefined,
+                files:
+                  line.note || line.files?.some((f) => f.gif || f.photo) ? undefined : line.files,
+              },
+        ]
   );
-/** A line they put right comes back with this mark in it (core/life.py tagged): on an open page it stays as it was said. */
-const PUT_RIGHT = /\[the user corrected this on [^\]"]*: "[^"]*"\] /;
-const bare = (text: string) => text.replace(PUT_RIGHT, '');
+/** A line they put right comes back with this mark in it, after its list mark, if it has one (core/life.py tagged, LEAD).
+ * It is for her: a person sees the line as it was said. */
+const PUT_RIGHT =
+  /^(\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+|>\s*|#{1,6}\s+)?)\[the user corrected this on [^\]"]*: "[^"]*"\] /;
+const bare = (text: string) => text.replace(PUT_RIGHT, '$1');
 const asHere = (text: string, was: string) => (PUT_RIGHT.test(was) ? text : bare(text));
 /** Where a reading begins: the time of its oldest line, and its first one. (She hands them over as they were written: a line
  * written late bears an older time than those before it.) */
@@ -101,14 +118,19 @@ const now = (held: Held[], { said, gone }: Told, from = begins(said), until = In
         : gone && older
           ? undefined
           : line.left;
-    behind.set(last, [...(behind.get(last) ?? []), { ...line, left }]);
+    // A short reading can leave out lines that are still editable.
+    const kept = { ...line, left };
+    if (line.edit && ((gone && older) || line.t < (said[0]?.editSince ?? 0)))
+      kept.edit = line.edit === '0' ? undefined : null;
+    behind.set(last, [...(behind.get(last) ?? []), kept]);
   }
   return [
     ...(behind.get('') ?? []),
     ...said.flatMap((line) => {
       const one = was.get(row(line));
-      const text = one ? asHere(line.text, one.text) : line.text;
-      const whole = one && bare(text).length < bare(one.text).length ? one.text : text;
+      const text = one && !line.edit ? asHere(line.text, one.text) : line.text;
+      const whole =
+        one && !line.edit && bare(text).length < bare(one.text).length ? one.text : text;
       const here: Held = { ...line, text: whole, left: text === whole ? undefined : text };
       const next = behind.get(row(line)) ?? [];
       behind.delete(row(line)); // (two lines of one moment: it stands once)
@@ -132,9 +154,16 @@ const received = (said: Said[], me: LocalParticipant, others?: Set<string>) => {
         id: item.turn ?? name(item),
         timestamp: item.t * 1000,
         // (what she put in a call's chat was simply shown there, as it is here)
-        message: item.text.replace(/^\(in the chat\) /, ''),
+        message:
+          item.edit !== undefined ? item.text : bare(item.text).replace(/^\(in the chat\) /, ''),
+        note: item.note,
+        preparing: item.preparing,
+        noteError: item.noteError,
+        edit: item.edit,
         attributes: {
           ...(others?.has(row(item)) && { [ELSEWHERE]: '1' }),
+          ...(item.role === 'assistant' &&
+            bare(item.text).startsWith('(in the chat) ') && { [PUT_THERE]: '1' }),
           ...(item.role === 'assistant' && item.interrupted === true
             ? { 'viv.speech.interrupted': '1' }
             : item.spoken && {
@@ -146,12 +175,17 @@ const received = (said: Said[], me: LocalParticipant, others?: Set<string>) => {
           name: f.name,
           size: f.bytes,
           type: f.type,
+          ...(f.gif && { gif: f.gif }),
+          ...(f.photo && { photo: f.photo }),
         })),
         type: item.role === 'user' ? 'chatMessage' : 'agentTranscript',
         from: item.role === 'user' ? me : undefined,
       }) as unknown as ReceivedMessage
   );
 };
+
+// A new listener needs its own opening, even if a previous page in the same room received one.
+export const awaitingHistory = new WeakSet<Room>();
 
 /** `earlier`: what stands above the room's own lines. `known`: all her record held as it was last read here, the room's own
  * lines too: what goes from it was forgotten (useStanding). `beside`: what was said elsewhere since she sent the first, in
@@ -161,6 +195,7 @@ export function useEarlier(on: boolean) {
   const { room } = useSessionContext();
   const [earlier, setEarlier] = useState(() => received(last(), room?.localParticipant));
   const [known, setKnown] = useState(earlier);
+  const [withdrawn, setWithdrawn] = useState<Told['gone']>(undefined);
   const [beside, setBeside] = useState<ReceivedMessage[]>([]);
   const record = useRef<Held[]>(last()); // (the same, as it came)
   const from = useRef<Begins>({ at: 0 }); // (where her readings begin; it moves on only as something newer is said)
@@ -195,6 +230,7 @@ export function useEarlier(on: boolean) {
       if (all === undefined) return; // (nobody answered: what stands stays. `null`: it cannot be read, so none stands)
       if (all) {
         const { said } = all;
+        if (all.gone) setWithdrawn(all.gone);
         if (said.length && newest(said) > upTo.current)
           [from.current, upTo.current] = [begins(said), newest(said)];
         record.current = now(record.current, all, from.current);
@@ -220,11 +256,13 @@ export function useEarlier(on: boolean) {
   useEffect(() => {
     if (!on || !room) return;
     let here = true;
+    awaitingHistory.add(room);
     room.registerTextStreamHandler('viv.history', async (reader) => {
       try {
         const all = told(JSON.parse(await reader.readAll()));
         const { said } = all;
         if (!here) return;
+        if (all.gone) setWithdrawn(all.gone);
         hers.current = newest(said);
         // (as she comes she leaves out what was said in this room: call/agent.py)
         record.current = now(record.current, all, begins(said), hers.current);
@@ -236,6 +274,7 @@ export function useEarlier(on: boolean) {
         stands.current = JSON.stringify(above);
         setEarlier(received(above, room.localParticipant));
         setKnown(received(held, room.localParticipant));
+        awaitingHistory.delete(room); // An empty record is a complete answer too.
         keep(said);
       } catch {
         // only a courtesy: the chat works without it
@@ -250,12 +289,14 @@ export function useEarlier(on: boolean) {
         if (!here) return;
         keep(said);
         const until = hers.current;
-        if ((!said.length && !gone) || until === null) return; // (what stands above has not come yet)
+        if (!said.length && !gone) return;
+        if (gone) setWithdrawn(gone);
         record.current = now(record.current, all, said.length ? begins(said) : from.current);
         for (const line of said.map(row)) // (each reading anew: a request asked here too has its card by now)
           others.current[all.elsewhere.includes(line) ? 'add' : 'delete'](line);
         const held = standing(record.current);
         setKnown(received(held, room.localParticipant, others.current));
+        if (until === null) return; // the opening history owns what stands above, even when a receipt comes first
         const above = between(held, from.current.at, until);
         if (stands.current !== (stands.current = JSON.stringify(above)))
           setEarlier(received(above, room.localParticipant));
@@ -268,13 +309,14 @@ export function useEarlier(on: boolean) {
     });
     return () => {
       here = false;
+      awaitingHistory.delete(room);
       room.unregisterTextStreamHandler('viv.history');
       room.unregisterTextStreamHandler('viv.kept');
     };
   }, [on, room]);
   // The page owns its history through a transport restart.
   // A fresh history (including an empty one) still replaces it immediately.
-  return { earlier, known, beside };
+  return { earlier, known, beside, withdrawn };
 }
 
 const under = (stood: ReceivedMessage[], received: ReceivedMessage[]) => {
@@ -317,7 +359,8 @@ const rowsOf = (before: Map<string, Row>, known: ReceivedMessage[], lines: Recei
 export function useStanding(
   received: ReceivedMessage[],
   earlier: ReceivedMessage[],
-  known = earlier
+  known = earlier,
+  withdrawn?: Told['gone']
 ) {
   const [last, setLast] = useState({
     received,
@@ -335,16 +378,60 @@ export function useStanding(
   else if (received.length < last.received.length) stood = under(stood, last.received);
   if (last.received !== received || last.earlier !== earlier || last.known !== known)
     setLast({ received, earlier, known, stood, rows });
+  const words = useMemo(() => new Map(known.map((line) => [line.id, line])), [known]);
   return useMemo(() => {
     const lines = under(stood, received);
-    if (!rows.size) return lines;
-    const words = new Map(known.map((line) => [line.id, line.message]));
+    if (!rows.size && !withdrawn?.size && !words.size) return lines;
+    const shown = new Set<string>();
     return lines.flatMap((line) => {
-      const one = rows.get(line.id);
-      const now = one && words.get(one.id);
-      if (!one || now === one.said) return [line];
+      // A saved turn may arrive before its live echo, already shortened or gone.
+      const turn = line.attributes?.['viv.turn'];
+      const left = turn && withdrawn?.get(turn);
+      if (left === null) return [];
+      if (turn && (left || words.has(turn))) {
+        if (shown.has(turn)) return []; // LiveKit can split one answer into several streams.
+        shown.add(turn);
+      }
+      if (left) return [{ ...line, message: left, attachedFiles: [] }];
+      const one =
+        rows.get(line.id) ??
+        (turn && words.has(turn) ? { id: turn, said: line.message, part: false } : undefined);
+      if (!one) return [line];
+      const held = words.get(one.id) as
+        | (ReceivedMessage & Pick<Said, 'note' | 'noteError' | 'preparing' | 'edit'>)
+        | undefined;
+      if (!held) return [];
+      const { message: now, note, noteError, preparing, edit } = held;
+      // The live bubble may precede the recording, its transcript, or a saved edit.
+      if (!one.part && (note || noteError || preparing || edit !== undefined))
+        return [{ ...line, note, noteError, preparing, edit, message: now }];
+      // A failed upload may have shortened a group. Reuse previews only for an intact group.
+      const group = 'attachedFiles' in held ? held.attachedFiles : undefined;
+      const mask = line.attributes?.['viv.gifs'];
+      if (!one.part && (mask || group?.some((f) => 'gif' in f && f.gif))) {
+        const local = 'attachedFiles' in line ? line.attachedFiles : undefined;
+        const intact =
+          mask &&
+          local?.length === mask.length &&
+          group?.length === mask.length &&
+          // (their order, size and kind: the Mac may keep a file under another name)
+          group.every((f, i) => f.size === local[i].size && f.type === local[i].type);
+        const attachedFiles = intact
+          ? group.map((f, i) => (mask[i] === '0' && !('gif' in f) ? local[i] : f))
+          : (group ?? []);
+        return [{ ...line, message: now, attachedFiles }];
+      }
+      if (
+        turn &&
+        !one.part &&
+        (line.attributes?.['viv.note'] ||
+          line.attributes?.['viv.gif'] ||
+          (!('attachedFiles' in line && line.attachedFiles?.length) && now !== line.message))
+      )
+        return [{ ...line, message: now, attachedFiles: [] }];
+      if (now === one.said) return [line];
       if (one.part && now?.includes(line.message.trim())) return [line];
-      return now === undefined || one.part ? [] : [{ ...line, message: now }];
+      return one.part ? [] : [{ ...line, message: now, attachedFiles: [] }];
     });
-  }, [stood, received, known, rows]);
+  }, [stood, received, words, rows, withdrawn]);
 }

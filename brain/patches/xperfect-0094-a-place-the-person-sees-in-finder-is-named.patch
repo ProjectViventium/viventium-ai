@@ -1,0 +1,113 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index 6946852..f1e8c1e 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -10622,9 +10622,22 @@ def _select_user_facing_agent_output(
+     return cleaned[-1].strip()
+ 
+ 
++def _persons_places(value: str) -> str:
++    """A place in a folder the person sees in Finder is written from that folder on ("Desktop/Photos/beach.jpg"), without the
++    part that names their account. One with a hidden folder in it, or written onto anything that could be a secret, is left
++    for the mask, as every other place is."""
++    place = re.compile(rf"(?<![\w/~.:=-])(?:file://)?(?:~|{re.escape(str(Path.home()))})/"
++                       r"(?=(?:Desktop|Documents|Downloads|Movies|Music|Pictures|Public)(?![\w-]|\.\w))")
++
++    def named(run: re.Match[str]) -> str:  # (each run of characters is looked at once: an answer can be one long run)
++        last = max((sign.start() for sign in re.finditer(r"/\.|=|%\w|[:;?|][^*_)\]]", run[0])), default=-1)
++        return place.sub(lambda found: found[0] if last >= found.end() else "", run[0])
++    return re.sub(r"[^\s\"'`]+", named, value)
++
++
+ def _redact_text(value: str, max_chars: int | None = None) -> str:
+     # A hidden host path cannot be a usable link; keep its label before masking raw paths.
+-    text = _LOCAL_MARKDOWN_CITATION.sub(r"\1", value)
++    text = _persons_places(_LOCAL_MARKDOWN_CITATION.sub(r"\1", value))
+     for pattern, replacement in _SECRET_REDACTIONS:
+         text = pattern.sub(replacement, text)
+     if max_chars is not None and len(text) > max_chars:
+@@ -12187,8 +12200,8 @@ raise SystemExit(exit_code)
+         )
+ 
+     def _delivered_files_by_name(self, worker: dict, run_id: str, output: str) -> str:
+-        """An answer that tells where a file it delivers lies calls the file by its name: any other local place in it
+-        is left for the mask, and no place leaves this computer."""
++        """An answer that tells where a file it delivers lies calls the file by its name, and with its folder where the person
++        sees that in Finder (_persons_places): any other local place in it is left for the mask."""
+         scope = self._read_native_image_scope(str(worker["worker_id"]), run_id)
+         items = scope.get("output_files") if scope.get("run_id") == run_id else None
+         roots = {"workspace": Path(str(scope.get("workspace_dir") or "/")), "selected_host": Path("/"),
+@@ -12198,7 +12211,8 @@ raise SystemExit(exit_code)
+             if isinstance(item, dict) and isinstance(item.get("root_path"), str) and item.get("source_root") in roots:
+                 place = str(roots[item["source_root"]] / item["root_path"])
+                 for form in (place, "~" + place[len(home):] if place.startswith(home + "/") else place):
+-                    names.update({form: Path(place).name, quote(form): Path(place).name})
++                    seen = _persons_places(place)
++                    names.update(dict.fromkeys((form, quote(form)), Path(place).name if seen == place else seen))
+         for place in sorted((one for one in names if one in output), key=len, reverse=True):
+             output = re.sub(rf"(?<![\w/~.])(?:file://)?{re.escape(place)}(?![\w/-]|\.\w)",
+                             lambda _match, name=names[place]: name, output)
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+index b42006b..114aec6 100644
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -10652,6 +10652,39 @@ def test_redact_text_masks_parent_visible_secret_shapes():
+     assert "[REDACTED]" in redacted
+ 
+ 
++def test_a_place_the_person_sees_in_finder_is_named_and_every_other_place_stays_hidden(monkeypatch):
++    from workers_projects_runtime.conversation_provider import StreamingRedactor
++    monkeypatch.setenv("HOME", "/Users/pat")
++    home, mark = "/Users" "/pat", "[REDACTED_LOCAL_PATH]"
++    for said, shown in {
++        f"It is saved at {home}/Desktop/Photos.": "It is saved at Desktop/Photos.",
++        f"In `~/Desktop/My photos/beach.jpg`, ~/Pictures and \"{home}/Downloads/Anna's list.pdf\".":
++            "In `Desktop/My photos/beach.jpg`, Pictures and \"Downloads/Anna's list.pdf\".",
++        "Moved ~/Downloads/a.pdf to ~/Documents/R&D/a.pdf; ~/Downloads/a.pdf is gone. Is it in ~/Desktop?":
++            "Moved Downloads/a.pdf to Documents/R&D/a.pdf; Downloads/a.pdf is gone. Is it in Desktop?",
++        f"**~/Desktop/Photos:** three, [one]({home}/Desktop/Photos/1.jpg), file://{home}/Desktop/2.jpg":
++            "**Desktop/Photos:** three, one, Desktop/2.jpg",
++    }.items():
++        assert _redact_text(said) == shown == _redact_text(shown)
++    for hidden in (
++        "~/.ssh/id", "~/Desktop/../.ssh/id", "~/Documents/site/.env", "~/Library/Mail/a", "~/Documents.old/a", "~/Projects/a",
++        "/Users" "/sam/Desktop/a", "/Users" "/Shared/Desktop/a", "/home" "/pat/Desktop/a", "/Volumes/Disk/Users/pat/Desktop/a",
++        "/private/var/folders/x/Desktop/a", "~/Desktop/%2E%2E/Library/a", "~/Documents/a.txt:hunter2", "~/Documents/a?key=b",
++        "~/Documents/a;PASS=b", f"~/Desktop/a:{home}/.ssh/b",
++    ):
++        assert _redact_text(f"at {hidden} now") == f"at {mark} now"
++    assert _redact_text("token=~/Documents/a password: ~/Documents/list.txt") == "token=[REDACTED] password: [REDACTED]"
++    assert _redact_text("~/Downloads/sk-abcdefghijklmnop") == "Downloads/sk-[REDACTED]"
++    began = time.perf_counter()
++    for said, shown in (("~/Desktop/a.jpg,", "Desktop/a.jpg,"), (f"{home}/Desktop/a.jpg,", "Desktop/a.jpg,")):
++        many = 300_000 // len(said)
++        assert _redact_text(said * many) == shown * many
++    assert time.perf_counter() - began < 1.0  # (one long run of places never holds the engine)
++    redactor = StreamingRedactor(overlap=4)
++    streamed = "".join(redactor.feed(piece) for piece in ("Saved in ~/Deskt", "op/Photos, from ~/Desktop/", ".old/a", "\nDone.\n"))
++    assert streamed + redactor.flush() == f"Saved in Desktop/Photos, from {mark}\nDone.\n"
++
++
+ def test_a_run_calls_the_file_it_delivers_by_its_name_and_hides_every_other_place(tmp_path, monkeypatch):
+     monkeypatch.setenv("HOME", str(tmp_path / "person"))
+     made = tmp_path / "person/Desktop/My packing.txt"
+@@ -10663,7 +10696,7 @@ def test_a_run_calls_the_file_it_delivers_by_its_name_and_hides_every_other_plac
+     runtime.binary = "/bin/echo"
+     _patch_host_codex_requirement_probe(monkeypatch)
+     words = (f"Created [the list](<{made}>) on your Desktop. The file is at `~/Desktop/My packing.txt`, so {made}. "
+-             "Yours at `~/Desktop/My packing.txt.old` and `~/Documents/other.txt` stay. api_key=synthetic-value")
++             "Yours at `~/Desktop/My packing.txt.old` and `~/Projects/other.txt` stay. api_key=synthetic-value")
+ 
+     class FakeProcess:
+         pid = 12345
+@@ -10695,8 +10728,8 @@ def test_a_run_calls_the_file_it_delivers_by_its_name_and_hides_every_other_plac
+ 
+     said = runtime.run_task(worker, "write my packing list", run_id="run_place")
+ 
+-    assert said == (f"Created [the list](artifact_sha256:{digest}) on your Desktop. The file is at `My packing.txt`, so My packing.txt. "
+-                    "Yours at `[REDACTED_LOCAL_PATH] packing.txt.old` and `[REDACTED_LOCAL_PATH]` stay. api_key=[REDACTED]")
++    assert said == (f"Created [the list](artifact_sha256:{digest}) on your Desktop. The file is at `Desktop/My packing.txt`, "
++                    "so Desktop/My packing.txt. Yours at `Desktop/My packing.txt.old` and `[REDACTED_LOCAL_PATH]` stay. api_key=[REDACTED]")
+ 
+ 
+ def test_redact_text_masks_common_host_paths_and_credential_families():

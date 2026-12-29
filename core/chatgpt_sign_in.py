@@ -142,6 +142,10 @@ def _who(email, account_id) -> str:
 class SignInError(Exception):
     """A safe, local description. Provider-supplied text stays out of this exception."""
 
+    def __init__(self, message="", *, status=None):
+        self.status = status
+        super().__init__(message)
+
 
 class BrowserError(SignInError):
     """The native sign-in window needs the outcome without parsing the message."""
@@ -161,6 +165,18 @@ class NotSignedIn(SignInError):
 
 class Unavailable(SignInError):
     """The provider or Keychain is temporarily unavailable."""
+
+
+class KeychainShut(Unavailable):
+    """This Mac's Keychain did not give her the item."""
+
+
+class KeychainSave(Unavailable):
+    """The item could not be saved, even with an unlocked Keychain."""
+
+
+class Busy(Unavailable):
+    """Another sign-in or refresh of hers holds the connection."""
 
 
 class Unopened(Unavailable):
@@ -221,6 +237,8 @@ def _identity(token, audience, nonce):
             with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
                 reply = client.get(JWKS)
                 reply.raise_for_status()
+        except httpx.HTTPStatusError as error:
+            raise Unavailable("OpenAI did not return its sign-in keys", status=error.response.status_code) from None
         except httpx.HTTPError:  # (nothing is wrong with the identity: its keys are asked for again)
             raise Unavailable("OpenAI sign-in could not be reached") from None
         keys = jwt.PyJWKSet.from_dict(reply.json())
@@ -252,6 +270,8 @@ class Keychain:
             pointer, count, ct.c_char_p, count, ct.c_char_p, count, ct.c_char_p, pointer]
         security.SecKeychainItemModifyAttributesAndData.argtypes = [pointer, pointer, count, ct.c_char_p]
         security.SecKeychainItemFreeContent.argtypes = [pointer, pointer]
+        security.SecKeychainItemDelete.argtypes = [pointer]
+        security.SecKeychainGetStatus.argtypes = [pointer, ct.POINTER(count)]
         security.SecKeychainSetUserInteractionAllowed.argtypes = [ct.c_ubyte]
         security.SecKeychainSetUserInteractionAllowed(0)  # A locked Keychain returns an error instead of holding the UI.
         core = ct.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
@@ -267,9 +287,15 @@ class Keychain:
         count, data, item = ct.c_uint32(), ct.c_void_p(), ct.c_void_p()
         status = security.SecKeychainFindGenericPassword(None, len(label), label, len(name), name,
                                                          ct.byref(count), ct.byref(data), ct.byref(item))
+        if status in (-25308, -25293, -25315):  # errSecInteractionNotAllowed, errSecAuthFailed, errSecInteractionRequired
+            # macOS gives an item to the program that saved it and to no other. One from before her Python changed is no sign-in
+            # any more: she is signed out, and the next one takes its place. (A locked Keychain is another thing: it opens again.)
+            state = ct.c_uint32()
+            if security.SecKeychainGetStatus(None, ct.byref(state)) == 0 and state.value & 1:  # kSecUnlockStateStatus
+                status = security.SecKeychainFindGenericPassword(None, len(label), label, len(name), name, None, None, ct.byref(item))
         try:
             if status not in (0, -25300):  # errSecItemNotFound
-                raise Unavailable("Viventium AI could not read its ChatGPT item in Keychain")
+                raise KeychainShut("Viventium AI could not read its ChatGPT item in Keychain", status=status)
             yield security, item, ct.string_at(data, count.value) if data else None
         finally:
             if data:
@@ -283,15 +309,17 @@ class Keychain:
 
     def put(self, account, value):
         content = json.dumps(value, separators=(",", ":")).encode()
-        with self._find(account) as (security, item, _):
-            if item:
+        with self._find(account) as (security, item, kept):
+            if item and kept is None:
+                security.SecKeychainItemDelete(item)
+            if item and kept is not None:
                 status = security.SecKeychainItemModifyAttributesAndData(item, None, len(content), content)
             else:
                 service, name = ITEM.encode(), account.encode()
                 status = security.SecKeychainAddGenericPassword(None, len(service), service, len(name), name,
                                                                 len(content), content, None)
             if status:
-                raise Unavailable("Viventium AI could not update its ChatGPT item in Keychain")
+                raise KeychainSave("Viventium AI could not save its ChatGPT sign-in", status=status)
 
 
 def _credentials(reply, before=None):
@@ -342,7 +370,7 @@ class Connection:
                     break
                 except BlockingIOError:
                     if time.monotonic() >= until:
-                        raise Unavailable("Viventium AI's ChatGPT connection is busy") from None
+                        raise Busy("Viventium AI's ChatGPT connection is busy") from None
                     time.sleep(0.03)
             data = self._read()
             before = json.dumps(data, sort_keys=True)
@@ -400,6 +428,7 @@ class Connection:
                 if account is not None and account not in data.get("accounts", []):
                     raise SignInError("This ChatGPT registration is unknown")
                 known = self._get(account)
+                account = account if known else None  # (its entry is gone, or another Python's: a new registration)
                 host = data.setdefault("host", f"urn:uuid:{uuid.uuid4()}")
                 fcntl.flock(owner, fcntl.LOCK_SH)
                 data.update(pending=state, pending_until=time.time() + wait, pending_launch="starting")
@@ -428,25 +457,34 @@ class Connection:
                 data.pop("pending_until", None)
                 data.pop("pending_launch", None)
 
+    def reopen(self):
+        """The page of the sign-in that waits was closed or lost: the program that waits for it opens the same one again."""
+        with self._locked() as data:
+            if data.get("pending_launch") == "open" and self.pending(data):  # (else its first page is on its way, or it ended)
+                data["pending_launch"] = "again"
+
     def login(self, account=None, *, show=webbrowser.open, wait=300, consent=False,
               callback_allowed=None, exclusive=False):
         with self.begin(account, wait=wait, consent=consent,
                         callback_allowed=callback_allowed, exclusive=exclusive) as attempt:
-            try:
-                opened = show(attempt.url)
-            except (OSError, webbrowser.Error, subprocess.SubprocessError):
-                opened = False
-            if opened is False:  # A handoff that supplies its own page can return None.
-                attempt.done = True
-                attempt.error = BrowserError("browser_failed", "Could not open the browser for ChatGPT sign-in")
-            elif not attempt.done:
-                with self._locked() as data:
-                    if data.get("pending") == attempt.state:
-                        data["pending_launch"] = "open"
             while not attempt.done and time.monotonic() < attempt.until:
-                if self._read().get("pending") != attempt.state:
+                record = self._read()
+                if record.get("pending") != attempt.state:
                     raise BrowserError("cancelled", "ChatGPT sign-in was cancelled")
-                attempt.server.handle_request()
+                if (launch := record.get("pending_launch")) == "open":
+                    attempt.server.handle_request()
+                    continue
+                try:
+                    opened = show(attempt.url)
+                except (OSError, webbrowser.Error, subprocess.SubprocessError):
+                    opened = False
+                if opened is False and launch == "starting":  # A handoff that supplies its own page can return None.
+                    attempt.done = True
+                    attempt.error = BrowserError("browser_failed", "Could not open the browser for ChatGPT sign-in")
+                elif not attempt.done:  # (one that does not open again: the page before it may still be approved)
+                    with self._locked() as data:
+                        if data.get("pending") == attempt.state:
+                            data["pending_launch"] = "open"
             if attempt.result is None:
                 with self._locked() as data:
                     if data.get("pending") == attempt.state:
@@ -629,7 +667,8 @@ class Connection:
         elif state == "connected" and kept.get("access_refused"):
             state = "unauthorized"
         catalog = data.get("catalog", {})
-        return {"account": account, "state": state,
+        used_up = state == "connected" and self._used_up(data, kept)
+        return {"account": account, "state": state, **({"used_up": True} if used_up else {}),
                 "email": kept.get("email"), "name": kept.get("name"),
                 "models": catalog.get("models") if catalog.get("session") == kept.get("session") else None,
                 "usage": USAGE, "last": data.get("last"), **({"codex_off": True} if data.get("codex_off") else {}),
@@ -700,6 +739,13 @@ class Connection:
         if using and (account, kept["session"]) != (using.account, using.session):
             raise NotSignedIn("account_changed")
         return account, kept
+
+    def _used_up(self, data, kept):
+        """Whether the limit this account met last still stands, for the page to say, though it may be asked again: its pause
+        (pause) is over long before a plan has something left. Only where its provider named no time: it stands until the plan
+        answers (answered), USAGE_REST from when it was last met at most. A named time is the pause itself (limits), and the
+        limit is over with it; how long the account is passed over after it (usage_limits) is _choice's alone."""
+        return (data.get("unnamed_limits") or {}).get(self._owner(kept), 0) > time.time()
 
     def _choice(self, data):
         """The registration her chat uses now: his choice (active: his latest act, a sign-in on the page or his switch of
@@ -811,6 +857,9 @@ class Connection:
             if not self._same(result, selected) or self.codex(off_too=off_too) != selected:
                 raise NotSignedIn("account_changed")
             limited = result["state"] == "limited"
+            if (selected.get("state") == "limited" and result.get("plan") == selected.get("plan") and not limited
+                    and result.get("allowance_read") is not True):  # (as codex_checked: how much is left was not read)
+                raise Limited("ChatGPT plan use is temporarily limited")
             with self._locked() as data:
                 current = data.get("codex") or {}
                 if self._codex_status(current) != selected:
@@ -875,17 +924,22 @@ class Connection:
             if seconds is None:
                 again = data.setdefault("limit_again", {})
                 seconds = again[owner] = min(PAUSE_MOST, again[owner] * 2) if owner in again else PAUSE_FIRST
+                data.setdefault("unnamed_limits", {})[owner] = time.time() + USAGE_REST  # (for the page: _used_up)
+            else:
+                data.get("unnamed_limits", {}).pop(owner, None)
             limits[owner] = max(limits.get(owner, 0), time.time() + max(1, seconds))
             if long:
                 rests = data.setdefault("usage_limits", {})
                 rests[owner] = max(rests.get(owner, 0), time.time() + max(seconds, USAGE_REST))
 
     def answered(self, grant: Authorization):
-        """The plan answered: a limit met next starts from PAUSE_FIRST again, and its usage limit is over."""
+        """The plan answered: a limit met next starts from PAUSE_FIRST again, and its usage limit is over. Not by an answer
+        that ends while the plan is paused: it was admitted before the limit was met (authorization), and says nothing of it."""
         with self._locked() as data:
             kept = self._get(grant.account)
-            if kept.get("session") == grant.session and kept.get("subject"):
-                for name in ("limit_again", "usage_limits"):
+            if (kept.get("session") == grant.session and kept.get("subject")
+                    and (data.get("limits") or {}).get(self._owner(kept), 0) <= time.time()):
+                for name in ("limit_again", "unnamed_limits", "usage_limits"):
                     if data.get(name):
                         data[name].pop(self._owner(kept), None)
 
@@ -1010,9 +1064,10 @@ class _Attempt:
             "grant_type": "authorization_code", "client_id": client, "code": code, "code_verifier": self.verifier,
             "redirect_uri": self.query["redirect_uri"], "resource": API}), until, Unopened)  # (its code counts once)
         _redact(*(reply.get(key) for key in ("id_token", "access_token", "refresh_token")))
-        if status != 200 or not isinstance(reply.get("id_token"), str):
-            raise SignInError(f"ChatGPT code exchange returned HTTP {status}" if status != 200
-                              else "ChatGPT code exchange did not return an ID token")
+        if status != 200:
+            raise SignInError(f"ChatGPT code exchange returned HTTP {status}", status=status)
+        if not isinstance(reply.get("id_token"), str):
+            raise SignInError("ChatGPT code exchange did not return an ID token")
         identity = self._through(lambda: _identity(reply["id_token"], client, self.query["nonce"]), until)
         subject = identity["sub"]
         if self.account and subject != self.known["subject"]:
@@ -1045,6 +1100,26 @@ class _Attempt:
             raise BrowserError("expired", "ChatGPT sign-in expired")
 
 
+def _told(error=None):
+    """What the browser's page says of a sign-in that did not finish: what happened, and the way on. The log has the rest."""
+    if isinstance(error, (KeychainShut, KeychainSave, Busy)):
+        return "The sign-in could not be saved on this Mac. Go back to Viventium AI and try again."
+    status = getattr(error, "status", None)
+    if status == 429:
+        return "ChatGPT had too many sign-in tries just now. Wait a few minutes, then try again in Viventium AI."
+    if status and status >= 500:
+        return "ChatGPT has a problem right now. Wait a few minutes, then try again in Viventium AI."
+    if status:
+        return "ChatGPT did not accept this sign-in. Go back to Viventium AI and try again."
+    if isinstance(error, Unavailable):
+        return "ChatGPT did not answer. Check your internet connection, then try again in Viventium AI."
+    if getattr(error, "reason", "") == "denied":
+        return "ChatGPT was not connected. You can try again in Viventium AI."
+    if error is None or getattr(error, "reason", "") == "expired":
+        return "This sign-in is no longer open. Go back to Viventium AI and try again."
+    return "The sign-in did not finish. Go back to Viventium AI and try again."
+
+
 class _Callback(BaseHTTPRequestHandler):
     def setup(self):
         self.request.settimeout(2)
@@ -1053,7 +1128,7 @@ class _Callback(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlsplit(self.path)
         attempt = self.server.attempt
-        status, message = 400, "This ChatGPT sign-in callback is invalid or expired."
+        status, message = 400, _told()
         if url.path == CALLBACK and self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}":
             try:
                 attempt.result = attempt.complete(url.query)
@@ -1061,10 +1136,11 @@ class _Callback(BaseHTTPRequestHandler):
             except SignInError as error:
                 if attempt.done:
                     attempt.error = error
-                    message = str(error)
+                    message = _told(error)
             except (ValueError, OSError):
                 if attempt.done:
                     attempt.error = SignInError("ChatGPT sign-in could not be saved")
+                    message = _told(attempt.error)
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")
         self.send_header("Cache-Control", "no-store")

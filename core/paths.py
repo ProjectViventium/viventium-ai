@@ -26,6 +26,12 @@ def data(relative, root=ROOT):
     return base.joinpath(*parts)
 
 
+def cached(name, root=ROOT):
+    """The big files of hers called NAME (a glob) that are here: in ~/.cache, else in her own folder, where vx (cached) puts what a
+    closed ~/.cache cannot take."""
+    return [found for base in (Path.home() / '.cache', data('cache', root)) for found in sorted(base.glob(name)) if os.access(found, os.R_OK)]
+
+
 def checkout_data(relative, root):
     """Safety inventory of another checkout, independent of this process's home and overrides."""
     return Path(root) / relative

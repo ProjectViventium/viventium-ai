@@ -57,6 +57,7 @@ export function picture(href: string | undefined, offered: Offered): boolean {
  *  answers {ids, pictures}. A page that sends nothing (one from before pictures) gets the plain list (call/agent.py
  *  FilesTold.answer). */
 export const ASK = JSON.stringify({ pictures: true });
+export const ASK_HISTORY = JSON.stringify({ pictures: true, history: true });
 
 /** Asks her agent for her whole set until it answers (her agent not in the room yet, or not answering yet: asked again
  *  `wait` ms later), at most `tries` times, while `here()`. True once it answered with her set. An answer in a shape this

@@ -3,16 +3,29 @@ ledger keeps (brain/prompts/ledger.json), by category, with the one really in fo
 own. A text edited on a page of its own (the ledger's edited_on: Scheduling for the routines, Subconscious for the
 cards) is read the way its reader reads it (core/routines.words, settings/subconscious.show) and names that page. When
 a saved text of his cannot be used (unreadable, not UTF-8, or one that would break what is given), its own place on the
-page says why (brain/prompts entries(): set_aside) and that the shipped text is used instead. Shown here, never changed
-here."""
+page says why (brain/prompts entries(): set_aside) and that the shipped text is used instead.
+
+Unlocked on the page, a text its reader takes through the ledger is changed in place (apply): the owner's own copy is
+kept in state/prompts/, beside the shipped file, which is never written; a reset takes that copy away."""
 from brain import prompts as ledger
 
 INSTEAD = "Viventium AI uses the original text instead."
+ELSEWHERE = "This text was changed somewhere else meanwhile. Keep typing to use yours."
+ELSEWHERE_RESET = "This text was changed somewhere else meanwhile. Press again to go back to the original."
 
 
-def _why(set_aside: str) -> str:
-    """The reason alone (the page says what is used instead, in its own line)."""
-    return set_aside.removesuffix("Using the shipped text.").strip()
+def _editable(entry: dict) -> bool:
+    """Changed on this page: its reader takes it through the ledger (the others are changed on a page of their own, or
+    are answered or filled in by code that reads the shipped file)."""
+    return bool(entry.get("through_ledger"))
+
+
+def _mine(prompt_id: str) -> str:
+    """The owner's own words that are set aside, shown in the field to mend ("" when nothing of them can be read)."""
+    try:
+        return ledger._yours(prompt_id).read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
 
 
 def _routine(entry: dict) -> tuple[str, str]:
@@ -52,7 +65,11 @@ def show() -> dict:
     for entry in ledger.entries():
         item = {"id": entry["id"], "title": entry["title"], "category": entry["category"], "about": entry["about"],
                 "text": entry.get("text", ""), "file": entry.get("file", ""), "yours": bool(entry.get("yours")),
-                "set_aside": _why(entry.get("set_aside", "")), "edited_on": "", "edited_at": ""}
+                "set_aside": entry.get("set_aside", ""), "edited_on": "", "edited_at": "",
+                # (the revision a change was made from; the original, while theirs is in use: a reset shows it at once)
+                "editable": _editable(entry), "revision": entry.get("revision", ""),
+                "original": entry["shipped"] if entry.get("yours") and _editable(entry) else "",
+                "mine": _mine(entry["id"]) if entry.get("set_aside") else ""}
         if (page := EDITED.get(entry.get("edited_on", ""))) is not None:  # (read as its own reader reads it)
             now, shipped = page[1](entry)
             item.update(text=now, yours=" ".join(now.split()) != " ".join(shipped.split()), set_aside="",
@@ -68,4 +85,26 @@ def show() -> dict:
 
 
 def apply(change: dict) -> dict:
-    return {"ok": False, "why": "These texts are shown here, not changed here."}
+    """One text: {"keep": {"id", "text", "from"}} keeps the owner's words from the next turn, or {"reset": {"id", "from"}}
+    brings the original back. `from` is the revision the words were made from: a text changed elsewhere since is not
+    written over unseen. Refused, nothing is written, and the page keeps the words in the field with the reason."""
+    want = change.get("keep") or change.get("reset")
+    prompt_id = want.get("id") if isinstance(want, dict) else None
+    found = next((e for e in ledger._ledger()["prompts"] if e["id"] == prompt_id), None)
+    if found is None or not _editable(found) or len(change) != 1:
+        return {"ok": False, "why": "This text is not changed here."}
+    try:
+        words, was = "", want.get("from")
+        if "keep" in change:
+            words = want.get("text")
+            if not isinstance(words, str) or not words.strip():  # (never a reset: the ledger would take it as one)
+                raise ValueError("An empty text cannot be used.")
+        if was != ledger.revision(prompt_id):
+            # (told of it, with how it is now: typing on, or the next press, starts from there)
+            return {"ok": False, "why": ELSEWHERE if "keep" in change else ELSEWHERE_RESET, "state": show()}
+        ledger.save(prompt_id, words, was)
+    except ValueError as why:
+        return {"ok": False, "why": str(why)}
+    except OSError:
+        return {"ok": False, "why": "That could not be saved."}
+    return {"ok": True, "state": show()}

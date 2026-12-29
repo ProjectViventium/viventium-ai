@@ -1,4 +1,4 @@
-import type { Settings } from '@/app/settings/lib/api';
+import type { Account, Settings } from '@/app/settings/lib/api';
 
 export type ConversationMind = {
   label: string;
@@ -14,6 +14,22 @@ export const PLAN_TROUBLE: Record<string, string> = {
   refused: 'Plan refused',
   sign_in: 'Sign in again',
 };
+// A key at its limit, as its line in Accounts says it.
+export const KEY_LIMIT = 'Limit reached';
+
+/** How the sign-in or key chat uses was last found, as far as chat meets it. What only the voice found of a key is no
+ * trouble of chat, nor is a limit where another sign-in they added to the same plan has room (chat goes on with that one,
+ * and Accounts says Connected). */
+export function chatState(account: Account, line: 'key' | 'mind' | 'plan'): string {
+  const state = account[line]?.state ?? '';
+  const passed =
+    line === 'key'
+      ? account.key.by === 'voice'
+      : line === 'plan' &&
+        state === 'limited' &&
+        account.plan?.accounts?.some((x) => x.status === 'ready' && x.use && !x.state);
+  return passed ? '' : state;
+}
 
 // A local settings read can fail briefly while the app starts. A denied request must stay closed.
 export async function conversationSettings(response: Response): Promise<Settings | null> {
@@ -75,23 +91,34 @@ export function conversationMind(
   let again = {};
   if (mind.where === 'plan' && !mind.needs && account) {
     // Chat and background work can share a provider but use different subscriptions.
-    const row = mind.connection ? account[mind.connection] : (account.mind ?? account.plan);
+    const line = mind.connection || (account.mind ? 'mind' : 'plan');
+    const row = account[line];
+    const state = chatState(account, line);
     if (row && 'checking' in row && row.checking) {
       if (!row.on) return { label: 'Checking plan…', detail: configured, state: 'pending' };
       // (on as last known: it keeps its name while it is asked again, never a word that comes and goes in a talk)
       again = { again: true };
     }
-    if (row && (!row.on || !row.use || (row.state && row.state !== 'connected'))) {
+    if (row && (!row.on || !row.use || (state && state !== 'connected'))) {
       return {
-        label: PLAN_TROUBLE[row.state ?? ''] ?? 'Check connection',
+        label: PLAN_TROUBLE[state] ?? 'Check connection',
         detail: configured,
         state: 'connection',
-        ...(PLAN_TROUBLE[row.state ?? ''] ? { accounts: true } : {}),
+        ...(PLAN_TROUBLE[state] ? { accounts: true } : {}),
         ...again,
       };
     }
   }
-  if (mind.where === 'key' && account?.key?.state === 'refused') {
+  const key = mind.where === 'key' && account?.key ? chatState(account, 'key') : '';
+  if (key === 'limited') {
+    return {
+      label: KEY_LIMIT,
+      detail: configured,
+      state: 'connection',
+      accounts: true,
+    };
+  }
+  if (key === 'refused' || (key === 'sign_in' && !mind.needs)) {
     return {
       label: 'Check connection',
       detail: configured + ' · Key refused',
@@ -108,11 +135,12 @@ export function conversationMind(
   };
 }
 
-// Only Auto follows the conversation. A size somebody chose stays, whatever is said. On the Mac it is chosen in Settings,
-// under Soulface; a tap on the small face keeps it large.
-export type FaceSize = 'auto' | 'large' | 'small';
+// Only Auto follows the conversation. A tap on the small face keeps it large.
+const sizes = ['auto', 'small', 'medium', 'large'] as const;
+export type FaceSize = (typeof sizes)[number];
+export const faceSizes = sizes.map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) }));
 export function faceSize(value: string | null): FaceSize {
-  return value === 'large' || value === 'small' ? value : 'auto';
+  return sizes.find((id) => id === value) ?? 'auto';
 }
 const sizeKey = 'viventium.conversation.size';
 const sizeSaid = 'viventium:face-size';

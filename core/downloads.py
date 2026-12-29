@@ -1,5 +1,6 @@
 """The few downloads outside package locks. Check bytes before publishing or executing them."""
 import argparse
+import contextlib
 import email.utils
 import errno
 import fcntl
@@ -20,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -73,9 +75,10 @@ def shared_file(spec, name, proof):
     for root in shared_caches():
         cache = root / ("models--" + spec["repo"].replace("/", "--"))
         candidates = [cache / "snapshots" / spec["revision"] / name]
-        candidates.extend(sorted((cache / "snapshots").glob("*/" + name)))
-        candidates.extend(cache / "blobs" / proof[k] for k in ("sha256", "git") if k in proof)
-        candidates.extend(sorted((cache / "blobs").glob("*")))
+        with contextlib.suppress(OSError):  # (a sudo once can have closed ~/.cache to the person, to look into as well: nothing is shared then)
+            candidates.extend(sorted((cache / "snapshots").glob("*/" + name)))
+            candidates.extend(cache / "blobs" / proof[k] for k in ("sha256", "git") if k in proof)
+            candidates.extend(sorted((cache / "blobs").glob("*")))
         for candidate in candidates:
             try:
                 source = candidate.resolve(strict=True)
@@ -287,7 +290,12 @@ def room(part):
     return ROOM_NEEDED if part in NEEDED else ROOM
 
 
+ASKED = ""  # the server asked last: what a refusal's line in the log names
+
+
 def receive(partial, url, spec, *, resume=True, keep=ROOM):
+    global ASKED
+    ASKED = urllib.parse.urlsplit(url).hostname
     offset = partial.stat().st_size if resume and partial.exists() else 0
     request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
     try:
@@ -335,6 +343,10 @@ def receive(partial, url, spec, *, resume=True, keep=ROOM):
         elif error.code not in RETRY_HTTP or (error.headers and error.headers.get("Retry-After")):
             raise
         raise RetryDownload(f"Download interrupted (HTTP {error.code})") from error
+    finally:
+        # urllib records the next request before connecting, even when that connection never answers.
+        if redirects := getattr(request, "redirect_dict", None):
+            ASKED = urllib.parse.urlsplit(next(reversed(redirects))).hostname
     if not matches(partial, spec):
         if size is not None and partial.stat().st_size < size:
             if response.status == 200 and response.chunked:
@@ -502,16 +514,24 @@ def harness_ready(name, *, full=False):
         proof = json.loads((folder / ".verified.json").read_text())
         pin = MANIFEST["harnesses"][name]
         return (proof["pin"] == pin["platforms"][platform.machine()] and proof["stat"] == files(folder, hashes=False)
-                and (not full or proof["files"] == files(folder))
+                and (not (full or data("logs/.programs-missing", ROOT).exists()) or proof["files"] == files(folder))
                 and (folder / proof["binary"]).is_file()
                 and (ROOT / "tools/harnesses/bin" / name).resolve() == (folder / proof["binary"]).resolve())
     except (OSError, ValueError, KeyError):
         return False
 
 
-def shared_tool(name):
+def shared_tool(name, *, checking=False):
     found = shutil.which(name)
     if found and not Path(found).resolve().is_relative_to((ROOT / "tools").resolve()):
+        if not checking and data("logs/.programs-missing", ROOT).exists():
+            tried = home() / f"shared-{name}.json"
+            try:
+                proof = json.loads(tried.read_text())
+                if proof["path"] != found or not proof["version"] or Path(found).stat().st_mtime_ns > tried.stat().st_mtime_ns:
+                    return ""
+            except (OSError, ValueError, KeyError, TypeError):
+                return ""
         return found
     return ""
 
@@ -544,6 +564,14 @@ def older_codex(version):
     return len(parts) == 2 and parts < (0, 179)
 
 
+def version_for_her(name, program):
+    """tool_version, "" too for a Claude Code from before --safe-mode, the youngest option she gives it: ours goes beside it."""
+    version = tool_version(program)
+    parts = version.split(" ")[0].split(".")
+    old = name == "claude" and len(parts) == 3 and all(p.isdigit() for p in parts) and tuple(map(int, parts)) < (2, 1, 169)
+    return "" if old else version
+
+
 def preferred_names():
     """The only allowed overrides point to this release's own verified worker commands."""
     directory = ROOT / "tools/harnesses/preferred"
@@ -557,14 +585,14 @@ def preferred_names():
 
 
 def harness(name):
-    shared = shared_tool(name)
+    shared = shared_tool(name, checking=True)
     private = ROOT / "tools/harnesses"
     # Only the broken tool may take precedence over a shared one. A healthy sibling keeps its own path.
     preferred = private / "preferred" / name
     target = Path("..") / "bin" / name
     preferred_names()
     if shared:
-        version = tool_version(shared)
+        version = version_for_her(name, shared)
         if version:
             if preferred.is_symlink() and preferred.readlink() == target:
                 preferred.unlink()
@@ -577,9 +605,11 @@ def harness(name):
                 except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException):
                     print("The Codex chat helper is unavailable. Other chat connections still work.", file=sys.stderr)
             return
+        (home() / f"shared-{name}.json").unlink(missing_ok=True)
     install_harness(name)
     if shared or preferred.is_symlink():
         if not tool_version(private / "bin" / name):
+            (private / name / ".verified.json").unlink(missing_ok=True)
             raise ToolUnavailable(f"{name} could not report its version")
         if shared and not preferred.is_symlink():
             preferred.parent.mkdir(exist_ok=True)
@@ -650,6 +680,13 @@ def xperfect_proof(root=ROOT, pin=None):
     return proof
 
 
+def git_here():
+    """Whether git is really on this Mac: without Apple's developer tools, theirs only opens the window that installs them."""
+    found = shutil.which("git")
+    return bool(found) and (found != "/usr/bin/git" or
+                            not subprocess.run(["/usr/bin/xcode-select", "-p"], capture_output=True).returncode)
+
+
 def xperfect_check(root=ROOT, pin=None):
     proof = xperfect_proof(root, pin)
     xp = root / "brain/xperfect"
@@ -659,16 +696,18 @@ def xperfect_check(root=ROOT, pin=None):
             raise ValueError(f"The Workers' files did not verify: {name}")
     # The source check also rejects unexpected code. Runtime outputs are excluded by the upstream ignore rules.
     unexpected = set(files(xp)) - set(proof["files"])
-    unexpected = {p for p in unexpected if not any(part in {".git", ".venv", "__pycache__"} for part in Path(p).parts)}
-    if unexpected:
+    # (its own build leaves *.egg-info, and Finder .DS_Store: those rules name both, and no git is asked about them)
+    unexpected = {p for p in unexpected if not any(part in {".git", ".venv", "__pycache__", ".DS_Store"} or part.endswith(".egg-info")
+                                                   for part in Path(p).parts)}
+    if unexpected and git_here():
         with tempfile.TemporaryDirectory(prefix="vx-ignore-") as temp:
             subprocess.run(["git", "init", "-q", temp], check=True, capture_output=True)
             ignored = subprocess.run(["git", "--git-dir=" + temp + "/.git", "--work-tree=" + str(xp),
                                       "-c", "core.excludesFile=/dev/null", "check-ignore", "--no-index", "--stdin"],
                                      cwd=xp, input="\n".join(sorted(unexpected)) + "\n", capture_output=True, text=True)
         unexpected -= set(ignored.stdout.splitlines())
-        if unexpected:
-            raise ValueError("Unexpected Workers' files: " + ", ".join(sorted(unexpected)[:3]))
+    if unexpected:
+        raise ValueError("Unexpected Workers' files: " + ", ".join(sorted(unexpected)[:3]))
     if (xp / ".git").exists():
         def git(*args):
             return subprocess.run(["git", "--no-optional-locks", "-C", str(xp), *args], capture_output=True)
@@ -716,7 +755,8 @@ def refusal(error, *, report, background=None):
 
 
 def main():
-    global HELD_UP
+    global HELD_UP, ASKED
+    ASKED = ""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("part", choices=("voice", "first-voice", "hearing", "ears", "harnesses", "preferred", "claude", "codex", "xperfect", "upgrade-report"))
     parser.add_argument("--check", action="store_true")
@@ -746,10 +786,13 @@ def main():
             for name in (("claude", "codex") if args.part == "harnesses" else (args.part,)):
                 if args.check:
                     shared = shared_tool(name)
-                    if shared and not tool_version(shared):
+                    if shared and not version_for_her(name, shared):
+                        (home() / f"shared-{name}.json").unlink(missing_ok=True)
                         raise ToolUnavailable(f"{name} could not report its version")
-                    if not shared and not harness_ready(name, full=True):
-                        raise ValueError(f"{name} did not verify")
+                    if not shared:
+                        found = shutil.which(name)
+                        if not harness_ready(name, full=True) or (found and not (ROOT / "tools/harnesses/bin" / name).samefile(found)):
+                            raise ValueError(f"{name} did not verify")
                 else:
                     harness(name)
         else:
@@ -770,11 +813,13 @@ def main():
     except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException, subprocess.SubprocessError) as error:
         if args.part == "voice" and args.prepare:
             voice_status("failed")
+        server = ASKED or "the download service"
         if isinstance(error, DownloadStalled):
-            print(f"  {error}", file=sys.stderr)
+            print(f"  The download kept stopping at the same point ({server}).", file=sys.stderr)
             return 79
         if isinstance(error, ssl.SSLCertVerificationError):
-            print("  Could not verify the download service.", file=sys.stderr)
+            code = getattr(error, "verify_code", None)
+            print(f"  Could not verify {server}" + (f" (certificate {code})" if isinstance(code, int) else ""), file=sys.stderr)
             return 80
         if isinstance(error, DownloadSpace) or (isinstance(error, OSError) and error.errno == errno.ENOSPC):
             print(f"  Keep at least {room(args.part)} GB free to download.", file=sys.stderr)
@@ -784,16 +829,22 @@ def main():
                 or (isinstance(error, PermissionError) and error.filename is not None)):
             print("  Could not save a setup file.", file=sys.stderr)
             return 74
+        if isinstance(error, RetryDownload) and isinstance(error.__cause__, urllib.error.HTTPError):
+            error = error.__cause__
         if isinstance(error, urllib.error.HTTPError):
-            print(f"  Download stopped (HTTP {error.code}).", file=sys.stderr)
+            server = urllib.parse.urlsplit(error.url).hostname or server
+            print(f"  Download stopped at {server} (HTTP {error.code}).", file=sys.stderr)
             return refusal(error, report=not args.check, background=background)
         if isinstance(error, (ToolUnavailable, Unverified)):
-            print(f"  {error}", file=sys.stderr)
+            print(f"  {args.part} did not verify" + (f" ({ASKED})" if ASKED else ""), file=sys.stderr)
             return 78 if isinstance(error, ToolUnavailable) else 65
         repair = ("Keep this copy and install a fresh copy of Viventium AI." if args.part == "xperfect" else
                   "Run ./vx up again to repair it.")
         print(f"  {args.part} is not ready. {repair}", file=sys.stderr)
-        print(f"  Detail: {error}", file=sys.stderr)
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        number = getattr(cause, "errno", None)
+        print(f"  {type(cause).__name__}" + (f" at {ASKED}" if ASKED else "")
+              + (f" ({number})" if isinstance(number, int) else ""), file=sys.stderr)
         return 1
     return 0
 

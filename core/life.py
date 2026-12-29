@@ -35,6 +35,7 @@ import threading
 import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
+from itertools import islice
 from pathlib import Path
 
 from core.paths import data
@@ -210,6 +211,8 @@ def _whole(entry) -> bool:
         return False
     if entry["kind"] == "undo":
         return isinstance(entry.get("of"), str) and bool(entry["of"])
+    if "edit" in entry and (entry["kind"] != "correct" or entry["edit"] is not True):
+        return False
     if not all(isinstance(entry.get(k, []), list) for k in ("passages", "messages", "rows")):
         return False
     if not all(isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"] and isinstance(p.get("text"), str)
@@ -388,15 +391,24 @@ _CHANGES: dict = {}
 class RowChanges(list):
     """One validated index per record/list version, shared by every message in a refresh."""
     def __init__(self, changes, record, every=None):
-        super().__init__(changes)
-        self.record, self.by_row, self.named = record, {}, set()
+        # A chat edit is a correction to one row only. It must never become standing instructions
+        # for unrelated memories. Keep the same record lock, revision, digest and forget handling.
+        super().__init__(c for c in changes if not c.get("edit"))
+        self.record, self.by_row, self.named, self.edits = record, {}, set(), {}
         active = {id(change) for change in changes}
         for change in changes if every is None else every:
             named = {ref["row"] for ref in change.get("messages", []) + change.get("rows", []) if self.matches(ref)}
             self.named.update(named)
             if id(change) in active:
                 for row in named:
-                    self.by_row.setdefault(row, []).append(change)
+                    if change.get("edit"):
+                        self.edits[row] = change
+                    else:
+                        self.by_row.setdefault(row, []).append(change)
+
+    @functools.cached_property
+    def telegram_files(self):
+        return [ref for row in self.record if row and _from_telegram(row) for ref in row.get("files") or []]
 
     def matches(self, ref):
         return (_row_ref(ref) and ref["row"] <= len(self.record) and self.record[ref["row"] - 1]
@@ -647,6 +659,8 @@ def _record_rows(path: Path) -> list[dict | None]:
             rows.append({**row, "digest": hashlib.sha256(raw).hexdigest()} if isinstance(row, dict) else None)
             if rows[-1] and rows[-1].get("item"):
                 items[str(rows[-1]["item"])] = len(rows)
+                if rows[-1].get("beside"):
+                    items[str(rows[-1]["beside"])] = len(rows)
     _RECORD.update(path=str(path), key=key, rows=rows, items=items)
     return rows
 
@@ -708,7 +722,8 @@ def row_now(row: int, text: str | None = None, changes: list[dict] | None = None
     text = str(source.get("text") or "") if text is None and source else text
     if text is None:
         return ""
-    out = text
+    edit = changes.edits.get(row)
+    out = edit["said"] if edit else text
     for change in changes.by_row.get(row, []):
         if change["kind"] != "forget":
             continue
@@ -756,7 +771,10 @@ def _asked(words) -> re.Pattern:
     return memory.word_pattern(list(words))
 
 
-def _around(line: str, room: int, around: re.Pattern) -> str:
+Around = re.Pattern | tuple[re.Pattern, frozenset[str]]  # all words, optionally with the supplied words first
+
+
+def _around(line: str, room: int, around: Around) -> str:
     """cut's stretch around the asked words ("" when none of them stands past what is kept whole)."""
     from core import memory
     m = ANNOTATION.match(line)
@@ -765,30 +783,55 @@ def _around(line: str, room: int, around: re.Pattern) -> str:
     width = room - keep - 2  # (room for the two "…")
     if width < 40 or not body:
         return ""
-    folded, at = [], []  # (folded text, and each folded character's place in the line: folding may change lengths)
-    for i, c in enumerate(body):
-        f = memory._fold(c)
-        folded.append(f)
-        at += [i] * len(f)
-    hits = [(at[h.start()], at[h.end() - 1] + 1, h.group(1)) for h in around.finditer("".join(folded)) if h.group(1)]
+    if body.isascii():  # Folding keeps every position, even for a long pasted word.
+        folded, at = [memory._fold(body)], range(len(body))
+    else:
+        folded, at = [], []  # (folded text, and each folded character's place in the line: folding may change lengths)
+        for i, c in enumerate(body):
+            f = memory._fold(c)
+            folded.append(f)
+            at += [i] * len(f)
+    pattern, exact = around if isinstance(around, tuple) else (around, frozenset())
+    hits = [(at[h.start()], at[h.end() - 1] + 1, h.group(1)) for h in pattern.finditer("".join(folded)) if h.group(1)]
     if not hits:
         return ""
-    best = None
-    for first, _, _ in hits:
-        start = max(0, first - AROUND_LEAD)
-        held = {w for a, b, w in hits if a >= start and b <= start + width}
-        if best is None or len(held) > best[0]:
-            best = (len(held), start)
-    start = best[1]
-    if start:  # (begun at a word's start)
-        space = body.rfind(" ", 0, start + 1)
-        start = space + 1 if space >= 0 and start - space < AROUND_LEAD else start
-    if len(body) - start < width:  # (near its end: as much before it as fits)
-        start = max(0, len(body) - width)
-        space = body.find(" ", start)
-        start = space + 1 if start and 0 <= space < start + AROUND_LEAD else start
-    part = body[start:start + width].rstrip()
-    return line[:keep] + ("…" if start else "") + part + ("…" if start + width < len(body) else "")
+
+    def stretch(hits: list, width: int) -> tuple[int, set[str]]:
+        """Where the best stretch of `width` characters begins, and the asked words in it."""
+        best, held = None, Counter()
+        left = right = 0
+        for first, _, _ in hits:
+            start = max(0, first - AROUND_LEAD)
+            while right < len(hits) and hits[right][1] <= start + width:
+                held[hits[right][2]] += 1
+                right += 1
+            while left < right and hits[left][0] < start:
+                word = hits[left][2]
+                held[word] -= 1
+                if not held[word]:
+                    del held[word]
+                left += 1
+            score = len(exact.intersection(held)), len(held)
+            if best is None or score > best[0]:
+                best = (score, start, set(held))
+        return best[1:]
+
+    def shown(start: int, width: int) -> str:
+        if start:  # (begun at a word's start)
+            space = body.rfind(" ", 0, start + 1)
+            start = space + 1 if space >= 0 and start - space < AROUND_LEAD else start
+        if len(body) - start < width:  # (near its end: as much before it as fits)
+            start = max(0, len(body) - width)
+            space = body.find(" ", start)
+            start = space + 1 if start and 0 <= space < start + AROUND_LEAD else start
+        part = body[start:start + width].rstrip()
+        return ("…" if start else "") + part + ("…" if start + width < len(body) else "")
+    start, said = stretch(hits, width)
+    others = [hit for hit in hits if hit[2] not in exact]
+    if said and said <= exact and others and (half := (width - 3) // 2) >= 40:  # Show both if only the supplied words fit.
+        starts = stretch([hit for hit in hits if hit[2] in exact], half)[0], stretch(others, half)[0]
+        return line[:keep] + " ".join(shown(at, half) for at in sorted(starts))
+    return line[:keep] + shown(start, width)
 
 
 def tagged(line: str, fix: dict) -> str:
@@ -802,7 +845,7 @@ LIST_LEAD = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)?")
 AROUND_LEAD = 30  # characters shown before the first asked word, when a long line is shown around what matched
 
 
-def cut(line: str, room: int, around: re.Pattern | None = None) -> str:
+def cut(line: str, room: int, around: Around | None = None) -> str:
     """A line within `room` characters, its correction and its left-out mark whole whatever the room. around (her
     search: the asked words, as core/memory.word_pattern makes them, over folded text): a longer line is shown around
     what matched, not from its start: the stretch that holds the most different asked words, from a word's start a
@@ -972,6 +1015,29 @@ def summary_stretch(rel: str) -> list[dict]:
             if 0 < n <= len(record) and record[n - 1]]
 
 
+def _from_telegram(row: dict) -> bool:
+    return row.get("channel") == "telegram" and row.get("role") == "user"
+
+
+def visible_files(row: dict, changes: list[dict] | None = None, *, text: str | None = None) -> dict:
+    """Hide recordings with withdrawn words and files whose source messages no longer stand."""
+    if row.get("note") and text is not None and text != row.get("text"):
+        if "items" not in row["note"]:
+            return {k: v for k, v in row.items() if k not in ("note", "files", "meant")}
+        row = {k: v for k, v in row.items() if k != "note"}  # (files sent beside a GIF stay, as without one: only its replay goes)
+    incoming = row.get("files") if _from_telegram(row) else None
+    if not incoming and not row.get("meant"):
+        return row
+    from core import attachments
+    if incoming:
+        row = {**row, "files": [ref for ref in incoming if attachments.still_kept(ref)]}
+    if row.get("meant"):
+        now = in_force() if changes is None else row_changes(changes)
+        row = {**row, "meant": [ref for ref in row["meant"] if now.matches(ref)
+                                and row_now(ref["row"], changes=now).strip() and attachments.still_kept(ref)]}
+    return row
+
+
 def current_rows(rows: list[dict], keep_gone: bool = False) -> list[dict]:
     """Conversation messages (the record's rows, each carrying its row number "row") as they stand now, by their rows
     alone (row_now). A message left out is dropped, or with keep_gone kept as a placeholder that still carries its row
@@ -986,10 +1052,10 @@ def current_rows(rows: list[dict], keep_gone: bool = False) -> list[dict]:
         stale = row.get("digest") and not changes.matches(row)
         text = "" if stale else row_now(int(row["row"]), str(row.get("text") or ""), changes)
         if text.strip():
-            out.append({**row, "text": text, **({"own": list(filter(None, [own_now(int(row["row"]), changes)]))}
+            out.append({**visible_files(row, changes, text=text), "text": text, **({"own": list(filter(None, [own_now(int(row["row"]), changes)]))}
                                                  if "own" in row else {})})
         elif keep_gone:
-            out.append({**{k: v for k, v in row.items() if k not in ("files", "whole", "own")},
+            out.append({**{k: v for k, v in row.items() if k not in ("files", "meant", "whole", "own", "note")},
                         "text": LEFT_OUT, "left_out": True})
     return out
 
@@ -998,7 +1064,7 @@ LEFT_OUT = "(left out here: the user asked not to bring this back)"
 PART_LEFT_OUT = "(part of this line is left out: the user asked not to bring it back)"
 
 
-RECORD_FORM = "2"  # (the form of record_now's lines: a copy written in an earlier form is written again)
+RECORD_FORM = "6"  # (the form of record_now's lines: a copy written in an earlier form is written again)
 
 
 def record_now(whose: str = "") -> Path:
@@ -1018,6 +1084,9 @@ def record_now(whose: str = "") -> Path:
     stamp += ":%d:%d" % revision() + f":{RECORD_FORM}"
     mark = out.with_suffix(".stamp")
     changes = in_force()  # (Unreadable: no copy is offered at all, not even the one made before)
+    if changes.telegram_files:
+        from core import attachments
+        stamp += ":" + "".join("1" if attachments.still_kept(ref) else "0" for ref in changes.telegram_files)
     try:
         if mark.read_text() == stamp and out.exists():
             return out
@@ -1028,9 +1097,9 @@ def record_now(whose: str = "") -> Path:
         if row is None:
             out_lines.append(json.dumps({"text": ""}))  # (a line that cannot be read is not passed on)
             continue
-        text = row_now(n, str(row.get("text") or ""), changes) if changes else str(row.get("text") or "")
+        text = row_now(n, str(row.get("text") or ""), changes)
         # (never "own", their own pieces as first said: what was forgotten would stand there still. The text has its marks)
-        out_lines.append(json.dumps({**{k: v for k, v in row.items() if k != "own"}, "text": text} if text.strip() else {
+        out_lines.append(json.dumps({**{k: v for k, v in visible_files(row, changes, text=text).items() if k != "own"}, "text": text} if text.strip() else {
             **{k: row[k] for k in ("t", "role", "channel", "call_id") if k in row}, "text": ""}))
     from core import state
     temp = out.with_suffix(f".{os.getpid()}.tmp")
@@ -3975,12 +4044,17 @@ def bookkeeping(rel: str, number: int, line: str) -> bool:
     return kind_of(rel) == "summary" and 0 < number <= 14 and _META.match(line or "") is not None
 
 
-def _keywords(text: str) -> list[str]:
-    """Up to eight distinctive words to look for, a possessive dropped ("the garage's" is looked for as "garage": with
+Query = str | tuple[str, str]  # plain text, or (exact words, question)
+
+
+def _keywords(text: Query) -> list[str]:
+    """Up to eight distinctive words per field, a possessive dropped ("the garage's" is looked for as "garage": with
     its 's it matched no line and no message that says "the garage", and her look missed what he had said). A word of
     two letters is kept only when it is written in capitals in a text that is not all capitals (initials, a city, a
     field: "SF", "JD"), and it is looked for whole, never as a beginning
     (whole_word)."""
+    if isinstance(text, tuple):
+        return list(dict.fromkeys(_keywords(text[0]) + _keywords(text[1])))
     longer = [w for w in re.findall(r"[^\W\d_]{3,}", text)]  # (all capitals: every longer word in capitals; words
     shouting = bool(longer) and all(w.isupper() for w in longer)  # given alone, "JQ", are not a shouted sentence)
     words = []
@@ -3990,6 +4064,19 @@ def _keywords(text: str) -> list[str]:
         elif len(token) == 2 and not shouting and token.isalpha() and token.isupper():
             words.append(token.lower())
     return [w for w in dict.fromkeys(words) if len(w) >= 2 and w not in COMMON][:8]
+
+
+def _exact(query: Query) -> frozenset[str]:
+    """The supplied words, if any. Among matches on them, prefer the most words of the question too."""
+    return frozenset(_keywords(query[0])) if isinstance(query, tuple) else frozenset()
+
+
+def _ranked(hits, exact: frozenset[str]) -> list:
+    """Each hit is (matched words, tie breaker, result). Prefer the supplied words, then the question.
+    If nothing has all the supplied words, keep hits on the question alone too."""
+    ranked = sorted(hits, key=lambda h: (-len(exact & h[0]), -len(h[0]), h[1]))
+    complete = bool(exact and ranked) and exact <= ranked[0][0]
+    return [result for words, _, result in ranked if not complete or exact & words]
 
 
 def whole_word(word: str) -> bool:
@@ -4046,26 +4133,18 @@ def rg(args: list[str], *, issues: set[str] | None = None, wait: float | None = 
     return result.stdout
 
 
-def _lines(path: str, words, most: int, *, issues: set[str] | None = None, rarer: bool = False) -> list[tuple[int, str]]:
-    """The first `most` lines of a file holding the words, as ripgrep finds them. rarer (her recall's search of the
-    files): of its first LINES_WEIGHED such lines, the `most` that _best_lines chooses, as her index's half does."""
-    found = rg(["-i", "-n", "--max-count", str(LINES_WEIGHED if rarer else most), *rg_words(words), path],
-               issues=issues, errors="replace" if rarer else "strict").strip().splitlines()  # (one byte that is not
-    # UTF-8 in any of its LINES_WEIGHED lines would have lost the whole file)
+def _lines(path: str, words, most: int) -> list[tuple[int, str]]:
+    """The first `most` lines of a file holding the words, as ripgrep finds them."""
+    found = rg(["-i", "-n", "--max-count", str(most), *rg_words(words), path]).strip().splitlines()
     out = []
     for line in found:
         number, _, text = line.partition(":")
         if number.isdigit():
             out.append((int(number), text))
-    if not rarer:
-        return out
-    each = [rf"\b{re.escape(w.lower())}\b" if whole_word(w) else re.escape(w.lower()) for w in words]
-    pattern = re.compile("(" + "|".join(each) + ")")  # (ripgrep's -e patterns with -i, read again in each line it gave)
-    return _best_lines([(n, text, set(pattern.findall(text.lower()))) for n, text in out],
-                       _word_of(each, lambda form, part: re.fullmatch(part, form)), most)
+    return out
 
 
-LINES_WEIGHED = 200  # a file's lines holding the words that her recall's search of the files weighs, at most (its first)
+LINES_WEIGHED = 200  # a file's lines holding the words that her recall's search of the files weighs, at most
 
 
 def _word_of(each: list[str], fits) -> Callable[[str], int]:
@@ -4080,16 +4159,40 @@ def _word_of(each: list[str], fits) -> Callable[[str], int]:
     return word
 
 
-def _best_lines(held: list[tuple[int, str, set[str]]], word_of: Callable[[str], int], most: int) -> list[tuple[int, str]]:
+def _strongest(rows, most: int, exact: frozenset[str]) -> list:
+    """Give each supplied word and each word of the question a place before repeating the same match."""
+    best, leaders = [], {}
+    for hit, rarity in rows:
+        n, _, forms = hit
+        score = len(exact & forms), max(len(forms), 1), -rarity, -n, hit
+        if len(best) < most:
+            heapq.heappush(best, score)
+        else:
+            heapq.heappushpop(best, score)
+        if exact and most > 1:
+            for word in forms:
+                if word not in leaders or score > leaders[word]:
+                    leaders[word] = score
+    if leaders and len(best) == most:
+        # A line may lead for several words. Count it once, then fill any room in score order.
+        chosen = {s[-1][0]: s[-1] for s in sorted(leaders.values(), reverse=True)}
+        for score in sorted(best, reverse=True):
+            chosen.setdefault(score[-1][0], score[-1])
+        return list(chosen.values())[:most]
+    return [entry[-1] for entry in best]
+
+
+def _best_lines(held: list[tuple[int, str, set[str]]], word_of: Callable[[str], int], most: int,
+                exact: frozenset[str] = frozenset()) -> list[tuple[int, str]]:
     """Of a file's lines holding asked words, (number, text, the forms of the words it holds), the `most` shown, in the
-    file's own order: those holding the most different forms (as before); among lines that hold equally many, the one
+    file's own order: the most supplied words, then the most different forms; among ties, the one
     whose word this file says on the fewest of its lines first, then the earlier: a question's common word on many lines
     of a long list hid the one line with its rare word. Lines that tie on both keep the file's order."""
     said = [frozenset(map(word_of, forms)) or frozenset((-1,)) for _, _, forms in held]
     lines_with = Counter(word for words in said for word in words)
     rare = {words: min(lines_with[w] for w in words) for words in set(said)}  # (once for each set of words)
-    best = heapq.nsmallest(most, ((-max(len(forms), 1), rare[words], n, text) for (n, text, forms), words in zip(held, said)))
-    return sorted((n, text) for _, _, n, text in best)
+    best = _strongest(((hit, rare[words]) for hit, words in zip(held, said)), most, exact)
+    return sorted((n, text) for n, text, _ in best)
 
 
 LINE_ROOM = 240  # characters of one matched line in her per-turn note, its label counted within (its correction and its mark kept whole)
@@ -4098,7 +4201,7 @@ LABEL_ROOM = 120  # characters of the section label beside a line her recall's s
 
 
 def _current_lines(root: Path, path: Path, lines: list[tuple[int, str]], changes: list[dict],
-                   marked: bool = False, room: int = 0, around: re.Pattern | None = None,
+                   marked: bool = False, room: int = 0, around: Around | None = None,
                    label_room: int = LABEL_ROOM) -> list[tuple[int, str]]:
     """Matched lines as they stand now (the change list, by the passages it names), each with the section it sits
     under: in Light's summaries the section says whose words they are (what the user stated, what Viventium suggested,
@@ -4227,7 +4330,7 @@ def section_at(every: list[str], n: int, path: str = "", changes: list[dict] | N
     return ""
 
 
-def labelled(text: str, head: str, room: int = 0, around: re.Pattern | None = None, label_room: int = 0) -> str:
+def labelled(text: str, head: str, room: int = 0, around: Around | None = None, label_room: int = 0) -> str:
     """Keep a section label with its passage, counting the label within the passage's room. around: as cut.
     label_room (the lines her searches show): the label beside the line in a room of its own, cut at its end when
     longer, and the line its whole room (recorded: counted within 240, the label took up to half of it, and 13 of 25
@@ -4286,11 +4389,11 @@ def path_words(rel: str) -> str:
     return "" if kind_of(rel) == "summary" or not rel.endswith(TEXT) else re.sub(r"[\W_]+", " ", rel)
 
 
-def _named(rel: str, words: list[str]) -> set[str]:
+def _named(rel: str, patterns: dict[str, re.Pattern]) -> set[str]:
     """The asked words a note's own path holds (path_words)."""
     from core import memory
     text = memory._fold(path_words(rel))
-    return {w for w in words if text and memory.word_pattern([w]).search(text)} if text else set()
+    return {w for w, pattern in patterns.items() if pattern.search(text)} if text else set()
 
 
 RECORDS = ("original", "summary", "history")  # what was said or received, a file for each time: many, about anything
@@ -4314,13 +4417,13 @@ def _with_room(ranked: Iterable[str], shown: list) -> Iterator[str]:
     yield from later
 
 
-def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, ...] = (),
+def search_hits(keywords: Query, files: int = 5, most: int = 4, only: tuple[str, ...] = (),
                 *, issues: set[str] | None = None, until: float | None = None, room: int = RECALL_LINE_ROOM,
                 label_room: int = LABEL_ROOM) -> tuple[list[dict], int]:
     """The recall search over all of Life's text (not media, archives, internals or generated views), or only the
     folders `only` names when his words limit where to look: the files that match the most keywords, each with its
     matching lines as they stand now, and how many files matched in all. A conversation forgotten whole is not searched.
-    Her index's words first (core/memory.word_rows: one FTS5 lookup, milliseconds), the words of a correction too (a
+    Her index's words first (core/memory.word_rows), the words of a correction too (a
     correction can say what the file never did); a folder his words name has its other files (code, work files)
     searched by ripgrep as well, within `until` (time.monotonic). With no words in her index yet: ripgrep over Life.
     Records of every kind together fill at most MOST_RECORDS places while other files hold the words (_with_room).
@@ -4338,10 +4441,21 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
         return [], 0
     if only and not within:
         return [], 0
-    rows = memory.word_rows(words, within, wait=min(left(), 1.0))
+    exact = _exact(keywords)
+    # A single supplied word that matches already limits the candidates. Keep its place in the
+    # index's bounded results even when thousands of passages share the question's other words.
+    terms = list(exact) if len(exact) == 1 else words
+    rows = memory.word_rows(terms, within, wait=min(left(), 1.0))
+    if rows == [] and len(terms) < len(words):
+        rows = memory.word_rows(words, within, wait=min(left(), 1.0))
+    elif rows and len(rows) == memory.WORD_ROWS and len(terms) < len(words):  # (more hold it than are weighed: those of the question too)
+        both = memory.word_rows(terms, within, wait=min(left(), 1.0), beside=tuple(w for w in words if w not in exact)) or []
+        rows = list(dict.fromkeys(both[:memory.WORD_ROWS // 2] + rows))[:memory.WORD_ROWS]
     if rows is None:
-        return _search_files(root, words, files, most, only, issues, room, label_room)
+        return _search_files(root, words, files, most, only, issues, room, label_room, exact)
+    patterns = {w: memory.word_pattern([w]) for w in words}
     pattern = memory.word_pattern(words)
+    focus = frozenset(map(memory._fold, exact))
     found: dict[str, dict] = {}  # (rel: the words, its time, the lines a correction names)
 
     def hold(rel: str, held: set[str], when: float, line: int = 0) -> None:
@@ -4350,10 +4464,14 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
         entry["t"] = max(entry["t"], when)
         if line:
             entry["lines"].add(line)
+    folded = {w: memory._fold(w) for w in words}
+    prefixes = {m: {w for w, part in folded.items() if m == part or (not whole_word(w) and m.startswith(part))}
+                for m in folded.values()}
     for rel, line, text, mtime in rows:
-        held = {m for m in pattern.findall(memory._fold(text))}
-        said = {w for w in words if any(h.startswith(memory._fold(w)) for h in held)}
-        named = _named(rel, words)  # (the words its folders and name hold: matched by her index's path column)
+        held = set(pattern.findall(memory._fold(text)))
+        said = {w for m in held for w in prefixes[m]}
+        path = memory._fold(rel)
+        named = _named(rel, patterns) if any(w in path for w in folded.values()) else set()
         hold(rel, said | named or {"?"}, mtime / 1e9)
         if named and not held and len(found[rel]["lines"]) < most:  # (found by its path alone: its passage's lines)
             found[rel]["lines"] |= set(range(line, line + text.count("\n") + 1)[:most - len(found[rel]["lines"])])
@@ -4362,7 +4480,7 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
         for change in changes:  # (the correction now contains the user's words, though the original file never did)
             if change["kind"] != "correct" or not pattern.search(memory._fold(str(change.get("said", "")))):
                 continue
-            held = {w for w in words if memory.word_pattern([w]).search(memory._fold(str(change.get("said", ""))))}
+            held = {w for w, pat in patterns.items() if pat.search(memory._fold(str(change.get("said", ""))))}
             for passage in change.get("passages", []):
                 rel = str(passage.get("path") or "")
                 if not rel or kind_of(rel) == "conversation" or (within and rel.split("/", 1)[0] not in within):
@@ -4386,9 +4504,10 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
         forgot = {p.get("path") for c in changes if c["kind"] == "forget" for p in c.get("passages", [])}
         # (the files holding the most of the words first; among them the most to the point first, by BM25 (the order
         # the index gave its passages), as OpenClaw ranks its keyword hits; newest first only past that)
-        ranked = sorted(((-len(e["words"]), e["rank"], -e["t"], rel) for rel, e in found.items() if rel not in gone))
-        ranked = [rel for _, _, _, rel in ranked]
+        ranked = _ranked(((e["words"], (e["rank"], -e["t"]), rel)
+                          for rel, e in found.items() if rel not in gone), exact)
         out, examined, kept = [], set(), 0
+        each = [word_regex(part) for part in folded.values()]
         for rel in _with_room(ranked, out):
             if len(out) == files:
                 break
@@ -4399,10 +4518,9 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
                 continue
             # (the lines holding the most different asked words, the rarer word first when equal, in the file's own
             # order: the first four holding any word dropped the right one behind lines with only a common word)
-            each = [word_regex(memory._fold(w)) for w in words]
             matched = _best_lines([(n, line, forms) for n, line in enumerate(every, 1)
                                    if (forms := set(pattern.findall(memory._fold(line))))],
-                                  _word_of(each, lambda form, part: re.match(part, form)), most)
+                                  _word_of(each, lambda form, part: re.match(part, form)), most, focus)
             expanded = dict(matched)
             for n in found[rel]["lines"]:
                 if 0 < n <= len(every):
@@ -4411,7 +4529,7 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
                 for number, text in heading_context(every, n):
                     expanded.setdefault(number, text)
             lines = _current_lines(root, root / rel, sorted(expanded.items()), changes, marked=True, room=room,
-                                   around=pattern, label_room=label_room)
+                                   around=(pattern, focus), label_room=label_room)
             if lines:
                 hidden = bool(source(rel, root).get("unreadable"))
                 out.append({"path": rel, "name": "" if hidden else name_of(rel, root),
@@ -4424,7 +4542,8 @@ def search_hits(keywords: str, files: int = 5, most: int = 4, only: tuple[str, .
 
 
 def _search_files(root: Path, words: list[str], files: int, most: int, only: tuple[str, ...],
-                  issues: set[str] | None, room: int = RECALL_LINE_ROOM, label_room: int = LABEL_ROOM) -> tuple[list[dict], int]:
+                  issues: set[str] | None, room: int = RECALL_LINE_ROOM, label_room: int = LABEL_ROOM,
+                  exact: frozenset[str] = frozenset()) -> tuple[list[dict], int]:
     """search_hits by ripgrep over the files themselves (before her index has their words)."""
     try:
         if only:
@@ -4444,29 +4563,42 @@ def _search_files(root: Path, words: list[str], files: int, most: int, only: tup
         path, _, match = line.rpartition(":")
         if path:
             hits.setdefault(path, set()).add(match.lower())
+    patterns = {w: _asked([w]) for w in words}
     named: dict[str, set[str]] = {}  # (the files whose own path holds asked words: ripgrep's own list of the files)
     for path in rg(["--files", "--max-filesize", "2M", *dirs], issues=issues).splitlines():
-        if held := _named(str(Path(path).relative_to(root)), words):
+        if held := _named(str(Path(path).relative_to(root)), patterns):
             named[path] = held
             hits.setdefault(path, set()).update(held)
     with one_pass():  # (the change list, the record and each summary read once for all of it)
         changes = in_force()
         gone = skipped(changes)
         hits = {p: w for p, w in hits.items() if str(Path(p).relative_to(root)) not in gone}
-        ranked, out, replaced = [], [], 0
+        candidates, out, replaced = [], [], 0
         for path, words_found in hits.items():
             try:
-                ranked.append((-len(words_found), -Path(path).stat().st_mtime, path))
+                candidates.append((words_found, -Path(path).stat().st_mtime, path))
             except OSError:
                 _search_problem("a matching file could not be read", issues)
-        ordered = [str(Path(path).relative_to(root)) for _, _, path in sorted(ranked, key=lambda entry: entry[:2])]
+        ranked = _ranked(candidates, exact)
+        ordered = [str(Path(path).relative_to(root)) for path in ranked]
+        # The files are already read for headings. Weigh their matching lines here, up to the same bound.
+        from core import memory
+        focus = frozenset(map(memory._fold, exact))
+        around = _asked(words)
+        each = rg_words(words)[1::2]
+        pattern = re.compile("(" + "|".join(each) + ")")
+        word_of = _word_of(each, lambda form, part: re.fullmatch(part, form))
         for path in (str(root / rel) for rel in _with_room(ordered, out)):
-            matched = _lines(path, words, most, issues=issues, rarer=True)  # (as her index's half chooses them:
-            # the first four in the file were taken, and one common word of the question filled them)
             every = _file_lines(str(Path(path).relative_to(root)))
             if every is None:
                 _search_problem("a matching file could not be read", issues)
                 continue
+            held = ((n, text, forms) for n, text in enumerate(every, 1) if (forms := set(pattern.findall(text.lower()))))
+            if exact:
+                lines = _strongest(((hit, 0) for hit in held), LINES_WEIGHED, exact)
+            else:
+                lines = list(islice(held, LINES_WEIGHED))
+            matched = _best_lines(lines, word_of, most, exact)
             if not matched and path in named:  # (found by its path alone: its first lines)
                 matched = [(n, text) for n, text in enumerate(every, 1) if text.strip()][:most]
             expanded = dict(matched)
@@ -4474,7 +4606,7 @@ def _search_files(root: Path, words: list[str], files: int, most: int, only: tup
                 for number, text in heading_context(every, n):
                     expanded.setdefault(number, text)
             lines = _current_lines(root, Path(path), sorted(expanded.items()), changes, marked=True, room=room,
-                                   around=_asked(words), label_room=label_room)
+                                   around=(around, focus), label_room=label_room)
             if lines:
                 rel = str(Path(path).relative_to(root))
                 # (a summary is named by its date and short id, never its file's name: that name came from its title,
@@ -4489,7 +4621,7 @@ def _search_files(root: Path, words: list[str], files: int, most: int, only: tup
     return out, len(ranked) - replaced
 
 
-def search(keywords: str, limit_chars: int = 1800, only: tuple[str, ...] = ()) -> str:
+def search(keywords: Query, limit_chars: int = 1800, only: tuple[str, ...] = ()) -> str:
     """The recall search as text: each file with where it comes from, then its lines (line number: text)."""
     if limit_chars <= 0:
         return ""

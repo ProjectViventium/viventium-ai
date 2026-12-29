@@ -19,7 +19,7 @@ import { motion } from 'motion/react';
 import { followSoul } from '@/lib/soul-choice';
 import type { Band, Nature, Settings } from '../lib/api';
 import type { Save } from './choices';
-import { Expand, Pane, Segmented, Switch, Words, useChoiceKeys } from './glass';
+import { Expand, Pane, Row, Segmented, Switch, Words, useChoiceKeys } from './glass';
 import { SoulChoice, SoulSize } from './soul-choice';
 
 // Character: a personality (where the nine feelings rest), and the feelings themselves. Each feeling is a tube of
@@ -619,7 +619,16 @@ export function Character({
       }
     >
       {faces && (
-        <div className="vs-foot vs-soulface" id="soulface">
+        <div
+          className="vs-foot vs-soulface"
+          id="soulface"
+          data-mood={
+            settings.companion && c.on
+              ? c.bands.find((b) => b.on && b.id === 'mood')?.word
+              : undefined
+          }
+          data-as-of={settings.companion && c.on ? c.as_of : undefined}
+        >
           {settings.presence.chosen === 'soulface' && (
             <SoulChoice settings={settings} save={save} />
           )}
@@ -756,6 +765,43 @@ export function Character({
           </Expand>
         </>
       )}
+    </Pane>
+  );
+}
+
+// (closed at the start; opened by a click, as "Photos and videos" is, or by Find a Setting)
+export function Fun({
+  settings,
+  save,
+  open,
+  onOpen,
+}: {
+  settings: Settings;
+  save: Save;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+}) {
+  return (
+    <Pane id="fun" className="vs-media">
+      <h2 className="vs-title">
+        <button
+          type="button"
+          aria-expanded={open}
+          aria-controls="fun-choices"
+          onClick={() => onOpen(!open)}
+        >
+          Fun <ChevronDown aria-hidden="true" />
+        </button>
+      </h2>
+      <div id="fun-choices" hidden={!open}>
+        <Row name="GIF replies" hint="Let Viventium AI search GifSnap and reply with GIFs.">
+          <Switch
+            label="GIF replies"
+            on={settings.gif_replies === true}
+            onChange={(on) => save({ gif_replies: on }, (s) => ({ ...s, gif_replies: on }))}
+          />
+        </Row>
+      </div>
     </Pane>
   );
 }

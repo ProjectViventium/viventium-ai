@@ -36,6 +36,7 @@ PAST_SIGN_IN = frozenset({None, 'held'})
 # Her provider's own word that the account waits (a payment, a limit; vx's mark by its HTTP status). vx asks her mind last,
 # with every part and her page up: it says nothing of the release, and the one put back would stop there too. A mark that
 # goes on ("backup load": her backup on this Mac failed as well) is no such word: that model runs from the release's parts.
+# (" other" at its end, in a first setup, only says that another account is ready.)
 AT_ITS_LIMIT = frozenset({'mind refused 402', 'mind refused 429'})
 REBUILD = {'.venv', '__pycache__', '.next', '.next-test', 'node_modules', '.build'}
 # What a release's own build writes into it at these paths: its Workers' programs (the Claude and Codex harnesses), the
@@ -756,11 +757,11 @@ class Runtime:
             kind, mark = self.blocked(), (self.mark() or '').split()
             if kind is not None and kind == same_as:
                 pass
-            elif ' '.join(mark) in AT_ITS_LIMIT:
+            elif ' '.join(mark).removesuffix(' other') in AT_ITS_LIMIT:
                 pass
             elif not judge and kind == 'mind':
                 pass  # The restored release is up, its page with it: only its mind did not answer, asked last (vx).
-            elif kind in PERSON_STEPS and (not judge or same_as in PERSON_STEPS | BEFORE_SIGN_IN):
+            elif kind in PERSON_STEPS and (not judge or same_as in PERSON_STEPS | BEFORE_SIGN_IN or self.never_answered()):
                 pass
             elif kind in PERSON_STEPS and same_as in PAST_SIGN_IN:
                 raise SignInLost(f'The new release stopped at {kind}; this install was past it.') from error
@@ -779,10 +780,14 @@ class Runtime:
         that never came to her first answer stood before the sign-in. Quit or a shutdown in its downloads ends the start
         with no mark written, and logs/.first-run stays until vx's first_choice, after the downloads."""
         kind = self.blocked()
+        return 'signin' if kind is None and self.never_answered() else kind
+
+    def never_answered(self):
+        """A first setup that never came to her first answer has no sign-in to lose, whatever stopped it (a Python that
+        verified no download): a new release that waits at the sign-in goes in, or its cure was put back."""
         logs = self.home / 'logs'
-        if kind is None and (logs / '.first-run').exists() and not (logs / '.first-ready').exists():
-            return 'signin'
-        return kind
+        return (any((logs / name).exists() for name in ('.first-run', '.first-conversation-pending'))
+                and not (logs / '.first-ready').exists() and not (self.home / 'state/core/conversation.jsonl').exists())
 
     def mark(self):
         """Her last start's mark as vx wrote it (the kind and its detail), or None."""
@@ -968,9 +973,16 @@ def open_new_app(root, home) -> None:
     or fail the update."""
     quiet = dict(stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
     try:
-        app = Path((home / '.vx-app').read_text().strip())
+        marker = home / '.vx-app'
+        candidate = os.environ.get('VX_UPDATE_APP')
+        app = Path(candidate or marker.read_text().strip())
         if (app / 'Contents/Resources/Light/.vx-release').read_text() != (root / '.vx-release').read_text():
             return
+        if candidate and (not marker.exists() or marker.read_text().strip() != candidate):
+            tmp = marker.with_suffix('.tmp')
+            mutate('write', tmp, value=(candidate + '\n').encode())
+            mutate('rename', tmp, marker)
+            subprocess.run(['/bin/bash', str(root / 'vx'), 'update-login'], stdout=subprocess.DEVNULL, **quiet)
         mark = subprocess.run([str(app / 'Contents/MacOS/Viventium'), str(root), '--after-update'],
                               stdout=subprocess.PIPE, text=True, **quiet).stdout.strip()
         if mark and subprocess.run([OPEN, '-g', '-n', str(app)], stdout=subprocess.DEVNULL, **quiet).returncode:
@@ -1267,6 +1279,32 @@ class Update:
             return
         mutate('rename', folder, self.free(self.root.name + '-adopted'))
 
+    def begin_anew(self):
+        """A first setup that never came to her first answer (never_answered) is set up as on a new Mac: this release in
+        its place at once, and what it needs comes behind Connect as the app starts her. The release before is no way back:
+        it goes, but for the programs it fetched. The exchange is the only step that counts, so no journal is kept."""
+        from core.update_gate import closed
+        with closed(self.root):
+            require_space(self.root, self.staged)
+            schema(self.home / 'state')
+            self.record = {'from': version(self.root), 'to': version(self.staged), 'started': time.time(),
+                           'to_release': (self.staged / '.vx-release').read_text()}
+            self.runtime.deadline = time.monotonic() + SWITCH_SECONDS
+            self.runtime.stop()
+            self.runtime.assert_stopped(self.staged)
+            for part in ('tools/harnesses', 'tools/grok-build'):
+                if (self.root / part).is_dir() and not (self.staged / part).exists():
+                    mutate('rename', self.root / part, self.staged / part)
+            for name in ('.setup-done*', '.first-parts', '.parts-laid', '.first-loaded', '.hello-loaded', 'blocked', 'stopped'):  # (what setup had come to)
+                for mark in (self.home / 'logs').glob(name):
+                    mark.unlink()
+            (self.home / 'logs/.first-run').touch()
+            mutate('exchange', self.root, self.staged)
+            self.receipt('updated')
+            mutate('remove', self.staged)
+            prune(self.root, self.staged)
+        return 'updated'
+
     def adoption_waits(self, reason):
         atomic(self.notice, {**read(self.notice, {}), 'reason': reason})
         return 'waiting'
@@ -1449,6 +1487,8 @@ class Update:
             raise
         self.held('files')
         assert_release(self.staged)
+        if self.runtime.never_answered() and not self.journal.exists():
+            return self.begin_anew()
         if self.failed_out():
             return 'waiting'
         if not self.ready():  # (no checkpoints and no data copies in it)
@@ -1598,7 +1638,11 @@ def main():
     if args.action == 'recover':
         update.recover()
         return 1 if update.record.get('result') == 'unavailable' else 0
-    result = update.apply()
+    try:
+        result = update.apply()
+    except SpaceWait as error:
+        print(f'Update paused: {error}', file=sys.stderr)
+        return 28  # (no room, as core/downloads.py says it: the app names that cause for it alone)
     if result == 'updated':
         open_new_app(args.root, update.home)
     return 0 if result in ('updated', 'waiting', 'rolled_back') else 1

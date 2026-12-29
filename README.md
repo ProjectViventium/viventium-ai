@@ -22,7 +22,7 @@
 
 <p align="center">
   Free. Runs on the AI subscription you already have, or fully on your Mac.<br>
-  Any Mac with Apple silicon (M1 or later) and 8 GB of memory or more, macOS 15 or later, and one account with Claude, ChatGPT or Grok.<br>
+  Any Mac with Apple silicon (M1 or later) and 8 GB of memory or more, macOS 15 or later, and one account with Claude, ChatGPT or Grok, unless your Mac runs the chat itself.<br>
   <a href="#what-you-need">The free space it needs</a>.
 </p>
 
@@ -113,7 +113,7 @@ yet, so the first time macOS says **Not Opened**. Choose **Done**, not Move to T
 Viventium AI uses the tools already on your Mac and downloads what it needs.
 [Each step, with a picture](docs/install.md).
 
-**Homebrew.** One line, and updates the same way.
+**Homebrew.** One line. After that the app updates itself.
 
 ```bash
 brew install --cask projectviventium/tap/viventium-ai
@@ -157,7 +157,7 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 ## What you need
 
 - A Mac with Apple silicon (M1 or later), 8 GB of memory or more, and macOS 15 or later.
-- One AI account you already have: Claude, ChatGPT or Grok.
+- One AI account you already have: Claude, ChatGPT or Grok, unless your Mac runs the chat itself.
 - Free disk space for the first setup:
 
 | Memory | What runs on this Mac | Free space |
@@ -173,11 +173,17 @@ be used. A release that removes one of those says so in the [changelog](CHANGELO
 
 What you say goes to the AI account you chose, so it can answer. Fully local, it stays on your Mac, except what you
 ask it to look up. Your history, notes and memory are files on your Mac either way.
-Viventium AI sends no usage data. The AI program you connect may report its use to its maker.
+Suggestions after `@` come from your apps and from your history in Chrome, Edge, Brave or Arc, and stay between your
+Mac and your paired phone until you pick one and send it.
+A GIF search goes to GifSnap. A report from Help goes to Viventium AI's makers only when you press Send.
+
+By default, Viventium AI adds its build and the approximate time since the last check to one daily update check, without an ID or activity details.
+Turn off **Share a daily count** in Settings under **This Mac** to keep checking for updates without sharing counts.
+The AI program you connect may report its use to its maker.
 
 In more detail: the API keys you add are kept in the macOS Keychain. Sign-ins are kept there or in files on your Mac,
 depending on how you signed in. To use the Claude or Codex account already on your Mac, Viventium AI lets Claude Code or
-Codex use its own saved sign-in, where it is kept. It makes no copy. It opens the Codex one itself for two things only:
+Codex use its own saved sign-in, where it is kept. It keeps no copy on disk. It opens the Codex one itself for two things only:
 to see whose account it is, and to put back a newer sign-in that an earlier version had kept in its own copy.
 When a part is set to an online service, that
 service receives what the request needs, through your own account: your words, and the photos and files you send with
@@ -195,8 +201,8 @@ under Voice.
 
 The iPhone app reaches your Mac directly on your Wi-Fi. Once any phone is paired, in the app or in its browser, your Mac
 also keeps a connection open to Viventium AI's relay, so the iPhone app reaches it away from home too. What you say and see passes
-through it encrypted between the phone and your Mac. The relay sees the internet addresses of the two, your Mac's
-public key, and how much passes and when. Viventium AI's makers run it. The relay itself saves only how much passed in
+through it encrypted between the phone and your Mac. The relay sees the internet addresses of the two, the
+public keys of both, and how much passes and when. Viventium AI's makers run it. The relay itself saves only how much passed in
 the month, no key and no address. It has one monthly limit for everyone who uses it, and one Mac can use a twentieth
 of it. Once either is used up, the phone works at home only until the next month. With no phone paired, your Mac
 never contacts it. The [iPhone guide](ios/README.md#away-from-home) says how to use your own relay, or none.
@@ -232,7 +238,7 @@ messages and mail where macOS lets it. A Mac that was set up with an earlier rel
 If Viventium AI runs on your Claude or ChatGPT plan, the same smaller look can go to one of that plan's models, and only
 during setup. A signed-in Claude or ChatGPT Worker can still take its own first look, as described above.
 
-On the Local setup, getting to know you runs fully on this Mac, and only then is your browser history read too. The
+Only the Local setup uses your browser history to get to know you, entirely on this Mac. The
 notes it writes are files in your Life folder: a summary of each conversation, and what it learned about you. Your
 chosen AI and Workers can read these notes, including when they run online.
 

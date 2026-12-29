@@ -2,6 +2,53 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 174 · 28 December 2026
+
+Setup now works on many Macs where the last release got stuck or asked for a newer Mac. 8 GB of memory is enough.
+
+- Connect one AI and start talking, even if a part you do not need yet cannot be downloaded.
+- Chat starts with the AI you connected. With ChatGPT and Claude, the last one you connect comes first.
+- Choose from 42 English voices that work on every Mac. Each one has its own preview.
+- Send voice notes, video notes, GIFs and emoji from the box you type in.
+- Type / to find GIFs and your skills, or @ for Computer, your apps and the sites you use.
+- Tell Viventium AI what is wrong or missing in the app. It can try a change in a separate copy first.
+
+### Also in this release
+
+- Setup shows which voice will speak. Play it there, or choose another one.
+- Grok answers when it is the only one you connected.
+- When a plan is used up, the line above the message box says so. If you connected another one, it answers.
+- Your first words after pressing Talk are kept, also with a microphone you chose yourself.
+- Sites after @ come from your history in Chrome, Edge, Brave or Arc. The list stays on your Mac and your paired phone
+  until you pick one and send it.
+- Trying a change saves nothing in your own app. A setting stays once you keep it. A repair to the app itself can only
+  come with an update.
+- In Settings, under Prompts, press Unlock to change a text in your own words. The round arrow beside it brings the
+  original back.
+- When voice is off, hold the button in the empty box to record and let go to send. Slide up to keep recording
+  hands-free, or left to discard.
+- macOS also asks once for the camera, for video notes. You can say no.
+- Video notes play large, one after the other. Voice and video notes play at up to 2x.
+- Type /gif in the box to search for a GIF and add a caption before you send it.
+- Open “Fun” in Settings and turn on GIF replies. Viventium AI can then answer with a GIF too.
+- Right-click the Soulface on your Mac to change its size or pick another one.
+- You can edit a typed message after you send it. The answer stays as it was.
+- Open a photo and zoom in without leaving the conversation.
+- If a scheduled job cannot start, Viventium AI tries it again.
+- If Telegram is not connected, a reminder written in the open chat also shows in the small panel.
+- A reminder you closed stays closed, even when a call is just starting.
+- If another app is using your microphone, Viventium AI tells you.
+- If the window stays blank while opening, you can press Reload.
+- A question you type as the app opens is answered, even while the AI is still starting.
+- What you typed is still there when the conversation loads again.
+- Viventium AI finds details in your notes and past conversations more reliably.
+- Send several pictures at once. Viventium AI looks at them in the order you sent them.
+- If a video from Telegram arrives slowly, Viventium AI tries again and tells you if it cannot get it.
+- The face looks finer on small screens and in small windows.
+- If ChatGPT cannot connect, setup now tells you why when it knows.
+- Viventium AI now adds its build and roughly how long ago it last checked to one update check a day, so we can count
+  running copies. It sends no ID and nothing about what you do. You can turn it off in Settings, under This Mac.
+
 ## 0.5.3 · release 173 · 26 December 2026
 
 In Quiet, finished work waits for you in the conversation. Viventium AI tells you about it once you speak to it or

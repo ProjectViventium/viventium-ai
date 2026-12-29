@@ -1,7 +1,12 @@
 import type { FaceSize } from '@/components/app/conversation-state';
 import type { phoneGlass } from '@/lib/phone-glass';
 
-export type ThreadPosition = { threadTop: number; travel: number; scrolling: boolean };
+export type ThreadPosition = {
+  threadTop: number;
+  travel: number;
+  scrolling: boolean;
+  faceFrame?: [number, number];
+};
 
 // Native owns the grabber. The face's grid track stays fixed. Only the
 // transcript's top margin changes, keeping its scroller and the draft alive.
@@ -18,6 +23,7 @@ export function watchPhoneThread(
   let fraction = 0;
   let controls = 58;
   let lift = 0;
+  let resizing: number | undefined;
   let last: ThreadPosition | undefined;
   const measure = (scrolling = false) => {
     const face = stage.getBoundingClientRect();
@@ -35,6 +41,11 @@ export function watchPhoneThread(
     const threadTop = thread.getBoundingClientRect().top - offset;
     if (!scrolling && last?.threadTop === threadTop && last.travel === travel) return;
     last = { threadTop, travel, scrolling };
+    // Keep the open size picker clear of the face. No extra messages or work on scroll.
+    if (resizing !== undefined && !scrolling) {
+      const button = stage.querySelector('.vx-face-options')?.getBoundingClientRect();
+      if (button) last.faceFrame = [button.top - offset, button.height];
+    }
     post(last);
   };
   const resize = () => measure();
@@ -46,9 +57,17 @@ export function watchPhoneThread(
     fraction = Math.min(1, Math.max(0, value));
     measure();
   };
+  const finish = () => {
+    resizing = undefined;
+    stage.parentElement?.removeAttribute('data-sizing');
+  };
   const size = (event: Event) => {
     const next = (event as CustomEvent).detail?.size;
-    if (next === 'auto' || next === 'small' || next === 'large') chooseSize(next);
+    if (next !== 'auto' && next !== 'small' && next !== 'medium' && next !== 'large') return;
+    window.clearTimeout(resizing);
+    stage.parentElement?.setAttribute('data-sizing', '');
+    chooseSize(next);
+    resizing = window.setTimeout(finish, 310);
   };
 
   // Scroll events also come from automatic following, keyboard resize and
@@ -79,6 +98,29 @@ export function watchPhoneThread(
     if (event.timeStamp - wheelAt > 180) measure(true);
     wheelAt = event.timeStamp;
   };
+  // Mirroring can precede the actual touch with a mouse press outside the page.
+  // Dismissing a menu on that press would send the real tap to the player underneath.
+  const keepField = (event: MouseEvent) => {
+    const target = event.target;
+    if (
+      (target === document.documentElement || target === document.body) &&
+      (event.clientX < 0 || event.clientY < 0)
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    // A blur between press and click moves the target with the keyboard.
+    if (
+      event.type === 'mousedown' &&
+      document.activeElement?.matches('.vx-composer textarea, .vx-expressions input') &&
+      target instanceof Element &&
+      target.closest(
+        '.vx-edit, .vx-note-body button, .vx-expressions button, .vx-actions :is(a,button), .vx-composer button'
+      )
+    )
+      event.preventDefault();
+  };
 
   const observer = new ResizeObserver(resize);
   observer.observe(stage);
@@ -86,6 +128,8 @@ export function watchPhoneThread(
   window.addEventListener('viv:thread-height', expand);
   window.addEventListener('viv:phone-size', size);
   window.addEventListener('resize', resize);
+  window.addEventListener('pointerdown', keepField, { capture: true });
+  window.addEventListener('mousedown', keepField, { capture: true });
   viewport?.addEventListener('resize', resize);
   viewport?.addEventListener('scroll', resize);
   thread.addEventListener('touchstart', start, { passive: true });
@@ -95,11 +139,15 @@ export function watchPhoneThread(
   thread.addEventListener('wheel', wheel, { passive: true });
   measure();
   return () => {
+    window.clearTimeout(resizing);
+    finish();
     observer.disconnect();
     glass?.off();
     window.removeEventListener('viv:thread-height', expand);
     window.removeEventListener('viv:phone-size', size);
     window.removeEventListener('resize', resize);
+    window.removeEventListener('pointerdown', keepField, { capture: true });
+    window.removeEventListener('mousedown', keepField, { capture: true });
     viewport?.removeEventListener('resize', resize);
     viewport?.removeEventListener('scroll', resize);
     thread.removeEventListener('touchstart', start);

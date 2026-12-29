@@ -73,6 +73,7 @@ export function useLocalTrackRef(source: Track.Source) {
 
 interface TileLayoutProps {
   presence: ReturnType<typeof usePresence>;
+  trialTheme?: string;
   joined: boolean;
   isChatOpen: boolean;
   /** The microphone is on: a call (Soulface listens and hushes by the call mode: Talk, Quiet, Listen). */
@@ -91,6 +92,7 @@ interface TileLayoutProps {
 
 export function TileLayout({
   presence,
+  trialTheme,
   joined,
   isChatOpen,
   talking = false,
@@ -185,7 +187,7 @@ export function TileLayout({
                     <Soulface
                       voice={voice}
                       joined={!!joined}
-                      themeMode={resolvedTheme === 'light' ? 'light' : 'dark'}
+                      themeMode={(trialTheme ?? resolvedTheme) === 'light' ? 'light' : 'dark'}
                       talking={talking}
                       mode={mode}
                       bands={presence.bands}

@@ -53,3 +53,19 @@ export function usePaused(state: AgentState, voice: boolean): boolean {
   }, [paused, pause]);
   return paused;
 }
+
+/** Her line that is still being said, by its id ('' for none): the newest here, until it has stood for a moment with her not
+ *  speaking (`speaks`). Her first word can be here before her state says so, and her last one after it says no more. */
+export function useSaying(
+  lines: { id: string; message: string; type?: string }[],
+  speaks: boolean
+): string {
+  const { id = '', message } = lines.findLast((line) => line.type === 'agentTranscript') ?? {};
+  const [over, setOver] = useState('');
+  useEffect(() => {
+    if (!id || speaks) return;
+    const wait = setTimeout(() => setOver(id), TOLD);
+    return () => clearTimeout(wait);
+  }, [id, message, speaks]);
+  return id === over ? '' : id;
+}

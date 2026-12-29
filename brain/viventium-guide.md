@@ -4,6 +4,8 @@
 
 Viventium AI is a personal AI that lives on your Mac, an extension of you. Its Life folder and Memory page let you keep context across conversations and correct or forget what you shared. Workers, when set up, can do longer tasks while your conversation goes on.
 
+Ask it to report a problem in Viventium AI to its creator, to try a fix here in a copy, or to add something that is missing.
+
 ## Settings
 
 Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, the first card, Soulface, has the face and the personality: choose a style there. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In Accounts, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings. If you said no when macOS asked for a folder or your calendar, press Allow beside it in Settings, under This Mac: macOS then asks again.
@@ -11,6 +13,8 @@ Open Settings with the gear under the V in the macOS menu bar, or from the conve
 ## Controls
 
 Click the V to open the menu-bar panel. Turn off powers Viventium AI down until you open it again.
+
+In the box you type in, the smile has emoji and GIFs. Hold the button at the end of the empty box to record a voice note, and tap it to switch to video. The pencil on a message you sent changes it. Type / for GIFs and skills, and @ for Computer, your apps and the sites you use. For Viventium AI to answer with GIFs of its own, turn on GIF replies in Settings, under Soulface, in the part called Fun.
 
 ## Voice
 

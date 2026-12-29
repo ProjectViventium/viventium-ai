@@ -157,10 +157,12 @@ def apply(want: dict) -> dict:
             return no("Choose a day and a time.")
         if schedules.gone(when, repeat, zone) is not None:  # (the same check as her schedule tool's)
             return no("That time has passed.")
+        start = schedules.ahead(when, repeat, zone)  # (a repeating one whose hour is gone today starts at its next turn)
         # (asked again because its answer was lost on a phone's way: it is kept once)
         if not any((i["what"], i.get("repeat", ""), i.get("zone", "")) == (what, repeat, zone) and not i.get("paused")
-                   and schedules.same(i["at"], schedules.stamp(schedules.instant(when, zone)), zone) for i in schedules.upcoming()):
-            schedules.add(when, what, repeat, zone)
+                   and any(schedules.same(i["at"], schedules.stamp(schedules.instant(at, zone)), zone) for at in (when, start))
+                   for i in schedules.upcoming()):
+            schedules.add(start, what, repeat, zone)
     if "remove" in want and not schedules.cancel(str(want["remove"])):
         return no("That one is already gone.")
     if "pause" in want and not schedules.pause(str(want["pause"].get("id", "")), bool(want["pause"].get("paused"))):

@@ -9,14 +9,15 @@ saved in a file like a JSON and shown editable in Light's own page, and nothing 
                            file's (a text of yours that no longer passes, cut short by hand, emptied, renamed inside or
                            of a shape an update changed, is set aside: never her silence)
     check(id, words)       why a text cannot be given to her (ValueError, in plain words), else nothing: a placeholder
-                           its reader fills is kept (the entry's "fills"), format fields are only the ones its reader
-                           gives (the entry's "format", read with Python's own format parser), a JSON text keeps its
-                           shape with words in every place, and its real reader takes it (the capsule is built with it)
+                           its reader fills, or a part of the form in which code reads the answer, is kept (the
+                           entry's "fills"), format fields are only the ones its reader gives (the entry's "format",
+                           read with Python's own format parser), a JSON text keeps its shape with words in every
+                           place, and its real reader takes it (the capsule is built with it)
     save(id, words, expected=None)  yours, kept, when it passes check(); `expected` is the revision the editor started
                            from (refused when the text changed since); the text in force again writes nothing
     revision(id)           a fingerprint of the text in force
     entries()              the ledger as a page shows it: each prompt with its text in force, the shipped one, whether
-                           it is yours, its revision, what its reader fills, and why a text of yours is set aside
+                           it is yours, its revision, what it keeps, and why a text of yours is set aside
     version()              changes whenever a text of yours is saved or removed (a conversation composes her
                            instructions again on it)
 """
@@ -78,9 +79,8 @@ def text(prompt_id: str) -> str:
     except FileNotFoundError:
         _set_aside.pop(prompt_id, None)
         return shipped(prompt_id)
-    except (OSError, UnicodeError) as why:
-        detail = "Saved text is not valid UTF-8" if isinstance(why, UnicodeError) else "Saved text could not be read"
-        _set_aside[prompt_id] = f"{detail} ({type(why).__name__}). Using the shipped text."
+    except (OSError, UnicodeError):
+        _set_aside[prompt_id] = "It cannot be read."
         return shipped(prompt_id)
     try:
         if not entry(prompt_id).get("through_ledger"):
@@ -131,6 +131,13 @@ def _format_ok(words: str, allowed: list[str], where: str) -> None:
         raise ValueError(f"{where} cannot be filled in as it is.") from None
 
 
+def _whole(words: str) -> None:
+    try:
+        words.encode("utf-8")
+    except UnicodeError:  # (half of a character pair, also written out inside a JSON text: no request could carry it)
+        raise ValueError("This text has a broken character. Take it out and it can be used.") from None
+
+
 def check(prompt_id: str, words: str) -> None:
     """Why this text cannot be given to her, as a ValueError in plain words; nothing when it can."""
     found, words = entry(prompt_id), (words or "").strip()
@@ -138,10 +145,11 @@ def check(prompt_id: str, words: str) -> None:
         raise ValueError("That would leave this text empty.")
     if len(words) > LIMIT:
         raise ValueError(f"That is longer than {LIMIT:,} characters.")
+    _whole(words)
     ships = shipped(prompt_id)
     for token in found.get("fills", []):
         if token in ships and token not in words:
-            raise ValueError(f"Keep {token}: it is filled in each time this text is given.")
+            raise ValueError(f"Keep {token} exactly as it is. This text does not work without it.")
     try:
         shape = _shape(json.loads(ships))
     except ValueError:
@@ -150,7 +158,9 @@ def check(prompt_id: str, words: str) -> None:
         try:
             mine = json.loads(words)
         except ValueError:
-            raise ValueError("This text is JSON: keep it JSON, with the same names in the same places.") from None
+            raise ValueError("Change only the words between the quotes: keep the same names, quotes, commas and brackets.") \
+                from None
+        _whole(json.dumps(mine, ensure_ascii=False))
         if _shape(mine) != shape or not all(_filled(mine)):
             raise ValueError("Keep the same names in the same places, each with words in it.")
         for key, allowed in found.get("format", {}).items():
@@ -164,8 +174,8 @@ def check(prompt_id: str, words: str) -> None:
             reader()
         except ValueError:
             raise
-        except Exception as e:  # noqa: BLE001 (its real reader could not take it: never given to her)
-            raise ValueError(f"This text could not be given as it is ({type(e).__name__}).") from None
+        except Exception:  # noqa: BLE001 (its real reader could not take it: never given to her)
+            raise ValueError("This text cannot be used as it is.") from None
         finally:
             _trying.reset(token)
 
@@ -214,7 +224,7 @@ def _save(prompt_id: str, words: str, expected: str | None) -> str:
     if not words or words == ships:
         if mine.exists():
             mine.unlink()
-            return "Back to the text that comes with Viventium."
+            return "Back to the text that comes with Viventium AI."
         return "Unchanged."
     if words == text(prompt_id) and mine.exists():
         return "Unchanged."

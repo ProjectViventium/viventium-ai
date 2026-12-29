@@ -145,7 +145,7 @@ class _LightSpeech(lk_tts.TTS):
     def synthesize(self, text, *, conn_options=DEFAULT_API_CONNECT_OPTIONS):
         if self._provider in ("mac_say", "phonon"):  # (no sound tags and no delivery commands: plain words)
             from speech.sounds import native_text
-            text = native_text(text, "mac-speech")
+            text = native_text(text, "phonon" if self._provider == "phonon" else "mac-speech")
             if self._provider == "phonon":
                 from core import speaking
                 self._english = speaking.english(text, self._english)
@@ -170,7 +170,7 @@ class _LightSpeechChunk(lk_tts.ChunkedStream):
         if self._provider == "phonon":
             from core import speaking
             try:
-                async for sound in speaking.say(self.input_text, timeout=self._conn_options.timeout, wait=self._tts.waits):
+                async for sound in speaking.say(self.input_text, voice=self._tts.voice, timeout=self._conn_options.timeout, wait=self._tts.waits):
                     output_emitter.push(sound)
             except speaking.Unavailable as stopped:
                 self._tts.waits = False
@@ -261,6 +261,10 @@ def _backups(name, http_session, first=None) -> list:
 
 
 def _voice(provider: str, http_session, name: str | None):
+    if provider == "phonon":
+        from core import phonon_voices
+        name = phonon_voices.picked(name)
+        phonon_voices.prepare(name)
     if provider in ("xai_plan", "mac_say", "phonon"):
         return _LightSpeech(provider, name, http_session)
     if provider in PLANS:  # another connected plan's voice (core/realtime_voice.py says which it speaks for)

@@ -130,6 +130,12 @@ def accept(job_id: str, revision: str, **fields) -> tuple[str, bool]:
         return job_id, True
 
 
+def unstarted(job: dict) -> bool:
+    """Being started, and surely with no Worker yet: its conversation is kept before anything of it is sent there."""
+    return job.get("state") in ("starting", "unreachable") and not (
+        job.get("admission") or job.get("conversation_id") or job.get("admitted_at"))
+
+
 def amend(job_id: str, *, clear: tuple[str, ...] = (), **fields) -> bool:
     """update() for a job only while it is still here (a late word about a job cancelled meanwhile never makes it again)."""
     with _locked() as jobs:
@@ -139,6 +145,10 @@ def amend(job_id: str, *, clear: tuple[str, ...] = (), **fields) -> bool:
         stop_states = (*STOPPING, "stopped")
         if job.get("state") in stop_states and fields.get("state") not in stop_states:
             return False
+        if fields.get("state") == "failed" and job.get("schedule") and unstarted(job):
+            # Keep the failure to tell, but release the moment only before any possible admission.
+            job["start_failed"] = True
+            job.pop("input_revision", None)
         for name in clear:
             job.pop(name, None)
         job.update(fields)
@@ -413,24 +423,50 @@ OWED = "owed.json"  # beside the jobs file
 OWED_FOR = 6 * 3600.0  # s an owed ask is kept for the next user turn, whatever channel it comes on
 
 
-def owe(words: str, why: str = "", judged: bool = False, change: bool = False) -> None:
+def refresh_asks(asks: list[dict]) -> list[dict]:
+    """Read each numbered message as it stands. Keep untouched words exactly as sent."""
+    if not any(ask.get("item") for ask in asks):
+        return asks
+    from core import life
+
+    def current(item, words):
+        if isinstance(item, list):
+            return " ".join(filter(None, (current(p.get("item"), p["text"]) for p in item)))
+        if item and (row := life.row_of_item(item)) in changes.named and changes.record[row - 1].get("item") == item:
+            return life.own_now(row, changes)
+        return words
+
+    try:
+        changes = life.in_force()
+        for ask in asks:
+            ask["words"] = current(ask.get("item"), ask["words"])
+    except life.Unreadable:
+        return [ask for ask in asks if not ask.get("item")]
+    return asks
+
+
+def owe(words: str, why: str = "", judged: bool = False, change: bool = False, *, item: str | list[dict] = "") -> None:
     """An ask of his that never started, kept (a restart or another channel still shows it at his next turn). judged: a
     check said it is work: the one hand-off of a later turn of his carries it (brain/queen.py hand_off_to). change: it was
     for work already there and reached no Worker: hers to pass on, never work to start (changes)."""
+    def same(ask):
+        return ask.get("item") == item if item or ask.get("item") else ask["words"] == words
+
     with _locked(Path(FILE).with_name(OWED), list) as owed_now:
-        judged = judged or any(o["words"] == words and o.get("judged") for o in owed_now)
-        change = change or any(o["words"] == words and o.get("change") for o in owed_now)
-        keep = [o for o in owed_now if o["words"] != words and time.time() - float(o.get("at", 0)) < OWED_FOR][-2:]
-        owed_now[:] = keep + [{"words": words, "why": why, "at": time.time(), "judged": judged, **({"change": True} if change else {})}]
+        judged = judged or any(same(o) and o.get("judged") for o in owed_now)
+        change = change or any(same(o) and o.get("change") for o in owed_now)
+        keep = [o for o in owed_now if not same(o) and time.time() - float(o.get("at", 0)) < OWED_FOR][-2:]
+        owed_now[:] = keep + [{"words": words, "why": why, "at": time.time(), "judged": judged,
+                               **({"item": item} if item else {}), **({"change": True} if change else {})}]
 
 
-def had(words: list[str], *, shown: bool = False, said: str = "") -> None:
+def had(words: list[str], *, shown: bool = False, said: str = "", item: str = "") -> None:
     """These owed asks reached him in a reply, or it acted on them: they are owed no more. shown: only shown to her in a
     reply that started no job for them: one judged to be work stays for one more such reply (a yes behind it carries it),
     with what they said in that turn: they may have called it off there (said_since)."""
     if words:
         with _locked(Path(FILE).with_name(OWED), list) as owed_now:
-            owed_now[:] = [o if o["words"] not in words else {**o, "shown": True, "said": said} for o in owed_now
+            owed_now[:] = [o if o["words"] not in words else {**o, "shown": True, "said": said, "said_item": item} for o in owed_now
                            if o["words"] not in words or shown and o.get("judged") and not o.get("shown")]
 
 
@@ -438,24 +474,27 @@ def owed(take: bool = False, judged: bool = False) -> list[str]:
     """His asks still owed, oldest first; judged: only those a check said are work, never one that is a change to work already
     there (changes); take: all of them go now."""
     with _locked(Path(FILE).with_name(OWED), list) as owed_now:
-        words = [o["words"] for o in owed_now if time.time() - float(o.get("at", 0)) < OWED_FOR
+        words = [o["words"] for o in refresh_asks(owed_now) if time.time() - float(o.get("at", 0)) < OWED_FOR
+                 and (o["words"] or not o.get("item"))
                  and (not judged or o.get("judged") and not o.get("change"))]
         if take:
             owed_now.clear()
-    return words
+    return list(dict.fromkeys(words))  # Keep separate ids for edits, but carry repeated words only once.
 
 
 def changes() -> list[str]:
     """Those still owed that are changes to work already there, no Worker told of them."""
     with _locked(Path(FILE).with_name(OWED), list, read_only=True) as owed_now:
-        return [o["words"] for o in owed_now if o.get("change") and time.time() - float(o.get("at", 0)) < OWED_FOR]
+        return list(dict.fromkeys(o["words"] for o in owed_now if o.get("change")
+                                  and (o["words"] or not o.get("item")) and time.time() - float(o.get("at", 0)) < OWED_FOR))
 
 
 def said_since(asks: list[str]) -> list[str]:
     """What they said in the turn that was shown these asks, each once: it goes with them to whoever does the work, who then
     reads "Never mind that" as well as a yes."""
     with _locked(Path(FILE).with_name(OWED), list) as owed_now:
-        return list(dict.fromkeys(o["said"] for o in owed_now if o["words"] in asks and (o.get("said") or "").strip()))
+        answers = [{"words": o["said"], "item": o.get("said_item")} for o in owed_now if o["words"] in asks and o.get("said")]
+        return list(dict.fromkeys(a["words"] for a in refresh_asks(answers) if a["words"].strip()))
 
 
 def _call_time(job: dict) -> float:
@@ -602,7 +641,15 @@ def _awaited(job: dict) -> tuple[str, str]:
 
 def _awaits(entries: list[dict]) -> None:
     with _locked(Path(FILE).with_name(AWAITING), list) as kept:
-        kept[:] = entries
+        new = [(e["title"], e["what"]) for e in entries]  # (a job's stand first, then the newest reminder; the same words once)
+        kept[:] = entries + [e for e in kept if time.time() - e.get("told", 0) < 86400 and (e["title"], e["what"]) not in new]
+
+
+def beside(key: str, words: str) -> None:
+    """A reminder she has just written in her open window, with no talk on (core/clock.woken): this Mac's app shows it in its panel
+    too, until that is pressed or closed, a day at most. Not where Telegram is connected."""
+    if "telegram" not in _live():
+        _awaits([{"key": key, "title": "Reminder", "what": words, "told": time.time()}])
 
 
 def taker(results: bool = False, *, others: bool = False) -> str:
@@ -832,6 +879,20 @@ def mark(job_id: str, version, owner: int | None = None, **fields) -> bool:
         if job is None or job.get("version") != version or job.get("owner") not in (owner or os.getpid(), None):
             return False
         job.update(fields)
+        return True
+
+
+def reowe(job_id: str, version, result: str) -> bool:
+    """A dropped call makes only its own receipt uncertain. An answered question has no result now."""
+    with _locked() as jobs:
+        row = jobs.get(job_id)
+        if row is None:
+            row = jobs[job_id] = {"job_id": job_id, "t": round(time.time(), 3), "request": "", "version": version,
+                                  "result": result}
+        elif "result" not in row or row.get("version") != version or row.get("owner") not in (None, os.getpid()):
+            return False
+        row.pop("finished", None)
+        row.update(owner=None, told={"version": version, "how": "unknown", "why": "the call dropped as it was told"})
         return True
 
 

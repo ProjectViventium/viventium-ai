@@ -1,6 +1,6 @@
 // Derive the words and targets in Settings from the same options the user can select.
 // A provider can have three separate connections. A Worker sign-in is not a chat plan.
-import { PLAN_TROUBLE } from '@/components/app/conversation-state';
+import { KEY_LIMIT, PLAN_TROUBLE, chatState } from '@/components/app/conversation-state';
 import type { Account, One, Option, Settings } from './api';
 
 export type Connection = 'key' | 'mind' | 'plan';
@@ -102,17 +102,19 @@ export function chatStatus(s: Settings): { label: string; detail: string; warn?:
       detail: 'Chat is set to pay per use with your ' + mind.provider + ' API key.',
     },
   }[mind.where];
-  const connection = mind.where === 'key' ? account?.key : (account?.mind ?? account?.plan);
+  const way = mind.where === 'key' ? 'key' : account?.mind ? 'mind' : 'plan';
+  const connection = account?.[way];
+  const state = account ? chatState(account, way) : ''; // (as the line under the message box has it)
   const warn = s.paused
     ? 'Replies paused'
     : s.backup_now && s.backup_of === mind.id && s.backup
       ? 'Backup selected: ' + (s.backup_answers ?? s.backup)
-      : mind.where === 'key' && connection?.state === 'refused'
+      : mind.where === 'key' && state === 'refused'
         ? 'Last key refused'
         : mind.needs ||
-            (mind.where !== 'mac' &&
-              (!connection?.on || !connection.use || !healthy(connection.state)))
-          ? (mind.where === 'plan' && PLAN_TROUBLE[connection?.state ?? '']) || 'Check connection'
+            (mind.where !== 'mac' && (!connection?.on || !connection.use || !healthy(state)))
+          ? (mind.where === 'plan' ? PLAN_TROUBLE[state] : state === 'limited' && KEY_LIMIT) ||
+            'Check connection'
           : undefined;
   return { ...basis, warn };
 }

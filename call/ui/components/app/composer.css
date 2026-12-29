@@ -1,0 +1,1383 @@
+/* Keep the text baseline and action in one place as the message grows. */
+.vx-typing {
+  position: relative;
+  gap: 2px;
+}
+.vx-typing > .vx-replace {
+  width: auto;
+  padding-inline: 12px;
+  border-radius: 22px;
+}
+.vx-typing > button,
+.vx-recording button {
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  transition:
+    color 160ms,
+    background-color 160ms,
+    transform 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+/* Only the ink steps in. The hit area stays put while a finger is down. */
+.vx-typing > button:enabled:active,
+.vx-glyphs button:enabled:active {
+  scale: 1;
+}
+.vx-typing > button:active svg {
+  transform: scale(0.86);
+}
+.vx-typing > button svg {
+  width: 20px;
+  height: 20px;
+  stroke-width: 1.8;
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+.vx-typing textarea {
+  padding: 11px 2px;
+}
+html[data-viv-phone] .vx-typing textarea {
+  padding: 8px 6px;
+}
+.vx-typing > button[aria-label='Send'] svg,
+.vx-record svg {
+  animation: vx-change 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes vx-change {
+  from {
+    transform: scale(0.6) translateY(3px);
+    opacity: 0.35;
+  }
+}
+.vx-typing > .vx-record {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.vx-typing[data-recording] > :is(textarea, button:not(.vx-record)) {
+  display: none;
+}
+/* The sliding phone transcript has its own stacking level. Keep controls above it. */
+html[data-viv-inline] .vx-compose-wrap:has(.vx-hands-free, .vx-recording video) {
+  z-index: 2;
+}
+.vx-chat .vx-composer :has(> .vx-draft :is(.vx-hands-free, .vx-recording video)) {
+  overflow: visible;
+}
+.vx-typing:has([aria-expanded='true']) .vx-hands-free {
+  display: none;
+}
+.vx-typing > .vx-hands-free {
+  position: absolute;
+  bottom: calc(100% + 18px);
+  right: 0;
+  width: auto;
+  border-radius: 24px;
+  background: var(--chat-ground);
+  box-shadow:
+    0 6px 20px -9px var(--chat-shadow),
+    inset 0 0 0 1px var(--chat-edge);
+  font-size: 14px;
+  padding-inline: 17px;
+}
+.vx-recording {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+  font-size: 15px;
+}
+.vx-conversation {
+  --camera-size: min(396px, 100vw - 116px, 50dvh);
+  --camera-inset: max(0px, (100% - var(--camera-size) - 64px) / 2);
+}
+/* Keep the newest message clear of the camera without moving the held button. */
+.vx-chat .vx-conversation[data-thread='true']:has(.vx-recording video, .vx-movie[data-wide]) {
+  grid-template-rows: min(15%, 118px) minmax(0, 1fr) auto;
+}
+.vx-compose-wrap:has(.vx-recording video) {
+  margin-top: calc(var(--camera-size) + 36px);
+}
+.vx-recording video {
+  position: absolute;
+  pointer-events: none;
+  bottom: calc(100% + 44px);
+  right: var(--camera-inset);
+  width: var(--camera-size);
+  aspect-ratio: 1;
+  box-shadow:
+    0 8px 32px var(--chat-shadow),
+    0 0 0 2px var(--chat-shine);
+  border-radius: 50%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-recording video {
+    animation: vx-open-note 240ms cubic-bezier(0.22, 0.78, 0.25, 1);
+  }
+  @keyframes vx-open-note {
+    from {
+      scale: 0.68;
+      opacity: 0.36;
+    }
+  }
+}
+.vx-recording video[data-back='true'],
+.vx-camera-switch[data-back='true'] + video {
+  transform: none;
+}
+.vx-recording .vx-camera-switch {
+  position: absolute;
+  right: calc(var(--camera-inset) + var(--camera-size) + 12px);
+  bottom: calc(22px + var(--camera-size) / 2);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  touch-action: manipulation;
+  background: var(--chat-glass);
+  backdrop-filter: blur(20px) saturate(1.3);
+  box-shadow:
+    inset 0 0 0 1px var(--chat-edge),
+    0 4px 12px -5px var(--chat-shadow);
+}
+.vx-camera-switch span {
+  position: absolute;
+  top: calc(100% + 6px);
+  width: max-content;
+  max-width: 96px;
+  background: var(--chat-ground);
+  border-radius: 12px;
+  font-size: 13px;
+  padding: 6px;
+  line-height: 1.25;
+  white-space: normal;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-camera-switch svg {
+    transition: transform 240ms ease;
+  }
+  .vx-camera-switch[aria-busy='true'] svg {
+    transform: rotateY(90deg);
+  }
+  .vx-camera-switch[data-back='true'] svg {
+    transform: rotateY(180deg);
+  }
+}
+.vx-rec-dot {
+  flex: 0 0 9px;
+  margin-inline-end: 3px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--chat-ink);
+  box-shadow: 0 0 0 calc(5px * var(--level, 0)) var(--chat-edge-focus);
+  transform: scale(calc(1 + 0.36 * var(--level, 0)));
+  transition:
+    transform 80ms,
+    box-shadow 80ms;
+}
+.vx-slide {
+  margin-inline: auto;
+  font-size: 13px;
+  color: var(--chat-soft);
+}
+@media (max-width: 420px) {
+  .vx-recording {
+    gap: 6px;
+    font-size: 14px;
+  }
+  .vx-slide {
+    font-size: 12px;
+  }
+}
+@media (max-width: 365px) {
+  .vx-typing textarea::placeholder {
+    font-size: 14px;
+  }
+  .vx-slide {
+    max-width: 60px;
+    text-align: center;
+  }
+}
+
+/* Both menus live outside the conversation, above the keyboard. */
+.vx-expressions,
+.vx-actions {
+  background: color-mix(in srgb, var(--chat-ground) 92%, var(--chat-glass));
+  color: var(--chat-ink);
+  backdrop-filter: blur(22px);
+  box-shadow:
+    inset 0 1px 1px var(--chat-shine),
+    0 14px 48px -14px var(--chat-shadow);
+}
+.vx-expressions :focus-visible,
+.vx-actions :focus-visible {
+  outline: 2px solid var(--chat-ink);
+  outline-offset: -2px;
+}
+.vx-expressions {
+  width: min(348px, calc(100vw - 24px));
+  height: min(375px, var(--radix-popover-content-available-height));
+  display: flex;
+  flex-direction: column;
+  border-radius: 26px;
+  padding: 10px 12px;
+  z-index: 70;
+  outline: none;
+  transform-origin: var(--radix-popover-content-transform-origin);
+  animation: vx-picker 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+@keyframes vx-picker {
+  from {
+    opacity: 0.45;
+    transform: translateY(6px) scale(0.98);
+  }
+}
+.vx-expressions button {
+  min-height: 44px;
+  min-width: 44px;
+  border-radius: 14px;
+  cursor: pointer;
+  display: grid;
+  place-content: center;
+}
+.vx-choices {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.vx-choices button {
+  font-size: 14px;
+  font-weight: 550;
+  border-radius: 24px;
+}
+.vx-choices button:last-child {
+  margin-left: auto;
+  padding: 0;
+}
+.vx-expressions input {
+  min-height: 44px;
+  margin-block: 8px;
+  border-radius: 16px;
+  padding: 9px 13px;
+  font-size: 16px;
+  background: var(--chat-hover);
+  color: var(--chat-ink);
+}
+.vx-expressions input::placeholder {
+  color: var(--chat-soft);
+}
+.vx-expressions input:focus {
+  outline: none;
+  background: color-mix(in srgb, var(--chat-ink) 13%, transparent);
+}
+@media (prefers-contrast: more), (forced-colors: active) {
+  .vx-expressions input:focus,
+  .vx-chat [data-help] textarea:focus {
+    outline: 2px solid currentColor;
+  }
+}
+.vx-glyphs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  align-content: start;
+  flex: 1;
+  overflow: auto;
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
+}
+.vx-glyphs button {
+  font-size: 25px;
+  transition: transform 140ms;
+}
+.vx-glyphs button:hover,
+.vx-choices button[aria-pressed='false']:hover {
+  background: var(--chat-hover);
+}
+.vx-glyphs [role='status'] {
+  grid-column: 1/-1;
+  text-align: center;
+  font-size: 14px;
+  padding: 19px;
+}
+.vx-glyphs[data-gifs] {
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 6px;
+}
+.vx-glyphs[data-gifs] button {
+  display: block;
+  overflow: hidden;
+  aspect-ratio: 3/2;
+  font-size: 14px;
+  width: 100%;
+}
+.vx-glyphs :is(img, canvas) {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.vx-expressions .vx-browse {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  font-size: 14px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vx-typing button,
+  .vx-typing button svg,
+  .vx-rec-dot,
+  .vx-expressions,
+  .vx-glyphs button {
+    animation: none !important;
+    transition: none !important;
+    transform: none !important;
+  }
+}
+.vx-edit {
+  position: absolute;
+  right: 100%;
+  top: calc(50% - 22px);
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+  align-self: center;
+  color: var(--chat-soft);
+  border-radius: 50%;
+}
+.vx-edit:hover {
+  background: var(--chat-hover);
+}
+.vx-thread [data-slot='bubble']:has(> .vx-edit) {
+  max-width: min(84%, 100% - 44px);
+}
+.vx-edited {
+  font-size: 12px;
+  color: var(--chat-soft);
+  margin-inline-start: 0.6em;
+}
+@media (hover: hover) {
+  [data-slot='message']:not(:hover) .vx-edit:not([data-latest], :focus-visible) {
+    opacity: 0;
+  }
+}
+.vx-reply,
+.vx-movie[data-rendered] {
+  width: 100%;
+  aspect-ratio: 1;
+  position: relative;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: white;
+  isolation: isolate;
+  background: radial-gradient(ellipse at 55% 45%, #33363d, #1b1e25 44%, #0d0e11 72%);
+}
+.vx-reply::before,
+.vx-movie[data-rendered]::before {
+  position: absolute;
+  inset: 6%;
+  content: '';
+  background: radial-gradient(circle, #eef0f3 0.7px, transparent 1.18px) center / 5px 5px;
+  mask-image: radial-gradient(
+    circle,
+    transparent 14%,
+    #0002 35%,
+    #000 49%,
+    #0002 58%,
+    transparent 70%
+  );
+  transform: rotate(17deg);
+}
+button.vx-reply:not(:has(canvas[data-activity]))::before {
+  opacity: 0.35;
+}
+/* presence.js marks the canvas after its first paint. Keep the face until then. */
+.vx-reply:has(canvas[data-activity]) .vx-poster {
+  display: none;
+}
+.vx-poster {
+  --select-ink: #15171c;
+  position: absolute;
+  inset: 15%;
+  pointer-events: none;
+  color: #f5f6f8;
+}
+.vx-poster svg {
+  width: 100%;
+  height: 100%;
+}
+.vx-reply div {
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  overflow: hidden;
+}
+.vx-reply > svg {
+  z-index: 1;
+  fill: currentColor;
+}
+
+/* Position and bubble shape identify the speaker. Light marks the played part. */
+.vx-thread [data-slot='bubble']:has(.vx-note) {
+  max-width: min(88%, 38ch);
+}
+.vx-thread [data-slot='bubble']:has(.vx-caption) {
+  max-width: min(88%, 68ch);
+}
+.vx-caption {
+  padding-inline: 2px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.vx-caption > button {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 44px;
+  color: var(--chat-ink);
+  font-size: 14px;
+  font-weight: 550;
+}
+.vx-caption > button[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+.vx-note[data-kind='voice'] {
+  width: min(296px, 74vw);
+  max-width: 100%;
+}
+.vx-thread [data-slot='bubble'][data-align] [data-slot='bubble-content']:has(.vx-note) {
+  padding: 10px 14px;
+  font-size: 16px;
+  background: var(--chat-glass);
+  box-shadow: inset 0 1px var(--chat-shine);
+  border-radius: 24px 24px 24px 6px;
+}
+.vx-thread [data-slot='bubble'][data-align='end'] [data-slot='bubble-content']:has(.vx-note) {
+  background: var(--chat-hover);
+  box-shadow: none;
+  border-radius: 24px 24px 6px 24px;
+}
+/* UIKit supplies the material and rim under these controls. The page keeps its ink. */
+html[data-box-glass]
+  .vx-thread
+  [data-slot='bubble'][data-align]
+  [data-slot='bubble-content'][data-voice-glass] {
+  background: none;
+  box-shadow: none;
+}
+.vx-thread
+  [data-slot='bubble'][data-align]
+  [data-slot='bubble-content']:has(
+    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
+  ) {
+  background: none;
+  box-shadow: none;
+  border-radius: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+}
+.vx-thread
+  [data-slot='bubble'][data-align='end']
+  [data-slot='bubble-content']:has(
+    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
+  ) {
+  justify-items: end;
+}
+/* The words under it stand in the bubble of any other line they write (conversation.css). */
+.vx-thread
+  [data-slot='bubble'][data-align='end']
+  [data-slot='bubble-content']:has(
+    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
+  )
+  > :is(p, .vx-caption) {
+  padding: 11px 17px;
+  font-size: 17px;
+  background: var(--chat-hover);
+  border-radius: 20px 20px 5px 20px;
+}
+.vx-note {
+  display: grid;
+  align-items: center;
+  width: min(264px, 72vw);
+  min-height: 48px;
+  font-size: 14px;
+  line-height: 1.35;
+  -webkit-touch-callout: none;
+  user-select: none;
+  -webkit-user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+.vx-note:not(:last-child) {
+  margin-bottom: 6px;
+}
+.vx-note[inert] {
+  opacity: 0.65;
+}
+.vx-note-body {
+  position: relative;
+  display: grid;
+}
+.vx-note img,
+.vx-note canvas:not(.vx-signal) {
+  border-radius: 21px;
+  max-height: 246px;
+  object-fit: contain;
+}
+.vx-note:is([data-kind='gif'], [data-kind='photo']) {
+  width: fit-content;
+  min-width: 140px;
+  max-width: min(288px, 70vw);
+}
+/* Leave room before the private bytes arrive. The picture and its caption should
+   fit between the upper fade and the jump button even with a large face. */
+.vx-note[data-kind='photo'],
+.vx-note[data-kind='gif'] .vx-note-body {
+  --photo-height: clamp(136px, 100cqh - 112px, min(246px, 70vw));
+}
+.vx-note[data-kind='photo'] img {
+  max-height: var(--photo-height);
+}
+/* A wide GIF stays within its place. */
+.vx-note[data-kind='gif'] .vx-note-body {
+  grid-template-columns: minmax(0, 1fr);
+}
+.vx-note:is([data-kind='gif'], [data-kind='photo']):has(
+    > [role='status'],
+    :not([data-framed]) > img:not([data-ready])
+  ) {
+  width: var(--photo-height, 160px);
+  height: var(--photo-height, 120px);
+  border-radius: 21px;
+  background: var(--chat-hover);
+}
+.vx-photo {
+  position: fixed;
+  inset: 0;
+  z-index: 92;
+  background: rgb(8 10 13 / 88%);
+  backdrop-filter: blur(18px);
+}
+.vx-photo .vx-view {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  padding: 62px 6px max(14px, env(safe-area-inset-bottom));
+}
+.vx-photo .vx-view span {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+.vx-photo img {
+  touch-action: none;
+  user-select: none;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  object-fit: contain;
+}
+.vx-photo .vx-view svg,
+.vx-photo button:not(.vx-view) {
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  border-radius: 50%;
+  height: 44px;
+  width: 44px;
+  padding: 12px;
+  color: white;
+  background: #fff2;
+}
+.vx-photo button:not(.vx-view) {
+  right: 62px;
+}
+.vx-photo button:not(.vx-view) svg {
+  width: 100%;
+  height: 100%;
+}
+html[data-viv-phone] .vx-photo .vx-view {
+  padding-top: 116px;
+}
+html[data-viv-phone] .vx-photo :is(.vx-view svg, button:not(.vx-view)) {
+  top: 68px;
+}
+.vx-note[data-kind='gif'] .vx-note-body > button:first-child {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 64px;
+  max-width: 100%;
+}
+.vx-note [data-framed] > :is(img, canvas) {
+  position: absolute;
+  width: 100%;
+  height: 100%;
+}
+.vx-note[data-kind='gif'] .vx-note-body > button:first-child svg {
+  position: absolute;
+  color: white;
+  background: #0d0e11b3;
+  fill: currentColor;
+  padding: 12px;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+}
+.vx-voice {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  padding-right: 28px;
+}
+.vx-voice .vx-play {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: var(--chat-ink);
+  color: var(--chat-ground);
+}
+/* Keep time visible through a rest, inside the same playback control. */
+.vx-voice .vx-play::before {
+  content: '';
+  position: absolute;
+  inset: 3px;
+  pointer-events: none;
+  border-radius: 50%;
+  opacity: 0.67;
+  mask: radial-gradient(closest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1px));
+  background: conic-gradient(currentColor var(--played, 0%), transparent 0);
+}
+.vx-play svg {
+  fill: currentColor;
+  width: 17px;
+}
+.vx-play:active svg {
+  transform: scale(0.88);
+}
+.vx-stamp {
+  color: var(--chat-soft);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.vx-voice .vx-stamp {
+  min-width: 4ch;
+  text-align: end;
+}
+.vx-seek {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  height: 44px;
+  display: grid;
+  align-items: center;
+  border-radius: 8px;
+}
+.vx-seek input {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  cursor: pointer;
+  width: 100%;
+  height: 100%;
+  touch-action: pan-y;
+}
+.vx-seek:has(:focus-visible) {
+  outline: 2px solid var(--chat-ink);
+}
+.vx-voice .vx-signal {
+  width: 100%;
+  height: 44px;
+  min-width: 0;
+  pointer-events: none;
+}
+.vx-voice .vx-seek[data-played] .vx-signal {
+  /* Light travels inside the recorded shape. Keep silence transparent. */
+  mask-image: linear-gradient(to right, #000 var(--played), #0008 calc(var(--played) + 3%));
+}
+.vx-voice .vx-seek[data-played]:active .vx-signal {
+  mask-image: linear-gradient(to right, #000 var(--played), #0006 calc(var(--played) + 2%));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-voice .vx-signal {
+    transition: transform 160ms ease-out;
+  }
+  .vx-voice .vx-seek:active .vx-signal {
+    transform: scaleY(1.1);
+  }
+  /* Respond to the press while the media clock starts. The time axis stays put. */
+  .vx-voice:not([data-playing]) .vx-play:active + .vx-seek .vx-signal {
+    transform: scaleY(0.91);
+    transition-duration: 70ms;
+  }
+}
+.vx-voice .vx-rail {
+  mask: radial-gradient(circle, black 1.4px, transparent 1.7px) center / 7px 4px repeat-x;
+}
+.vx-rail {
+  height: 4px;
+  border-radius: 4px;
+  background: linear-gradient(
+    to right,
+    currentColor var(--played, 0%),
+    var(--chat-line) var(--played, 0%)
+  );
+}
+.vx-trace {
+  width: 0;
+  min-width: 0;
+  flex: 1;
+  max-width: 164px;
+  height: 39px;
+}
+.vx-note[data-kind='video'] {
+  position: relative;
+  --film-rest: min(208px, 58vw);
+  width: var(--film-rest);
+  padding: 5px;
+  aspect-ratio: 1;
+}
+.vx-thread:has(.vx-movie, .vx-note[data-kind='photo'], .vx-note[data-kind='gif']) {
+  container-type: size;
+}
+/* In a short chat the normal 68px fade can hide the controls of a whole
+   video. Leave the edge of the film clear and the jump button beside it. */
+@container (height < 312px) {
+  .vx-thread
+    [data-slot='message-scroller-viewport'][data-scrollable~='end']:not([data-autoscrolling]):has(
+      .vx-movie
+    ) {
+    --fade-under: 12px;
+    --clear-under: 0px;
+  }
+  .vx-thread:has(.vx-movie) [data-slot='message-scroller-button'] {
+    inset-inline-start: clamp(24px, 100% - 286px, 50%);
+  }
+}
+.vx-thread [data-slot='bubble'][data-align]:has(.vx-movie[data-wide]) {
+  max-width: 100%;
+}
+.vx-note[data-kind='video']:has(.vx-movie[data-wide]) {
+  /* Leave the transcript's top fade and the jump-to-latest control clear. */
+  width: clamp(var(--film-rest), min(100cqw - 48px, 100cqh - 104px), 440px);
+}
+.vx-movie {
+  transform-origin: 0 0;
+}
+.vx-cover {
+  position: absolute;
+  inset: 5px;
+  border-radius: 50%;
+  background-size: cover;
+  pointer-events: none;
+  z-index: 1;
+}
+.vx-cover::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: inherit;
+  border: 2px solid var(--chat-edge);
+  border-top-color: var(--chat-ink);
+}
+.vx-cover + .vx-note-body {
+  opacity: 0;
+}
+.vx-preparing {
+  font-size: 14px;
+  text-align: center;
+}
+.vx-reply.vx-preparing > span {
+  position: relative;
+  padding: 6px 10px;
+  border-radius: 18px;
+  background: #0d0e11bf;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-reply.vx-preparing::before {
+    animation: vx-gather 1.6s ease-in-out alternate infinite;
+  }
+  @keyframes vx-gather {
+    to {
+      transform: rotate(32deg) scale(0.89);
+      opacity: 0.6;
+    }
+  }
+}
+.vx-movie,
+.vx-reply {
+  position: relative;
+  aspect-ratio: 1;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2px var(--chat-ground),
+    0 0 0 3px var(--chat-edge-focus),
+    0 8px 28px -12px var(--chat-shadow);
+}
+.vx-movie video {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  object-fit: cover;
+  border-radius: 50%;
+  background: #0d0e11;
+}
+.vx-movie[data-rendered] video {
+  mix-blend-mode: screen;
+  background: transparent;
+}
+.vx-movie::after,
+.vx-reply::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  pointer-events: none;
+  background: conic-gradient(var(--chat-ink) var(--played, 0%), transparent var(--played, 0%));
+  mask: radial-gradient(closest-side, transparent calc(100% - 3px), black calc(100% - 2px));
+}
+.vx-movie .vx-play {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: white;
+}
+.vx-movie .vx-play svg,
+.vx-reply > svg {
+  position: absolute;
+  left: 0;
+  bottom: 0;
+  width: 46px;
+  height: 46px;
+  padding: 12px;
+  border-radius: 50%;
+  background: #0d0e11a6;
+  box-shadow: inset 0 1px #ffffff4a;
+  backdrop-filter: blur(10px);
+}
+.vx-movie:not([data-playing]) .vx-play svg {
+  z-index: 1;
+}
+.vx-movie[data-playing] .vx-play:not(:focus-visible, :hover) svg,
+.vx-reply[data-playing]:not(:focus-visible, :hover) > svg {
+  opacity: 0;
+}
+.vx-movie .vx-seek {
+  position: absolute;
+  inset: -4px;
+  height: auto;
+  border-radius: 50%;
+  pointer-events: none;
+}
+.vx-movie .vx-seek svg {
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+}
+.vx-movie .vx-seek circle {
+  pointer-events: stroke;
+  touch-action: none;
+  cursor: pointer;
+}
+.vx-rate {
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  height: 44px;
+  font-size: 13px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  touch-action: manipulation;
+}
+.vx-rate span {
+  padding: 4px 7px;
+  line-height: 1.2;
+  border-radius: 20px;
+  background: var(--chat-hover);
+}
+.vx-movie .vx-rate {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+.vx-movie .vx-rate span {
+  background: var(--chat-glass);
+  backdrop-filter: blur(16px);
+  box-shadow: inset 0 0 0 1px var(--chat-edge);
+}
+.vx-movie .vx-stamp,
+.vx-reply .vx-stamp {
+  position: absolute;
+  bottom: 3%;
+  left: 50%;
+  transform: translateX(-50%);
+  border-radius: 16px;
+  padding: 2px 8px;
+  background: #0009;
+  color: white;
+  font-size: 12px;
+  pointer-events: none;
+}
+.vx-movie .vx-stamp:empty,
+.vx-reply .vx-stamp:empty {
+  display: none;
+}
+.vx-more {
+  border-radius: 50%;
+  position: absolute;
+  right: -12px;
+  top: calc(50% - 22px);
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  color: var(--chat-soft);
+}
+.vx-more:is(:hover, [aria-expanded='true']) {
+  color: var(--chat-ink);
+}
+.vx-note:not([data-kind='voice']) .vx-more {
+  top: auto;
+  bottom: 0;
+  right: 0;
+}
+.vx-note:not([data-kind='voice']) .vx-more svg {
+  width: 32px;
+  height: 32px;
+  background: color-mix(in srgb, var(--chat-ground) 92%, var(--chat-glass));
+  padding: 7px;
+  border-radius: 50%;
+  box-shadow:
+    inset 0 1px var(--chat-shine),
+    0 2px 10px var(--chat-shadow);
+  backdrop-filter: blur(16px);
+}
+.vx-actions {
+  min-width: 162px;
+  max-width: 220px;
+  padding: 6px;
+  border-radius: 21px;
+  z-index: 90;
+  font-size: 15px;
+}
+.vx-actions :is(button, a) {
+  width: 100%;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  min-height: 44px;
+  padding-inline: 12px;
+  border-radius: 15px;
+}
+.vx-actions p {
+  font-size: 13px;
+  padding: 8px 12px;
+}
+.vx-actions :is(button, a):is(:hover, :focus-visible) {
+  background: var(--chat-hover);
+}
+.vx-typing[data-recording] > .vx-record,
+.vx-choices button[aria-pressed='true'] {
+  background: var(--chat-ink);
+  color: var(--chat-ground);
+}
+.vx-choices button[aria-pressed='true']:focus-visible {
+  outline-color: var(--chat-ground);
+  outline-offset: -4px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .vx-rec-dot {
+    transform: none;
+    box-shadow: none;
+  }
+  .vx-trace {
+    visibility: hidden;
+  }
+  .vx-play:active svg {
+    transform: none;
+  }
+}
+
+.vx-catalog {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: none;
+  scrollbar-width: thin;
+}
+.vx-gif-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.vx-gif-grid > :is(button, i),
+.vx-gif-grid::after {
+  flex: 1.45 1 0;
+  min-width: 34%;
+  max-height: 176px;
+}
+.vx-gif-grid:has(> button:last-child:nth-child(odd))::after {
+  content: '';
+  aspect-ratio: 1.45;
+}
+.vx-gif-tail {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 42px;
+  color: var(--chat-soft);
+}
+.vx-gif-grid i,
+.vx-gif-hit {
+  position: relative;
+  aspect-ratio: 1.45;
+  overflow: hidden;
+  border-radius: 14px;
+  background: var(--chat-hover);
+}
+.vx-gif-hit:not(:has(canvas[width], span, img[src]:not([hidden]))) {
+  background-image: var(--poster);
+  background-position: center;
+  background-size: contain;
+  background-repeat: no-repeat;
+}
+.vx-gif-grid:not(:has(:focus-visible)) .vx-gif-hit[data-first]:enabled::after,
+.vx-gif-hit:focus-visible::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px var(--chat-edge-focus);
+  pointer-events: none;
+}
+.vx-gif-hit:focus-visible::after {
+  box-shadow:
+    inset 0 0 0 2px var(--chat-ink),
+    inset 0 0 0 4px var(--chat-ground);
+}
+.vx-gif-hit :is(img, canvas) {
+  width: 100%;
+  height: 100%;
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  object-fit: contain;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-gif-hit {
+    transition: transform 160ms ease-out;
+  }
+  .vx-gif-grid i::before,
+  .vx-gif-hit:has(canvas:not([width])):not(:has(span))::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background: linear-gradient(110deg, transparent 22%, var(--chat-shine), transparent 78%);
+    opacity: 0;
+    animation: vx-gif-wait 1.25s ease-in-out 130ms infinite;
+  }
+  @keyframes vx-gif-wait {
+    from {
+      transform: translateX(-100%);
+    }
+    45% {
+      opacity: 0.55;
+    }
+    to {
+      transform: translateX(100%);
+    }
+  }
+  .vx-gif-hit:enabled:active {
+    transform: scale(0.98);
+  }
+}
+.vx-gif-hit img:not([src]),
+.vx-gif-hit img[hidden],
+.vx-gif-hit img[src]:not([hidden]) + span {
+  display: none;
+}
+.vx-gif-hit:has(span) canvas {
+  visibility: hidden;
+}
+.vx-gif-hit span {
+  display: block;
+  font-size: 12px;
+  max-height: 55px;
+  overflow: hidden;
+  padding: 5px;
+}
+.vx-gif-hit svg {
+  z-index: 1;
+  color: white;
+  background: #0d0e11ab;
+  width: 38px;
+  height: 38px;
+  border-radius: 50%;
+  padding: 8px;
+}
+.vx-catalog p {
+  text-align: center;
+  padding: 16px;
+  font-size: 14px;
+}
+.vx-catalog p button {
+  margin: auto;
+  font-weight: 600;
+}
+.vx-catalog .vx-gif-error {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  border-radius: 13px;
+  padding: 8px;
+  background: var(--chat-ground);
+  pointer-events: none;
+}
+.vx-gif-footer,
+.vx-choices strong {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.vx-choices strong {
+  margin-inline: 8px;
+  gap: 6px;
+}
+.vx-gif-footer > span,
+.vx-choices strong span {
+  font-size: 13px;
+  font-weight: 450;
+  color: var(--chat-soft);
+}
+.vx-gif-footer > span {
+  padding-right: 6px;
+}
+.vx-gif-footer .vx-browse {
+  padding-inline: 5px;
+}
+.vx-expressions:has(.vx-catalog) {
+  height: min(474px, var(--radix-popover-content-available-height));
+}
+.vx-expressions .vx-choices button {
+  padding-inline: 12px;
+}
+.vx-find,
+.vx-query {
+  display: contents;
+}
+.vx-query > svg,
+.vx-moods,
+.vx-expressions .vx-lift {
+  display: none;
+}
+/* A phone keyboard has a tray, not a floating desktop popover. Keep the
+   same search and scroller mounted at both heights, including during /gif. */
+html[data-viv-phone] {
+  --tray: clamp(min(278px, 52dvh), 37dvh, 354px);
+}
+html[data-viv-phone]:has(.vx-expressions[data-full][data-inline]) {
+  --tray: max(48dvh, calc(100dvh - 174px));
+}
+/* Make room for the connection line beside an expanded /gif search. */
+html[data-viv-phone]:has(.vx-expressions[data-full][data-inline]):has(
+    .vx-connect:is([data-late], [data-problem]),
+    .vx-told > p
+  ) {
+  --tray: max(40dvh, calc(100dvh - 232px));
+}
+html[data-viv-phone]:has(.vx-expressions) .vx-chat {
+  padding-bottom: var(--tray);
+}
+html[data-viv-phone] [data-radix-popper-content-wrapper]:has(> .vx-expressions) {
+  inset: auto 0 0 !important;
+  transform: none !important;
+  /* The popover wrapper otherwise forces the entire row of reactions to fit. */
+  min-width: 0 !important;
+  width: 100%;
+}
+html[data-viv-phone] .vx-expressions {
+  position: relative;
+  width: 100%;
+  height: var(--tray);
+  padding: 8px 0 max(4px, env(safe-area-inset-bottom));
+  border-radius: 24px 24px 0 0;
+  overflow: hidden;
+  box-shadow:
+    inset 0 1px var(--chat-shine),
+    0 -10px 36px -20px var(--chat-shadow);
+  transform-origin: bottom;
+  transition: height 210ms cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* Under the app's own bar (58px, conversation.css): it lies over the page, and a press there is its press. */
+html[data-viv-phone] .vx-expressions[data-full]:not([data-inline]) {
+  height: calc(100dvh - 58px);
+}
+html[data-viv-phone] .vx-find {
+  display: flex;
+  flex: none;
+  align-items: center;
+  min-height: 44px;
+  margin: 0 52px 7px 4px;
+}
+html[data-viv-phone] .vx-expressions:not([data-remote]) .vx-find {
+  margin-left: 10px;
+}
+html[data-viv-phone] [data-remote] .vx-lift {
+  display: grid;
+  touch-action: none;
+}
+.vx-lift[aria-expanded='true'] svg {
+  transform: rotate(180deg);
+}
+html[data-viv-phone] .vx-query {
+  display: flex;
+  align-items: center;
+  color: var(--chat-soft);
+  position: relative;
+  flex: 1;
+  min-width: 0;
+}
+html[data-viv-phone] .vx-query svg {
+  display: block;
+  position: absolute;
+  left: 11px;
+  pointer-events: none;
+}
+html[data-viv-phone] .vx-query input {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+  height: 44px;
+  margin: 0;
+  padding-inline: 33px 8px;
+  border-radius: 23px;
+}
+html[data-viv-phone] .vx-moods {
+  display: flex;
+  flex: 1 0 0;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  mask-image: linear-gradient(to left, transparent, black 12px);
+  color: var(--chat-soft);
+}
+html[data-viv-phone] .vx-expressions:not([data-full]) .vx-query:has(+ .vx-moods) {
+  flex: 0 0 124px;
+}
+/* Typed words get more room. A mood writes its word here too: its button stays under the finger. */
+html[data-viv-phone]
+  [data-remote]:not([data-full])
+  .vx-query:has(input:not(:placeholder-shown)):not(:has(+ .vx-moods [aria-pressed='true'])) {
+  flex-basis: clamp(132px, 50%, 172px);
+}
+.vx-moods button[aria-pressed='true'] {
+  background: var(--chat-hover);
+  color: var(--chat-ink);
+}
+html[data-viv-phone] .vx-expressions[data-full] .vx-query + .vx-moods {
+  display: none;
+}
+html[data-viv-phone] .vx-choices {
+  order: 2;
+  align-self: center;
+  /* In /gif the close button moves above the grid. Keep room for Files below. */
+  min-height: 44px;
+  background: var(--chat-hover);
+  border-radius: 24px;
+  margin-top: 5px;
+  gap: 0;
+}
+html[data-viv-phone] .vx-choices button {
+  padding-inline: clamp(6px, 2.3vw, 12px);
+}
+html[data-viv-phone] .vx-choices button:last-child {
+  position: absolute;
+  top: 8px;
+  right: 5px;
+  border-radius: 50%;
+  background: var(--chat-hover);
+}
+html[data-viv-phone] .vx-gif-footer {
+  position: absolute;
+  inset: auto 9px max(4px, env(safe-area-inset-bottom));
+  pointer-events: none;
+}
+html[data-viv-phone] .vx-gif-footer .vx-browse {
+  pointer-events: auto;
+}
+html[data-viv-phone] .vx-gif-footer span span,
+html[data-viv-phone] .vx-gif-footer button span,
+html[data-viv-phone] [data-inline] .vx-gif-footer > span {
+  display: none;
+}
+html[data-viv-phone] .vx-gif-footer > span {
+  padding: 0;
+  font-size: 12px;
+}
+html[data-viv-phone] .vx-gif-grid {
+  gap: 2px;
+}
+html[data-viv-phone] .vx-gif-grid > :is(button, i) {
+  flex-basis: calc((100% - 5px) * var(--share, 0.33333));
+  max-width: calc((100% - 4px) * var(--share, 0.33333));
+  min-width: 0;
+  min-height: 64px;
+  max-height: min(38vw, 166px);
+  aspect-ratio: 1;
+  border-radius: 2px;
+}
+html[data-viv-phone]:not(:has(input:focus, textarea:focus))
+  .vx-gif-hit[data-first]:not(:focus-visible)::after {
+  display: none;
+}
+html[data-viv-phone] .vx-gif-grid::after {
+  display: none;
+}
+html[data-viv-phone] .vx-catalog {
+  scrollbar-width: none;
+  touch-action: pan-y;
+}
+@media (prefers-reduced-motion: reduce) {
+  html[data-viv-phone] .vx-expressions {
+    transition: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .vx-actions,
+  .vx-expressions,
+  .vx-note:not([data-kind='voice']) .vx-more svg {
+    background: var(--chat-ground);
+    backdrop-filter: none;
+  }
+  .vx-movie .vx-play svg,
+  .vx-reply > svg {
+    background: #0d0e11;
+    backdrop-filter: none;
+  }
+}
+@media (max-width: 365px) {
+  .vx-expressions .vx-choices button {
+    padding-inline: 9px;
+    font-size: 13px;
+  }
+  .vx-expressions {
+    padding: 7px;
+  }
+}

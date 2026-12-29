@@ -1,3 +1,4 @@
+import AVFAudio
 import LightCore
 import SwiftUI
 import Network
@@ -25,7 +26,20 @@ struct LightApp: App {
 
     private var app: some View {
         Root(paired: paired, call: call)
-            .onOpenURL { paired.take($0.absoluteString) }  // (the code on the Mac, from the iPhone's Camera)
+            .onOpenURL { url in  // The iPhone's Camera can replace the same page as the scanner in Settings.
+                guard let page = paired.page else { paired.take(url.absoluteString); return }
+                page.keepBox { paired.take(url.absoluteString) }
+            }
+    }
+}
+
+extension View {
+    /// Only the visible surface presents a notice, including on return to the app.
+    func phoneNotice(_ paired: Paired, visible: Bool) -> some View {
+        alert(paired.notice ?? "", isPresented: Binding(
+            get: { visible && paired.notice != nil },
+            set: { if !$0 { paired.notice = nil } }
+        )) { Button("OK", role: .cancel) {} }
     }
 }
 
@@ -43,78 +57,139 @@ private struct PhonePage: View {
     @Binding var settings: Bool
     @Environment(\.scenePhase) private var phase
     @Environment(\.colorScheme) private var scheme
+    private var waitingForPaint: Bool { phase == .active && paired.answered && paired.reaching }
 
     var body: some View {
-        Group {
+        ZStack {  // (one view whatever stands in it: a Group would begin the search below anew when the page comes)
             if prepared {
                 Shell(origin: origin, paired: paired, call: call, nearby: route, proxy: proxy,
                       settings: $settings, lift: lift)
                     .background { ThreadGlass(state: lift) }
                     .overlay(alignment: .top) {
-                        if paired.chatReady && !settings && phase == .active {
+                        if paired.chatReady && !paired.viewingPhoto && !settings && phase == .active {
                             ThreadHandle(state: lift, paired: paired)
                         }
                     }
                     .overlay(alignment: .top) {
-                        Arrival(ready: paired.chatReady && !paired.reaching && paired.problem == nil,
+                        Arrival(ready: paired.chatReady && !paired.reaching && paired.problem == nil, stood: !paired.pairedNow,
                                 quiet: phase != .active || settings || call.phase != .idle)
                     }
                     .onChange(of: controls, initial: true) { _, height in
                         lift.controls = max(58, ceil(height))
                         paired.page?.liftThread(lift.fraction)
                     }
-                    .sheet(isPresented: $settings) {
+                    .sheet(isPresented: $settings, onDismiss: {
+                        paired.page?.macSettings.putAway()
+                        paired.page?.resumeExport()
+                    }) {
                         PhoneSettings(paired: paired, behind: scheme).presentationDetents([.large])
                             .overlay { PrivacyCover() }
                     }
+                    .onChange(of: settings) { _, shown in if shown { paired.page?.endNote(preserve: true) } }
                     .onChange(of: paired.reaching || paired.problem != nil) { _, busy in
                         if busy { settings = false }
                     }
             } else {
-                Color.clear.task {
-                    let attempt = paired.round
-                    var path: PeerRoute?
-                    let configuration: ProxyConfiguration?
-                    do {
-                        path = try await PeerRoute.find(origin: origin, scanned: paired.scanned, root: paired.root,
-                                                        preferNearby: paired.preferNearby, pairing: paired.pendingScan) { event in
-                        }
-                        configuration = try await path?.configuration()
-                    } catch {
-                        path?.stop()
-                        guard !Task.isCancelled, attempt == paired.round else { return }
-                        Nearby.shared.ask()  // Shell hasn't opened to report Local Network permission.
-                        paired.unreachable()
-                        return
+                Color.clear
+            }
+        }
+        .task {
+            let attempt = paired.round
+            if paired.lastPage?.html.isEmpty == false { paired.shownFromKept(true) }  // (read only now, after a start under a lock)
+            // The page of last time does not wait for the search: it stands, and is given the way once that is found
+            // (Shell.updateUIView). It goes on by the Mac's own name until then.
+            let stands = paired.fromKept && !PeerRoute.atOnce(origin: origin, scanned: paired.scanned, root: paired.root)
+            if stands { prepared = true }
+            while !Task.isCancelled, attempt == paired.round {
+                var path: PeerRoute?
+                do {
+                    path = try await PeerRoute.find(origin: origin, scanned: paired.scanned, root: paired.root,
+                                                    preferNearby: paired.preferNearby, pairing: paired.pendingScan) { event in
                     }
+                    let configuration = try await path?.configuration()
                     guard !Task.isCancelled, attempt == paired.round else { path?.stop(); return }
                     proxy = configuration
                     route = path
                     prepared = true
+                    return
+                } catch {
+                    path?.stop()
+                    guard !Task.isCancelled, attempt == paired.round else { return }
+                    guard stands else {
+                        Nearby.shared.ask()  // Shell hasn't opened to report Local Network permission.
+                        return paired.unreachable()
+                    }
+                    try? await Task.sleep(for: .seconds(10))  // (the page stands: looked for again, for as long as it does)
                 }
             }
+        }
+        // WebKit can join a room in the background while the frames that confirm first paint are suspended.
+        // Each new page or foreground visit gets its own time to paint.
+        .task(id: waitingForPaint) {
+            guard waitingForPaint else { return }
+            do { try await Task.sleep(for: .seconds(18)) } catch { return }
+            guard !Task.isCancelled, waitingForPaint else { return }
+            paired.unreachable("page did not open")
         }
     }
 }
 
 private struct PrivacyCover: View {
+    var dark = false  // (only the camera stays dark in every appearance)
     @Environment(\.scenePhase) private var phase
     var body: some View {
         // Do not cover controls during transient inactive states, including
-        // the system audio panel. Keep a private snapshot in the background.
+        // the system audio panel. Keep a private snapshot in the background, in the colour of what stands there: iOS
+        // shows it for a moment as the app comes back.
         if phase == .background {
-            Look.page.ignoresSafeArea().overlay {
-                Image("Glass").resizable().scaledToFit().frame(width: 60, height: 60)
-            }
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-            .transition(.identity)
+            (dark ? Look.page : Look.chatGround).ignoresSafeArea()
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+                .transition(.identity)
         }
     }
 }
 
+/// The person can copy one message. Neither this sheet nor the clipboard travels to the Mac.
+struct UnsentMessages: View {
+    let words: [String]
+    @Environment(\.dismiss) private var dismiss
+    @State private var copied: Int?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("From a previous pairing") {
+                    ForEach(words.indices, id: \.self) { i in
+                        HStack {
+                            Text(verbatim: words[i]).lineLimit(4)
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.setItems([["public.utf8-plain-text": words[i]]], options: [.localOnly: true])
+                                copied = i
+                            } label: {
+                                Image(systemName: copied == i ? "checkmark" : "doc.on.doc")
+                                    .frame(width: 44, height: 44)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(copied == i ? "Copied" : "Copy message")
+                        }
+                        .listRowBackground(Color(uiColor: .secondarySystemGroupedBackground))
+                    }
+                }
+            }
+            .navigationTitle("Unsent messages")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } }
+        }
+        .tint(.primary)
+        .presentationDetents([.medium, .large])
+        .overlay { PrivacyCover() }
+    }
+}
+
 struct Root: View {
-    let paired: Paired
+    @Bindable var paired: Paired
     let call: CallSession
     @Environment(\.scenePhase) private var phase
 
@@ -124,43 +199,107 @@ struct Root: View {
 
     @State private var settings = false
     @State private var controls: CGFloat = 58
+    private var settingUp: Bool { paired.address == nil || paired.pendingScan }
+    /// The first frame of an opening is the kept picture alone: iOS shows an empty screen until that frame is made, and the
+    /// web view and the glass take their time. They come right behind it, under the picture.
+    @State private var begun = LastLook.first == nil
     @AppStorage("phoneAppearance") private var appearance = PhoneAppearance.system
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var still
 
+    private var returnButton: some View {
+        Button("Return to paired Mac", action: paired.returnToSaved)
+            .buttonStyle(Pill(main: false))
+    }
+
     private var app: some View {
-        ZStack(alignment: .top) {
-            // (behind the bars above and below the page: the page's own colour, never black)
-            (scheme == .dark ? Look.page : Look.pearl).ignoresSafeArea()
-            if paired.address != nil, let origin = paired.current {
+        let canReturn = paired.canReturn && !paired.calling
+        // Match the .vx-photo backdrop through both safe areas. Keep WebKit in the chosen appearance.
+        let photo = paired.viewingPhoto
+        let ground = scheme == .dark ? Look.page : Look.pearl
+        return ZStack(alignment: .top) {
+            (photo ? Color(red: 8 / 255, green: 10 / 255, blue: 13 / 255) : ground).ignoresSafeArea()
+            if !begun, LastLook.stands(paired, dark: (appearance.scheme ?? scheme) == .dark) != nil {
+                Color.clear
+            } else if paired.address != nil, let origin = paired.current {
                 PhonePage(origin: origin, paired: paired, call: call, controls: controls, settings: $settings)
                     .id("\(origin.absoluteString) \(paired.round)")
-                if paired.reaching || paired.problem == .unreachable {
+                if paired.reaching && !paired.fromKept || paired.problem == .unreachable {
                     Reaching(paired: paired).transition(.opacity)
                 } else if let problem = paired.problem {
                     TrustProblem(problem: problem, paired: paired)
+                } else if paired.reaching, LastLook.stands(paired, dark: (appearance.scheme ?? scheme) == .dark) == nil {
+                    // (the page of last time is here, and no picture of it: a line sent since, or the other look)
+                    FirstLook(paired: paired).transition(.opacity)
                 }
             } else {
                 PairScreen(paired: paired)
+                    .safeAreaInset(edge: .bottom, spacing: 0) {
+                        if canReturn { returnButton.padding(.bottom, 24) }
+                    }
+                    .environment(\.colorScheme, .dark)  // The lens and its controls share one dark background.
             }
-            if paired.canReturn && !paired.calling {
-                Button("Return to paired Mac", action: paired.returnToSaved)
-                    .buttonStyle(Pill(main: false)).padding(.top, paired.barStands ? controls + 8 : 8)
+            if canReturn && paired.address != nil {
+                returnButton.padding(.top, paired.barStands ? controls + 8 : 8)
             }
             if call.phase != .idle || paired.barStands {
                 CallBar(call: call, paired: paired, settings: $settings)
+                    .environment(\.colorScheme, photo ? .dark : scheme)
                     .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { controls = $0 }
                     .onDisappear { controls = 58 }
                     // (it stands at once where the opening screen's modes fade away under it)
                     .transition(.asymmetric(insertion: .identity, removal: .opacity))
             }
         }
+        .task {
+            try? await Task.sleep(for: .milliseconds(50))
+            begun = true
+        }
+        // The iPhone Camera can open a pairing link without ever showing our scanner.
+        .task(id: settingUp) {
+            if settingUp { await Camera.askAtSetup() }
+        }
+        .statusBarHidden(photo && !settings && phase == .active)
         .preferredColorScheme(appearance.scheme)
-        .overlay { PrivacyCover() }
+        .phoneNotice(paired, visible: phase == .active && !settings)
+        .sheet(isPresented: $paired.reviewUnsent) { UnsentMessages(words: paired.earlierWords) }
+        .overlay {
+            // (each page that begins anew has its own: iOS may end the one behind the app)
+            OpeningLook(paired: paired, dark: (appearance.scheme ?? scheme) == .dark).id(paired.round)
+        }
+        .overlay { PrivacyCover(dark: paired.address == nil) }
         .animation(still ? nil : .easeOut(duration: 0.20), value: paired.reaching)
-        .onChange(of: phase) { _, now in
-            if now == .active { paired.wake() }  // (back in front: reached at once)
-            if now == .background { paired.dropTap() }  // (put away: a call never starts by itself later)
+        .onChange(of: Nearby.shared.endpoints) { old, new in
+            guard !paired.reaching, paired.problem == nil, let home = paired.address,
+                  new.subtracting(old).contains(where: {
+                      PeerRoute.recognizes($0, origin: home, scanned: paired.scanned, root: paired.root)
+                  }) else { return }
+            paired.page?.lookAgain()
+            paired.wake()
+        }
+        .onChange(of: (appearance.scheme ?? scheme) == .dark, initial: true) { _, now in paired.dark = now }
+        .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.interruptionNotification)) { note in
+            // A competing audio session can interrupt a recording while the page is still in front.
+            if note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt == AVAudioSession.InterruptionType.began.rawValue {
+                paired.page?.pauseActiveNote()
+            }
+        }
+        .onChange(of: phase) { old, now in
+            if now == .active {  // (back in front: reached at once)
+                paired.page?.resumeExport()
+                paired.wake()
+                paired.page?.backToBox()
+            }
+            if old == .active, now == .inactive {
+                paired.protectSave()
+                paired.page?.keepBox()  // (its words first: the picture shows them)
+                paired.page?.keepLook(leaving: true)
+            }
+            if now == .inactive { paired.page?.pauseActiveNote() }
+            if now == .background {
+                paired.page?.putAway()
+                paired.dropTap()  // (put away: a call never starts by itself later)
+            }
         }
     }
 }

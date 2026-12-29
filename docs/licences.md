@@ -6,7 +6,7 @@ Each release becomes Apache 2.0 two years after that release.
 The Mac app is not signed with a Developer ID or notarized yet; see [Build, sign and package](distribution.md).
 
 The Mac disk image includes the native launcher, Viventium AI source, dependency lockfiles, LiveKit starter code,
-fonts and provider marks. Both the disk image and the public source include four voice samples for the settings
+fonts and provider marks. Both the disk image and the public source include voice samples for the settings
 screen. Both exclude the research audio clips. The disk image also brings the conversation page ready to run, with the
 JavaScript libraries it runs on. All other dependencies and the model weights download from their upstream distributors.
 The package excludes the GPL sound-check tool, its test classifier, tests, the unused Aura visualizer and
@@ -31,6 +31,9 @@ unused fonts. See [dependencies.csv](dependencies.csv) for the dependency invent
 | The app's icon and the installer window's picture (`tools/menubar/icon.webp`, `tools/package/drag-window.webp`) | Made for Viventium AI with an AI image generator, then cut to shape and adjusted. The V is Viventium AI's own mark. |
 | The diagram and the xPerfect.ai banner in the README (`docs/images/how-it-fits-*.png`, `docs/images/xperfect-banner-*.jpg`) | Made for Viventium AI. The banner carries xPerfect.ai's own mark, set in Inter Tight. |
 | Simplex noise 3D (the noise routine in `call/ui/lib/soul/bodies/common.js`) | Ian McEwan and Stefan Gustavson, Ashima Arts. MIT, as the credit beside the code says. Notice kept: [Ashima-Arts-simplex-noise-MIT.txt](notices/Ashima-Arts-simplex-noise-MIT.txt). |
+| Emoji search terms | [emojilib](https://www.npmjs.com/package/emojilib), by Mu-An Chiou. [MIT notice](notices/emojilib-MIT.txt). The device draws the emoji. |
+| MP4 video replies | Mediabunny 1.66.8, used unmodified. [MPL 2.0 notice](notices/mediabunny-MPL-2.0.txt) and [source for this version](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz). |
+| Reactions | The nine bundled GIFs are original Viventium AI artwork. The optional [GifSnap catalog](https://gifsnap.com/docs) supplies external media on request. Its media belong to their respective owners and are outside the software licence. Set `NEXT_PUBLIC_GIFSNAP=off` when building the shared page to keep only local choices where distribution rights are unclear. |
 
 The pinned [xPerfect source](https://github.com/xPerfectAI/xPerfect) downloads with its Apache-2.0 licence
 and NOTICE. When changing the xPerfect pin, update `brain/xperfect.archive.sha256.txt` with the SHA-256
@@ -83,7 +86,7 @@ at that revision reads MIT, Copyright (c) 2023 leejet; the projects it builds in
 | Parakeet TDT 0.6B v3 | CC-BY-4.0 from [NVIDIA](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3), and in the [ONNX conversion](https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx) that Viventium AI downloads unchanged. |
 | LiveKit turn detector | [LiveKit Model License](https://huggingface.co/livekit/turn-detector). Viventium AI uses it only through LiveKit Agents. |
 | Chatterbox Turbo MLX 8-bit | Apache-2.0 in the [conversion card](https://huggingface.co/mlx-community/chatterbox-turbo-8bit). |
-| Phonon 31M English and its voice Marlowe | Apache-2.0 in the [model card](https://huggingface.co/gradium/phonon-31m-en) and the [voices card](https://huggingface.co/gradium/phonon-voices), both from Gradium. The model builds on Pocket TTS and the Mimi codec by Kyutai. [Gradium says](https://gradium.ai/phonon) its catalog voices were designed and none is a recording of a real person. |
+| Phonon 31M English and its 42 English voices | Apache-2.0 in the [model card](https://huggingface.co/gradium/phonon-31m-en) and the [voices card](https://huggingface.co/gradium/phonon-voices), both from Gradium. The previews use 30 catalogue voices and 12 characters made with Gradium Voice Design. The model builds on Pocket TTS and the Mimi codec by Kyutai. [Gradium says](https://gradium.ai/phonon) its catalog voices were designed and none is a recording of a real person. |
 | S3TokenizerV2 MLX | The [conversion card](https://huggingface.co/mlx-community/S3TokenizerV2) identifies [CosyVoice2-0.5B](https://huggingface.co/FunAudioLLM/CosyVoice2-0.5B), which declares Apache-2.0. The conversion publishes no licence of its own. |
 | Z-Image Turbo MLX Q8 | Apache-2.0 in the [pinned model card](https://huggingface.co/mflux-community/z-image-turbo-mflux-q8/tree/4ccff28917346aa9daae49cd3c477cf5260a242c). |
 | Qwen Image 2.1, optional | [Qwen Research License](https://huggingface.co/Qwen/Qwen-Image-2.1/blob/main/LICENSE) allows research and evaluation. Commercial use requires a separate licence. |

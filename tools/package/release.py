@@ -49,6 +49,9 @@ def gate_feed(file, tag, prefix, *, prune=False):
                 raise ValueError('Invalid update signature')
             if not e.get('url', '').startswith(prefix.rstrip('/') + '/' + tag + '/'):
                 raise ValueError('Every item URL must be pinned to the release tag')
+    said = [(item.findtext('{' + NS + '}version'), *(e.get('url') for e in item.iter('enclosure'))) for item in channel.iter('item')]
+    if not prune and said != [(tag.rsplit('-')[-1], f'{prefix.rstrip("/")}/{tag}/Viventium-AI-{tag[1:]}.dmg')]:
+        raise ValueError('The feed must hold one item: this build and its disk image')
     if prune:
         tree.write(file, encoding='utf-8', xml_declaration=True)
     return excluded
@@ -206,6 +209,8 @@ def main():
     args = parser.parse_args()
     steps = plan(args)
     if args.stand_in:
+        if args.dry_run:
+            raise ValueError('A stand-in builds for real: leave out --stand-in for a dry run')
         return stand_in(args, steps)
     way = 'certificate' if args.own_certificate else 'release'
     if args.dry_run:

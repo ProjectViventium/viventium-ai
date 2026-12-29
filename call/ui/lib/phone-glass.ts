@@ -91,10 +91,11 @@ export function phoneGlass(
 export function boxGlass(
   box: HTMLElement,
   thread: HTMLElement,
-  post: (message: { box: number[] }) => void
+  post: (message: { box: number[] } | { voices: number[][] }) => void
 ) {
   const root = document.documentElement;
   if (root.getAttribute('data-viv-glass') !== 'box') return; // (an older app, or iOS before 26: the blur stays)
+  const unglaze = root.getAttribute('data-viv-voice-glass') === '' && voiceGlass(thread, post);
   const view = window.visualViewport;
   let last = '';
   let opening: ReturnType<typeof setTimeout> | undefined;
@@ -132,9 +133,153 @@ export function boxGlass(
   view?.addEventListener('resize', look);
   look();
   return () => {
+    if (unglaze) unglaze();
     sized.disconnect();
     raised.disconnect();
     view?.removeEventListener('resize', look);
     off();
+  };
+}
+
+// WebKit scrolls these rows independently of its outer UIScrollView. Keep the page's own
+// surfaces in motion and in the edge fades. No per-frame messages, audio or text on this bridge.
+function voiceGlass(thread: HTMLElement, post: (message: { voices: number[][] }) => void) {
+  const root = document.documentElement;
+  const view = thread.querySelector<HTMLElement>('[data-slot="message-scroller-viewport"]');
+  if (!view) return;
+  const opaque = matchMedia('(prefers-reduced-transparency: reduce)');
+  const viewport = window.visualViewport;
+  let shown: HTMLElement[] = [];
+  let rest: ReturnType<typeof setTimeout>;
+  let frame = 0;
+  let last = '';
+  const clear = () => {
+    clearTimeout(rest);
+    if (frame) cancelAnimationFrame(frame);
+    frame = 0;
+    if (!last) return;
+    for (const row of shown) {
+      size.unobserve(row);
+      row.removeAttribute('data-voice-glass');
+    }
+    shown = [];
+    last = '';
+    post({ voices: [] });
+  };
+  const settle = () => {
+    if (
+      document.hidden ||
+      opaque.matches ||
+      (viewport?.scale ?? 1) > 1.01 ||
+      !root.hasAttribute('data-box-glass') ||
+      thread.hasAttribute('data-expanded') ||
+      view.querySelector('[data-glides], [data-pinned]')
+    )
+      return clear();
+    const edges = view.getBoundingClientRect();
+    const page = root.getBoundingClientRect();
+    const mask = getComputedStyle(view);
+    const px = (name: string) => parseFloat(mask.getPropertyValue(name)) || 0;
+    const top = edges.top + Math.max(px('--fade-over'), px('--whole')) - 0.5;
+    const bottom = edges.bottom - px('--clear-under') - px('--fade-under') + 0.5;
+    const rows: HTMLElement[] = [];
+    const voices: number[][] = [];
+    for (const player of view.getElementsByClassName('vx-voice')) {
+      const row = player.closest<HTMLElement>('[data-slot="bubble-content"]');
+      if (!row || row === rows.at(-1)) continue;
+      const at = row.getBoundingClientRect();
+      if (at.top >= bottom) break;
+      if (!at.width || at.top < top || at.bottom > bottom) continue;
+      const shape = getComputedStyle(row);
+      const round = parseFloat(shape.borderTopLeftRadius);
+      if (!round) continue; // A mixed row can instead take its shape from a movie or GIF.
+      rows.push(row);
+      voices.push([
+        at.left - page.left,
+        at.top - page.top,
+        at.width,
+        at.height,
+        round,
+        parseFloat(shape.borderBottomLeftRadius),
+        parseFloat(shape.borderBottomRightRadius),
+      ]);
+    }
+    if (!rows.length || rows.length > 12) return clear();
+    const key = String(voices);
+    if (last === key && rows.every((row, i) => row === shown[i])) return;
+    post({ voices });
+    for (const row of shown) {
+      if (rows.includes(row)) continue;
+      size.unobserve(row);
+      row.removeAttribute('data-voice-glass');
+    }
+    for (const row of rows) {
+      if (shown.includes(row)) continue;
+      row.setAttribute('data-voice-glass', '');
+      size.observe(row);
+    }
+    shown = rows;
+    last = key;
+  };
+  const moved = () => {
+    clear();
+    rest = setTimeout(settle, 160); // Follow the transcript's whole-line fade, including older iOS without scrollend.
+  };
+  // Captions can grow inside a short, fixed-height thread. Keep the existing plates
+  // until the new frames are known. Never subscribe to another row during resize delivery.
+  const reflow = () => {
+    if (!last) return moved();
+    if (!frame)
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        settle();
+      });
+  };
+  const size = new ResizeObserver(reflow);
+  size.observe(thread);
+  if (view.firstElementChild) size.observe(view.firstElementChild);
+  const moving = ['data-expanded', 'data-glides', 'data-pinned', 'data-autoscrolling'];
+  const content = '.vx-voice, .vx-caption';
+  const changed = new MutationObserver((entries) => {
+    if (
+      entries.some(
+        ({ target, attributeName }) =>
+          target === root || (attributeName && moving.includes(attributeName))
+      )
+    )
+      return moved();
+    if (
+      entries.some(
+        (entry) =>
+          entry.type === 'attributes' ||
+          (entry.target instanceof Element && entry.target.closest('.vx-caption')) ||
+          [...entry.addedNodes, ...entry.removedNodes].some(
+            (node) =>
+              node instanceof Element && (node.matches(content) || node.querySelector(content))
+          )
+      )
+    )
+      reflow();
+  });
+  changed.observe(root, { attributeFilter: ['data-box-glass'] });
+  changed.observe(view, { attributeFilter: ['style'] }); // --whole can change without data-whole changing.
+  changed.observe(thread, {
+    subtree: true,
+    childList: true,
+    attributeFilter: [...moving, 'data-note', 'data-scrollable', 'data-whole'],
+  });
+  view.addEventListener('scroll', moved, { passive: true });
+  viewport?.addEventListener('resize', moved);
+  opaque.addEventListener('change', moved);
+  document.addEventListener('visibilitychange', moved);
+  moved();
+  return () => {
+    changed.disconnect();
+    view.removeEventListener('scroll', moved);
+    viewport?.removeEventListener('resize', moved);
+    opaque.removeEventListener('change', moved);
+    document.removeEventListener('visibilitychange', moved);
+    clear();
+    size.disconnect();
   };
 }

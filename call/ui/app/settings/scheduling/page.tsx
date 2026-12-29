@@ -308,7 +308,7 @@ function Add({
     if (!what.trim() || !at) return;
     const when = phone ? new Date(at).toISOString() : at; // (a phone can be in another time zone than its Mac:
     const here = Intl.DateTimeFormat().resolvedOptions().timeZone; // what comes round keeps the phone's own days there)
-    const away = phone && repeat && zone && zone !== here ? { zone: here } : {};
+    const away = phone && repeat && zone !== here ? { zone: here } : {};
     const answer = await save({ add: { what: what.trim(), when, repeat, ...away } });
     if (answer.ok) {
       setWhat('');

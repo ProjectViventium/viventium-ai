@@ -23,6 +23,7 @@ import asyncio
 import base64
 import bisect
 import contextlib
+import functools
 import hashlib
 import io
 import json
@@ -167,7 +168,32 @@ def _reference(path: Path, clean: str, mime: str, digest: str, size: int, channe
         ref["sent_as"] = reported
     if channel:
         ref["channel"] = channel
+    if channel == "telegram":
+        ref["telegram_stamp"] = _stamp(path)
     return ref
+
+
+def _stamp(path: Path) -> list[int]:
+    st = path.lstat()
+    return [st.st_dev, st.st_ino, st.st_ctime_ns, st.st_size] if stat.S_ISREG(st.st_mode) else []
+
+
+@functools.lru_cache(maxsize=16384)
+def _verified(path: Path, stamp: tuple[int, ...]) -> str:
+    """Check an older or restored upload once per file version."""
+    return _sha(path)
+
+
+def still_kept(ref: dict) -> bool:
+    """Only restore a Telegram path while it names the file that was sent."""
+    try:
+        path = Path(ref["path"])
+        stamp = _stamp(path)
+        if not stamp or stamp[-1] != ref.get("bytes"):
+            return False
+        return stamp == ref.get("telegram_stamp") or _verified(path, tuple(stamp)) == ref.get("sha256")
+    except (KeyError, OSError, TypeError, ValueError):
+        return False
 
 
 def check(ref: dict) -> str:
@@ -187,7 +213,14 @@ def check(ref: dict) -> str:
 
 def prune(now: float | None = None) -> list[str]:
     """Remove what he sent more than KEEP_DAYS ago, unless a job still open or his Life still names it. The removed paths."""
+    import fcntl
     now, gone = now or time.time(), []
+    for lock in (STATE_ROOT / "note-locks").glob("*"):  # (empty, and of no use once its note is over: never one in use)
+        with contextlib.suppress(OSError):
+            if lock.stat().st_mtime < now - 86400:
+                with lock.open("rb") as held:
+                    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock.unlink()
     try:
         days = [d for d in INBOX.iterdir() if d.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d.name)]
     except OSError:
@@ -386,14 +419,17 @@ def _clock(seconds: float) -> str:
     return f"{seconds // 60}:{seconds % 60:02d}"
 
 
-def _run(args: list[str], data: bytes | None = None, timeout: float = 60) -> tuple[bool | None, bytes]:
-    """A local tool's (ran well, output): None when the tool is missing, False when it failed or took too long."""
+def _run(args: list[str], data: bytes | None = None, timeout: float = 60, strict: bool = False) -> tuple[bool | None, bytes]:
+    """A local tool's (ran well, output): None when the tool is missing, False when it failed or took too long (strict: raises
+    TimeoutError when it could not start or took too long)."""
     if not shutil.which(args[0]):
         return None, b""
     try:
         done = subprocess.run(args, input=data, capture_output=True, timeout=timeout,
                               stdin=None if data is not None else subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
+        if strict:  # (it could not be started, or not in time: that says nothing about the file)
+            raise TimeoutError from None
         return False, b""
     return done.returncode == 0, done.stdout if done.returncode == 0 else b""
 
@@ -435,12 +471,12 @@ def _picture(path: Path, edge: int = PICTURE_EDGE, guess: bool = False) -> tuple
     return ("image/jpeg", data) if data else None
 
 
-def _probe(path: Path) -> dict:
+def _probe(path: Path, *, capture: bool = False) -> dict:
     """What ffprobe finds: {"seconds", "video", "audio"}; {"follows": True} for a playlist or a list of other files (never
     read); {} when it is not a recording or a video."""
     _, raw = _run(["ffprobe", "-v", "error", *SAFE, "-show_entries",
                    "format=duration,format_name:stream=codec_type,codec_name:stream_disposition=attached_pic",
-                   "-of", "json", str(path)], timeout=20)
+                   "-of", "json", str(path)], timeout=20, strict=capture)
     try:
         found = json.loads(raw or b"{}")
     except ValueError:
@@ -457,6 +493,15 @@ def _probe(path: Path) -> dict:
         seconds = 0.0
     video = any(s.get("codec_type") == "video" and not (s.get("disposition") or {}).get("attached_pic") for s in streams)
     audio = any(s.get("codec_type") == "audio" for s in streams)
+    if capture:
+        # MediaRecorder's WebM may have no duration in its header. Read packet times without decoding.
+        if not seconds and formats & {"webm", "mp4"}:
+            _, progress = _run(["ffmpeg", "-v", "error", *SAFE, "-i", str(path), "-t", str(LISTEN_SECONDS + 1),
+                                "-c", "copy", "-progress", "pipe:1", "-f", "null", "-"], timeout=20, strict=True)
+            seconds = max((int(n) / 1e6 for n in re.findall(rb"out_time_us=(\d+)", progress)), default=0)
+        if not 0 < seconds <= LISTEN_SECONDS:
+            return {}
+        return {"audio": audio, "video": video, "seconds": seconds, "formats": formats}
     return {"seconds": seconds, "video": video and seconds > 0, "audio": audio} if seconds > 0 and (video or audio) else {}
 
 
@@ -471,7 +516,7 @@ def _starts(path: Path) -> tuple[list[float], list[tuple[float, float]]]:
         return [], []
     begin, starts, whole = float((found.get("format") or {}).get("start_time") or 0), set(), []
     for one in found.get("packets") or []:
-        at, order = (float(v) - begin if v else None for v in (one.get("pts_time"), one.get("dts_time")))
+        at, order = (round(float(v) - begin, 6) if v else None for v in (one.get("pts_time"), one.get("dts_time")))
         at = order if at is None else at
         if at is None:
             continue
@@ -490,13 +535,21 @@ def _frames(path: Path, seconds: float, most: int) -> tuple[list[tuple[str, byte
     if not starts:
         return [], []
     count = min(most, FRAMES, max(2, math.ceil(max(seconds, starts[-1]) / 5)))  # (a file can call itself shorter than it is)
-    parts = [i / (count - 1) for i in range(count)] if count > 1 else [0.5]
-    chosen = sorted({bisect.bisect_right(starts, starts[0] + (starts[-1] - starts[0]) * part + 1e-6) - 1 for part in parts})
+    chosen = {0, len(starts) - 1}
+    for n in range(1, count - 1):
+        moment = starts[0] + (starts[-1] - starts[0]) * n / (count - 1)
+        chosen.add(bisect.bisect_right(starts, round(moment, 6)) - 1)
+    seconds_shown = [int(starts[i]) for i in chosen]
     taken, missed = [], []
-    for i in chosen:
+    for i in sorted(chosen):
         at, till = starts[i], starts[i + 1] if i + 1 < len(starts) else seconds
-        clock, end = _clock(int(at + 0.001)), _clock(int(till + 0.001))  # (as a player counts: 0:05 until it is 0:06)
+        clock, end = _clock(int(at)), _clock(int(till))  # (as a player counts: 0:05 until it is 0:06)
+        if seconds_shown.count(int(at)) > 1:  # Two changes in the same second must have different times.
+            clock += f"{at % 1:.6f}"[1:].rstrip("0").rstrip(".")
         when = f"at {clock}" if till - at < 1 else f"from {clock} to {end}"  # (it stood that long)
+        if len(taken) == most:  # One place left for two ends. Say which one did not fit.
+            missed.append(f"{when} (last frame, no room)")
+            continue
         # ffmpeg jumps by the file's order, where a picture can stand seconds before it comes on: never as far as a later one it
         # could begin with. And only the picture of this very time is taken: another one would stand under a wrong time.
         jump = max(0.0, min([at, *(order for on, order in whole if on > at)]) - 0.0005)
@@ -528,13 +581,13 @@ function run([path, most, edge, box]) {
   const pdf = $.PDFDocument.alloc.initWithURL($.NSURL.fileURLWithPath(path))
   if (pdf.isNil() || pdf.isLocked) throw new Error('it does not open')
   const pages = Number(pdf.pageCount), size = $.NSMakeSize(Number(edge), Number(edge))
-  for (let i = 0; i < Math.min(pages, Number(most)); i++) {
+  for (let i = 0; i < Math.min(pages, Number(most)); i++) try {
     const page = pdf.pageAtIndex(i).thumbnailOfSizeForBox(size, 1)  // (as a reader shows it: its crop box)
     const drawn = $.NSBitmapImageRep.imageRepWithData(page.TIFFRepresentation)  // (in the colours of this Mac's screen)
     drawn.bitmapImageRepByConvertingToColorSpaceRenderingIntent($.NSColorSpace.sRGBColorSpace, 0)
       .representationUsingTypeProperties(3, $({NSImageCompressionFactor: 0.95}))  // (3: JPEG)
       .writeToFileAtomically(`${box}/${i}.jpg`, true)
-  }
+  } catch (_) { break }  // Keep the pages already drawn.
   return pages
 }"""
 
@@ -546,8 +599,12 @@ def _pages(path: Path, most: int) -> tuple[int, list[tuple[str, bytes]]]:
         ok, said = _run(["osascript", "-l", "JavaScript", "-e", PDF_PAGES_SCRIPT, str(path), str(most), str(PICTURE_EDGE), box],
                         timeout=60)
         pages = int(said) if ok and said.strip().isdigit() else 0
-        drawn = [_picture(Path(box, f"{i}.jpg")) for i in range(min(pages, most))]
-    return (pages, drawn) if drawn and all(drawn) else (0, [])
+        drawn = []
+        for i in range(min(pages, most)):
+            if not (picture := _picture(Path(box, f"{i}.jpg"))):
+                break  # Only a consecutive run from page one can be called the first pages.
+            drawn.append(picture)
+    return (pages, drawn) if drawn else (0, [])
 
 
 def _pdf(path: Path) -> tuple[str, str]:
@@ -600,7 +657,7 @@ async def _pieces(source: Path):
     """The sound of any recording ffmpeg reads, whole and in order, in pieces of a minute at most."""
     if not shutil.which("ffmpeg"):
         raise ListenError("unsupported", "ffmpeg is missing on this Mac")
-    if _probe(source).get("follows"):
+    if (await asyncio.to_thread(_probe, source)).get("follows"):
         raise ListenError("unsupported", "it lists other files instead of holding sound")
     proc = await asyncio.create_subprocess_exec(
         "ffmpeg", "-v", "error", *SAFE, "-i", str(source), "-vn", "-f", "s16le", "-ac", "1", "-ar", str(RATE), "pipe:1",
@@ -880,7 +937,10 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
             pictures.extend([name] * len(drawn))
             numbers = f"picture {first}" if len(drawn) == 1 else f"pictures {first} to {len(pictures)}"
             whole = len(drawn) == pages
-            which = ("its page" if pages == 1 else f"its {pages} pages") if whole else f"of its {pages} pages the first {len(drawn)}"
+            if whole:
+                which = "its page" if pages == 1 else f"its {pages} pages"
+            else:
+                which = f"page 1 of {pages}" if len(drawn) == 1 else f"of its {pages} pages the first {len(drawn)}"
             here = line(ref, f"a PDF without text, {which} attached here as {numbers}", note="" if whole else "A Worker can read the rest")
             return [("pages" if whole else "part", (here, neutral)), *(("image", _image_content(*page)) for page in drawn)]
         if room[0] <= 0:
@@ -895,12 +955,21 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
     if media.get("follows"):
         return [("line", line(ref, "a file", note="It lists other files instead of holding pictures or sound, so it was "
                                                   "not read; a Worker can look at it"))]
+    return await _media_parts(ref, media, see, pictures, mark, after)
+
+
+async def _media_parts(ref: dict, media: dict, see: bool, pictures: list, mark: str | None,
+                       after: int = 0) -> list[tuple[str, object]]:
+    """A video's pictures and sound. No mark means that this recording's words are already in the message. `after`: how many
+    pictures the files behind this one need at least."""
+    path, name = Path(ref["path"]), _shown(ref.get("name") or "a file")
     if media:
         what = "a video" if media["video"] else "a recording"
         parts: list = [("line", "")]
         facts = []
         if media["video"] and see:
-            most = MESSAGE_PICTURES - len(pictures)
+            room_left = MESSAGE_PICTURES - len(pictures)
+            most = min(room_left, max(2, room_left - after))  # Leave the next film both ends too.
             frames, missed = await asyncio.to_thread(_frames, path, media["seconds"], most)
             for when, data in frames:  # (each picture right behind its own line: which one it is, and when it is on)
                 pictures.append(name)
@@ -919,7 +988,7 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
         elif media["seconds"] > LISTEN_SECONDS:
             facts.append(f"It runs longer than the {_clock(LISTEN_SECONDS)} heard here, so its sound was not listened to; a "
                          "Worker can transcribe it")
-        else:
+        elif mark is not None:
             fact, heard = await _heard(ref, path, mark)
             if fact:
                 facts.append(fact)
@@ -931,7 +1000,12 @@ async def understand(ref: dict, see: bool, mark: str, room: list, pictures: list
 
 
 def _ref_of(part: dict) -> dict:
-    return {k: part[k] for k in ("id", "name", "path", "type", "bytes", "sha256", "sent_as") if k in part}
+    keys = ("id", "name", "path", "type", "bytes", "sha256", "sent_as", "telegram_message", "telegram_file", "telegram_stamp")
+    return {k: part[k] for k in keys if k in part}
+
+
+def kept(part: dict) -> bool:
+    return bool(part.get("path") and not part.get("error"))
 
 
 def _needs(part) -> int:
@@ -940,7 +1014,7 @@ def _needs(part) -> int:
     return 2 if kind.startswith("video/") else int(kind.startswith("image/") or kind == "application/pdf")
 
 
-async def message(parts: list, see: bool | None = None, heard: list[dict] | None = None):
+async def message(parts: list, see: bool | None = None, heard: list[dict] | None = None, *, video_note: dict | None = None):
     """One message of his, for her mind: his words exactly as written and his files (keep()'s references, or an
     {"name", "error"} for one that did not arrive), in the order he sent them. `heard`: files the channel already took
     in as his words (a voice note, transcribed into them): kept and named, never read again. In its `extra`: "said" (his
@@ -959,7 +1033,9 @@ async def message(parts: list, see: bool | None = None, heard: list[dict] | None
                 said.append(part)
             continue
         after -= _needs(part)
-        for kind, value in await understand(part, bool(see), mark, room, pictures, after):
+        read = (_media_parts(part, video_note, bool(see), pictures, None, after) if video_note
+                else understand(part, bool(see), mark, room, pictures, after))
+        for kind, value in await read:
             if kind in ("picture", "pages", "part"):
                 value, neutral = value
                 plain[value] = neutral
@@ -970,13 +1046,13 @@ async def message(parts: list, see: bool | None = None, heard: list[dict] | None
                 texts.append(value)
             if kind in OPEN:
                 of[value] = f'"{_shown(part.get("name") or "a file")}" ({OPEN[kind]})'
-        if part.get("path") and not part.get("error"):
+        if kept(part):
             files.append(_ref_of(part))
         elif part.get("error"):  # (one that did not arrive: what it was and its name, for the record)
             missing.append({k: part[k] for k in ("what", "name") if part.get(k)})
     for ref in heard or []:  # (the transcript is already in the user's words above. The voice recording stays reachable.)
         if ref.get("path") and not ref.get("error"):
-            content.append(line(ref, "his voice note" if str(ref.get("type", "")).startswith(("audio/", "video/")) else ""))
+            content.append(line(ref, "their voice note" if str(ref.get("type", "")).startswith(("audio/", "video/")) else ""))
             files.append(_ref_of(ref))
     extra = {"said": "\n".join(said)}
     if files:
@@ -1072,7 +1148,7 @@ def reference_text(files: list[dict] | None) -> str:
 def missing_text(missing: list[dict] | None) -> str:
     """The record's words for files he sent that did not arrive: what each was and its name, never why or what is in it
     (so his history and a person reading it know he sent something, not an empty turn)."""
-    return "(sent " + ", ".join(" ".join(filter(None, [m.get("what"), _shown(m.get("name", ""))])) for m in missing) \
+    return "(sent " + ", ".join(_shown(" ".join(filter(None, [m.get("what"), m.get("name")]))) for m in missing) \
         + ", which did not arrive)" if missing else ""
 
 
@@ -1176,17 +1252,19 @@ class Inbox:
         to it there (beside, joined), never a turn of their own; too late for it, that line is one like any other."""
 
     def __init__(self, room, channel: str = "typed", owner=None, wait: float = 120.0, on_message=None, recorded=None,
-                 aside=None, quiet=None) -> None:
+                 aside=None, quiet=None, linked_page=None) -> None:
         self.room, self.channel, self.owner, self.wait = room, channel, owner or (lambda: None), wait
         self.files: dict[str, tuple[float, asyncio.Future]] = {}
         self.receiving: dict[str, tuple[asyncio.Task, object]] = {}
         self.tasks: set[asyncio.Task] = set()
         self.on_message = on_message
+        self.linked_page = linked_page
         self.recorded = recorded or (lambda item: False)
         self.aside, self.quiet = aside, quiet or (lambda: asyncio.sleep(0))
         self.lines: dict[str, list] = {}  # (the numbered lines taken here: who sent each, whether it is hers, its later copies,
                                           # the files it waits for)
         self.besides: dict[str, asyncio.Future] = {}  # (a spoken turn that waits for the files in their box)
+        self.beside_lines: dict[str, str] = {}  # (the page's line is saved with the spoken turn it joined)
         self.still_come: set[str] = set()  # (each spoken turn answered with COMING: its files have not come yet)
         self.broken_wait = 20.0  # (for a file that broke to come once more: a page finds its way back in a few seconds)
         self.order = asyncio.Lock()  # (FIFO: for a caller that takes files itself)
@@ -1352,26 +1430,38 @@ class Inbox:
         self.besides[turn] = here = asyncio.get_running_loop().create_future()
         try:
             async with asyncio.timeout(wait):
-                return await here if await ask(turn) else None
-        except Exception:  # noqa: BLE001 (a page that is gone, or slow: the words are answered, the files come as a line)
-            pass
+                return await here if await ask(turn) or here.done() else None
+        except asyncio.CancelledError:
+            self.release(turn)
+            raise
+        except Exception:  # noqa: BLE001 (the files can arrive before the page's reply is lost)
+            if here.done() and not here.cancelled():
+                return here.result()
         finally:
             self.besides.pop(turn, None)
             here.cancel()  # (one that comes after this is a line of its own, never laid beside a turn that is gone)
         self.still_come.add(turn)
         return ChatMessage(role="user", content=[COMING])
 
+    def release(self, turn: str) -> None:
+        """A spoken turn that never reached the record leaves its files for the page to try again."""
+        if line := self.beside_lines.pop(turn, None):
+            self.lines.pop(line, None)
+
     def saved(self, item: str) -> None:
         """This line is hers now, in her record (a press on a card and an empty line go to none): its page is told, and
         lets it go."""
-        if line := self.lines.get(item):
+        item = self.beside_lines.pop(item, item)
+        if (line := self.lines.get(item)) and not line[1]:
             line[1] = True
             self._tell(item, line[0])
 
     async def _at_work(self, item: str) -> None:
         """All of this line is here, and she is at it (a long recording is heard first): its page is told so again and again,
         and does not send it anew meanwhile (call/ui/lib/outbox.ts)."""
-        line = self.lines[item]
+        line = self.lines.get(item)
+        if not line:
+            return
         await asyncio.sleep(AT_WORK[0])
         while self.lines.get(item) is line and not line[1]:
             self._tell(item, line[0], "viv.chat.working")
@@ -1386,11 +1476,21 @@ class Inbox:
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
 
-    async def _again(self, item: str, identity: str, reader) -> bool:
+    def _failed(self, item: str) -> None:
+        line = self.lines.get(item)
+        if line and not line[1]:
+            del self.lines[item]
+            if line[4] and line[4][0] in ("voice", "video"):
+                self._tell(item, line[0], "viv.chat.retry")
+
+    async def _again(self, item: str, identity: str, reader, capture, claims) -> bool:
         """Whether this line was taken before, here or in a conversation her record has. Its page asks because it was not
         told, so it is told again. A page sends the same line anew only once the copy before is over: what still waits for
         a file of that one ends now, and this copy counts (_message)."""
         if line := self.lines.get(item):
+            if line[4] != capture:  # (a retry cannot turn a file into the speaker's words, or vice versa)
+                await self._close(reader)
+                return True
             line[0] = identity
             if line[1]:
                 self._tell(item, identity)
@@ -1403,17 +1503,35 @@ class Inbox:
                             if receiving := self.receiving.pop(stream_id, None):
                                 receiving[0].cancel()
             return True
-        self.lines[item] = [identity, False, asyncio.Queue(), list(getattr(reader.info, "attachments", None) or [])]
+        self.lines[item] = [identity, False, asyncio.Queue(), list(getattr(reader.info, "attachments", None) or []), capture]
+        if capture and capture[0] in ("voice", "video"):
+            # Rooms can run in different processes. Hold through the row write, then read its receipt.
+            # One file for each note: two that share one would wait for each other (prune removes old ones).
+            import fcntl
+            from core.state import closed_file
+            lock = claims.enter_context(closed_file(STATE_ROOT / "note-locks" / item, "ab"))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                await asyncio.to_thread(fcntl.flock, lock, fcntl.LOCK_EX)
         if await asyncio.to_thread(self.recorded, item):
             self.saved(item)
             return True
         return False
 
     async def _message(self, reader, identity: str, place: int, began: float) -> None:
+        with contextlib.ExitStack() as claims:
+            await self._deliver(reader, identity, place, began, claims)
+
+    async def _deliver(self, reader, identity: str, place: int, began: float, claims) -> None:
         words, item, at_work = None, line_id(reader.info), None
-        turn = (getattr(reader.info, "attributes", None) or {}).get("viv.beside", "")
+        attrs = getattr(reader.info, "attributes", None) or {}
+        turn = attrs.get("viv.beside", "")
+        marks = ("viv.note", "viv.gif", "viv.gifs")
+        capture = tuple(attrs.get(key) for key in marks) if any(key in attrs for key in marks) else None
         try:
-            if self._allowed(identity) and not (item and await self._again(item, identity, reader)):
+            personal = not capture or (item and not turn and self.linked_page and self.linked_page(identity))
+            if personal and self._allowed(identity) and not (item and await self._again(item, identity, reader, capture, claims)):
                 text = await reader.read_all()
                 files = await self.take(list(getattr(reader.info, "attachments", None) or []), identity)
                 # A file that broke on the way comes once more with its line, as soon as the page has a line to her again
@@ -1429,7 +1547,11 @@ class Inbox:
                     at_work = asyncio.create_task(self._at_work(item))
                     self.tasks.add(at_work)
                     at_work.add_done_callback(self.tasks.discard)
-                making = asyncio.create_task(message([text, *files]))
+                if capture:
+                    from core import chat_notes
+                    making = asyncio.create_task(chat_notes.receive(text, files, capture))
+                else:
+                    making = asyncio.create_task(message([text, *files]))
                 self.tasks.add(making)
                 making.add_done_callback(self.tasks.discard)
                 sent = 0.0
@@ -1451,6 +1573,12 @@ class Inbox:
                         place, began = self._places, time.time()
                         self._places += 1
                 words = await making
+                if capture and capture[0] in ("voice", "video"):
+                    # (one that is here whole and cannot be opened is said so in its row: the same bytes would end the same)
+                    heard = words.extra.get("note", {}).get("id")
+                    stored = words.extra.get("files") if heard else files and all(map(kept, files))
+                    if not stored:
+                        raise ValueError("Recording not stored")
                 if turn in self.still_come and not sent:  # (she is saying that it still comes: it cuts none of that off)
                     await self._behind_her(place)
                 self.still_come.discard(turn)
@@ -1463,14 +1591,15 @@ class Inbox:
                 if item:
                     words.id = item
                 if spoken and not spoken.done():
+                    if item:
+                        self.beside_lines[turn] = item
                     spoken.set_result(words)
                     words = None
-                    self.saved(item)
             else:
                 await self._close(reader)
         except Exception:  # noqa: BLE001 (a message that broke on the way is skipped; the next keeps its place)
             words = None
-            self.lines.pop(item, None)  # (its page sends it again)
+            self._failed(item)
         async with self._turn:
             await self._turn.wait_for(lambda: self._next == place)
         try:
@@ -1479,7 +1608,7 @@ class Inbox:
             elif words is not None:
                 self.saved(item)
         except BaseException:
-            self.lines.pop(item, None)  # (her turn could not take it: the page's next try is taken)
+            self._failed(item)
             raise
         finally:
             if at_work:

@@ -3,6 +3,27 @@ import Foundation
 /// A scan can carry the Mac's two names. Both use the same HTTPS port and the same pinned root.
 /// The code is never part of a saved origin. Only /pair can be retried at another name.
 public enum PhoneLink {
+    /// Only the pairing link from Phone settings can consume a camera scan.
+    /// A legacy code may omit the root. Never fall back from a malformed pin.
+    public static func isScan(_ text: String) -> Bool {
+        let link = Address.https(text)
+        guard Address.origin(link) != nil, let parts = URLComponents(string: link),
+              parts.scheme?.lowercased() == "https", parts.percentEncodedPath == "/pair", parts.query == nil,
+              let fragment = parts.percentEncodedFragment,
+              let items = URLComponents(string: "?" + fragment)?.queryItems else { return false }
+        let codes = items.filter { $0.name == "code" }, roots = items.filter { $0.name == "root" }
+        guard codes.count == 1, let code = codes[0].value, code.utf8.count == 8, code.allSatisfy(\.isASCII),
+              code.uppercased().allSatisfy({ "23456789ABCDEFGHJKMNPQRSTVWXYZ".contains($0) }) else { return false }
+        return roots.isEmpty || (roots.count == 1 && Address.scannedRoot(link) != nil)
+    }
+
+    /// The pairing page leaves for chat only after the server has answered.
+    /// A redirect, another port or an unrelated document is not that transition.
+    public static func entersChat(from page: URL?, to next: URL, on route: URL?) -> Bool {
+        guard let route, let page, page.path == "/pair", next.path.isEmpty || next.path == "/" else { return false }
+        return Address.origin(page.absoluteString) == route && Address.origin(next.absoluteString) == route
+    }
+
     public static func homeHint(in link: URL) -> URL? {
         guard link.path == "/pair", link.scheme == "https",
               let primary = link.host?.lowercased(), !primary.hasSuffix(".local"),

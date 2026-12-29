@@ -14,7 +14,8 @@ How a warm process holds her conversation without doubling it:
   in it, as it streamed.
 - What it saw and has since changed or gone (a forget, a correction, a message of the record shown anew) starts a new
   process, seeded as it stands now: nothing forgotten stays in a process. So do new instructions (a call after typing,
-  her voice changed): the Queen warms the new one at once (Queen.update_instructions), before their next words.
+  her voice changed): the Queen warms the new one at once (Queen.update_instructions), before their next words. A question
+  that already waits for the old one, still starting or ending a turn, is answered there first (_Claude.retire).
 - A draft of a call that was thrown away (they went on speaking: LiveKit's preemptive generation, never scheduled) is no
   change of the conversation: the process stays, is told that nobody heard that answer, and gets all of their words. (A
   call of an hour began 479 drafts and kept 129: each thrown away started a new process, the whole conversation unread.)
@@ -90,11 +91,11 @@ def tool() -> str:
     return tool_path("claude")
 
 
-def account() -> tuple[str, str]:
+def account(tried: frozenset[str] = frozenset()) -> tuple[str, str]:
     """The Claude sign-in a new process runs on, and its home: the first of their in their order on the Accounts page, one
     resting after the others (core/helpers.first_sign_in); ("", "") for this Mac's own."""
     from core import helpers
-    return helpers.first_sign_in()
+    return helpers.first_sign_in(tried)
 
 
 def environment(home: str = "") -> dict:
@@ -155,6 +156,8 @@ async def signed_in() -> bool:
     from core import helpers
     try:
         which, home = await asyncio.to_thread(account)
+        if await asyncio.to_thread(_off, _route(which)):
+            return False
         with tempfile.TemporaryDirectory() as folder:
             return await asyncio.wait_for(helpers._claude_signed_in(tool(), environment(home), folder, which), 8.0)
     except Exception:  # noqa: BLE001 (not to be told: asked as before)
@@ -172,8 +175,8 @@ class NotSignedIn(APIStatusError):
 
 
 class _Refused(Exception):
-    """Its provider refused the sign-in a turn ran on (its typed 401, 403 or limit), the account already marked: the same
-    turn may go on with their next Claude account (_Turn._run)."""
+    """Its provider refused the sign-in a turn ran on (its typed 401, 403 or limit), the account already marked, or they
+    turned that sign-in off: the same turn may go on with their next Claude account (_Turn._run)."""
 
     def __init__(self, status: int, route: str, worded: bool) -> None:
         super().__init__(status)
@@ -189,10 +192,19 @@ def _answered(route: str) -> None:
             accounts.up(route, seen=time.time())
 
 
+def _route(which: str) -> str:
+    return f"{NEEDS}@{which}" if which else NEEDS
+
+
+def _off(route: str) -> bool:
+    """Whether they turned this Claude sign-in off on the Accounts page."""
+    from core import helpers
+    return route in helpers._turned_off()
+
+
 def next_route() -> str:
     """The sign-in a new process would start on now (account), as core/accounts names it."""
-    which = account()[0]
-    return f"{NEEDS}@{which}" if which else NEEDS
+    return _route(account()[0])
 
 
 LIMIT_ASKED = 120.0  # s between two asks of a sign-in at its limit, while another mind stands behind this one
@@ -282,24 +294,46 @@ def _note(item) -> bool:
     return item.type == "message" and item.role in ("system", "developer")
 
 
+def _shown(item) -> bool:
+    """A picture a call shows her for one step (extra: that call's id): never part of the conversation."""
+    return item.type == "message" and bool(item.extra.get("call_id"))
+
+
 def _turn(items) -> str:
-    """Which of their turns a request is a step of: their last words' id (a hand-off's step after it keeps them)."""
-    return next((i.id for i in reversed(items) if i.type == "message" and i.role == "user"), "")
+    """Which of their turns a request is a step of: their last words' id (a hand-off's step after it keeps them, and
+    what a call shows her for one step is not their words)."""
+    return next((i.id for i in reversed(items) if i.type == "message" and i.role == "user" and not _shown(i)), "")
 
 
 def _content(items, told: str | None = None) -> list[dict]:
-    """One user message's blocks: `told` and the items' words, as _render writes them, each message's pictures right behind
-    it. Without a picture: one text."""
+    """One message's blocks in order. Keep a run of pictures together, but never move later words ahead of them."""
     blocks, words, run = [], [told], []
     for item in items:
-        run.append(item)
-        if pictures := _pictures(item):
-            words.append(_render(run, last_plain=item is items[-1]))
-            blocks += [{"type": "text", "text": "\n\n".join(filter(None, words))}, *pictures]
-            words, run = [], []
+        if not (pictures := _pictures(item)):
+            run.append(item)
+            continue
+        parts = item.content
+        cuts = [i for i in range(1, len(parts)) if isinstance(parts[i - 1], lk_llm.ImageContent) and isinstance(parts[i], str)]
+        start = 0
+        for end in [*cuts, len(parts)]:
+            if cuts:
+                group = item.model_copy(update={"content": parts[start:end]})
+                pictures = _pictures(group)
+            else:
+                group = item
+            start = end
+            run.append(group)
+            if pictures:
+                words.append(_render(run, last_plain=item is items[-1]))
+                if text := "\n\n".join(filter(None, words)):
+                    blocks.append({"type": "text", "text": text})
+                blocks.extend(pictures)
+                words, run = [], []
     if run or not blocks:
         words.append(_render(run))
-        blocks.append({"type": "text", "text": "\n\n".join(filter(None, words))})
+        text = "\n\n".join(filter(None, words))
+        if text or not blocks:
+            blocks.append({"type": "text", "text": text})
     return blocks
 
 
@@ -321,7 +355,7 @@ class _Claude:
     turn of their, never only in a later step of the same turn)."""
 
     def __init__(self, instructions: str, model: str, effort: str, seed=(), *, alone: bool = False,
-                 tools: dict | None = None) -> None:
+                 tools: dict | None = None, retry: tuple[str, str] | None = None) -> None:
         self.instructions, self.model, self.effort, self.alone = instructions, model, effort, alone
         self.tools = dict(tools or {})  # (what its server lists: by name, as schemas() makes them)
         self.open: dict | None = None  # (a call it asked for, its request still open: call_id, request_id, rpc id)
@@ -333,6 +367,7 @@ class _Claude:
         self.said = ""  # its last reply's words, as they streamed
         self.asked: tuple = (None, "", frozenset())  # (its last request: its reply's speech, their words' id, its notes)
         self.turn = asyncio.Lock()
+        self.waited = 0  # (turns that wait for it now: for its start, or behind the turn on it)
         self.events: asyncio.Queue = asyncio.Queue()
         self.loop = asyncio.get_running_loop()
         self.proc: subprocess.Popen | None = None
@@ -343,20 +378,25 @@ class _Claude:
         self.pending: dict[str, asyncio.Future] = {}
         self.draining: asyncio.Task | None = None
         self.idle: asyncio.TimerHandle | None = None
-        self.started = asyncio.ensure_future(self._start())
+        self.started = asyncio.ensure_future(self._start(retry))
         self.started.add_done_callback(lambda t: t.cancelled() or t.exception())
         _LIVE.add(self)
 
     # (its start, ahead of the turn that needs it)
-    async def _start(self) -> None:
+    async def _start(self, retry: tuple[str, str] | None) -> None:
         from core import helpers
         path = tool()
         if not path:
             self.failure = NotSignedIn("Claude Code is not on this Mac")
             self.dead = True
             return
-        which, home = await asyncio.to_thread(account)
-        self.route = f"{NEEDS}@{which}" if which else NEEDS
+        which, home = retry or await asyncio.to_thread(account)
+        self.route = _route(which)
+        if await asyncio.to_thread(_off, self.route):
+            from brain import queen
+            self.failure = queen._TurnedOff("her Claude subscription")
+            self.dead = True
+            return
         env = environment(home)
         self.folder = await asyncio.to_thread(tempfile.mkdtemp, prefix="vx-mind-")  # (0700: mkdtemp's own)
         try:
@@ -367,7 +407,7 @@ class _Claude:
             self.failure = NotSignedIn()
             self.stop()
             return
-        if self.dead or self.retired:  # (stopped or replaced while it was checked)
+        if self.dead:  # (stopped while it was checked; one that is replaced and waited for goes on: retire)
             self.stop()
             return
         system = Path(self.folder) / "system.txt"
@@ -379,7 +419,7 @@ class _Claude:
         self.proc = await asyncio.to_thread(
             subprocess.Popen, command(path, self.model, self.effort, system, self.fast), cwd=self.folder, env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
-        if self.retired:  # (replaced while it started)
+        if self.dead:  # (stopped while it started)
             self.stop()
             return
         threading.Thread(target=self._read, name="claude-mind", daemon=True).start()
@@ -462,11 +502,12 @@ class _Claude:
         task = asyncio.ensure_future(self.send(self._response(ident, rpc, result, error)))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
 
-    async def answer(self, call: dict, output: str, failed: bool = False) -> None:
-        """A call it asked for, answered with what the session's tool gave (or that it was not run), before anything
-        sent to it after."""
+    async def answer(self, call: dict, output: str, failed: bool = False, pictures=()) -> None:
+        """A call it asked for, answered with what the session's tool gave (or that it was not run) and its pictures,
+        before anything sent to it after."""
+        shown = [{"type": "image", "data": p["source"]["data"], "mimeType": p["source"]["media_type"]} for p in pictures]
         await self.send(self._response(call["request_id"], call["rpc"],
-                                       {"content": [{"type": "text", "text": output}], "isError": failed}))
+                                       {"content": [{"type": "text", "text": output}, *shown], "isError": failed}))
 
     def fits(self, tools: dict) -> bool:
         """Whether a request's tools are all ones it was given, as they were: else it would not know them."""
@@ -570,7 +611,7 @@ class _Claude:
             if item.id not in self.known:
                 self.known[item.id] = _digest(item)
                 self.when[item.id] = turn
-                if not _note(item):
+                if not _note(item) and not _shown(item):
                     self.lasting.add(item.id)
 
     # (its turns)
@@ -591,7 +632,7 @@ class _Claude:
 
     def done(self) -> None:
         self.turn.release()
-        if self.retired or self.alone:
+        if self.alone or self.retired and not self.waited:
             self.stop()
         else:
             self._rest()
@@ -619,9 +660,10 @@ class _Claude:
         self.draining = asyncio.ensure_future(drain())
 
     def retire(self) -> None:
-        """Replaced (or idle): stopped now if no turn is running, else when it ends."""
+        """Replaced (or idle): stopped now if no turn runs on it or waits for it, else behind that turn. (They typed as the app
+        opened, Talk came on while this still started, and it was ended under their question: no answer.)"""
         self.retired = True
-        if not self.turn.locked():
+        if not self.turn.locked() and not self.waited:
             self.stop()
 
     def stop(self) -> None:
@@ -710,7 +752,7 @@ class ClaudePlan(lk_llm.LLM):
         self._claude.retire()
         self._claude = _Claude(instructions, self._model, self._effort, tools=schemas(self.whole()))
 
-    def _for(self, chat_ctx, tools: dict) -> tuple[_Claude, list, bool]:
+    def _for(self, chat_ctx, tools: dict, retry: tuple[str, str] | None = None) -> tuple[_Claude, list, bool]:
         """The process a request goes to, its context, and whether that process is the request's own (stopped after it):
         her conversation's next step goes to the warm one (what it is sent is decided once its turn is taken: _Turn);
         anything else to one of its own."""
@@ -721,19 +763,20 @@ class ClaudePlan(lk_llm.LLM):
             while lead < len(items) and items[lead].type == "message" and items[lead].role in ("system", "developer"):
                 lead += 1
             system = "\n\n".join(_message_text(i) for i in items[:lead])
-            return self._alone(system, tools), _said(items[lead:]), True
+            return self._alone(system, tools, retry), _said(items[lead:]), True
         instructions, rest = _message_text(head), _said(items[1:])
         held = self._claude
-        if held is None or held.dead or held.retired or held.instructions != instructions or not held.holds(rest) \
-                or not held.fits(tools):
+        if (retry or held is None or held.dead or held.retired or held.instructions != instructions
+                or not held.holds(rest) or not held.fits(tools)):
             if held is not None:
                 held.retire()
             # (a reply leaves out tools that are not for it: started with those alone, it was started anew for the next one)
-            held = self._claude = _Claude(instructions, self._model, self._effort, tools={**schemas(self.whole()), **tools})
+            held = self._claude = _Claude(instructions, self._model, self._effort,
+                                          tools={**schemas(self.whole()), **tools}, retry=retry)
         return held, rest, False
 
-    def _alone(self, system: str, tools: dict | None = None) -> _Claude:
-        return _Claude(system, self._model, self._effort, alone=True, tools=tools)
+    def _alone(self, system: str, tools: dict | None = None, retry: tuple[str, str] | None = None) -> _Claude:
+        return _Claude(system, self._model, self._effort, alone=True, tools=tools, retry=retry)
 
     def chat(self, *, chat_ctx, tools=None, conn_options=DEFAULT_API_CONNECT_OPTIONS, parallel_tool_calls=NOT_GIVEN,
              tool_choice=NOT_GIVEN, extra_kwargs=NOT_GIVEN) -> "_Turn":
@@ -757,15 +800,18 @@ class _Turn(lk_llm.LLMStream):
         own = self._conn_options.timeout
         until = time.monotonic() + (own if mind._backed else max(own, queen.QUEEN_ALONE_WAIT))
         tried: set[str] = set()
+        retry = None
         if mind._backed and await asyncio.to_thread(_all_at_limit):
             raise APIStatusError("her Claude mind is at its limit", status_code=429, retryable=False)
         while True:
             try:
-                await self._once(until)
+                await self._once(until, retry)
                 return
             except _Refused as refused:
                 tried.add(refused.route)
-                nxt = await asyncio.to_thread(next_route)
+                # Do not rely on the account file having recorded this turn's refusal. Start on the sign-in we choose.
+                retry = await asyncio.to_thread(account, frozenset(tried))
+                nxt = _route(retry[0])
                 if refused.status == 429:  # (asked just now: not again before LIMIT_ASKED, _all_at_limit)
                     _limit_asked[refused.route] = time.monotonic()
                 if refused.worded or nxt in tried or await asyncio.to_thread(accounts.resting, nxt):
@@ -774,16 +820,16 @@ class _Turn(lk_llm.LLMStream):
                 log.warning("her Claude mind: its account was refused (%s); the same turn goes on with the next one",
                             refused.status)
 
-    async def _once(self, until: float) -> None:
+    async def _once(self, until: float, retry: tuple[str, str] | None) -> None:
         from brain import queen
         mind: ClaudePlan = self._llm
         self._offered = schemas(self._tools)
-        claude, items, alone = mind._for(self._chat_ctx, self._offered)
+        claude, items, alone = mind._for(self._chat_ctx, self._offered, retry)
         if not alone and (ending := claude.draining) is not None and not ending.done():  # (a turn cut off just now)
             await asyncio.wait([ending], timeout=min(ENDING_WAIT, max(0.0, until - time.monotonic())))
             if not ending.done():
                 claude.retire()  # (stopped once it ends, at the latest after DRAIN_WAIT)
-            claude, items, alone = mind._for(self._chat_ctx, self._offered)
+            claude, items, alone = mind._for(self._chat_ctx, self._offered, retry)
         request = "claude_" + uuid.uuid4().hex[:16]
         await self._take(claude, until, alone)
         turn = _turn(items)
@@ -798,14 +844,15 @@ class _Turn(lk_llm.LLMStream):
                 call_id = claude.open["call_id"]
                 mine = [i for i in items if i.type in ("function_call", "function_call_output")
                         and getattr(i, "call_id", "") == call_id]
+                shown = [i for i in items if _shown(i) and i.extra["call_id"] == call_id]  # (this step's only)
                 output = next((i for i in mine if i.type == "function_call_output"), None)
                 claude.saw(mine, turn)  # (never told again as words: it made the call, and hears its output now)
-                items = [i for i in items if i not in mine]
+                items = [i for i in items if i not in mine and i not in shown]
             if items or output is not None:
                 claude.again(rest, turn)  # (what is new is marked seen once it is sent)
             else:  # (asked whole again: a repeat, never her next step; the warm process never hears it)
                 claude.done()
-                claude, items, alone = mind._alone(claude.instructions, self._offered), rest, True
+                claude, items, alone = mind._alone(claude.instructions, self._offered, retry), rest, True
                 await self._take(claude, until, alone)
         finished = self._ended = False
         claude.busy()
@@ -815,7 +862,9 @@ class _Turn(lk_llm.LLMStream):
             if claude.open is not None and not alone:
                 call, claude.open = claude.open, None
                 if output is not None:
-                    await claude.answer(call, output.output, bool(getattr(output, "is_error", False)))
+                    await self._still_on(claude)
+                    await claude.answer(call, output.output, bool(getattr(output, "is_error", False)),
+                                        [p for i in shown for p in _pictures(i)])
                 else:  # (interrupted before it ran, or the session went on without it: never left waiting)
                     await claude.answer(call, "Not run.", failed=True)
                 claude.said = ""
@@ -830,6 +879,7 @@ class _Turn(lk_llm.LLMStream):
                 if event.get("type") == "tool_call":
                     await claude.answer(event, "Not run.", failed=True)
             claude.said = ""
+            await self._still_on(claude)
             await claude.send(_frame(_content(items, told)))
             if not alone:
                 claude.asked = queen._speech_now(), turn, noted | {_message_text(i) for i in items if _note(i)}
@@ -862,10 +912,22 @@ class _Turn(lk_llm.LLMStream):
                 return
 
     @staticmethod
+    async def _still_on(claude: _Claude) -> None:
+        """Right before anything of theirs goes out: the account can be turned off while this turn waited for the process."""
+        if await asyncio.to_thread(_off, claude.route):
+            claude.stop()
+            raise _Refused(401, claude.route, False)
+
+    @staticmethod
     async def _take(claude: _Claude, until: float, alone: bool) -> None:
-        """The process ready and its turn taken, within the attempt's time; stopped if it was the request's own."""
+        """The process ready and its turn taken, within the attempt's time; stopped if it was the request's own. One that is
+        replaced meanwhile (_Claude.retire) still answers this turn, under the instructions it was asked with."""
+        claude.waited += 1
         try:
             await claude.ready(until)
+            if await asyncio.to_thread(_off, claude.route):  # (turned off since this process started)
+                claude.retire()
+                raise _Refused(401, claude.route, False)
             try:
                 await asyncio.wait_for(claude.turn.acquire(), max(0.05, until - time.monotonic()))
             except asyncio.TimeoutError:  # (still ending a turn cut off: no use now, the next turn starts anew)
@@ -875,6 +937,10 @@ class _Turn(lk_llm.LLMStream):
             if alone:
                 claude.stop()
             raise
+        finally:
+            claude.waited -= 1
+            if claude.retired:  # (called off or failed: ended with the last that waited; one whose turn was taken stays)
+                claude.retire()
 
     async def _stream(self, claude: _Claude, request: str, until: float) -> bool:
         """Her words as the process gives them, until its turn's result. True when it ended on its own."""

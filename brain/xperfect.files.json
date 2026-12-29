@@ -1658,7 +1658,7 @@
     },
     "runtime_phase1/src/workers_projects_runtime/profile_runtime.py": {
       "executable": false,
-      "sha256": "29b4d2976957feb3e6048482d9a228e2c10d42ca31f7b25889d45fd34e430749"
+      "sha256": "0df0e0f9949da77af925518c816bdfb23de91e663d99489eefea0deabf60865e"
     },
     "runtime_phase1/src/workers_projects_runtime/prompts/coordination-tools.json": {
       "executable": false,
@@ -2894,7 +2894,7 @@
     },
     "runtime_phase1/tests/test_native_image_output.py": {
       "executable": false,
-      "sha256": "ba93ae74e976e326507454c023ce58e9672f5a0dff6fd109849814b7d8c1c64e"
+      "sha256": "bfc0608a7b9865aeb5a1495f09a9ba7888442fb34e48a40e8c66413c46606308"
     },
     "runtime_phase1/tests/test_native_input.py": {
       "executable": false,
@@ -3102,7 +3102,7 @@
     },
     "runtime_phase1/tests/test_profile_runtime.py": {
       "executable": false,
-      "sha256": "7179c31dae36e08f4524f900781ddced39f05853a2c1a4b6d2529083f078bd9b"
+      "sha256": "2c0afab9980e22a2055a166d281eed88ce161d57530c86977d7d31fe5394addd"
     },
     "runtime_phase1/tests/test_provider_account_notice.py": {
       "executable": false,
@@ -3426,7 +3426,7 @@
     },
     "scripts/host.py": {
       "executable": false,
-      "sha256": "c29779685db680cbc9c5c8c144bea82244a71a4ffef11e0d39e25d281f9b401d"
+      "sha256": "b246f825f7e82fd068e69aba092216517ffddb84144a55a393b2a19f4e62705e"
     },
     "scripts/render-capability-comparison.py": {
       "executable": false,
@@ -3728,6 +3728,15 @@
     },
     "xperfect-0091-a-dropped-connection-is-no-program-ended-from-outside.patch": {
       "sha256": "1e237972c5a8c173d350b737dd1f8dc95496fe63b43692da9a921bb96c2a999c"
+    },
+    "xperfect-0092-the-engine-asks-its-own-services-on-this-mac-directly.patch": {
+      "sha256": "ae32bc6186d3e2c1f49b99368ac9eb9ecb8dd54d9d2f9da8d8a60f41fc266b15"
+    },
+    "xperfect-0093-an-answer-calls-the-file-it-delivers-by-its-name.patch": {
+      "sha256": "55ddeb105dfcd1e45901807164e3b621bbdf7453df8dd3a7f2474e8d5f17bd62"
+    },
+    "xperfect-0094-a-place-the-person-sees-in-finder-is-named.patch": {
+      "sha256": "62506e3cefeb0a6b8dbc71da8194e889313d43908037b1c33c80e4a9f13d9928"
     }
   },
   "pin": "07dac785b8d5398dc5722b16e7d89784fe43a07e"

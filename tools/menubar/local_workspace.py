@@ -61,6 +61,7 @@ def build(opts):
                 CFBundleVersion="5", CFBundleShortVersionString="0.5", LSMinimumSystemVersion="14.0",
                 NSPrincipalClass="NSApplication", NSHighResolutionCapable=True,
                 NSMicrophoneUsageDescription="So you can talk with Viventium AI. It listens only while the microphone is on.",
+                NSCameraUsageDescription="Record a video note to send in your conversation.",
                 ViventiumRoot=str(ROOT), ViventiumLocalUI=f"http://localhost:{opts.port}/",
                 ViventiumLocalStart=str(Path(launcher).resolve()),
             ), stream)

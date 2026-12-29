@@ -248,10 +248,10 @@ class _Stream:
                 for call in calls:
                     yield call
                 yield event
-                await asyncio.to_thread(_health, None)
                 if self.grant is not None:
                     with suppress(sign_in.SignInError):
                         await asyncio.to_thread(sign_in.connection.answered, self.grant)
+                await asyncio.to_thread(_health, None)  # (last: the open conversation looks again at this one, core/live.py)
                 return
             if event.type == "response.refusal.delta":
                 if self.helper:

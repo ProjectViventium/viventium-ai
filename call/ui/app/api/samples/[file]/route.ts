@@ -4,11 +4,11 @@ import path from 'node:path';
 import { dataPath } from '../../../../lib/paths';
 import { ROOT, allowed } from '../../settings/carry';
 
-// One recording of each voice, to hear it before it is chosen. One of Grok's others (grok-<voice>.wav) is made the first time
+// One recording of each voice, to hear it before it is chosen. One of Grok's others (grok-line-<voice>.wav) is made the first time
 // this Mac's own Settings plays it, said by that voice itself (core/grok_voices.py), and kept. macOS's voice is whichever
 // this Mac is set to, so it says the line anew at each play, into a file and without a sound.
 const making = new Map<string, Promise<unknown>>();
-const LINE = "Hi, it's me. This is how I sound when we talk."; // (settings/catalog.py SAMPLE_LINE)
+const LINE = 'The library closes at six. Shall I put these books aside?'; // (settings/catalog.py SAMPLE_LINES.mac)
 function macSays(folder: string): Promise<unknown> {
   const run =
     making.get('') ??
@@ -46,6 +46,8 @@ function made(voice: string, by: string): Promise<unknown> {
 }
 
 export async function GET(request: Request, context: { params: Promise<{ file: string }> }) {
+  // Only this Mac can hear its private or generated samples. Phones use /api/token/settings.
+  if (!allowed(request, false)) return new Response(null, { status: 403 });
   const { file } = await context.params;
   if (!/^[a-zA-Z0-9_-]+\.wav$/.test(file)) return new Response('Not found', { status: 404 });
   const root = process.env.VX_ROOT ?? path.resolve(process.cwd(), '../..');
@@ -64,11 +66,11 @@ export async function GET(request: Request, context: { params: Promise<{ file: s
       }
     }
   };
-  if (file === 'mac.wav' && allowed(request, false)) await macSays(dataPath('state/voices', root));
+  if (file === 'mac.wav') await macSays(dataPath('state/voices', root));
   let bytes = await found();
-  const voice = /^grok-(.+)\.wav$/.exec(file)?.[1];
+  const voice = /^grok-line-(.+)\.wav$/.exec(file)?.[1];
   const by = new URL(request.url).searchParams.get('by') ?? '';
-  if (!bytes && voice && /^[a-z-]+$/.test(by) && allowed(request, false)) {
+  if (!bytes && voice && /^[a-z-]+$/.test(by)) {
     await made(voice, by);
     bytes = await found();
   }

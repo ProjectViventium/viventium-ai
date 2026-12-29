@@ -508,7 +508,7 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
               {mac && (
                 <Advanced>
                   {tg.id && <Row name="Bot id" hint={tg.id} />}
-                  <Row name="Its token" hint="In your Keychain" />
+                  <Row name="Its token" hint="In your Mac’s saved passwords" />
                   {tg.paired && (
                     <Row name="Another chat" hint="Forget this one, then pair again">
                       <Quiet
@@ -520,7 +520,10 @@ export function Channels({ settings, save }: { settings: Settings; save: Save })
                   )}
                   {/* Her bot let go (its token leaves your Keychain, its paired chat is forgotten, Telegram turns off):
                     the token field comes back, for another bot. */}
-                  <Row name="Use another bot" hint="This one's token leaves your Keychain">
+                  <Row
+                    name="Use another bot"
+                    hint="This one's token is removed from your Mac’s saved passwords"
+                  >
                     <Quiet
                       label="Disconnect this bot"
                       busyLabel="Disconnecting…"

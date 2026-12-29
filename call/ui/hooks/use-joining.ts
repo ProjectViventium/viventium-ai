@@ -20,7 +20,9 @@ export function useJoining(
 ) {
   const [kept, setKept] = useState(keeps);
   if (ready && kept !== keeps) setKept(keeps);
-  const late = useLate(!ready && !away, kept ? EARS_MS : FIRST_MS);
+  // A phone showing the last conversation can explain the wait after its first probe.
+  const returning = kept && typeof window !== 'undefined' && !!window.vivLast;
+  const late = useLate(!ready && !away, returning ? 5_000 : kept ? EARS_MS : FIRST_MS);
   const comes = BY_ITSELF.includes(problem);
   const starts = typeof window !== 'undefined' && !!window.vivStarts;
   const quiet = kept && comes && (!late || starts);

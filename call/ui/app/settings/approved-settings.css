@@ -184,8 +184,12 @@
 .vs-media .vs-title [aria-expanded='true'] svg {
   rotate: 180deg;
 }
-#media-choices {
+#media-choices,
+#fun-choices {
   padding: 0 32px 29px;
+}
+#fun-choices .vs-row {
+  flex-wrap: nowrap; /* (its switch stays at the right on a phone too) */
 }
 .vs-desktop .vsx-doors {
   margin: 0 0 28px;
@@ -394,7 +398,8 @@
   .vs-media .vs-title button {
     padding: 20px 16px;
   }
-  #media-choices {
+  #media-choices,
+  #fun-choices {
     padding: 0 16px 21px;
   }
   .vs-routing .vs-warn {

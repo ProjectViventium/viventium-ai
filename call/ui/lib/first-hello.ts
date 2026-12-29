@@ -9,6 +9,7 @@
  * did not, Talk shows that it comes. It says no more than that: nothing is heard or kept, and a press turns Talk on as ever. */
 export const HELLO_OVER = 'vivHelloOver';
 export const HELLO_ASKED = 'vivHelloAsked'; // (she said it, and her agent asks for the answer: answerAloud ends it by itself)
+export const HELLO_BUSY = 'vivHelloBusy';
 export const HELLO_MS = 30_000; // she is here, can hear, and begins no hello for as long: it is not coming any more
 export const HELLO_SAID_MS = 8_000; // it was said, and nobody asks for its answer: Talk does not go on by itself
 
@@ -22,7 +23,7 @@ type Page = {
   free: () => boolean; // the mode is Talk, nothing chosen or half written on this page yet, the microphone off, the page in view
   hearing: () => string; // why she cannot hear yet, '' once she can
   loads: () => boolean; // that is her hearing on its way here, and the page's line says so
-  front: (still: () => boolean, wait: number) => Promise<boolean>; // (asked for as long as `still`, at most `wait` ms)
+  front: (still: () => boolean, wait: number, busyUntil: number) => Promise<boolean>;
   on: () => Promise<boolean>;
 };
 
@@ -38,7 +39,7 @@ export async function answerAloud(
     await new Promise((resolve) => setTimeout(resolve, 40));
   const still = () => page.free() && !page.hearing();
   const left = Math.max(5_000, wait - (Date.now() - asked)); // (her agent waits for this answer longer than for both)
-  if (!still() || !(await page.front(still, left)) || !still()) return 'off';
+  if (!still() || !(await page.front(still, left, asked + loads)) || !still()) return 'off';
   try {
     return (await page.on()) ? 'on' : 'off';
   } catch {
@@ -52,19 +53,35 @@ type Host = EventTarget & {
 
 const AGAIN = 500; // ms
 
-/** The Mac app's own word on whether this window may hear now: "hear", "no", or "not now" for what can pass in a moment
- * (another window in front), and then it is asked again. A busy app says it late. No yes within `wait` ms is a no. */
-export async function inFront(host: Host, still: () => boolean, wait = 15_000): Promise<boolean> {
+/** Ask again for a window behind another or a busy microphone. Only the latter can use the rest of the first
+ * hello's hearing allowance. Never start after the agent has stopped waiting for the answer. */
+export async function inFront(
+  host: Host,
+  still: () => boolean,
+  wait = 15_000,
+  busyUntil = 0
+): Promise<boolean> {
   const app = host.webkit?.messageHandlers?.appearance;
   if (typeof app?.postMessage !== 'function') return false;
   let word: unknown;
+  const most = Date.now() + wait;
+  let until = most;
+  let busy = false;
+  const show = (taken: boolean) => {
+    if (busy === taken) return;
+    busy = taken;
+    host.dispatchEvent(new CustomEvent(HELLO_BUSY, { detail: taken }));
+  };
   const told = (e: Event) => {
     const { detail } = e as CustomEvent<unknown>;
-    if (detail === 'hear' || detail === 'no' || detail === 'not now') word = detail;
+    if (detail !== 'hear' && detail !== 'no' && detail !== 'not now' && detail !== 'busy') return;
+    word = detail;
+    if (detail === 'busy') until = Math.max(most, busyUntil);
+    if (detail === 'not now') until = most;
+    show(detail === 'busy');
   };
   host.addEventListener('viventium:command', told);
   try {
-    const until = Date.now() + wait;
     let asked = -Infinity;
     while (still() && Date.now() < until) {
       if (word === 'hear' || word === 'no') return word === 'hear';
@@ -78,5 +95,6 @@ export async function inFront(host: Host, still: () => boolean, wait = 15_000): 
     return false;
   } finally {
     host.removeEventListener('viventium:command', told);
+    show(false);
   }
 }

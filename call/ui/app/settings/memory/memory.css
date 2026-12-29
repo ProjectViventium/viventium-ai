@@ -5,8 +5,9 @@
 .vsm-all {
   display: contents;
 }
-/* (a phone's Mac does not answer: lib/kept.ts. A correction being typed is never taken from under the finger) */
-.vsm-all[data-old]:not(:has(textarea)) {
+/* (a phone's Mac does not answer: lib/kept.ts. A correction being typed is never taken from under the finger, and its box
+   is all that stays) */
+.vsm-all[data-old] :not(:has(textarea), textarea) {
   display: none;
 }
 .vsm-group + .vsm-group {
@@ -256,6 +257,10 @@ button.vsm-text:focus-visible {
     margin-top: 0;
     opacity: 1;
   }
+  .vsm-hint::before,
+  .vsm-done::before {
+    content: none; /* (each may stand on a line of its own here: nothing to part) */
+  }
 }
 
 .vsm-recent {
@@ -276,4 +281,15 @@ button.vsm-text:focus-visible {
 }
 .vsm-recent-note {
   margin-top: 12px;
+}
+
+.vsm-line:has(.vsm-retry) {
+  flex-wrap: wrap;
+}
+.vsm-retry {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex-basis: 100%;
+  margin-block: 8px;
 }

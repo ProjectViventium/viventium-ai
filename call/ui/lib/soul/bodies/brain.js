@@ -93,9 +93,10 @@ void triangle(){
  vBary=vec3(i==0,i==1,i==2);
 }
 #else
+uniform float uLineCoverage;
 float lattice(){
  vec3 span=max(fwidth(vBary),vec3(.0001));
- vec3 d=vBary/span;
+ vec3 d=vBary/(span*uLineCoverage);
  vec3 e=(1.-smoothstep(vec3(.0),vec3(.86),d))*smoothstep(vec3(.8),vec3(3.8),1./span);
  return max(max(e.x,e.y),e.z);
 }
@@ -157,8 +158,9 @@ void main(){
  gl_Position=projectionMatrix*mv;
 }`;
 const fibreFragment = /* glsl */ `
+uniform float uLineCoverage;
 varying vec4 vSignal;
-void main(){gl_FragColor=vSignal;}`;
+void main(){gl_FragColor=vec4(vSignal.rgb,vSignal.a*uLineCoverage);}`;
 const cortexVertex = /* glsl */ `
 #define VERTEX_STAGE
 ${wire}
@@ -542,10 +544,11 @@ export async function create(THREE) {
     uniforms,
     update(frame, env) {
       applyFrame(uniforms, frame, env);
-      uniforms.uSpan.value = env.viewH / (325 * env.pixelRatio);
+      const ratio = uniforms.uPixelRatio.value;
+      uniforms.uSpan.value = env.viewH / (325 * ratio);
       signals.update(
         frame,
-        env.pixelRatio * Math.sqrt(Math.min(2.5, Math.max(0.38, uniforms.uSpan.value))),
+        ratio * Math.sqrt(Math.min(2.5, Math.max(0.38, uniforms.uSpan.value))),
         uniforms.uFade.value
       );
       uniforms.uCircuit.value = signals.points.visible

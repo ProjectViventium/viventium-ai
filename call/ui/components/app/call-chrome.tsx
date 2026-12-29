@@ -71,6 +71,7 @@ const index: Result[] = [
   ['Soulface', '/settings#soulface', 'face presence dots size large small'],
   ['Personality', '/settings#personalities', 'character clown zen curious warm'],
   ['Feelings', '/settings#feelings', 'emotion levels energy mood baseline'],
+  ['Fun', '/settings#fun', 'gif gifs replies easter eggs gifsnap'],
   ['Channels', '/settings#channels', 'web mobile phone pairing telegram qr'],
   [
     'Voice',
@@ -134,7 +135,9 @@ function Finder({
   const found = [...index, ...more].filter((r) =>
     terms.every((t) => r.join(' ').toLowerCase().includes(t))
   );
-  const rows = found.slice(0, 8);
+  // A title typed in full takes precedence over a related title or a synonym.
+  const exact = (row: (typeof found)[number]) => Number(row[0].toLowerCase() === terms.join(' '));
+  const rows = found.sort((a, b) => exact(b) - exact(a)).slice(0, 8);
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Tip text="Find a setting · ⌘F">
@@ -347,7 +350,11 @@ export function CallChrome({
     if (nativePair()) return;
     const handle = (name: string) => {
       if (name === 'find') setFind((v) => !v);
-      else if (locations[name]) go(locations[name]);
+      else if (name === 'help') {
+        sessionStorage.setItem('viv.help', 'open');
+        window.dispatchEvent(new Event('viv:help'));
+        if (path !== '/') go('/');
+      } else if (locations[name]) go(locations[name]);
     };
     const key = (e: KeyboardEvent) => {
       if (e.defaultPrevented || e.isComposing || !views[path]) return;

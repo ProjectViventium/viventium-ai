@@ -25,7 +25,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from core.paths import data
+from core.paths import cached, data
 
 
 from settings import catalog
@@ -733,11 +733,11 @@ def model(item: str) -> None:
     port = next((p for p in (11437, 11435, 11436) if port_open(p)), None)
     server = None
     if port is None:  # none of hers is up: a short-lived one of her own, for the download only
-        ollama = sorted((Path.home() / ".cache" / "viventium-light").glob("ollama-*/ollama"))
+        ollama = max(cached("viventium-light/ollama-*/ollama"), key=lambda at: at.parent.name, default=None)
         if not ollama:
             raise Stop("Ollama, which runs models on this Mac, is not set up yet, so nothing was downloaded.")
         port = 11438
-        server = subprocess.Popen([str(ollama[-1]), "serve"], env={**clean_env(), "OLLAMA_HOST": f"127.0.0.1:{port}", "OLLAMA_NOPRUNE": "1"},
+        server = subprocess.Popen([str(ollama), "serve"], env={**clean_env(), "OLLAMA_HOST": f"127.0.0.1:{port}", "OLLAMA_NOPRUNE": "1"},
                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(40):
             if port_open(port):

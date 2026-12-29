@@ -37,6 +37,7 @@
   }
 }
 
+.vx-face-options,
 .vx-compact-touch {
   position: absolute;
   top: 50%;
@@ -47,6 +48,15 @@
   border-radius: 50%;
   cursor: pointer;
   background: transparent;
+}
+.vx-face-options {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.vx-face-options:focus-visible {
+  outline: 2px solid var(--chat-ink);
+  outline-offset: 3px;
 }
 .vx-active-work {
   position: absolute;

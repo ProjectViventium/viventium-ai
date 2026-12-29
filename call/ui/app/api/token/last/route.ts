@@ -33,7 +33,9 @@ async function stamps() {
       () => []
     )
   );
-  const files = ['conversation.jsonl', 'memory-changes.jsonl'].map((name) => path.join(CORE, name));
+  const files = ['conversation.jsonl', 'memory-changes.jsonl', 'notes-ready.jsonl'].map((name) =>
+    path.join(CORE, name)
+  );
   const all = [...files, ...folders, ...(await Promise.all(inside)).flat().sort()];
   return (await Promise.all(all.map(async (file) => `${file} ${await stamp(file)}`))).join('\n');
 }

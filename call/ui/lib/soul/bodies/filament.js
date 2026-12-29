@@ -111,6 +111,7 @@ void main(){
 
 const lineFragment = /* glsl */ `
 ${UNIFORMS}
+uniform float uLineCoverage;
 varying float vBand;
 varying float vA;
 varying float vLove;
@@ -120,7 +121,7 @@ void main(){
   if (uDark > 0.5) col = mix(col, vec3(1.0), smoothstep(1.0, 3.5, vA) * 0.7);
   else col *= 0.82;
   // on pearl the strands are ink-deep lines of the soul's colour, so they hold their own
-  gl_FragColor = vec4(col * (uDark > 0.5 ? 1.0 : 0.82), vA * uFade * (uDark > 0.5 ? 0.3 : 0.58));
+  gl_FragColor = vec4(col * (uDark > 0.5 ? 1.0 : 0.82), vA * uFade * (uDark > 0.5 ? 0.3 : 0.58) * uLineCoverage);
 }`;
 
 /**

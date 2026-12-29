@@ -1,6 +1,8 @@
 /* The toolbar is in flow. Everything below it is one live room, including notices,
    mode changes and the composer. The thread always owns its own scroll viewport. */
 .vx-chat,
+.vx-actions,
+.vx-expressions,
 .vx-toolbar .vx-call-controls {
   --chat-ink: #202228;
   --chat-soft: #525762;
@@ -29,6 +31,8 @@
   color: var(--chat-ink);
 }
 .dark .vx-chat,
+.dark .vx-actions,
+.dark .vx-expressions,
 .dark .vx-toolbar .vx-call-controls {
   --chat-ink: #f0f1f4;
   --chat-soft: #c2c6cf;
@@ -295,7 +299,7 @@
    talk is so small that nothing else would be seen it goes by (components/app/worker-approval.tsx). */
 .vx-thread
   [data-slot='message-scroller-item']:has(
-    [data-worker-approval='open'],
+    [data-worker-approval~='open'],
     [data-worker-approval='answered']
   ):not(:has(details[open])):not([data-goes-by]) {
   position: sticky;
@@ -305,7 +309,7 @@
 }
 .vx-thread
   [data-slot='message-scroller-item']:has(
-    [data-worker-approval='open'],
+    [data-worker-approval~='open'],
     [data-worker-approval='answered']
   ):not(:has(details[open])):not([data-goes-by])
   ~ [data-slot='message-scroller-item']:has([data-worker-approval]) {
@@ -333,6 +337,12 @@
     --clear-from 0.15s,
     --clear-over 0.15s,
     --clear-under 0.15s;
+}
+/* Only the viewport reads this distance. Inheriting it makes WebKit restyle every message when a line wraps. */
+@property --whole {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
 }
 /* (the same below a request that is held at the upper edge) */
 @property --clear-from {
@@ -394,11 +404,10 @@
 .vx-thread [data-slot='message-scroller-button'][data-active='false'] {
   transition-duration: 0.15s;
 }
-/* While the page follows her words the bar is not seen but keeps its place: gone, every line gets wider and wraps anew, and
-   what you are about to press moves away under the pointer (with a mouse, where a bar takes room). */
+/* Keep the bar's width as the talk follows new words so lines do not wrap anew. Leave its inherited colour steady
+   on touch screens or WebKit restyles the whole talk at each move. */
 .vx-thread [data-slot='message-scroller-viewport'][data-autoscrolling] {
   scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
 }
 /* On the Mac it stands at the window's edge, not beside the lines, and is seen only while the pointer is over the talk: it
    comes with no line and goes with none. The lines keep to the width of the message box, in the middle. */
@@ -440,7 +449,7 @@
     inset 0 1px 1px var(--chat-shine),
     0 20px 60px -29px var(--chat-shadow),
     inset 0 0 0 1px var(--chat-edge);
-  padding: 12px 16px;
+  padding: 9px 12px;
   backdrop-filter: blur(23px);
   filter: none;
 }
@@ -602,11 +611,11 @@
   background: var(--chat-hover);
   color: var(--chat-ink);
 }
-.vx-draft button[aria-label='Send'] {
+.vx-draft button.vx-primary {
   color: var(--chat-ground);
   background: var(--chat-ink);
 }
-.vx-draft button[aria-label='Send']:disabled {
+.vx-draft button.vx-primary:disabled {
   opacity: 0.53;
 }
 @container (max-width: 590px) {
@@ -685,7 +694,7 @@
     padding-bottom: max(9px, env(safe-area-inset-bottom));
   }
   .vx-chat .vx-composer {
-    padding: 9px 10px;
+    padding: 7px 6px;
     border-radius: 24px;
   }
   .vx-call-controls {
@@ -721,6 +730,9 @@
   .vx-conversation[data-compact='true'] {
     grid-template-rows: min(72px, 19%) minmax(86px, 1fr) auto;
   }
+}
+.vx-conversation[data-size='medium'] {
+  grid-template-rows: min(36%, 290px) minmax(0, 1fr) auto;
 }
 @media (prefers-reduced-transparency: reduce) {
   .vx-chat :is(.vx-composer, .vx-topics a, .vx-audio-unlock button) {
@@ -954,7 +966,7 @@ html[data-viv-phone] .vx-phone-tools .vx-thread-size {
   }
 }
 html[data-viv-phone] .vx-chat .vx-composer {
-  padding-block: 7px;
+  padding: 7px 10px;
 }
 html[data-viv-phone] .vx-locus {
   --face-side: min(94cqh, 86cqw);
@@ -982,6 +994,11 @@ html[data-viv-inline] .vx-chat {
 }
 html[data-viv-inline] .vx-conversation {
   min-height: 0;
+}
+@media (prefers-reduced-motion: no-preference) {
+  html[data-viv-inline] .vx-conversation[data-sizing] {
+    transition: grid-template-rows 280ms cubic-bezier(0.2, 0.75, 0.25, 1);
+  }
 }
 html[data-viv-inline] .vx-thread {
   z-index: 1;
@@ -1049,7 +1066,8 @@ html[data-box-glass] .vx-chat .vx-composer {
   }
 }
 @media (max-height: 540px) {
-  html[data-viv-inline] .vx-conversation[data-thread='true'] {
+  /* (:where adds no weight: a small face and the keyboard keep their own rows below) */
+  html[data-viv-inline] .vx-conversation[data-thread='true']:where(:not([data-size='medium'])) {
     grid-template-rows: minmax(0, 1.2fr) minmax(0, 1fr) auto;
   }
   html[data-viv-inline] .vx-conversation[data-compact='true'] {

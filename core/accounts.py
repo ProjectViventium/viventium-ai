@@ -365,6 +365,11 @@ def mind_down() -> bool:
     return True
 
 
+# How long xPerfect closes a route whose provider gave no time. It writes that as it writes a provider's reset (ISO 8601).
+OWN_PAUSE = 300.0
+PAUSE_READ = 30.0  # (Light reads it within this long: an earlier end is a reset its provider gave)
+
+
 def _epoch(value) -> float | None:
     """A provider's reset time as xPerfect gives it (an ISO 8601 time, its run's provider_route_cooldown_until) or as a
     number of seconds since 1970, else None. Never made up from words."""
@@ -386,7 +391,8 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
     makes itself, OWN, whose finding is kept behind the answer): when it was found; a finding older than its last answer
     is dropped, never written over it. by: what found it, where not a turn of her mind's ("voice": her voice's own
     provider, call/voice_key.py); the page counts a key's fault only while that use is chosen.
-    until: when its provider said it answers again (a limit's reset, as xPerfect kept it: resting). Found again in the
+    until: when its provider said it answers again (a limit's reset, as xPerfect kept it: resting). One that may be
+    xPerfect's own pause (OWN_PAUSE) is marked so ("unnamed"), for the page alone. Found again in the
     same state, it keeps what it had: the reset already known (a finding without a time never erases a later one) and
     whether it was told (tell_once); another state starts afresh. A program's own trouble (PROGRAM) is kept for the
     program, never against an account of it. alone: found by a run nobody asked for (ALONE). whose: the person and
@@ -411,11 +417,14 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
         state = kind(failure_class)
         same = last.get("state") == state
         ends = [t for t in (_epoch(until), _epoch(last.get("until")) if same else None) if t is not None and t > at]
+        left = max(ends) - at if ends else 0.0
+        unnamed = left and (isinstance(until, str) and OWN_PAUSE - PAUSE_READ < left <= OWN_PAUSE
+                            or same and last.get("unnamed") and max(ends) == _epoch(last["until"]))  # (that pause, met again)
         harness = name.partition("@")[0]
         known[key] = {"state": state, "since": (last.get("since") if same else None) or at, "seen": at,
                       **({"out": True} if failure_class == OUT else {}),
                       **({"by": by} if by else {}), **({"of": harness} if harness in PLANS else {}),
-                      **({"until": max(ends)} if ends else {}),
+                      **({"until": max(ends)} if ends else {}), **({"unnamed": True} if unnamed else {}),
                       **({"whose": whose or last["whose"]} if whose or same and last.get("whose") else {}),
                       **({"told": last["told"]} if same and last.get("told") else {}),
                       **({"probed": last["probed"]} if same and last.get("probed") else {})}

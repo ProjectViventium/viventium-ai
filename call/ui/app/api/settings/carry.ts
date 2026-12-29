@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { accessSync, constants, mkdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { dataPath } from '../../../lib/paths';
 
@@ -158,13 +158,32 @@ export function onBackup(req: Request): boolean {
   return !!at && !at.away && phoneAddresses().some((other) => other.away);
 }
 
+// What her Python is run in for a read. A release's compiled files are kept in its own folder beside the app, which goes with
+// it (core/updates.py prune), never inside it. A change starts other work of hers from these surroundings: they stay as they are.
+export function surroundings(input: string): NodeJS.ProcessEnv {
+  if (input) return process.env;
+  try {
+    const release = readFileSync(path.join(ROOT, '.vx-release'), 'utf8').match(/^\S+/)![0];
+    const kept = path.join(`${ROOT}-envs`, release, 'compiled');
+    mkdirSync(kept, { recursive: true });
+    accessSync(kept, constants.W_OK);
+    return { ...process.env, PYTHONDONTWRITEBYTECODE: '', PYTHONPYCACHEPREFIX: kept };
+  } catch {
+    /* (a development copy, or a place that cannot be written: there Python would compile everything anew each time) */
+  }
+  return process.env;
+}
+
 export function settings(args: string[], input = ''): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const child = execFile(
       path.join(ROOT, '.venv', 'bin', 'python'),
       ['-m', 'settings', ...args],
-      { cwd: ROOT, timeout: 240_000, maxBuffer: 2_000_000 },
+      { cwd: ROOT, env: surroundings(input), timeout: 240_000, maxBuffer: 2_000_000 },
       (error, stdout) => {
+        // execFile errors can include the child's private output.
+        if (error && args[0] === 'suggestions')
+          return reject(new Error('suggestions did not answer'));
         try {
           resolve(JSON.parse(stdout));
         } catch {

@@ -212,7 +212,8 @@ async def _ask(notes: list[dict], whole: bool = True) -> dict | None:
     newest thought 69 and 82 s, the two before it 12 and 19 s, with the same facts. One that fails, or brings no such line,
     leaves it to the others: "nothing in them" is the answer only when none brought one. A refusal of the words (auth:
     _through) is what counts when none answered. whole False (a part, asked beside others): only the first and the last."""
-    kept = [{"kind": "document", "id": "-", "mtime": 0}] * max((n["note"] for n in notes), default=0)
+    given = [n["note"] for n in notes]
+    kept = [{"kind": "document", "id": "-", "mtime": 0}] * max(given, default=0)
     now = dt.datetime.now().astimezone()
     messages = [{"role": "system", "content": prompts.text(PROMPT)},
                 {"role": "user", "content": json.dumps({"now": f"{now:%A %Y-%m-%d %H:%M}", "notes": notes}, ensure_ascii=False)}]
@@ -228,7 +229,8 @@ async def _ask(notes: list[dict], whole: bool = True) -> dict | None:
                 continue
             if not isinstance(answer, dict) or not isinstance(answer.get("lines"), list):
                 odd = answer
-            elif not notes or _rows(answer, kept):  # (without a note it is only asked whether it answers: _through)
+            elif not notes or any(line.get("note") in given and _rows({"lines": [line]}, kept)  # (without a note it is only
+                                  for line in answer["lines"] if isinstance(line, dict)):  # asked whether it answers: _through)
                 return answer
             else:
                 nothing = answer
@@ -391,20 +393,43 @@ async def run(ask=None) -> str:
     def may() -> bool:
         return not call_live() and alone() and set(new) <= set(_grants())
 
-    async def asked(part: list[dict]):  # (looked at once more right before anything is sent, each time)
-        global _sent
+    def check() -> None:
         if not may() or _mind() != "xai_plan" and not _there():
             raise helpers.Unavailable("it was no longer wanted")
-        still = [n for n in part if acquaint.first_use_text(items[n["note"] - 1], route=acquaint.GROK, max_bytes=NOTE) == n["text"]]
-        if part and not still:
-            return {"lines": []}
+
+    def current(note: dict) -> bool:
+        # One more full check if the short read deadline passed. Never use the old excerpt on its own.
+        for _ in range(2):
+            check()
+            if text := acquaint.first_use_text(items[note["note"] - 1], route=acquaint.GROK, max_bytes=NOTE):
+                return text == note["text"]
+        return False
+
+    def covered(group):
+        return numbers + [report["numbers"][item["id"]] for item in group]
+
+    sent, read = [], set()
+
+    async def asked(part: list[dict]):
+        global _sent
+        whole = len(part) == len(items)
+        if part:
+            # _through splits this same list on refusal and checks the answer against it.
+            part[:] = [n for n in part if current(n)]
+            if not part:
+                raise helpers.Unavailable("the notes were no longer readable")
+        check()
+        if whole:
+            sent.extend(items[n["note"] - 1] for n in part)
+            keep("reading", numbers=covered(sent))
         _sent = True
-        return await (ask(still) if ask else _ask(still, len(part) == len(items)))
+        answer = await (ask(part) if ask else _ask(part, whole))
+        if isinstance(answer, dict) and isinstance(answer.get("lines"), list):
+            read.update(n["note"] for n in part)
+        return answer
     if not may():
         return keep("later")
     tries += 1
-    covered = numbers + [report["numbers"][i["id"]] for i in items]
-    keep("reading", numbers=covered)
     out: list[dict] = []
     try:
         lines = await _through([{"note": n + 1, "changed": f"{dt.date.fromtimestamp(i['mtime']):%A %Y-%m-%d}", "text": t}
@@ -417,14 +442,18 @@ async def run(ask=None) -> str:
     if not alone() or not _wanted() or not set(new) <= set(_grants()):  # (Grok turned off, a folder taken back, a Worker set
         # up, something forgotten, while it read)
         return keep("failed", why="it was no longer wanted")
+    read.update(n["note"] for n in out)
+    if not read:
+        return keep("later")
     rows = _rows({"lines": lines}, items)
     used = [(i, t) for i, t in zip(items, texts) if any(f":{i['id']};" in row for row in rows)]
     if rows and not first_context._publish(root, rows, used, name=FILE, route=acquaint.GROK, bytes_=NOTE,
                                            busy=lambda: False):
         return keep("failed", why="a note changed while it was read")
-    keep("work", done=True, numbers=covered, notes=len(items), learned=len(rows))
-    _receipt(root, began, new, "done" if rows else "nothing in them to learn", items, len(rows), len(out))
-    log.info("the first look by %s: %d note(s), %d not read by it, %d line(s), %.1f s", READERS[_mind()], len(items), len(out),
+    done = [item for n, item in enumerate(items, 1) if n in read]
+    keep("work", done=True, numbers=covered(done), notes=len(done), learned=len(rows))
+    _receipt(root, began, new, "done" if rows else "nothing in them to learn", sent, len(rows), len(out))
+    log.info("the first look by %s: %d note(s), %d not read by it, %d line(s), %.1f s", READERS[_mind()], len(sent), len(out),
              len(rows), time.time() - began)
     return "work"
 

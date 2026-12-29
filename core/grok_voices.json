@@ -1,7 +1,13 @@
 {
  "from": "https://docs.grok.com/developers/model-capabilities/audio/text-to-speech",
  "read": "2026-12-23",
- "first": ["ara", "luna", "celeste", "ursa", "helios"],
+ "first": [
+  "ara",
+  "luna",
+  "celeste",
+  "ursa",
+  "helios"
+ ],
  "says": {
   "carina": "Soft, soothing",
   "zagan": "Powerful, dramatic",
@@ -31,5 +37,35 @@
   "leo": "Strong, authoritative, British",
   "rex": "Clear, confident",
   "sal": "Smooth, balanced"
+ },
+ "lines": {
+  "eve": "Right, who's up for a midnight picnic on the beach?",
+  "ara": "Pull up a chair. I want to hear how the date went.",
+  "luna": "That wobbly tooth can wait. Let's finish the story first.",
+  "celeste": "You did the hardest part today. You walked through that door.",
+  "ursa": "My kitchen smells like cinnamon, and it's all your fault.",
+  "helios": "Shoes on, sleepyhead! We've got a sunrise to catch.",
+  "carina": "Let your shoulders drop. There, that's a little better.",
+  "zagan": "Strike the bell! Tonight, the king answers to me.",
+  "helix": "She clears the last hurdle and takes it by an inch!",
+  "orion": "At dawn, a single footprint appeared in the desert.",
+  "iris": "Tell me the truth. Do these freckles make me look mischievous?",
+  "altair": "A silk lining, and a secret pocket for your love letters.",
+  "zenith": "Watch the wrist. That's where the whole trick happens.",
+  "perseus": "Tie the rope around my waist. I'll go down first.",
+  "lux": "Even the oldest tree puts out new leaves in spring.",
+  "kepler": "What if we put a trapdoor under the wedding cake?",
+  "rigel": "Follow the blue markers down to the rock pools at low tide.",
+  "cosmo": "Hang on, how does a jellyfish sleep without any eyelids?",
+  "sirius": "I joined a silent retreat. Apparently, I talk in my sleep.",
+  "lumen": "The whole street came outside when the fiddler started playing.",
+  "castor": "Take the long way home. I know a place with great tacos.",
+  "naksh": "My grandfather always peeled an orange in one long ribbon.",
+  "atlas": "Eyes on me. We'll cross this ridge together, one step at a time.",
+  "aurora": "Look how still the water is before the first ferry.",
+  "liora": "A handful of good soil should smell like rain.",
+  "leo": "All rise for the reigning champion of the village bake-off!",
+  "rex": "Give me a clean shot at the hoop. I can win this.",
+  "sal": "That bass line comes in just behind the beat. Hear it?"
  }
 }

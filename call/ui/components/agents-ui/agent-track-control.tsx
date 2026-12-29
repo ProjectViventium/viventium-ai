@@ -99,6 +99,9 @@ type TrackDeviceSelectProps = React.ComponentProps<typeof SelectTrigger> &
 
 // The inputs by name, as last seen: a picker made anew has none until they are read, and its button would go and come back.
 const named = new Map<MediaDeviceKind, MediaDeviceInfo[]>();
+export function microphoneName(id?: string) {
+  return named.get('audioinput')?.find((device) => device.deviceId === id)?.label;
+}
 function useInputs(kind: MediaDeviceKind, devices: MediaDeviceInfo[]) {
   const [unread] = useState(devices);
   const seen = named.get(kind) ?? [];

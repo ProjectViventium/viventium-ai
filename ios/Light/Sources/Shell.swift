@@ -1,11 +1,15 @@
 import LightCore
+import AVFoundation
 import SwiftUI
 import UIKit
 import WebKit
 import Network
 
+// This choice travels with the app. Older phones and older paired pages keep the web player.
+private let voiceNoteGlass = Bundle.main.object(forInfoDictionaryKey: "ViventiumVoiceNoteGlass") as? Bool == true
+
 /// The Mac serves the full-screen conversation. WebKit handles chat, Send, attachments (the page's file
-/// picker) and download (saved, then the share sheet: Save to Files). Nothing of the page is rebuilt here.
+/// picker) and downloads (Files for local chat, Share for other attachments). Nothing of the page is rebuilt here.
 ///
 /// - TrustPin checks every challenge WebKit forwards for the Mac, including downloads and WebSockets.
 ///   Verification uses the paired or scanned root. A refusal cancels the request.
@@ -224,6 +228,11 @@ struct Shell: UIViewRepresentable {
         // on upgrade instead of resetting someone's preferred appearance.
         let theme = """
         if (location.pathname === '/') {
+          window.vivNoteCamera = true;
+          window.vivFeedback = kind => {
+            if (kind === 'selection' || kind === 'snap') window.webkit.messageHandlers.vivPair.postMessage(kind);
+          };
+          addEventListener('viv:selection', () => window.vivFeedback('selection'));
           try {
             const body = '\(paired.face?.rawValue ?? "")', scale = '\(paired.scale?.rawValue ?? "")';
             if (body) localStorage.setItem('viventium.soul.body', body);
@@ -235,12 +244,40 @@ struct Shell: UIViewRepresentable {
         }
         """
         content.addUserScript(WKUserScript(source: theme, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        // WebKit also calls a scripted click a link activation. Only a real press in this
+        // document can ask for Mail. The page cannot call this isolated handler itself.
+        content.addUserScript(WKUserScript(source: """
+            document.addEventListener('click', event => {
+              if (!event.isTrusted || event.defaultPrevented) return;
+              const link = event.target.closest?.('a[href]');
+              if (link?.protocol !== 'mailto:' || link.hasAttribute('download')) return;
+              event.preventDefault();
+              window.webkit.messageHandlers.vivMail.postMessage(link.href);
+            });
+            """, injectionTime: .atDocumentStart, forMainFrameOnly: true, in: .defaultClient))
         content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-phone', ''); document.documentElement?.setAttribute('data-viv-inline', ''); window.vivInlineVoice = true; window.vivChatMuted = \(muted);",
                                            injectionTime: .atDocumentStart, forMainFrameOnly: true))
         if #available(iOS 26, *) {
-            content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-glass', 'box');",
+            let notes = voiceNoteGlass ? "document.documentElement?.setAttribute('data-viv-voice-glass', '');" : ""
+            content.addUserScript(WKUserScript(source: "document.documentElement?.setAttribute('data-viv-glass', 'box');" + notes,
                                                injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
+        let kept = paired.lastPage
+        if kept == nil, KeptPage.locked { paired.blind = true }
+        content.addUserScript(WKUserScript(source: """
+        if (location.pathname === '/') {
+          window.vivStays = \(paired.stays);
+          window.vivLast = \(KeptPage.script(kept?.said ?? "[]"));
+          window.vivMac = '\(paired.pinned?.base64EncodedString() ?? "")';
+          window.vivUnsent = \(KeptPage.script(paired.unsent));
+          window.vivKeeps = \(!paired.pendingScan);  // (what waits there, and words in the box, are given to the next page)
+          // (a file of a kept page that is not here, and that no Mac gives now)
+          addEventListener('error', (e) => {
+            if (e.target?.tagName === 'SCRIPT' || e.target?.rel === 'stylesheet')
+              window.webkit.messageHandlers.vivPair.postMessage('missing');
+          }, true);
+        }
+        """, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         content.addUserScript(WKUserScript(source: phoneSettings, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         content.addUserScript(WKUserScript(source: painted, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         content.addUserScript(WKUserScript(source: ownBar, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
@@ -271,6 +308,16 @@ struct Shell: UIViewRepresentable {
     })();
     """
 
+    // Do not spend the opening time while WebKit cannot paint, including permission sheets.
+    private static func whileActive(ticks: Int, waiting: () -> Bool) async {
+        var left = ticks
+        while left > 0, waiting() {
+            let active = UIApplication.shared.applicationState == .active
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            if active && UIApplication.shared.applicationState == .active { left -= 1 }
+        }
+    }
+
     func makeUIView(context: Context) -> WKWebView {
         let setup = WKWebViewConfiguration()
         setup.websiteDataStore = .default()
@@ -279,7 +326,10 @@ struct Shell: UIViewRepresentable {
         setup.mediaTypesRequiringUserActionForPlayback = []
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivCall")
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivPainted")
-        setup.userContentController.add(WeakHandler(context.coordinator), name: "vivPair")
+        setup.userContentController.addScriptMessageHandler(WeakHandler(context.coordinator), contentWorld: .page, name: "vivPair")
+        setup.userContentController.add(WeakHandler(context.coordinator), contentWorld: .defaultClient, name: "vivMail")
+        paired.stays = paired.alternateHost == nil
+            || PeerRoute.atOnce(origin: origin, scanned: paired.scanned, root: paired.root)
         Self.prepareConversation(setup.userContentController, paired: paired)
         let web = context.coordinator.made(setup)
         paired.page = context.coordinator
@@ -289,23 +339,52 @@ struct Shell: UIViewRepresentable {
         let first = URLRequest(url: paired.request(on: origin), cachePolicy: .useProtocolCachePolicy, timeoutInterval: paired.away == nil ? 12 : 6)
         let round = paired.round, waiting = paired
         let both = paired.cookieHosts
-        Task { @MainActor [weak web] in
+        Task { @MainActor [weak web, weak shell = context.coordinator] in
             await Self.share(setup.websiteDataStore.httpCookieStore, among: both)
             guard waiting.round == round else { return }
+            // The page of last time, at once. Its files are WebKit's own kept ones; with one of them missing (the Mac had a
+            // newer page last time) it is the page before it, and only then the Mac is asked as before.
+            if let last = waiting.lastPage, let url = first.url, await shell?.opened(last) == true {
+                waiting.shownFromKept(true)
+                for document in [last.html, last.before].compactMap({ $0 }) {
+                    guard let web, let shell, waiting.round == round, let answer = last.answer(to: url, with: document) else { break }
+                    (shell.missing, shell.committed) = (false, false)
+                    shell.shown = document
+                    web.loadSimulatedRequest(first, response: answer, responseData: document)
+                    await Self.whileActive(ticks: 40 + Int((TestVoice.pageHeld ?? 0) * 10)) {
+                        waiting.round == round && waiting.reaching && !shell.missing
+                    }
+                    guard waiting.round == round, waiting.reaching else { return }
+                }
+            }
+            guard waiting.round == round else { return }
+            shell?.shown = nil
+            waiting.shownFromKept(false)
             web?.load(first)
         }
         paired.recheck = { [weak shell = context.coordinator] in shell?.checkConnection() }
-        // (her words stand on the call's own bar until the page says it is in the room again)
-        nearby?.pageCut { [weak call] in Task { @MainActor in if let call, [.joining, .on].contains(call.phase) { call.words.page(away: true) } } }
+        context.coordinator.listenForCuts()
         Nearby.shared.ask()  // (paired before, from a cold start: whether Local Network was refused is known)
         Task { [weak web] in  // (no answer at all, as when iPhone holds the load for its Local Network question)
-            try? await Task.sleep(for: .seconds(14))
+            await Self.whileActive(ticks: 140) {
+                waiting.round == round && waiting.reaching && !waiting.answered
+            }
             guard let web, waiting.round == round, waiting.reaching, !waiting.answered else { return }
             web.stopLoading()
             waiting.unreachable()
         }
         return web
     }
+
+    /// Give plain words the same route to the next page as when the app goes to the background.
+    /// The event only asks. The page clears vivHolds after the phone confirms storage.
+    static let keepForMove = """
+    const keepWords = () => {
+      if (window.vivStays !== false || !window.vivKeeps || window.vivCallActive || !window.vivHolds ||
+          !document.querySelector('.vx-composer textarea')?.value) return false;
+      return window.dispatchEvent(new Event('viv:keep', { cancelable: true }));
+    };
+    """
 
     /// Loaded is not seen: a page can load empty and draw itself later with its scripts (the pair page stays empty
     /// while it pairs, then goes on). This tells the app once the page shows its first words, two frames later, so the
@@ -324,19 +403,32 @@ struct Shell: UIViewRepresentable {
       // Both the current and previous Mac UI render .vx-connect precisely
       // while the composer is waiting. Never infer readiness from a page load.
       let wrap, ready;
+      \(keepForMove)
+      window.addEventListener('viv:wake', keepWords);
       const sync = () => {
         if (!wrap?.isConnected) wrap = document.querySelector('.vx-compose-wrap');
         const next = location.pathname === '/' && !!wrap &&
           !wrap.querySelector('.vx-connect') && !!wrap.querySelector('.vx-composer textarea');
         if (next) window.vivLegacyFace?.();
         if (next === ready) return;
+        if (ready && !next) keepWords();
         ready = next;
         if (ready) window.vivKeepFace?.();
         window.webkit.messageHandlers.vivPair.postMessage(ready ? 'chatReady' : 'chatWaiting');
       };
+      // The photo dialog mounts on the body. Report only opening and closing, never a zoom or pan.
+      let photo = false;
+      const viewer = () => {
+        const open = !!document.querySelector('.vx-photo');
+        if (open === photo) return;
+        photo = open;
+        window.webkit.messageHandlers.vivPair.postMessage(open ? 'photoOpen' : 'photoClosed');
+      };
       new MutationObserver(records => {
+        if (records.some(r => r.target === document.body)) viewer();
         if (!wrap?.isConnected || records.some(r => r.target === wrap)) sync();
       }).observe(document.body, { childList: true, subtree: true });
+      viewer();
       sync();
       document.addEventListener('change', () => requestAnimationFrame(() =>
         document.querySelector('.viv-face-menus')?.sync?.()));
@@ -370,6 +462,7 @@ struct Shell: UIViewRepresentable {
     """
 
     func updateUIView(_ web: WKWebView, context: Context) {
+        context.coordinator.found(nearby, proxy)
         context.coordinator.applyAppearance(appearance)
         context.coordinator.showFace(scene == .active && (call.phase == .on || call.phase == .joining))
         nearby?.inFront(scene != .background)
@@ -404,19 +497,116 @@ struct Shell: UIViewRepresentable {
         coordinator.closePage()
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivCall")
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivPainted")
-        web.configuration.userContentController.removeScriptMessageHandler(forName: "vivPair")
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "vivPair", contentWorld: .page)
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "vivMail", contentWorld: .defaultClient)
         web.stopLoading()
     }
 }
 
+private struct SoulOptions: View {
+    let paired: Paired
+    let activity: String
+    let width: CGFloat
+    var change: () -> Void = {}
+    @State private var mood: String?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Text("Soulface").font(.headline)
+                Spacer()
+                Text(mood?.capitalized ?? activity.capitalized)
+                    .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Picker("Soulface size", selection: Binding(get: { paired.scale ?? .auto }, set: paired.chooseSoulScale)) {
+                ForEach(Paired.Scale.allCases, id: \.self) { size in
+                    Text(size.rawValue.capitalized).tag(size)
+                }
+            }.pickerStyle(.segmented)
+            Divider()
+            Button(action: change) {
+                HStack {
+                    Text("Change Soulface")
+                    Spacer()
+                    Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
+                }
+                .frame(minHeight: 44).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .padding(.horizontal, 16).padding(.top, 16).padding(.bottom, 6)
+        .frame(width: width)
+        .task { mood = await paired.page?.macSettings.mood() }
+    }
+}
+
+private final class SoulPopover: UIHostingController<SoulOptions>, UIPopoverPresentationControllerDelegate {
+    func anchor(in web: WKWebView, top: CGFloat, height: CGFloat) {
+        guard top.isFinite, height.isFinite, height > 0, height <= max(web.bounds.width, web.bounds.height) else { return }
+        let frame = CGRect(x: web.bounds.midX, y: top, width: 1, height: height).intersection(web.bounds)
+        if !frame.isEmpty { popoverPresentationController?.sourceRect = frame }
+    }
+
+    func adaptivePresentationStyle(for controller: UIPresentationController) -> UIModalPresentationStyle { .none }
+}
+
 @MainActor
-final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, WKDownloadDelegate {
+final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate,
+                              UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private let paired: Paired
     private let call: CallSession
     private let attempt: Int
     private var closed = false
     private var current: Bool { !closed && attempt == paired.round }
-    private let nearby: PeerRoute?
+    private var nearby: PeerRoute?
+    private weak var refused: PeerRoute?  // (stopped: never taken up later)
+
+    /// The way to the Mac, found while the page of last time already stood: what the page opens from here on goes by it, and
+    /// speech by the ports the Mac named last time (keepPage asks for them anew).
+    func found(_ way: PeerRoute?, _ proxy: ProxyConfiguration?) {
+        guard current, let way, way !== nearby, way !== refused, let web = main else { return }
+        // (a Mac without a relay names no ways for it: the page goes on by the Mac's own name)
+        guard paired.lastPage?.headers[KeptPage.names[0]] != nil else {
+            refused = way
+            return way.stop()
+        }
+        nearby = way
+        web.configuration.websiteDataStore.proxyConfigurations = proxy.map { [$0] } ?? []
+        listenForCuts()
+        Task {
+            while current, let last = paired.lastPage, await !opened(last) { try? await Task.sleep(for: .seconds(5)) }
+            guard current else { return }
+            web.evaluateJavaScript("window.vivWake?.()", completionHandler: nil)
+            if let now = paired.lastPage?.headers[KeptPage.names[0]], now != ways, paired.fromKept { keepPage() }
+        }
+    }
+
+    /// The room and speech routes that the Mac named with the page: WebKit asks nobody about a kept page's answer
+    /// (webView(_:decidePolicyFor:)), so they are opened here. False when this route needs them and none were named.
+    func opened(_ last: KeptPage) async -> Bool {
+        guard let nearby else { return true }
+        guard let ports = last.headers[KeptPage.names[0]] else { return false }
+        for pause in [0, 80, 160, 320] {  // (the route before this one may still be letting go of the same port)
+            try? await Task.sleep(for: .milliseconds(pause))
+            guard current else { return false }
+            if (try? await nearby.prepareVoice(ports, udp: last.headers[KeptPage.names[1]],
+                                               handoff: last.headers[KeptPage.names[2]] == "1")) != nil {
+                ways = ports
+                return current
+            }
+        }
+        return false
+    }
+    private var ways: String?  // (the ones a kept page's route was opened for)
+    /// A file of the kept page is not here (Shell.prepareConversation).
+    var missing = false
+    var committed = false  // (a word of the page before it can still come after the next one was asked for)
+    /// The kept document that was shown; nil: the Mac gave this page itself.
+    var shown: Data?
+    private var stood = false  // (the conversation's page has drawn itself: this Mac takes this iPhone)
+
+    func listenForCuts() {
+        nearby?.pageCut { [weak call] in Task { @MainActor in if let call, [.joining, .on].contains(call.phase) { call.words.page(away: true) } } }
+    }
 
     private var callUsesRoute = false
 
@@ -458,13 +648,50 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     }
 
     private let boxGlass = UIVisualEffectView()
+    private var voicePane: UIVisualEffectView?
+
+    /// The page owns every touch, label and word. One native pass draws only the visible player outlines.
+    /// The last two values are the lower corner radii. They distinguish the two speakers.
+    private func glazeVoices(_ frames: [[Double]]) {
+        guard #available(iOS 26, *), voiceNoteGlass, let web = main, !frames.isEmpty, frames.count <= 12,
+              boxGlass.superview != nil, web.scrollView.zoomScale <= 1.01,
+              frames.allSatisfy({ f in
+                  f.count == 7 && f.allSatisfy { $0.isFinite && abs($0) < 5000 } &&
+                  f[2] > 0 && f[3] > 0 && f[2] <= web.bounds.width + 1 && f[3] <= web.bounds.height + 1 &&
+                  f.suffix(3).allSatisfy { (0...64).contains($0) }
+              }) else {
+            voicePane?.removeFromSuperview()
+            voicePane = nil
+            return
+        }
+        let pane = voicePane ?? UIVisualEffectView(effect: UIGlassContainerEffect())
+        if voicePane == nil {
+            pane.isUserInteractionEnabled = false
+            pane.accessibilityElementsHidden = true
+            web.scrollView.insertSubview(pane, belowSubview: boxGlass)
+            voicePane = pane
+        }
+        pane.frame = web.scrollView.bounds
+        let plates = pane.contentView.subviews
+        for extra in plates.dropFirst(frames.count) { extra.removeFromSuperview() }
+        for (index, f) in frames.enumerated() {
+            let plate = index < plates.count ? plates[index] : UIVisualEffectView(effect: UIGlassEffect(style: .regular))
+            if plate.superview == nil { pane.contentView.addSubview(plate) }
+            plate.cornerConfiguration = .uniformTopRadius(.fixed(f[4]), bottomLeftRadius: .fixed(f[5]),
+                                                           bottomRightRadius: .fixed(f[6]))
+            plate.frame = CGRect(x: f[0] - pane.frame.minX, y: f[1] - pane.frame.minY, width: f[2], height: f[3])
+        }
+    }
 
     /// Apple's glass for the page's message box, where the page says it stands (call/ui lib/phone-glass.ts). It lies under
     /// the page in the page's own scroll view, so iOS moves both as one, with the keyboard too. An older Mac says nothing
     /// and keeps its own.
     private func glaze(_ box: [Double]) {
         guard #available(iOS 26, *), let web = main, box.count == 5, box.allSatisfy({ abs($0) <= 5000 }), box[2] > 0, box[3] > 0, box[4] >= 0
-        else { return boxGlass.removeFromSuperview() }
+        else {
+            glazeVoices([])
+            return boxGlass.removeFromSuperview()
+        }
         if boxGlass.superview == nil {
             boxGlass.effect = UIGlassEffect(style: .regular)
             boxGlass.isUserInteractionEnabled = false
@@ -474,12 +701,25 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         boxGlass.frame = CGRect(x: box[0], y: box[1], width: box[2], height: box[3])
     }
 
+    func putAway() {
+        endNote(preserve: true)
+        // An idle page audio context can return from Home with a frozen clock.
+        // Pause WebKit before iOS interrupts it. The native call keeps its own audio.
+        main?.pauseAllMediaPlayback(completionHandler: nil)
+    }
+
     func closePage() {
+        endNote()
+        glazeVoices([])
         main?.scrollView.panGestureRecognizer.removeTarget(self, action: #selector(observePagePan))
         meter?.cancel()
         meter = nil
+        keeping?.cancel()
         closed = true
+        endExport(cancel: true)
         lift.reset()
+        options?.dismiss(animated: false)
+        macSettings.close()
         if !callUsesRoute { nearby?.stop() }
     }
     func applySoulScale(_ choice: Paired.Scale) {
@@ -499,7 +739,37 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         web.callAsyncJavaScript(script, arguments: ["size": choice.rawValue], in: nil, in: .page, completionHandler: nil)
     }
 
-    enum Control { case mode(String), settings, sound }
+    /// What was tapped before the page stood: Settings, the message box, a mode. Asked as the page draws itself, and again at
+    /// each such tap: the opening's picture lies over the drawn page for a moment longer.
+    func handTaps() {
+        guard current, stood, !paired.reaching, paired.problem == nil, let web = main,
+              web.url?.path == "/" || web.url?.path == "" else { return }
+        if paired.takeSettings() { settings = true }
+        if paired.soundChanged {
+            paired.soundChanged = false
+            Shell.prepareConversation(web.configuration.userContentController, paired: paired)
+            let apply = """
+            window.vivChatMuted = muted;
+            if (window.vivSetChatMuted) { window.vivSetChatMuted(muted); return; }
+            const button = document.querySelector('.vx-call-controls > button:not(.vx-phone-settings)');
+            if (button?.getAttribute('aria-pressed') === String(muted)) button.click();
+            """
+            web.callAsyncJavaScript(apply, arguments: ["muted": paired.chatMuted], in: nil, in: .page, completionHandler: nil)
+        }
+        if paired.takeClip() { press(.clip) }
+        if paired.takeBox() {
+            web.becomeFirstResponder()
+            web.callAsyncJavaScript("document.querySelector('.vx-composer textarea')?.focus()", arguments: [:],
+                                    in: nil, in: .page, completionHandler: nil)
+        }
+        if let tap = paired.takeTap() {
+            let place = CallSession.modes.firstIndex { $0.id == tap.mode } ?? -1
+            web.callAsyncJavaScript(Self.handTap, arguments: ["mode": tap.mode, "left": tap.left, "place": place],
+                                    in: nil, in: .page, completionHandler: nil)
+        }
+    }
+
+    enum Control { case mode(String), settings, sound, clip }
 
     /// A control of the bar over the page, while nobody talks: the page's own is pressed, found by its place, never by its words.
     func press(_ control: Control) {
@@ -509,6 +779,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             ".vx-phone-modes button:nth-of-type(\((CallSession.modes.firstIndex { $0.id == id } ?? -1) + 1))"
         case .settings: ".vx-phone-settings"
         case .sound: ".vx-call-controls > button:not(.vx-phone-settings)"
+        case .clip: ".vx-draft input[type=file]"
         }
         web.callAsyncJavaScript("const button = document.querySelector(find); if (button && !button.disabled) button.click();",
                                 arguments: ["find": find], in: nil, in: .page, completionHandler: nil)
@@ -549,6 +820,172 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     }
 
     private weak var main: WKWebView?
+    private weak var options: SoulPopover?
+    private lazy var selectionFeedback = UISelectionFeedbackGenerator()
+    private lazy var snapFeedback = UIImpactFeedbackGenerator(style: .soft)
+
+    private enum Touch: String { case selection, snap }
+    private func feedback(_ touch: Touch) {
+        guard paired.chatReady, !settings, !paired.calling, call.rests,
+              main?.window?.windowScene?.activationState == .foregroundActive else { return }
+        // Let iOS suppress feedback while recording. Never change the audio session for a tap.
+        switch touch {
+        case .selection: selectionFeedback.selectionChanged()
+        case .snap: snapFeedback.impactOccurred()
+        }
+    }
+
+    private func soulMenu(_ activity: String, at center: CGFloat, diameter: CGFloat?) {
+        guard current, paired.chatReady, !settings, !paired.reaching, paired.problem == nil,
+              let web = main, let window = web.window, window.windowScene?.activationState == .foregroundActive,
+              let root = window.rootViewController, root.presentedViewController == nil,
+              center.isFinite, (0...web.bounds.height).contains(center), activity.count <= 32 else { return }
+        let view = SoulOptions(paired: paired, activity: activity, width: min(340, web.bounds.width - 32))
+        let menu = SoulPopover(rootView: view)
+        menu.rootView.change = { [weak self, weak menu] in
+            menu?.dismiss(animated: true) {
+                guard let self, self.current, self.paired.chatReady else { return }
+                self.macSettings.showFace = true
+                self.paired.tapSettings()
+            }
+        }
+        menu.modalPresentationStyle = .popover
+        menu.sizingOptions = .preferredContentSize
+        menu.view.backgroundColor = .clear
+        guard let pop = menu.popoverPresentationController else { return }
+        pop.sourceView = web
+        let height = min(web.bounds.width, max(1, diameter ?? lift.travel))
+        menu.anchor(in: web, top: center - height / 2, height: height)
+        pop.permittedArrowDirections = [.up, .down]
+        pop.delegate = menu
+        options = menu
+        feedback(.snap)
+        root.present(menu, animated: true)
+    }
+
+    private(set) lazy var macSettings = MacSettingsPage(self, paired: paired)
+    // Replacing the page also drops unsaved settings and any file still being copied.
+    // Keep trying in place until the sheet lets go. A rejoin cancels the switch.
+    private var deferredLoss = false
+    private func roomLost() {
+        if settings || macSettings.looked || exporting != nil {
+            guard !deferredLoss else { return }
+            deferredLoss = true
+            main?.evaluateJavaScript("window.vivWake?.()", completionHandler: nil)
+            return
+        }
+        paired.roomLost(onPeer: nearby?.usesPeerRoute == true)
+    }
+
+    func resumeRoom() {
+        guard current, deferredLoss, !settings, !macSettings.looked, exporting == nil else { return }
+        deferredLoss = false
+        if !paired.chatReady, !paired.needsPair { roomLost() }
+    }
+
+    /// Behind the conversation, and never beside a call that is on its way.
+    private func readySettings() {
+        Task { [weak self] in
+            repeat { try? await Task.sleep(for: .milliseconds(400)) } while self?.call.phase == .joining
+            self?.macSettings.prepare()
+        }
+    }
+    var window: UIWindow? { main?.window }
+
+    /// The picture the next opening begins with, of the conversation at rest only (LastLook). Not at rest: the one before
+    /// stays, for as long as the page kept is the same (Paired.keepPage). An older Mac's page never says its lines.
+    func keepLook(leaving: Bool = false) {
+        if let last = paired.lastPage, last.said == "[]" { LastLook.forget() }
+        guard resting, let web = main else { return }
+        // (the app is being put away: iOS lets it sleep before a file is written, unless it is asked for the moment)
+        let app = UIApplication.shared
+        var moment = UIBackgroundTaskIdentifier.invalid
+        let over = { @MainActor in
+            app.endBackgroundTask(moment)
+            moment = .invalid
+        }
+        moment = app.beginBackgroundTask { over() }
+        let keep = { @MainActor [weak self, weak web] in
+            guard let self, let web, resting, let window, let look = LastLook.take(window, dark: paired.dark) else { return over() }
+            web.callAsyncJavaScript(LastLook.rests, arguments: [:], in: nil, in: .page) { rests in
+                guard (try? rests.get()) as? Bool == true else { return over() }
+                // (the words in its box were kept meanwhile: taken once more, as it stands with them)
+                let now = LastLook.holds(look) ? look : self.resting ? LastLook.take(window, dark: self.paired.dark) : nil
+                if let now { LastLook.keep(now, done: over) } else { over() }
+            }
+        }
+        let typing = { @MainActor in web.keyboardLayoutGuide.layoutFrame.height > web.safeAreaInsets.bottom + 1 }
+        // (only as the app is put away: a box that waits for its first word keeps its keyboard)
+        guard leaving, typing() else { return keep() }
+        web.callAsyncJavaScript(LastLook.leaves, arguments: [:], in: nil, in: .page) { [weak self] left in
+            guard (try? left.get()) as? Bool == true else { return over() }
+            self?.leftBox = true
+            if app.applicationState == .active {  // (back already, before the page had answered)
+                self?.backToBox()
+                return over()
+            }
+            Task { @MainActor in
+                for _ in 0 ..< 14 where typing() { try? await Task.sleep(for: .milliseconds(50)) }
+                try? await Task.sleep(for: .milliseconds(60))  // (the page takes the room the keyboard leaves)
+                keep()
+            }
+        }
+    }
+    private var keptForScan: Task<Bool, Never>?
+
+    /// What stands in the page's message box is given to the page that comes next (call/ui conversation-draft.tsx): iOS may end
+    /// this one behind the app, and a new code takes it down.
+    func keepBox(then: (@MainActor () -> Void)? = nil) {
+        guard current, let web = main else { then?(); return }
+        if then != nil { keptForScan = nil }
+        // The event can veto a recording, but accepting it only starts the save.
+        // Ask on the same ordered bridge, after the page has posted its waiting words.
+        let keep = """
+        const field = document.querySelector('.vx-composer textarea');
+        const text = field?.value, waiting = text || (window.vivHolds ?? window.vivDraft);
+        if (!window.dispatchEvent(new Event('viv:keep', { cancelable: true }))) return 'recording';
+        if (!checking || !waiting) return 'ready';
+        const saved = await window.webkit.messageHandlers.vivPair.postMessage('keptForScan');
+        return saved && text === field?.value ? 'ready' : 'draft';
+        """
+        web.callAsyncJavaScript(keep, arguments: ["checking": then != nil], in: nil, in: .page) { result in
+            guard self.current, self.main === web, let then else { return }
+            switch (try? result.get()) as? String {
+            case "ready": then()
+            case "recording":
+                self.paired.notice = "Save or discard the unsaved recording in chat before scanning."
+            case "draft":
+                self.paired.notice = "Your draft couldn’t be saved. It’s still in chat."
+            default:
+                self.paired.notice = "Couldn’t check your draft. Try scanning again."
+            }
+        }
+    }
+
+    /// This page as it stands, for the one that takes its place on another way to the Mac: a picture for the eye, and what was open.
+    struct AsItStands { var look: LastLook.Look?, settings = false, typing = false }
+    func asItStands() -> AsItStands? {
+        guard current, stood, !paired.reaching, paired.problem == nil, let web = main else { return nil }
+        let unseen = settings || UIApplication.shared.applicationState == .background
+        return AsItStands(look: unseen ? nil : window.flatMap { LastLook.take($0, dark: paired.dark) }, settings: settings,
+                          typing: web.keyboardLayoutGuide.layoutFrame.height > web.safeAreaInsets.bottom + 1)
+    }
+
+    /// In front again, from another app or only from Control Center: the keyboard closed for the picture comes back.
+    func backToBox() {
+        guard leftBox else { return }
+        leftBox = false
+        paired.tapBox()
+    }
+    private var leftBox = false
+    private var readyAt: ContinuousClock.Instant?
+    private var resting: Bool {
+        guard let readyAt, readyAt.duration(to: .now) > .seconds(1.6) else { return false }
+        return current && paired.chatReady && !paired.pendingScan && !paired.reaching && paired.problem == nil
+            && call.phase == .idle && !settings && !paired.viewingPhoto && lift.fraction == 0
+            && window?.rootViewController?.presentedViewController == nil
+            && UIApplication.shared.applicationState != .background
+    }
     private var checkNumber = 0
     private var saving: [ObjectIdentifier: URL] = [:]
     private var sheets: [ObjectIdentifier: UIViewController] = [:]
@@ -570,6 +1007,8 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     // the existing recognizer. Do not replace its delegate or take touches.
     // Like iOS scroll indicators, the divider fades a moment after the scroll ENDS, not after it began.
     @objc private func observePagePan(_ pan: UIPanGestureRecognizer) {
+        // (under the opening's picture, once there is a page there to move)
+        if current, !paired.reaching, pan.state == .began, LastLook.first != nil { paired.scrolls += 1 }
         guard current, !settings, paired.chatReady, !lift.dragging, lift.travel >= 16, let web = main else { return }
         if lift.visible {
             if [.changed, .ended, .cancelled].contains(pan.state) { lift.reveal() }
@@ -600,6 +1039,10 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     }
 
     private var enrolling = false
+    private var keeping: Task<Void, Never>?
+
+    /// The Mac was seen at home again: the page's own streams look for it there now, not at their next turn.
+    func lookAgain() { nearby?.lookAgain() }
 
     // Only after this Mac has accepted this phone and the room has actually joined.
     // Use the isolated WebKit world and HttpOnly cookie. The document never handles
@@ -638,7 +1081,82 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         let saved = await Task.detached(priority: .utility) {
             CompanionRelay.save(origin: origin, pin: pin, descriptor: data)
         }.value
-        if saved, current, paired.current == origin, !paired.pendingScan { nearby?.enrollmentUpdated() }
+        if saved, current, paired.current == origin, !paired.pendingScan {
+            nearby?.enrollmentUpdated()
+            paired.keepPage { $0.headers[KeptPage.names[2]] = "1" }  // (its calls go on when home's Wi-Fi ends)
+        }
+    }
+
+    /// The page as the Mac gives it now, for the next opening, with the files it names (WebKit keeps those itself). Unseen: the
+    /// page shown is not touched, so nothing moves under a finger.
+    private func keepPage() {
+        keeping?.cancel()
+        keeping = Task { [weak self] in
+            while !Task.isCancelled, await self?.keptNow() == false { try? await Task.sleep(for: .seconds(10)) }
+        }
+    }
+
+    /// False while the Mac does not answer.
+    private func keptNow() async -> Bool {
+        guard current, !paired.pendingScan, let web = main, let page = web.url, let mac = paired.current,
+              Address.origin(page.absoluteString) == mac, page.path == "/" || page.path.isEmpty else { return true }
+        let script = """
+        const page = async (path) => {
+          const r = await fetch(path, { cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(6000) });
+          return r.ok && r.headers.get('Content-Type')?.startsWith('text/html') ? r : null;
+        };
+        const [r, s] = await Promise.all([page('/'), page('/settings/phone').catch(() => null)]);
+        if (!r) return null;
+        const html = await r.text(), settings = s ? await s.text() : '';
+        const files = [...new Set((html + settings).match(/\\/_next\\/static\\/[^"'\\\\ )]+/g) ?? [])];
+        await Promise.all(files.map((file) => fetch(file).then((one) => one.arrayBuffer())));
+        return { html, settings, away: r.headers.get('X-Viventium-Away') ?? '',
+                 ...Object.fromEntries(names.map((name) => [name, r.headers.get(name) ?? ''])) };
+        """
+        let told: [String: String]? = await withCheckedContinuation { continuation in
+            web.callAsyncJavaScript(script, arguments: ["names": KeptPage.names], in: nil, in: .defaultClient) { result in
+                continuation.resume(returning: (try? result.get()) as? [String: String])
+            }
+        }
+        guard current, main === web, web.url == page, paired.current == mac else { return true }
+        guard let told, let html = told["html"] else { return false }
+        if let away = told["away"].flatMap(URL.init) { paired.learn(away: away) }  // (its other way in, turned on since)
+        paired.keepPage {
+            let new = Data(html.utf8)
+            // (a newer page's own later files are here only once it has stood here: until then the one that did is kept too)
+            if $0.html != new, !$0.html.isEmpty, $0.before == nil { $0.before = $0.html }
+            $0.html = new
+            if let settings = told["settings"], !settings.isEmpty { $0.settings = Data(settings.utf8) }
+            for name in KeptPage.names { if let value = told[name], !value.isEmpty { $0.headers[name] = value } }
+        }
+        guard paired.fromKept, nearby != nil, let ways, let now = told[KeptPage.names[0]], !now.isEmpty, now != ways,
+              !paired.calling else { return true }
+        let drafting = await drafting()
+        guard current, main === web, web.url == page, paired.current == mac, !paired.calling else { return true }
+        if drafting || exporting != nil { return false }  // (never under words or files of theirs: asked again)
+        paired.again()
+        return true
+    }
+
+    /// A new route can restore saved words. An open Settings sheet stays: half typed words there are kept nowhere else.
+    func drafting(moving: Bool = false) async -> Bool {
+        guard current, !settings, exporting == nil, let web = main, let url = web.url,
+              Address.origin(url.absoluteString) == paired.current, url.path == "/" || url.path.isEmpty else { return true }
+        let look = """
+        \(Shell.keepForMove)
+        const box = document.querySelector('.vx-composer textarea');
+        const held = () => !!(window.vivCallActive || (window.vivHolds ?? (window.vivDraft || box?.value)));
+        if (!moving || !held() || !box || document.hidden) return held();
+        const text = box.value;
+        if (!keepWords()) return true;
+        // Let the storage reply render. A slow or failed write keeps the current document alive.
+        for (let n = 0; n < 6 && held() && !document.hidden; n++)
+          await new Promise(done => setTimeout(done, 16));
+        return !box.isConnected || box.value !== text || window.vivHolds !== false || held();
+        """
+        let held = try? await web.callAsyncJavaScript(look, arguments: ["moving": moving], in: nil, contentWorld: .page)
+        guard current, !settings, web === main, web.url == url, exporting == nil else { return true }
+        return held as? Bool ?? true
     }
 
     private func fetchReplies(_ body: [String: String]) async -> String? {
@@ -669,6 +1187,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     /// look from the page itself; no answer within 6 s goes the other way, with nothing for the person to do.
     func checkConnection() {
         guard current, let web = main else { return }
+        if paired.chatReady { macSettings.prepare(again: false) }
         checkNumber += 1
         let number = checkNumber
         // The user can start a draft while HEAD is in flight. A late timeout
@@ -709,7 +1228,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
     // Give Settings the conversation's existing WebKit store and pinned route only.
     // It has no call bridge, app script handlers, downloads or capture permissions.
     func settingsStore() -> WKWebsiteDataStore? {
-        guard current, paired.chatReady, let web = main,
+        guard current, paired.chatReady || paired.fromKept || stood, let web = main,
               let url = web.url, Address.origin(url.absoluteString) == paired.current else { return nil }
         return web.configuration.websiteDataStore
     }
@@ -766,22 +1285,32 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         if web === main { missed(error) }
     }
 
+    func webView(_ web: WKWebView, didStartProvisionalNavigation _: WKNavigation!) {
+        if web === main { endNote() }
+    }
+
     func webView(_ web: WKWebView, didFail _: WKNavigation!, withError error: Error) {
         if web === main { missed(error) }
     }
 
     func webView(_ web: WKWebView, didCommit _: WKNavigation!) {
         if current, web === main {
+            committed = true
+            endExport(cancel: true)
             applied = nil
             checkNumber += 1
             paired.bar = nil
+            paired.photoOpen = false
             paired.heard()
+            glazeVoices([])
             boxGlass.removeFromSuperview()
         }
     }
 
     func webViewWebContentProcessDidTerminate(_ web: WKWebView) {
         if current, web === main {
+            glazeVoices([])
+            endExport(cancel: true)
             call.words.page(away: true)
             paired.again()
         }
@@ -851,6 +1380,11 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             paired.again()  // Deferred until the call leg has closed.
             return decisionHandler(.cancel)
         }
+        if current, web === main, action.sourceFrame.isMainFrame, action.targetFrame?.isMainFrame == true,
+           !action.shouldPerformDownload, paired.opening != nil {
+            let source = web.url?.path == "/pair" ? web.url : action.sourceFrame.request.url
+            paired.enteringChat(from: source, to: url)
+        }
         if ["about", "blob", "data"].contains(url.scheme ?? "") || onHisMac(url) {
             return decisionHandler(action.shouldPerformDownload ? .download : .allow)
         }
@@ -873,9 +1407,14 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         if let nearby, web === main, response.isForMainFrame, !attachment, response.canShowMIMEType,
            let http = response.response as? HTTPURLResponse, let url = http.url,
            Address.origin(url.absoluteString) == paired.current, (200..<300).contains(http.statusCode) {
+            if url.path == "/" || url.path.isEmpty, let handoff = http.value(forHTTPHeaderField: KeptPage.names[2]) {
+                paired.keepPage { $0.headers[KeptPage.names[2]] = handoff }  // (said with a page only, never to keepPage's look)
+            }
             if url.path == "/pair", nearby.awaitingEnrollment { return decisionHandler(.allow) }
             guard let header = http.value(forHTTPHeaderField: "X-Viventium-Nearby") else {
-                if nearby.resumeDirectPage() {
+                let previous = paired.pendingScan && !paired.viaAway ? paired.directPage : nil
+                if let page = nearby.resumeDirectPage(rescanning: previous) {
+                    paired.directPage = page
                     web.configuration.websiteDataStore.proxyConfigurations = []
                     decisionHandler(.allow)
                     return
@@ -884,6 +1423,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 paired.unreachable()
                 return
             }
+            paired.directPage = nil
             Task { @MainActor in
                 do {
                     try await nearby.prepareVoice(header, udp: http.value(forHTTPHeaderField: "X-Viventium-Nearby-UDP"),
@@ -899,14 +1439,67 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         decisionHandler(attachment || !response.canShowMIMEType ? .download : .allow)
     }
 
-    // -- Another window of the Mac's page (Settings, a file): a sheet; closing it goes back to the conversation --
-
-    // WKWebView and any sheet are text and file surfaces. Only a native call can capture audio.
-    func webView(_: WKWebView, requestMediaCapturePermissionFor _: WKSecurityOrigin,
-                 initiatedByFrame _: WKFrameInfo, type _: WKMediaCaptureType,
-                 decisionHandler: @escaping @MainActor (WKPermissionDecision) -> Void) {
-        decisionHandler(.deny)
+    // Only a note uses WebKit capture. A call always has its own native audio session.
+    private var noteGeneration = 0
+    private var videoNote: String?
+    func pauseActiveNote() {
+        // Control Center can leave the scene visible. A permission sheet can do
+        // that too, before there is any recording to interrupt.
+        guard let web = main, web.microphoneCaptureState != .none || web.cameraCaptureState != .none else { return }
+        endNote(preserve: true)
     }
+    func endNote(preserve: Bool = false) {
+        noteGeneration += 1
+        videoNote = nil
+        guard let web = main else { return }
+        // Queue the recorder's final write first. Never wait for JavaScript to stop the sensors.
+        let event = preserve ? "viv:pause-note" : "viv:cancel-note"
+        web.evaluateJavaScript("window.dispatchEvent(new Event('\(event)'))")
+        web.setCameraCaptureState(.none, completionHandler: nil)
+        web.setMicrophoneCaptureState(.none, completionHandler: nil)
+    }
+
+    func webView(_ web: WKWebView, decideMediaCapturePermissionsFor site: WKSecurityOrigin,
+                 initiatedBy frame: WKFrameInfo, type: WKMediaCaptureType) async -> WKPermissionDecision {
+        let switching = type == .camera
+        guard type == .microphone || type == .cameraAndMicrophone || switching,
+              web === main, frame.webView === web, frame.isMainFrame, let mac = paired.current,
+              [site, frame.securityOrigin].allSatisfy({ $0.protocol == "https" && $0.host == mac.host &&
+                  ($0.port == 0 ? 443 : $0.port) == (mac.port ?? 443) }) else { return .deny }
+        let generation = noteGeneration
+        let kind = type == .microphone ? "voice" : "video"
+        func requested() async -> String? {
+            let read = """
+            !document.hidden && location.pathname === '/' && document.documentElement.dataset.vivNote === '\(kind)'
+                && document.documentElement.dataset.vivNoteId
+            """
+            guard let id = try? await web.evaluateJavaScript(read) as? String, !id.isEmpty,
+                  current, web === main, generation == noteGeneration, paired.current == mac,
+                  paired.root != nil || paired.scanned != nil,
+                  let url = web.url, Address.origin(url.absoluteString) == mac, url.path.isEmpty || url.path == "/",
+                  web.window?.windowScene?.activationState == .foregroundActive, web.window?.isKeyWindow == true,
+                  web.window?.rootViewController?.presentedViewController == nil, !settings,
+                  paired.chatReady, !paired.reaching, paired.problem == nil, !paired.calling, call.rests else { return nil }
+            if switching {
+                // Only replace the lens of this take. WebKit can release the old camera first.
+                guard id == videoNote, web.microphoneCaptureState == .active,
+                      web.cameraCaptureState != .muted, AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+                else { return nil }
+            } else if web.cameraCaptureState != .none || web.microphoneCaptureState != .none { return nil }
+            return id
+        }
+        guard let id = await requested() else { return .deny }
+        if switching { return .grant }
+        for device in type == .microphone ? [AVMediaType.audio] : [.audio, .video] {
+            if AVCaptureDevice.authorizationStatus(for: device) == .authorized { continue }
+            guard AVCaptureDevice.authorizationStatus(for: device) == .notDetermined,
+                  await AVCaptureDevice.requestAccess(for: device), await requested() == id else { return .deny }
+        }
+        videoNote = type == .cameraAndMicrophone ? id : nil
+        return .grant
+    }
+
+    // -- Another window of the Mac's page (Settings, a file): a sheet; closing it goes back to the conversation --
 
     func webView(_ web: WKWebView, createWebViewWith setup: WKWebViewConfiguration, for action: WKNavigationAction,
                  windowFeatures _: WKWindowFeatures) -> WKWebView? {
@@ -931,6 +1524,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             })
         let frame = UINavigationController(rootViewController: holder)
         sheets[ObjectIdentifier(sheet)] = frame
+        endNote(preserve: true)
         top(of: web)?.present(frame, animated: true)
         return sheet
     }
@@ -947,33 +1541,136 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         return shown
     }
 
-    // -- Downloads: kept in this app's temporary folder, then the share sheet --
+    // Only a note's Save to Files link uses the picker. Chat attachments use Share, even in a call.
+    private var exporting: (download: WKDownload, origin: URL, ready: Bool, picker: UIDocumentPickerViewController?)?
 
-    func webView(_: WKWebView, navigationAction _: WKNavigationAction, didBecome download: WKDownload) {
+    private func canExport(_ web: WKWebView?, _ origin: URL) -> Bool {
+        // The current page can still hold the only copy of a local recording
+        // after chat access ends. Its blob needs no request to the Mac.
+        guard current, !paired.calling, paired.current == origin,
+              let web, web === main, let url = web.url, Address.origin(url.absoluteString) == origin else { return false }
+        return url.path.isEmpty || url.path == "/"
+    }
+
+    private func endExport(cancel: Bool = false) {
+        guard let old = exporting else { return }
+        defer { resumeRoom() }
+        exporting = nil
+        old.download.delegate = nil
+        if cancel, old.picker == nil { paired.notice = "The file wasn’t saved. Please try again." }
+        let file = saving.removeValue(forKey: ObjectIdentifier(old.download))
+        let clean = {
+            if let file { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
+        }
+        if cancel, let picker = old.picker, picker.presentingViewController != nil {
+            picker.dismiss(animated: false, completion: clean)
+        } else if cancel, old.picker == nil, !old.ready {
+            old.download.cancel { _ in clean() }
+        } else {
+            clean()
+        }
+    }
+
+    func documentPicker(_ picker: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if exporting?.picker === picker { endExport() }
+    }
+
+    func documentPickerWasCancelled(_ picker: UIDocumentPickerViewController) {
+        if exporting?.picker === picker { endExport() }
+    }
+
+    func presentationControllerDidDismiss(_ controller: UIPresentationController) {
+        if exporting?.picker === controller.presentedViewController { endExport() }
+    }
+
+    func webView(_ web: WKWebView, navigationAction action: WKNavigationAction, didBecome download: WKDownload) {
+        if let url = action.request.url, url.scheme == "blob" {
+            let frame = action.sourceFrame, site = frame.securityOrigin
+            guard current, web === main, action.shouldPerformDownload, frame.webView === web, frame.isMainFrame,
+                  let origin = paired.current, let page = web.url, Address.origin(page.absoluteString) == origin,
+                  page.path.isEmpty || page.path == "/",
+                  site.protocol == "https", site.host == origin.host, (site.port == 0 ? 443 : site.port) == (origin.port ?? 443)
+            else { return download.cancel(nil) }
+            // A blob URL from WebKit can carry the fragment in its string only.
+            if URLComponents(string: url.absoluteString)?.fragment == "viv-note" {
+                guard exporting == nil, canExport(web, origin) else {
+                    paired.notice = paired.calling ? "End the call before saving this recording."
+                        : "A file is already being saved. Try again when it finishes."
+                    return download.cancel(nil)
+                }
+                exporting = (download, origin, false, nil)
+            }
+        }
         download.delegate = self
     }
 
-    func webView(_: WKWebView, navigationResponse _: WKNavigationResponse, didBecome download: WKDownload) {
+    func webView(_: WKWebView, navigationResponse response: WKNavigationResponse, didBecome download: WKDownload) {
+        guard response.response.url?.scheme != "blob" else { return download.cancel(nil) }
         download.delegate = self
+    }
+
+    private func exportFailed(_ download: WKDownload) {
+        guard let pending = exporting, pending.download === download, pending.picker == nil else { return }
+        endExport()
+        paired.notice = "The file wasn’t saved. Please try again."
     }
 
     func download(_ download: WKDownload, decideDestinationUsing _: URLResponse, suggestedFilename: String,
                   completionHandler: @escaping @MainActor (URL?) -> Void) {
+        guard download.delegate === self, saving[ObjectIdentifier(download)] == nil else { return completionHandler(nil) }
+        if let pending = exporting, pending.download === download, !canExport(download.webView, pending.origin) {
+            exportFailed(download)
+            return completionHandler(nil)
+        }
+        guard current else { return completionHandler(nil) }
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         let name = (suggestedFilename as NSString).lastPathComponent
         do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         } catch {
+            exportFailed(download)
             return completionHandler(nil)
         }
-        let file = folder.appendingPathComponent(name.isEmpty || name == ".." ? "file" : name)
+        let file = folder.appendingPathComponent(["", ".", "..", "/"].contains(name) ? "file" : name)
         saving[ObjectIdentifier(download)] = file
         completionHandler(file)
     }
 
+    /// The download may finish behind Settings or another app. Only presentation waits.
+    func resumeExport() {
+        guard let pending = exporting, pending.ready, pending.picker == nil else { return }
+        let download = pending.download
+        guard canExport(download.webView, pending.origin), let file = saving[ObjectIdentifier(download)]
+        else { return exportFailed(download) }
+        guard !settings, UIApplication.shared.applicationState == .active else { return }
+        guard let window = main?.window, window.windowScene?.activationState == .foregroundActive,
+              let root = window.rootViewController, root.presentedViewController == nil,
+              !root.isBeingDismissed else { return exportFailed(download) }
+        let picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
+        exporting?.picker = picker
+        picker.delegate = self
+        // Keep the source until Files finishes copying it or the person cancels.
+        root.present(picker, animated: true) { [weak self, weak picker] in
+            guard let picker else { return }
+            guard let self, self.exporting?.picker === picker else {
+                picker.dismiss(animated: false)
+                return
+            }
+            picker.presentationController?.delegate = self
+        }
+    }
+
     func downloadDidFinish(_ download: WKDownload) {
-        guard let file = saving.removeValue(forKey: ObjectIdentifier(download)), let web = download.webView,
-              let shown = top(of: web) else { return }
+        if exporting?.download === download {
+            exporting?.ready = true
+            resumeExport()
+            return
+        }
+        guard let file = saving.removeValue(forKey: ObjectIdentifier(download)) else { return }
+        guard let web = download.webView, let shown = top(of: web) else {
+            try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
+            return
+        }
         let share = UIActivityViewController(activityItems: [file], applicationActivities: nil)
         share.completionWithItemsHandler = { _, _, _, _ in  // (saved or not: the private copy goes)
             try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
@@ -982,7 +1679,13 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
         shown.present(share, animated: true)
     }
 
-    func download(_ download: WKDownload, didFailWithError _: Error, resumeData _: Data?) {
+    func download(_ download: WKDownload, didFailWithError error: Error, resumeData _: Data?) {
+        if exporting?.download === download {
+            guard exporting?.picker == nil else { return }
+            // The actual Cancel button is handled by documentPickerWasCancelled.
+            exportFailed(download)
+            return
+        }
         if let file = saving.removeValue(forKey: ObjectIdentifier(download)) {
             try? FileManager.default.removeItem(at: file.deletingLastPathComponent())
         }
@@ -997,25 +1700,43 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                                   arguments: ["active": active], in: nil, in: .page, completionHandler: nil)
     }
 
-    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               reply: (Task<Bool, Never>?) -> Void = { _ in }) {
         guard current, let mac = paired.current, message.frameInfo.isMainFrame else { return }
         let from = message.frameInfo.securityOrigin
         var origin = URLComponents()
         origin.scheme = from.protocol
         origin.host = from.host
         if from.port != 0 { origin.port = from.port }
-        if message.name == "vivPainted" || message.name == "vivPair" {
+        if message.name == "vivPainted" || message.name == "vivPair" || message.name == "vivMail" {
             guard message.webView === main, origin.url == mac, let page = main?.url,
                   Address.origin(page.absoluteString) == mac else { return }
+            if message.name == "vivMail" {
+                guard page.path.isEmpty || page.path == "/", let address = message.body as? String,
+                      let url = URL(string: address), url.scheme?.lowercased() == "mailto" else { return }
+                UIApplication.shared.open(url) { [weak self] opened in
+                    guard !opened, let self, self.current else { return }
+                    self.paired.notice = "Couldn’t open an email app."
+                }
+                return
+            }
             if message.name == "vivPainted" {
                 guard let path = message.body as? String, path == page.path || (path == "/" && page.path.isEmpty)
                 else { return }
                 paired.reached()
-                if path == "/", let tap = paired.takeTap() {  // (tapped while this page was still on its way)
-                    let place = CallSession.modes.firstIndex { $0.id == tap.mode } ?? -1
-                    main?.callAsyncJavaScript(Self.handTap, arguments: ["mode": tap.mode, "left": tap.left, "place": place],
-                                              in: nil, in: .page, completionHandler: nil)
+                if path == "/pair", !paired.pendingScan { paired.dropPage() }  // (this Mac no longer knows this iPhone)
+                if paired.fromKept { keepPage() }
+                if path == "/" {
+                    stood = true
+                    paired.drawn = true
+                    readySettings()
+                    if let html = paired.lastPage?.html, shown == nil || shown == html { paired.keepPage { $0.before = nil } }
                 }
+                handTaps()
+            } else if (page.path == "/" || page.path.isEmpty),
+                      let body = message.body as? [String: Any], let activity = body["soulMenu"] as? String,
+                      let y = body["center"] as? CGFloat {
+                soulMenu(activity, at: y, diameter: body["diameter"] as? CGFloat)
             } else if (page.path == "/" || page.path.isEmpty),
                       let body = message.body as? [String: Any],
                       let y = body["threadTop"] as? CGFloat, let height = body["travel"] as? CGFloat,
@@ -1023,6 +1744,9 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 guard let web = main, y.isFinite, y <= web.bounds.height,
                       height.isFinite, height <= web.bounds.height else { return }
                 lift.measured(y, travel: height, scroll: scrolling)
+                if let options, let frame = body["faceFrame"] as? [CGFloat], frame.count == 2 {
+                    options.anchor(in: web, top: frame[0], height: frame[1])
+                }
             } else if (page.path == "/" || page.path.isEmpty),
                       let glass = (message.body as? [String: String])?["glass"] {
                 lift.lit(glass)
@@ -1030,7 +1754,24 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                       let box = (message.body as? [String: [Double]])?["box"] {
                 glaze(box)
             } else if (page.path == "/" || page.path.isEmpty),
+                      let frames = (message.body as? [String: [[Double]]])?["voices"] {
+                glazeVoices(frames)
+            } else if (page.path == "/" || page.path.isEmpty),
                       let pick = message.body as? [String: String] {
+                let said = pick["said"].flatMap(KeptPage.list), unsent = pick["unsent"].flatMap(KeptPage.list)
+                if pick["unsent"] != nil { keptForScan = nil }
+                if said != nil || unsent != nil {
+                    let blind = paired.blind  // (the page does not know the lines kept before it: they stay beside its own)
+                    let saved = paired.keepPage {
+                        $0.said = said ?? $0.said
+                        if let unsent { $0.unsent = blind ? KeptPage.both($0.unsent, unsent) : unsent }
+                    }
+                    if unsent != nil {
+                        keptForScan = saved
+                        reply(saved)
+                    }
+                    return Shell.prepareConversation(controller, paired: paired)
+                }
                 let face = pick["face"].flatMap(Paired.Face.init)
                 let size = pick["size"].flatMap(Paired.Scale.init)
                 if paired.remember(face: face, scale: size) {
@@ -1040,17 +1781,21 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 if event == "retry" { paired.unreachable("connection lost") }
                 if event == "scan" { paired.startScan() }
             } else if page.path == "/" || page.path.isEmpty, let event = message.body as? String {
+                if event == "photoOpen" || event == "photoClosed" { paired.photoOpen = event == "photoOpen" }
+                if event == "keptForScan" { return reply(keptForScan) }
+                if let touch = Touch(rawValue: event) { return feedback(touch) }
                 if event.hasPrefix("theme:"), let value = PhoneAppearance(rawValue: String(event.dropFirst(6))) {
                     paired.adoptAppearance(value)
                 }
-                if event == "settings", !paired.reaching, paired.problem == nil {
+                if event == "settings", paired.problem == nil {
                     main?.endEditing(true)
-                    settings = true
+                    paired.tapSettings()  // (at once, or as soon as the page stands)
                 }
                 if event == "muteChat" || event == "unmuteChat" {
                     paired.chatMuted = event == "muteChat"
                     Shell.prepareConversation(controller, paired: paired)
                 }
+                if event == "missing", committed { missing = true }
                 if event == "noBar" { paired.bar = nil }
                 if event.hasPrefix("bar:") {  // (Shell.ownBar: the place of the waiting mode or -1, then "off")
                     let part = event.dropFirst(4).split(separator: ":"), place = part.first.flatMap { Int($0) } ?? -1
@@ -1059,6 +1804,14 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 }
                 if event == "chatReady" || event == "chatWaiting" {
                     paired.chatReady = event == "chatReady"
+                    readyAt = paired.chatReady ? .now : nil
+                    if paired.chatReady {
+                        readySettings()
+                        Task { [weak self] in
+                            try? await Task.sleep(for: .seconds(3))
+                            self?.keepLook()
+                        }
+                    }
                     // An earlier Mac page never posts "joined"; its ready composer is the connected room
                     // (.vx-connect gone), so a new scan is kept and survives a reopen.
                     if event == "chatReady" && paired.pendingScan { paired.joined() }
@@ -1066,14 +1819,17 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
                 }
                 if event.hasPrefix("tap:") { paired.pageKeeps(event.dropFirst(4)) }
                 if event == "apart" { call.words.page(away: true) }
+                if event == "unpaired" { paired.needsPair = true }
                 if event == "joined" {
+                    deferredLoss = false
                     call.words.page(away: false)
                     checkNumber += 1
                     paired.joined()
                     Task { [weak self] in await self?.refreshCompanion() }
-                    main?.evaluateJavaScript("window.vivKeepFace?.()")
+                    keepPage()
+                    main?.evaluateJavaScript("window.vivKeepFace?.(); window.vivKeeps = \(!paired.pendingScan)")  // (a page made while its code was scanned, too)
                 }
-                if event == "lost" { paired.roomLost(onPeer: nearby?.usesPeerRoute == true) }
+                if event == "lost" { roomLost() }
             }
             return
         }
@@ -1093,6 +1849,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
             let root = paired.root, scanned = paired.scanned
             guard root != nil || scanned != nil else { callActive(false); return }
             checkNumber += 1
+            endNote(preserve: true)
             paired.holdPage()
             callUsesRoute = nearby != nil
             callActive(true)
@@ -1111,12 +1868,20 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKSc
 }
 
 /// The bridge holds its handler weakly (WebKit keeps a strong one).
-final class WeakHandler: NSObject, WKScriptMessageHandler {
-    private weak var target: WKScriptMessageHandler?
+final class WeakHandler: NSObject, WKScriptMessageHandler, WKScriptMessageHandlerWithReply {
+    private weak var target: ShellCoordinator?
 
-    init(_ target: WKScriptMessageHandler) { self.target = target }
+    init(_ target: ShellCoordinator) { self.target = target }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         target?.userContentController(controller, didReceive: message)
+    }
+
+    func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
+                               replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        var saved: Task<Bool, Never>?
+        target?.userContentController(controller, didReceive: message) { saved = $0 }
+        guard let saved else { return replyHandler(false, nil) }
+        Task { replyHandler(await saved.value, nil) }
     }
 }

@@ -41,6 +41,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 from core.update_http import AsyncClient as MaintenanceClient
 
+from brain import help as help_skill
 from core import attachments
 from core.accounts import PROGRAM
 
@@ -1130,6 +1131,8 @@ def job_text(job: str, part: str) -> Path:
 
 def keep_text(job: str, part: str, text: str) -> Path:
     """A job's own words kept for it, owner-only (0600), until it is told (forget_texts)."""
+    if part == "brief":  # The first prepared Worker's brief is also used on a later answer.
+        text = help_skill.brief_for(job, text)
     path = job_text(job, part)
     from core.state import closed_dir
     closed_dir(path.parent)  # (0700 from the start)
@@ -1172,6 +1175,7 @@ BRIEF_NOTE = ("Your brief for this job is this file, whole and exact ({n:,} char
 def brief_line(job: str, worker: str, brief: str) -> str:
     """The one line a prepared Worker's start carries: its own brief, kept whole in this job's file (its {worker}, its
     own tools), so the coordinator never retypes the conversation or their words: the file is them, byte for byte."""
+    brief = help_skill.brief_for(job, brief)
     return BRIEF_NOTE.format(n=len(brief), path=keep_text(job, f"brief-{worker}", brief))
 
 
@@ -1473,6 +1477,8 @@ def current_result(source: dict, goals: list[dict]) -> bool:
                for g in goals)
 
 
+# What xPerfect's masks leave where they hide a place on this Mac.
+HIDDEN_PLACE = re.compile(r"(`?)(?:file://)?\[(?:REDACTED_(?:LOCAL_)?PATH|local path)\]\1")
 # Where her coordinator's answer names a Worker's report instead of telling it over again (brain/manager.md). It copied most
 # reports nearly word for word, and the person waited while it wrote: 1 to 5 s of each job. The Worker's own words
 # stand there now (XPerfect._placed): one text, as before. Only an element that names a goal is one: every xPerfect tool
@@ -1732,7 +1738,7 @@ class XPerfect:
         project = await self._project()
         worker = await self._worker(f"Job {job}", profile, account, prepare=True, access=True, attended=True)
         turn = f"{job}-{route(profile, account)}" if again else job  # (a second admission of the same job needs its own key)
-        brief = brief.replace("{worker}", worker)
+        brief = help_skill.brief_for(job, brief.replace("{worker}", worker))
         keep_text(job, "brief", brief)  # (a follow-up run reads it: answer)
         # (a backup's conversation is on the backup's own AI and account, named (patch 0030): its coordinator sits out,
         # and the configured one, whose account may be the refused one, never holds it back)
@@ -1837,7 +1843,7 @@ class XPerfect:
                     raise
 
     async def answer(self, conversation: str, key: str, words: str, question: str = "", job: str = "",
-                     request: str = "", pictures: str = "", approval: dict | None = None) -> str:
+                     request: str = "", pictures: str = "", approval: dict | None = None, *, review: bool = False) -> str:
         """Their answer to a job's Worker that asked them something: a follow-up goal of the same job, dispatched to the
         same Worker (its workspace, its sign-in, what it did so far), with their words exactly. Its run is the job's
         coordinator's like the first (it runs beside other work), and settle(goal_id=…) reads its outcome. A goal still
@@ -1887,11 +1893,13 @@ class XPerfect:
             bound = [g for g in goals if g.get("worker_id") and g.get("goal_id") != goal]
             if not bound or not turns:
                 raise RuntimeError("this job has no Worker to answer")
-            asked = bound[-1]
-            said = f"Their answer, in their own words:\n\n{words}"
+            asked = help_skill.asked(job, bound, review) or bound[-1]
+            said = words if review else f"Their answer, in their own words:\n\n{words}"
             if mine is None and asked.get("state") not in DONE:  # (still at work: the answer goes into it, nothing stopped)
                 await self.steer_goal(conversation, key, said + pictures_note(pictures), job)
                 return asked["goal_id"]
+            if not review:
+                help_skill.answered(job)
             brief = job_text(job, "brief") if job else None
             instruction = ("This is one job of Viventium's background work, going on after its Worker asked them something."
                            + (f"\n\nThe job, as she put it: {request}" if request else "")
@@ -1900,6 +1908,8 @@ class XPerfect:
                            + f"\n\nIts Worker asked them{': ' + question if question else ' something'}.\n\n{said}"
                            + pictures_note(pictures) + "\n\nGo on with the job: the workspace and what was done so far "
                            "are as they were left.")
+            if review:
+                instruction = words  # An independent check is never a reply or permission from the person.
             kept = {"worker_id": asked["worker_id"], "asked_goal": asked["goal_id"], "asked_state": asked.get("state"),
                     "asked_run": asked.get("control_run_id") or asked.get("run_id"), "question": question, "said": said,
                     "instruction": exact(instruction, MESSAGE_LIMIT, job or goal, f"answer-{key}-instruction"),
@@ -2174,6 +2184,8 @@ class XPerfect:
             return None
 
     async def publications(self, goals: list[dict], *, recheck: str | None = None, expected: dict | None = None) -> dict:
+        from core.help_copy import outside_copy
+
         deadline = time.monotonic() + PUBLICATION_WAIT
         superseded = False
         refused = [[] for _ in goals]
@@ -2198,7 +2210,7 @@ class XPerfect:
                 pending.append(result_source(goal))
             else:
                 runs.append(goal["run_id"])
-                files.extend(found)
+                files.extend(filter(outside_copy, found))  # Also on a delayed lookup after a Help turn.
         missed = list(dict.fromkeys(n for found, names in zip(results, refused) if found is not None for n in names))
         return {"published_runs": runs, "deliverables": files, "pending_publications": pending,
                 **({"refused_files": missed} if missed else {}),
@@ -2379,13 +2391,18 @@ class XPerfect:
         if the check changes nothing (unchecked), and None when that no longer holds (sent back, another run). An outcome
         whose reports the check itself named carries "named"."""
         def observed(snapshot: dict) -> None:
-            # An observer must never change the outcome. Report only Worker identities from this observation.
             if activity is not None:
                 with contextlib.suppress(Exception):
                     foreground = {run.get("run_id") for run in snapshot.get("foreground_native_runs") or []}
-                    activity(frozenset(g["worker_id"] for g in snapshot.get("goals") or [] if g.get("state") == "running"
-                                       and g.get("run_id") and g["run_id"] not in foreground
-                                       and isinstance(g.get("worker_id"), str) and g["worker_id"].strip()))
+                    running = frozenset(g["worker_id"] for g in snapshot.get("goals") or []
+                                        if g.get("state") in ("running", "settling") and g.get("run_id")
+                                        and g["run_id"] not in foreground and isinstance(g.get("worker_id"), str)
+                                        and g["worker_id"].strip())
+                    # A started turn places or checks the work even when no child is running.
+                    if not running and any(t.get("request_id") and not t.get("blocker") and _pending(t)
+                                           for t in snapshot.get("turns") or []):
+                        running = frozenset({conversation})
+                    activity(running)
 
         failures, unread_since, quiet_since, waiting_now = 0, None, None, set()
         unasked = None  # (since when its Worker's question could not be looked for)
@@ -2513,6 +2530,9 @@ class XPerfect:
                     else:  # (nothing it named has words: as a check that failed, its Worker's own outcome stands)
                         nothing = {**snap["turns"][-1], "response_json": "", "blocker": "nothing_said"}
                         outcome = settled({**snap, "turns": [*snap["turns"][:-1], nothing]}, quiet_since, wait=0)
+                if outcome["state"] == "completed" and (follow := await help_skill.review(self, conversation)):
+                    goal_id = follow
+                    continue
                 return await self._whole(conversation, outcome, snap, whole, goal_id, prior_runs)
             if checking is not None:
                 now_checked = checked_now(snap) if wait_for_report and not goal_id else frozenset()
@@ -2544,6 +2564,15 @@ class XPerfect:
                 return
 
     async def _whole(self, conversation: str, outcome: dict, snap: dict, whole: dict, goal_id: str, prior_runs) -> dict:
+        """An outcome as it is told: Help's own Worker with its one line, everything else as _told gives it. A place xPerfect
+        hides is said in plain words, here for all who read it: the chat, her voice, the record and her mind."""
+        parts = conversation, outcome, snap, whole, goal_id, prior_runs
+        line = help_skill.reply(conversation, outcome)
+        told = await (help_skill.beside(self, line, *parts) if line else self._told(*parts))
+        return {**told, **{key: HIDDEN_PLACE.sub("a place on your Mac", told[key])
+                           for key in ("output_text", "error_text") if told.get(key)}}
+
+    async def _told(self, conversation: str, outcome: dict, snap: dict, whole: dict, goal_id: str, prior_runs) -> dict:
         """An outcome with everything that is told with it: its Workers' own words, its files, and what never ran."""
         goals = snap.get("goals") or []
         said = [await self.goal_result(conversation, goal["goal_id"])  # a Worker's own words: its question,

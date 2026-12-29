@@ -34,8 +34,8 @@ public struct CallReadiness {
         return true
     }
 
-    public func connected(_ call: UUID, engineRunning: Bool, microphonePublished: Bool) -> Bool {
-        id == call && !ended && publishing && audio && engineRunning && microphonePublished
+    public func connected(_ call: UUID, engineRunning: Bool, microphonePublished: Bool, muted: Bool = false) -> Bool {
+        id == call && !ended && publishing && audio && engineRunning && microphonePublished == !muted
     }
 
     public func canReceive(_ call: UUID) -> Bool {

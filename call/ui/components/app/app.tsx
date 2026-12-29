@@ -26,14 +26,24 @@ import { useSpeakerOff } from '@/hooks/use-speaker';
 import { HER_START_MS, useAgentErrors } from '@/hooks/useAgentErrors';
 import { useDebugMode } from '@/hooks/useDebug';
 import { EARLY, ONE_CHANNEL, endsAsSheListens } from '@/lib/first-words';
-import { JOINS, askedAnew } from '@/lib/joins';
+import { JOINS, pageJoins } from '@/lib/joins';
 import { keepPass, keptAlone, keptPass } from '@/lib/kept-pass';
 import { MICROPHONE_FAILED } from '@/lib/live';
-import { holdMicrophoneWish, opensAnew, sayMicrophoneGone } from '@/lib/microphone-wish';
+import { forgetWords } from '@/lib/mac-key.js';
+import {
+  choseMicrophone,
+  holdMicrophoneWish,
+  opensAnew,
+  sayMicrophoneGone,
+  wishedOn,
+} from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
 import { SAY, claimResult, open, ready, saidNow } from '@/lib/start-call';
+import './composer.css';
 import './conversation.css';
+// (the list of / and @ comes later, but its styles with the page: React holds back what is typed until a late style file is in)
+import './word-menu.module.css';
 
 // LiveKit 2.22.2 saves getConstraints() for the next capture. Some browsers omit a
 // preference or device ID. Without an ID, LiveKit drops all options on restart.
@@ -112,15 +122,12 @@ export function App({
   // The app's next page comes back to the same room too, where the one before ended without a goodbye (lib/kept-pass.ts).
   // A page that closes or reloads says goodbye, and leaves nothing to come back to.
   const pass = useRef('');
-  useEffect(() => {
-    const goodbye = () => keepPass('');
-    window.addEventListener('pagehide', goodbye);
-    return () => window.removeEventListener('pagehide', goodbye);
-  }, []);
+  const [visits] = useState(pageJoins);
   useEffect(() => keptAlone(() => pass.current), []);
   const waits = useRef(false); // (a conversation of this Mac waits for the page that joins now: lib/joins.ts)
   const tokenSource = useMemo(() => {
-    if (tokenServerId) return TokenSource.developmentTokenServer(tokenServerId);
+    if (tokenServerId)
+      return visits.askedAnew(TokenSource.developmentTokenServer(tokenServerId), () => false);
     const endpoint = TokenSource.endpoint(tokenEndpoint, {
       get headers() {
         return { ...returning(pass.current), ...(waits.current && { [JOINS]: '1' }) };
@@ -128,22 +135,27 @@ export function App({
       // The SDK fetches a token before connecting, and prefetches on
       // disconnect. Each request needs its own deadline, including prefetch.
       get signal() {
-        return nativePair() ? AbortSignal.timeout(6000) : null;
+        if (!nativePair()) return visits.signal;
+        const deadline = AbortSignal.timeout(6000);
+        return AbortSignal.any?.([deadline, visits.signal]) ?? deadline;
       },
     });
     const source = TokenSource.custom(async (options) => {
+      const signal = visits.signalFor(options);
+      signal.throwIfAborted();
       pass.current ||= keptPass();
       try {
         const said = await endpoint.fetch(options, true);
+        signal.throwIfAborted();
         pass.current = said.participantToken;
         keepPass(pass.current);
         return said;
       } finally {
-        waits.current = false;
+        if (!signal.aborted) waits.current = false;
       }
     });
-    return askedAnew(source, () => waits.current);
-  }, [tokenServerId, tokenEndpoint]);
+    return visits.askedAnew(source, () => waits.current);
+  }, [tokenServerId, tokenEndpoint, visits]);
 
   // The microphone the person picked last time. LiveKit keeps it in this page's storage when they pick one and leaves
   // reading it back to the page. Asked for exactly, as LiveKit's own list does: a preferred one may be passed over for
@@ -163,6 +175,7 @@ export function App({
   const ownRoom = useMemo(
     () =>
       new Room({
+        disconnectOnPageLeave: false, // pageJoins handles confirmed navigation.
         audioCaptureDefaults: {
           // Prefer the room's WebRTC playback as the echo reference (Chromium 141 and later). The Mac app's WebKit reads
           // this as on, its default, and cancels against the Mac's own output.
@@ -179,7 +192,10 @@ export function App({
     [input] // (read once, when the page opens: a pick made here goes to the room by itself)
   );
   useEffect(() => keepMicrophonePreferences(ownRoom), [ownRoom]);
-  useEffect(() => endsAsSheListens(ownRoom), [ownRoom]);
+  useEffect(() => {
+    const owner = ownRoom.localParticipant;
+    return endsAsSheListens(ownRoom, () => choseMicrophone(owner) && !wishedOn(owner));
+  }, [ownRoom]);
   useEffect(
     () =>
       holdMicrophoneWish(ownRoom.localParticipant, [
@@ -221,6 +237,8 @@ export function App({
   });
   const { start, end, room, connectionState } = session;
   const status = useCallStatus(connectionState);
+  const [history, setHistory] = useState(0);
+  const revoked = useRef(false);
   const [problem, setProblem] = useState('');
   const [round, setRound] = useState(0); // (each try to join; a failed one schedules the next)
   const joining = useRef<AbortController | null>(null);
@@ -238,6 +256,8 @@ export function App({
   const away = useAway(); // (closed on this Mac, kept behind its window)
   const wasAway = useRef(away);
   const [sent, setSent] = useState(false); // (a line they sent waits for her)
+  const capture = useState(false);
+  const [recording] = capture;
   useEffect(() => {
     if (!away || connectionState !== 'connected') return;
     const over = window.setTimeout(() => {
@@ -256,6 +276,7 @@ export function App({
   }, []);
   useEffect(() => {
     if (connectionState === 'connected') {
+      revoked.current = false;
       gaveUp.current = false;
       nativePair()?.postMessage('joined');
     }
@@ -278,9 +299,12 @@ export function App({
         document.hidden
       )
         return;
-      if (retryTimer.current === undefined) return;
+      // The app may have kept this page after both routes failed. It has no
+      // timer then, but a new network can bring it back without losing a draft.
+      if (retryTimer.current === undefined && !gaveUp.current) return;
       window.clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
+      failures.current = 0;
       setRound((n) => n + 1);
     };
     window.vivWake = () => {
@@ -318,15 +342,32 @@ export function App({
   }, []);
   useEffect(() => {
     mounted.current = true;
-    return () => {
-      mounted.current = false;
+    const stop = () => {
       joining.current?.abort();
       joining.current = null;
       window.clearTimeout(retryTimer.current);
       retryTimer.current = undefined;
     };
-  }, []);
+    const detach = visits.follow(
+      ownRoom,
+      () => {
+        stop();
+        forget();
+        waits.current = joined.current = false;
+      },
+      () => {
+        setChecking(false);
+        setRound((n) => n + 1);
+      }
+    );
+    return () => {
+      mounted.current = false;
+      detach();
+      stop();
+    };
+  }, [ownRoom, visits, forget]);
   useEffect(() => {
+    if (visits.signal.aborted) return;
     if (connectionState !== 'disconnected') {
       if (connectionState === 'connected') joined.current = true;
       return;
@@ -406,6 +447,14 @@ export function App({
           }
           if (look?.here === 'unpaired') {
             bridge?.postMessage({ said: '[]' }); // (a Mac that no longer knows this phone: nothing said there stays on it)
+            if (bridge && !revoked.current) {
+              revoked.current = true;
+              bridge.postMessage('unpaired');
+              delete window.vivLast;
+              forgetWords();
+              // Drop the history and room listeners together. The draft and outbox live above them.
+              setHistory((n) => n + 1);
+            }
             if (bridge && window.vivDraft) {
               needsPairing = true;
               return 'refused';
@@ -486,7 +535,7 @@ export function App({
       joining.current = null;
       setChecking(false);
     });
-  }, [connectionState, round, start, end, room, onCall, away, sent, forget]);
+  }, [connectionState, round, start, end, room, onCall, away, sent, forget, visits]);
 
   function retry() {
     if (joining.current || connectionState !== 'disconnected') return;
@@ -502,7 +551,8 @@ export function App({
   // (their phone's app has the call: this page's own leg is in, so her voice plays there, never twice: lib/native-call.ts)
   const others = useRemoteParticipants({ room: ownRoom });
   const onPhone = legIn(ownRoom.localParticipant.identity, others);
-  const silent = speakerOff || onPhone || onCall || away;
+  // An answer that finishes late must not play into a private recording.
+  const silent = speakerOff || onPhone || onCall || away || recording;
   // (her player out of the page a moment and in again, as the bar's speaker does: components/app/sound-on.tsx says when.
   // It comes back only once its absence was drawn, so out and in never fall into one drawing of a page just waking)
   const [out, setOut] = useState(0);
@@ -521,8 +571,9 @@ export function App({
         <MindLine {...status} />
         <SoundOn muted={silent} out={takeOut} />
         <Hearing.Provider value={status.hearing}>
-          <ConversationDraft room={room} joining={checking} onWaits={setSent}>
+          <ConversationDraft room={room} joining={checking} onWaits={setSent} capture={capture}>
             <ViewController
+              key={history}
               isVideoInputSupported={isVideoInputSupported}
               onTalkingChange={onTalkingChange}
               onCall={onCall}

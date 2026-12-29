@@ -22,6 +22,7 @@ export function permitted(change: unknown): boolean {
     case 'profile':
     case 'nature':
       return id(x);
+    case 'gif_replies':
     case 'feelings':
     case 'telegram':
     case 'telegram_voice':
@@ -136,6 +137,12 @@ export function permitted(change: unknown): boolean {
 function pick<T extends object, K extends keyof T>(row: T, ...names: K[]): Pick<T, K> {
   return Object.fromEntries(names.map((name) => [name, row[name]])) as Pick<T, K>;
 }
+// Only the recordings bundled with the page. The Mac makes other voices on demand.
+export const sample = (name: unknown) =>
+  typeof name === 'string' && /^(?:alloy|chatterbox|eve|phonon(?:-[\w-]{16})?)$/.test(name)
+    ? name
+    : undefined;
+
 const option = (o: Option) => ({
   ...pick(
     o,
@@ -168,9 +175,13 @@ const option = (o: Option) => ({
     'account'
   ),
   ...(o.fast && { fast: pick(o.fast, 'name', 'on', 'price') }),
+  sample: sample(o.sample),
   ...(o.voices && {
     voice: o.voice,
-    voices: o.voices.map((v) => pick(v, 'id', 'name', 'says', 'more')),
+    voices: o.voices.map((v) => ({
+      ...pick(v, 'id', 'name', 'says', 'more', 'failed'),
+      sample: sample(v.sample),
+    })),
   }),
   companion: true,
 });
@@ -307,6 +318,7 @@ export function companion(s: Settings) {
         levels: b.levels.map((l) => pick(l, 'word', 'text', 'original', 'yours', 'inUse')),
       })),
     },
+    gif_replies: s.gif_replies === true,
     presence: {
       ...pick(s.presence, 'shown', 'chosen', 'face', 'art'),
       soulface: pick(s.presence.soulface, 'can', 'here'),

@@ -85,6 +85,9 @@ FIRST_ANSWER_PANEL = (
     " Your panel opens at the top of their screen as you finish: say in half a sentence that they can control you from "
     "there, and hand the word back with one question, a small one about them and their day.")
 FIRST_ANSWER_ALONE = " Then hand the word back with one question, a small one about them and their day."
+FIRST_ANSWER_PRIVACY = (
+    " In this first exchange, let a relevant detail guide your help. Leave other people's names and "
+    "private matters out unless the person brings them up.")
 TOUR_ASK = (
     "You are Viventium AI, an extension of this person that lives on their Mac. You two have only just met: they said "
     "their first words and you answered. Now your panel opens at the top of their screen, and a control lights up as you "
@@ -622,11 +625,13 @@ def opener(history: list[dict]) -> dict | None:
 def key(history: list[dict]) -> str:
     """What the line was written from: the last thing said (any channel), the work running then, the version of
     what they corrected and asked to forget (a line written before a forget is never said after it:
-    "So, is the made-up dinner for Alex Example still on for the 9th?" after the dinner was forgotten on the page), and
-    their own last words, which alone answer a line that stands on their page (_holds)."""
+    "So, is the made-up dinner for Alex Example still on for the 9th?" after the dinner was forgotten on the page), the
+    version of the texts they changed (Settings, Prompts), and their own last words, which alone answer a line that
+    stands on their page (_holds)."""
+    from brain import prompts as ledger
     last = (_last(history) or {}).get("t", 0)
     return (f"{float(last):.3f}|" + ",".join(sorted(str(j.get("job_id")) for j in _running()))
-            + "|%d:%d" % life.revision() + f"|{float((_theirs(history) or {}).get('t', 0)):.3f}")
+            + "|%d:%d" % life.revision() + f"|{ledger.version()}" + f"|{float((_theirs(history) or {}).get('t', 0)):.3f}")
 
 
 def notes(history: list[dict], running: list[str]) -> str:

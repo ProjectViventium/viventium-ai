@@ -11,8 +11,9 @@ Give each command a new output directory. The export reads tracked product files
 so the exported folder can build the same product. The build leaves a DMG and its drag-to-Applications layout.
 The app contains the source it needs for setup. It installs that source in `~/.viventium-light` on first open
 and keeps the app bundle read-only. Models and other dependencies come from their upstream distributors during
-setup. If Homebrew is absent or leaves required commands missing on Apple silicon, Viventium AI
-installs its own pinned set into `~/.viventium-light-home/system-tools`, with no administrator approval or password.
+setup. On Apple silicon the app's first setup installs Viventium AI's own pinned set into
+`~/.viventium-light-home/system-tools`, without an administrator password. An existing installation can still
+use Homebrew. Setup and updates use the project's package index settings.
 Apple’s developer tools are not needed to run the downloaded app. A small Mac can
 require one Grok sign-in, as explained in the setup window.
 
@@ -73,8 +74,10 @@ the first proof of that load.
 
 Follow [Apple's notarization workflow](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow).
 Release approval still needs the maintainer's update key and public feed, Developer ID and a clean-Mac proof of the runtime handoff. Test the stapled image and the update path on clean Macs before distribution.
-Every release's real-run proof runs on both sets of system tools: a Mac with Homebrew, and an Apple silicon Mac
-without it, where setup installs Viventium AI's own set.
+Test first launch on a bare Mac and on a developer's Mac with Homebrew, Apple's developer tools,
+python.org's Python without its certificates, an old Node, a custom `uv.toml`, `~/.codex` and `~/.claude`.
+Test an update with ChatGPT connected. A change of Python can affect Keychain access.
+If setup stopped before the first reply, the update may ask you to connect again.
 
 ## Automatic updates
 
@@ -156,7 +159,7 @@ could run inside it with what the person allowed. Run
 `tools/package/signing.sh open` before the build and `tools/package/signing.sh lock` after it.
 
 ```sh
-tools/package/release.sh --dry-run v0.5.3-173 0.5.3 173 \
+tools/package/release.sh --dry-run v0.5.3-174 0.5.3 174 \
   --output ./release-plan --url-prefix https://downloads.example.invalid/releases/download
 ```
 

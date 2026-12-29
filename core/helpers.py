@@ -258,13 +258,13 @@ def _sign_ins() -> list[str]:
     return [t.partition("@")[2] for t in routes] or [""]
 
 
-def first_sign_in() -> tuple[str, str]:
+def first_sign_in(tried: frozenset[str] = frozenset()) -> tuple[str, str]:
     """The Claude sign-in her chat mind on the Claude subscription starts on (brain/fastmind): the first in his order
     that is on (_sign_ins), one resting (core/accounts.resting) only after the others; (id, home) of an account he added,
     ("", "") for this Mac's own."""
     from core import accounts
     sign_ins = _sign_ins()
-    awake = [a for a in sign_ins if not accounts.resting(f"{PLAN}@{a}" if a else PLAN)]
+    awake = [a for a in sign_ins if (route := f"{PLAN}@{a}" if a else PLAN) not in tried and not accounts.resting(route)]
     first = (awake or sign_ins)[0]
     home = next((a["home"] for a in accounts.added("claude") if a["id"] == first), "") if first else ""
     return (first, home) if home else ("", "")
@@ -720,6 +720,7 @@ async def _claude_process(args: list[str], env: dict, folder: str, prompt: str =
 
 SIGNED_IN_FOR, SIGNED_OUT_FOR = 600.0, 60.0  # (how long a Claude Code sign-in check holds: found in; found out)
 _signed_in: dict = {"tool": "", "ok": False, "at": -1e9}  # (this Mac's own sign-in)
+PLAN_ALONE = ["--setting-sources", ""]  # (the CLI without their own settings, as her chat runs it: brain/fastmind.command)
 _signed_in_added: dict[str, dict] = {}  # (each added Claude account, by its id: the same check, its own)
 
 
@@ -734,12 +735,15 @@ async def _claude_signed_in(tool: str, env: dict, folder: str, account: str = ""
     if known["tool"] == tool and now - known["at"] < fresh_for:
         return known["ok"]
     code, auth = await _claude_process([tool, "auth", "status", "--json"], env, folder)
+    alone = not account and auth.get("loggedIn") is True and auth.get("authMethod") != "claude.ai"
+    if alone:  # (settings of theirs name a key or another provider for their own use of it: her chat reads none of them)
+        _, auth = await _claude_process([tool, *PLAN_ALONE, "auth", "status", "--json"], env, folder)
     if type(auth.get("loggedIn")) is not bool:  # (nothing readable: not a sign-out, and not kept as one)
         raise Unavailable(CHECK_UNREADABLE)
     if account and (code or (auth["loggedIn"] and auth.get("authMethod") != "claude.ai")):
         raise Unavailable("no_key")
     ok = bool(auth.get("loggedIn")) and auth.get("authMethod") == "claude.ai"
-    known.update(tool=tool, ok=ok, at=now)
+    known.update(tool=tool, ok=ok, at=now, alone=alone)
     return ok
 
 
@@ -815,7 +819,8 @@ async def _claude_signed(model, messages, max_tokens, wait, json_out, think, eff
                     # (an added account that is signed out rests; this Mac's own, as before, is looked at again soon)
                     raise Unavailable("signed_out" if account else "no_key")
                 checking_status = False
-                args = [tool, "--print", "--model", model, "--effort", claude_effort(think, effort),
+                args = [tool, *(PLAN_ALONE if not account and _signed_in.get("alone") else []),
+                        "--print", "--model", model, "--effort", claude_effort(think, effort),
                         "--output-format", "json", "--max-turns", "1", "--no-session-persistence", "--safe-mode",
                         "--tools", "", "--strict-mcp-config", "--no-chrome", "--permission-mode", "dontAsk"]
                 if system:

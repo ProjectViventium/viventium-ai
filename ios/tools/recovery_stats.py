@@ -22,6 +22,17 @@ extension RemoteAudioTrack {
     }
 }
 
+// Whether the first packet of this microphone's own sound has gone out.
+extension LocalAudioTrack {
+    @nonobjc public func soundFlows() async -> Bool {
+        let (transport, sender) = _state.read { ($0.transport, $0.rtpSender) }
+        guard let transport, let sender else { return false }
+        let report = await transport.statistics(for: sender)
+        return TrackStatistics(from: Array(report.statistics.values), prevStatistics: nil)
+            .outboundRtpStream.contains { ($0.packetsSent ?? 0) > 0 }
+    }
+}
+
 // Request the SDK's own full rejoin only when a quick rejoin left
 // a connected room with a demonstrably stalled subscriber.
 extension Room {
@@ -170,6 +181,14 @@ def republish(source: str) -> str:
     return source.replace(REPUBLISH, REPUBLISH_PLAIN)
 
 
+def starting_mute(source: str) -> str:
+    # A track muted before publication has no later change to announce.
+    flag = 'populator.disableDtx = !audioPublishOptions.dtx'
+    if source.count(flag) != 1 or 'populator.muted =' in source:
+        raise SystemExit('Review how the pinned LiveKit announces a muted audio track before adapting it')
+    return source.replace(flag, 'populator.muted = track.isMuted\n                    ' + flag)
+
+
 def route_transport(transport: str, rtc: str) -> tuple[str, str]:
     if (transport.count(TRANSPORT_CALL) != 1 or rtc.count(CREATE) != 1
             or rtc.count('@RTC extension RTC {') != 1 or rtc.count('.peerConnection(with:') != 1):
@@ -202,7 +221,7 @@ def prepare(source: Path, target: Path):
             or subprocess.check_output(['git', '-C', checkout, 'status', '--porcelain'])):
         raise SystemExit('Review the LiveKit pin before preparing the receiver adapter')
     patched = route_signal(original.decode())
-    rejoined = republish(local.decode())
+    rejoined = starting_mute(republish(local.decode()))
     scoped, creation = route_transport(initial.decode(), factory.decode())
     subprocess.run(['cp', '-cR', source, target], check=True)
     copy = target / 'checkouts/client-sdk-swift'

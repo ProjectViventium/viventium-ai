@@ -45,8 +45,17 @@ export function useTyped(value: string, onSave: (text: string) => Promise<boolea
       if (timer.current) clearTimeout(timer.current);
       waiting.current?.();
     };
+    const hidden = () => {
+      if (document.hidden) send();
+    };
+    document.addEventListener('visibilitychange', hidden);
+    window.addEventListener('pagehide', send);
     send();
-    return send;
+    return () => {
+      document.removeEventListener('visibilitychange', hidden);
+      window.removeEventListener('pagehide', send);
+      send();
+    };
   }, [offline]);
   return { text, kept, change };
 }

@@ -16,6 +16,8 @@
   },
   "dependencies": {
     "@next/env": "15.5.27",
+    "emojilib": "4.0.3",
+    "mediabunny": "1.66.8",
     "next": "15.5.27",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",

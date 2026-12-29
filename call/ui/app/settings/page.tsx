@@ -9,7 +9,7 @@ import { Mark } from '@/components/app/mark';
 import './approved-settings.css';
 import { Brain } from './components/brain';
 import { Channels } from './components/channels';
-import { Character } from './components/character';
+import { Character, Fun } from './components/character';
 import { goToAccount, restsAt } from './components/choices';
 import { Field } from './components/field';
 import { Segmented } from './components/glass';
@@ -68,6 +68,7 @@ function Settings({
   const { settings, current, save, notice, saved, saving } = useSettings(phone, offline, covered);
   useAhead(current);
   const [media, setMedia] = useState(false);
+  const [fun, setFun] = useState(false);
   const [flash, setFlash] = useState(false);
   useEffect(() => {
     if (!saved) return;
@@ -111,6 +112,7 @@ function Settings({
       const part = document.getElementById(target);
       if (!part) return;
       if (target === 'media') setMedia(true);
+      if (target === 'fun') setFun(true);
       window.scrollTo({ top: target === 'personality' ? 0 : restsAt(part) });
     }
     jump(true); // (opened at a part: a link from another page, a reload)
@@ -241,6 +243,7 @@ function Settings({
         {settings && (
           <>
             <Character settings={settings} current={current} save={save} />
+            <Fun settings={settings} save={save} open={fun} onOpen={setFun} />
             <Channels settings={settings} save={save} />
             <Voice settings={settings} current={current} save={save} />
             <Media settings={settings} save={save} open={media} onOpen={setMedia} />

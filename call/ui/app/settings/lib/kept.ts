@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useOnPhone } from '../components/on-phone';
-import { type Option, askPage } from './api';
+import { type Option, askPage, unpaired } from './api';
 import { OLD, chosenSince, letGo, recall, remember, sending, tell, toldAt } from './last';
 
 // The two pages of their own (Subconscious, Scheduling): what each shows and the one small change it saves.
@@ -149,27 +149,59 @@ export type Scheduling = {
 
 type Answer<T> = { ok: boolean; why?: string; warning?: string; state?: T; added?: string };
 
-const PAGES = ['scheduling', 'subconscious', 'memory'] as const;
-let going = false;
+type Told = { asked: number; state: unknown };
+const underWay = new Map<string, { asked: number; told: Promise<Told> }>();
+const SHARED = 2000; // ms
+const UNREAD = 'It could not be read. Is Viventium AI running?';
 
-/** What the pages behind Settings show is read while Settings stands there, one after the other: each is whole in its first
- *  picture then, and looks again for itself as it opens. */
-export async function readAhead() {
-  if (going) return;
-  going = true;
-  for (const page of PAGES) {
-    if (recall(page)) continue;
-    try {
-      const reply = await fetch(`/api/settings/${page}`, { cache: 'no-store' });
-      if (reply.ok) {
-        const read = await reply.json();
-        if (!recall(page)) remember(page, read);
-      }
-    } catch {
-      /* (the page reads it itself) */
-    }
-  }
-  going = false;
+function read(page: string, phone: boolean, before?: Promise<Told>, failed?: () => void) {
+  const asked = Date.now();
+  let waiting = true;
+  const own = askPage(page, phone)
+    .then((reply) => (reply.ok ? reply.json() : Promise.reject(new Error())))
+    .then((state) => ({ asked, state }));
+  const told: Promise<Told> = Promise.any(before ? [before, own] : [own]).finally(() => {
+    waiting = false;
+    if (underWay.get(page)?.told === told) underWay.delete(page);
+  });
+  if (before) for (const one of [before, own]) one.catch(() => waiting && failed?.());
+  underWay.set(page, { asked, told });
+  return told;
+}
+
+// A page opened while it is being read takes that read, never one begun before a choice of theirs. Once that one fails, or
+// is no longer young, the page, still open, reads for itself. With both under way one that fails is said at once (failed),
+// and the first good answer is shown all the same.
+export function readOnce(
+  page: string,
+  phone: boolean,
+  open: () => boolean,
+  failed: () => void
+): Promise<Told> {
+  const now = underWay.get(page);
+  if (!now || chosenSince(now.asked)) return read(page, phone);
+  return new Promise((tell, fail) => {
+    let before: Promise<Told> | undefined = now.told;
+    const own = new Promise<void>((begin) => {
+      const old = setTimeout(begin, Math.max(0, now.asked + SHARED - Date.now()));
+      const over = () => {
+        before = undefined;
+        begin();
+      };
+      now.told.then(tell, over).then(() => clearTimeout(old));
+    });
+    own.then(() => (open() ? read(page, phone, before, failed) : now.told)).then(tell, fail);
+  });
+}
+
+async function prepare(page: string) {
+  if (recall(page) || underWay.has(page)) return;
+  const told = await read(page, false).catch(() => null); // (the page reads for itself when it opens)
+  if (told && !recall(page) && !chosenSince(told.asked)) remember(page, told.state);
+}
+
+export function readAhead() {
+  return Promise.all(['prompts', 'memory', 'scheduling', 'subconscious'].map(prepare));
 }
 
 // (what was said, thought, held in mind or handed back; all else of a page is no words of theirs)
@@ -180,7 +212,7 @@ const withoutTheirs = <T>(state: T): T =>
 // A page's state, live. A change shows at once, saves itself, and is put back with a plain reason if it
 // cannot be kept. The page looks again now and then (a reminder may have come due meanwhile).
 export function useKept<T>(
-  page: 'subconscious' | 'scheduling' | 'memory',
+  page: 'subconscious' | 'scheduling' | 'memory' | 'prompts',
   follow?: (state: T) => string | undefined
 ) {
   const here = useOnPhone();
@@ -197,7 +229,7 @@ export function useKept<T>(
     return () => clearTimeout(timer);
   }, [offline, old]);
   const drawn = useMemo(() => (old && state ? withoutTheirs(state) : state), [old, state]);
-  const [told, setTold] = useState({ text: '' });
+  const [told, setTold] = useState<{ text: string; about?: string }>({ text: '' });
   const [saved, setSaved] = useState(0);
   const shown = useRef(state);
   const base = useRef(state); // (as it stood before the changes now on their way)
@@ -215,7 +247,6 @@ export function useKept<T>(
   const again = useRef<ReturnType<typeof setTimeout> | null>(null);
   const open = useRef(true);
 
-  const say = useCallback((text: string) => setTold({ text }), []);
   useEffect(() => {
     if (!told.text || covered) return; // (said under another page: it stands until it could be read)
     const timer = setTimeout(() => setTold({ text: '' }), 7000);
@@ -227,11 +258,14 @@ export function useKept<T>(
       if (pending.current || reading.current) return;
       reading.current = true;
       const read = ++readSequence.current;
-      const asked = Date.now();
+      const failed = () => {
+        reading.current = false; // (its next refresh asks again)
+        // (what it last showed stays, but never as if current: nothing read since this page opened says so)
+        if (!accepted.current) setTold({ text: UNREAD });
+      };
       try {
-        const reply = await askPage(page, phone);
-        if (!reply.ok) throw new Error();
-        const fresh = (await reply.json()) as T;
+        const { asked, state: answer } = await readOnce(page, phone, () => open.current, failed);
+        const fresh = answer as T;
         if (!accepted.current && chosenSince(asked)) {
           // (a change from before this page was left and opened again is on its way: asked once more behind it)
           if (open.current) again.current = setTimeout(() => void readPage(), 1000);
@@ -243,10 +277,9 @@ export function useKept<T>(
         at.current = toldAt(page);
         setOld(false);
         setState(fresh);
+        setTold((was) => (was.text === UNREAD ? { text: '' } : was));
       } catch {
-        if (read <= accepted.current) return;
-        // (what it last showed stays, but never as if current: nothing read since this page opened says so)
-        if (!accepted.current) say('It could not be read. Is Viventium AI running?');
+        failed();
       } finally {
         reading.current = false;
         if (retry.current) {
@@ -255,7 +288,7 @@ export function useKept<T>(
         }
       }
     },
-    [page, phone, say]
+    [page, phone]
   );
 
   const soon = useCallback(() => {
@@ -316,12 +349,20 @@ export function useKept<T>(
         try {
           const reply = await askPage(page, phone, change);
           if (reply.ok) answer = await reply.json();
+          // (refused, not unheard; a 403 in plain words is another network's door, over once the phone is back)
+          else if (reply.status < 500 && (reply.status !== 403 || unpaired(reply)))
+            answer.why = 'That could not be saved.';
         } catch {
           /* said below */
         }
         sent();
         pending.current -= 1;
+        // (the correction or the reset a notice is about: done, it takes its own notice away and no other)
+        const about =
+          (change.correct as { passages?: string[] } | undefined)?.passages?.[0] ??
+          (change.reset as { id?: string } | undefined)?.id;
         if (answer.ok && answer.state) {
+          if (about) setTold((had) => (had.about === about ? { text: '' } : had));
           if (page === 'memory') letGo('brain');
           tell(page);
           at.current = toldAt(page);
@@ -333,7 +374,15 @@ export function useKept<T>(
           setSaved((n) => n + 1);
           return answer;
         }
-        say([answer.why || 'That could not be saved.', answer.warning].filter(Boolean).join(' '));
+        if (page === 'prompts' && change.reset && answer.state) base.current = answer.state;
+        if (!change.keep)
+          // (a text on Prompts says it in its own place)
+          setTold({
+            text: [answer.why || 'That could not be saved.', answer.warning]
+              .filter(Boolean)
+              .join(' '),
+            about,
+          });
         if (!pending.current) {
           // (never drawn as kept while its Mac cannot say how it stands)
           if (base.current) setState(remember(page, base.current));
@@ -346,7 +395,7 @@ export function useKept<T>(
       queue.current = run.catch(() => undefined);
       return run;
     },
-    [page, phone, say, look]
+    [page, phone, look]
   );
 
   // (old: Memory is their words from top to bottom, so all of it waits for the Mac, as it was left)

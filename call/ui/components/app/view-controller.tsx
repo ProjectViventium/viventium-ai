@@ -23,7 +23,7 @@ import { listenForMute } from '@/components/app/conversation-state';
 import { useEarlier, useStanding } from '@/components/app/earlier';
 import { useOfferedFiles } from '@/components/app/file-link';
 import { useLive } from '@/components/app/live';
-import { asSent, confirmed, inPlace, standing } from '@/lib/chat-receipt';
+import { chatMessages } from '@/lib/chat-receipt';
 import { hisLines } from '@/lib/his-lines';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
 import { wishMicrophone } from '@/lib/microphone-wish';
@@ -73,22 +73,40 @@ export function ViewController({
   const { isMicrophoneEnabled, localParticipant } = useLocalParticipant();
   const his = useRef(new Set<string>()); // (their words through a call leg of this page: his-lines.ts)
   const behind = useRef(new Map<string, string>()); // (what a line that waits stands behind: lib/chat-receipt.ts)
-  const { earlier, known, beside } = useEarlier(isConnected);
+  const awaitingEcho = useRef(new Set<string>());
+  const { earlier, known, beside, withdrawn } = useEarlier(isConnected);
   const filed = useMemo(
     () => hisLines(heardHere, localParticipant, his.current),
     [heardHere, localParticipant]
   );
-  const received = useStanding(filed, earlier, known);
-  const { unsent } = useConversationDraft();
-  const messages = useMemo(() => {
-    const kept = new Set(earlier.map((line) => line.id)); // (hers already: her word about it was lost on the way)
-    const hers = inPlace(confirmed(received, earlier, unsent), behind.current);
-    standing(behind.current, hers.at(-1)?.id, unsent);
-    return [
-      ...hers,
-      ...unsent.filter((line) => !kept.has(line.key)).map((line) => asSent(line, localParticipant)),
-    ];
-  }, [received, earlier, unsent, localParticipant]);
+  const received = useStanding(filed, earlier, known, withdrawn);
+  const { outbox, unsent, edit, setEdit } = useConversationDraft();
+  useEffect(() => {
+    if (!edit) return;
+    const line = known.find((row) => row.id === edit.turn) as { edit?: string | null } | undefined;
+    // A missing reading says nothing. Even after a withdrawal, keep their new words for copying.
+    if (!line && !withdrawn?.has(edit.turn)) return;
+    const conflict = line?.edit === edit.revision ? undefined : (line?.edit ?? null);
+    if (edit.conflict !== conflict) setEdit({ ...edit, conflict });
+  }, [known, withdrawn, edit, setEdit]);
+  const { messages, saved } = useMemo(
+    () =>
+      chatMessages(
+        received,
+        earlier,
+        known,
+        withdrawn,
+        unsent,
+        localParticipant,
+        behind.current,
+        awaitingEcho.current,
+        outbox.other
+      ),
+    [received, earlier, known, withdrawn, unsent, localParticipant, outbox.other]
+  );
+  useEffect(() => {
+    for (const key of saved) outbox.told(key, true);
+  }, [outbox, saved]);
   const voiceAvailable = localParticipant.permissions?.canPublish !== false;
   const agent = useAgent();
   const { resolvedTheme } = useTheme();

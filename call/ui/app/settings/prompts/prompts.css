@@ -1,5 +1,8 @@
 /* Prompts (settings/prompts.py): each text Viventium is given, by category, and the one in force. Only the page's own
    tokens: graphite text on the glass, no outlines; a saved text that cannot be used says so in its own place. */
+.vsp-lock {
+  align-self: center;
+}
 .vs .vsp-cat {
   margin: -2px 0 18px;
 }
@@ -23,6 +26,19 @@
 .vsp-head .vs-h3 {
   font-size: 16px;
 }
+.vsp-kept {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.vsp-kept .vsx-icon {
+  margin: -9px -9px -9px 0; /* (its press area is larger than its line: no row moves as it comes and goes) */
+}
+.vs .vsp-text .vsx-prompt {
+  margin-top: 12px; /* (where the text stands while it is only read) */
+  border-radius: 14px;
+  outline: none; /* (its own thin line says it: one around it is cut off where the text opens) */
+}
 .vs .vsp-aside {
   display: flex;
   flex-direction: column;
@@ -33,6 +49,11 @@
   background: var(--inner);
   font-size: 13.5px;
   color: var(--soft);
+}
+.vs .vsp-aside[role='alert'] {
+  position: sticky; /* (a long text: the reason stays in sight as long as its text does) */
+  bottom: 12px;
+  background: linear-gradient(var(--inner), var(--inner)), var(--bg);
 }
 .vsp-aside > strong {
   font-weight: 620;

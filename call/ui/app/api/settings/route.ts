@@ -3,6 +3,7 @@ import { soulView } from '@/lib/soul-signals';
 import { endPhones } from '../token/pairing';
 import { allowed, headers, picture } from './carry';
 import { apply, seen } from './look';
+import { prepare } from './suggestions';
 
 // Her settings: what she runs on now (GET) and saving one change (POST). Both are answered by the
 // settings package (settings/service.py), the one owner of what a choice means; this route only carries JSON.
@@ -13,6 +14,7 @@ export async function GET(req: Request) {
   try {
     const asked = new URL(req.url).searchParams;
     if (asked.has('art')) return picture(asked.get('art'));
+    if (asked.has('presence')) prepare();
     const { body, said } = await seen(asked);
     // One cached read for the animation switch, enabled levels and the starter's pending flag.
     const payload = asked.has('presence') ? soulView(body) : body;

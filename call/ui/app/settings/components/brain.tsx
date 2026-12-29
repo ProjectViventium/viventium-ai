@@ -669,7 +669,7 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
           </span>
           <span>
             <span className="vs-h3">Prompts</span>
-            <span className="vs-hint">Read the instructions it gets.</span>
+            <span className="vs-hint">See its instructions, and change them.</span>
           </span>
           <ChevronRight />
         </To>

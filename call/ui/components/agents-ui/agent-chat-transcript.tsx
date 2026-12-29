@@ -10,11 +10,16 @@ import {
   useRef,
   useState,
 } from 'react';
+import { Pencil } from 'lucide-react';
 import { Streamdown, defaultRemarkPlugins, parseMarkdownIntoBlocks } from 'streamdown';
 import { type AgentState, type ReceivedMessage } from '@livekit/components-react';
 import { AgentChatIndicator } from '@/components/agents-ui/agent-chat-indicator';
-import { AttachedFiles, type SentFile } from '@/components/app/attached-files';
+import type { SentFile } from '@/components/app/attached-files';
+import { ChatMedia, SentFiles } from '@/components/app/chat-media';
+import { useStartEdit } from '@/components/app/conversation-draft';
 import { FileLink, OfferedInReply } from '@/components/app/file-link';
+import { NoteCaption } from '@/components/app/note-caption';
+import { useWordMenu } from '@/components/app/use-word-menu';
 import { type ApprovalReply, EDGE, WorkerApproval } from '@/components/app/worker-approval';
 import { Bubble, BubbleContent } from '@/components/ui/bubble';
 import { Marker, MarkerContent, MarkerIcon } from '@/components/ui/marker';
@@ -30,9 +35,12 @@ import {
 } from '@/components/ui/message-scroller';
 import { numbersAsText } from '@/lib/her-numbers';
 import { tagsAsText } from '@/lib/her-tags';
+import type { Said } from '@/lib/native-call';
 import { nativePair } from '@/lib/native-call';
+import { videoCovers } from '@/lib/note-recorder';
 import { elsewhere, fileLabel, fileOnlyAnswer, replyFiles } from '@/lib/offered-once';
 import { isSpoken } from '@/lib/one-bubble';
+import { isGif } from '@/lib/outbox';
 import { cn } from '@/lib/shadcn/utils';
 import { speechStatus } from '@/lib/speech-status';
 import { begins, firstWhole } from '@/lib/whole-lines';
@@ -189,6 +197,7 @@ export interface AgentChatTranscriptProps
   /** Their newest spoken line in this session, excluding loaded history. */
   localSpokenId?: string;
   onApprovalReply?: ApprovalReply;
+  localCard?: (hold: (held: boolean) => void) => React.ReactNode;
   /**
    * The scroll anchor to use when auto-scrolling.
    * @defaultValue false
@@ -240,7 +249,7 @@ function readsDetails(atEnd = false) {
   // (a line of the talk has a name; the row 'Thinking...' has none)
   const last = [...document.querySelectorAll(`${VIEW} [data-message-id]`)].at(-1);
   return (
-    [...document.querySelectorAll(`${VIEW} [data-worker-approval="open"] details[open]`)].some(
+    [...document.querySelectorAll(`${VIEW} [data-worker-approval~="open"] details[open]`)].some(
       inView
     ) || notes().some((note) => !atEnd || !!last?.contains(note))
   );
@@ -248,7 +257,7 @@ function readsDetails(atEnd = false) {
 
 /** The talk glides to its newest line, in ms. The scroll itself is done at once, so whoever measures it finds its end; its lines
  *  go the way on the screen, cut off by the talk's own box (conversation.css), so it is never measured higher than it is. */
-const GLIDE = 220;
+const GLIDE = 180;
 let gliding: Animation[] = [];
 
 /** How far the lines still are from their place, in px. */
@@ -276,11 +285,16 @@ function glide(view: HTMLElement, by: number) {
   if (!words) return;
   words.dataset.glides = '';
   const way = [{ transform: `translateY(${from}px)` }, { transform: 'none' }];
+  // A short line can arrive fast. A media-sized step needs room to accelerate, too.
+  const timing =
+    from > 80
+      ? { duration: GLIDE + 40, easing: 'cubic-bezier(0.32, 0.16, 0.4, 1)' }
+      : { duration: GLIDE, easing: 'cubic-bezier(0.16, 1, 0.3, 1)' };
   // (one kept for later stands still at the end as her words grow by a line above it. More would go through it: then it goes along)
   gliding = [...words.querySelectorAll('[data-slot="message-scroller-item"]')]
     .slice(-NEWEST)
     .filter((line) => from > 40 || !line.querySelector('[data-later]'))
-    .map((line) => line.animate(way, { duration: GLIDE, easing: 'cubic-bezier(0.2, 0, 0, 1)' }));
+    .map((line) => line.animate(way, timing));
   const mine = gliding;
   const last = mine.at(-1);
   if (last) last.onfinish = () => mine === gliding && endGlide();
@@ -328,7 +342,14 @@ function FollowLocalSend({
     let hand = -Infinity;
     let touched = !phone;
     const keep = (always = false) => {
-      if ((always || on.current) && following.current && viewport.clientHeight && !end())
+      // Enlarging a video also resizes the viewport. Keep the chosen clip in view.
+      if (
+        (always || on.current) &&
+        following.current &&
+        viewport.clientHeight &&
+        !end() &&
+        !viewport.querySelector('.vx-movie[data-wide]')
+      )
         scrollToEnd({ behavior: 'instant' });
     };
     const moved = () => {
@@ -367,7 +388,7 @@ function FollowLocalSend({
     const goes = (resized: boolean) => {
       const by = line?.isConnected ? viewport.scrollTop - drawn - (line.offsetTop - place) : 0;
       // (a request that waits stands still, and nothing glides under a hand that is about to press)
-      const still = viewport.querySelector('[data-worker-approval="open"], [data-pinned]');
+      const still = viewport.querySelector('[data-worker-approval~="open"], [data-pinned]');
       const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
       if (by > 1 && by < viewport.clientHeight && end() && !resized && !still && !calm)
         glide(viewport, by);
@@ -390,7 +411,14 @@ function FollowLocalSend({
     });
     observer.observe(viewport);
     if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
-    const touch = () => (hand = performance.now());
+    const touch = (event: Event) => {
+      // Opening a control can shrink the composer and clamp scrollTop before
+      // the next resize. Only a press on the viewport can grab its scrollbar.
+      const activate =
+        event instanceof KeyboardEvent && (event.key === 'Enter' || event.key === ' ');
+      if ((event.type === 'pointerdown' || activate) && event.target !== viewport) return;
+      hand = performance.now();
+    };
     const first = () => (touched = true);
     const hands = ['wheel', 'touchmove', 'pointerdown', 'keydown'];
     hands.forEach((one) => viewport.addEventListener(one, touch, { passive: true }));
@@ -422,6 +450,35 @@ function FollowLocalSend({
   return null;
 }
 
+/** Help's card grows by the person's own press, and the talk follows only what is said in it: Send would stand under the lower
+ *  fade. As it comes and as it grows its end is brought above that, unless they read further up. */
+function InSight({ children }: { children: React.ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const card = box.current;
+    const view = card?.closest(VIEW);
+    if (!card || !view) return;
+    let tall = 0;
+    const look = new ResizeObserver(() => {
+      const { top, height } = card.getBoundingClientRect();
+      const below = view.scrollHeight - view.scrollTop - view.clientHeight;
+      if (
+        height > tall &&
+        (tall ? top < view.getBoundingClientRect().bottom : below < height + 120)
+      )
+        card.scrollIntoView({ block: 'nearest' });
+      tall = height;
+    });
+    look.observe(card);
+    return () => look.disconnect();
+  }, []);
+  return (
+    <div ref={box} className="scroll-mb-12">
+      {children}
+    </div>
+  );
+}
+
 /** So much of a high talk is left free below a request as it comes, in px: more than what is said to it as a rule. */
 const ROOM = 240;
 
@@ -445,7 +502,7 @@ function RoomBelow() {
       words.style.setProperty('--room-from', `${Math.round(from)}px`);
       words.style.setProperty('--room', `${Math.round(most)}px`);
     };
-    const waits = [...words.querySelectorAll('[data-worker-approval="open"]')];
+    const waits = [...words.querySelectorAll('[data-worker-approval~="open"]')];
     if (waits.length) endGlide();
     const item = waits[0]?.closest<HTMLElement>('[data-slot="message-scroller-item"]');
     if (item && !met.current.has(waits[0])) {
@@ -528,16 +585,27 @@ function WholeLines() {
           if (at.top > edge + 100) break;
           const words = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
           while (words.nextNode()) {
-            if (words.currentNode.parentElement?.closest('details:not([open]) > :not(summary)'))
+            const parent = words.currentNode.parentElement!;
+            if (parent.closest('details:not([open]) > :not(summary), .vx-caption [inert]'))
               continue;
+            // Keep the whole player or disclosure above the fade, including the area above its text.
+            const control = parent.closest('.vx-note, .vx-caption > button');
+            if (control) {
+              const box = control.getBoundingClientRect();
+              if (box.top >= edge) lines.push([box.top - edge, box.bottom - edge]);
+              continue;
+            }
+            const limit = parent.classList.contains('line-clamp-3')
+              ? parent.getBoundingClientRect().bottom
+              : Infinity;
             range.selectNodeContents(words.currentNode);
-            const bubble = words.currentNode.parentElement
-              ?.closest(
+            const bubble = parent
+              .closest(
                 "[data-slot='bubble']:not([data-variant='ghost']) > [data-slot='bubble-content']"
               )
               ?.getBoundingClientRect().top;
             for (const one of range.getClientRects())
-              if (one.width > 1)
+              if (one.width > 1 && one.top < limit)
                 lines.push([begins(one.top, one.bottom, bubble) - edge, one.bottom - edge]);
           }
         }
@@ -646,6 +714,7 @@ export function AgentChatTranscript({
   localSendId,
   localSpokenId,
   onApprovalReply,
+  localCard,
   scrollMargin,
   scrollEdgeThreshold,
   preserveScrollOnPrepend,
@@ -661,6 +730,7 @@ export function AgentChatTranscript({
   className,
   ...props
 }: AgentChatTranscriptProps) {
+  const menu = useWordMenu();
   const files = useMemo(() => replyFiles(messages), [messages]);
   // A request's answer stands in the request itself, and nowhere else: a line of its own below it said the same again.
   const asked = new Set(messages.map(approvalCode));
@@ -702,7 +772,7 @@ export function AgentChatTranscript({
     // (under a finger nothing rests there: the last thing touched stays 'hovered' until the next touch)
     const pointed =
       window.matchMedia('(hover: hover)').matches &&
-      document.querySelector(`${VIEW} [data-worker-approval="open"]:hover`);
+      document.querySelector(`${VIEW} [data-worker-approval~="open"]:hover`);
     if (!readsDetails(true) && !pointed) setHeld(undefined);
     else if (!pointed && notes().length) {
       up.current = false;
@@ -763,6 +833,8 @@ export function AgentChatTranscript({
   );
   const now = messages.findLastIndex((m) => !m.attributes?.['viv.later']) + 1;
   const rows = place ? messages.toSpliced(now, 0, THINKS) : messages;
+  const latestEdit = rows.findLastIndex((row) => 'edit' in row && !!row.edit);
+  const startEdit = useStartEdit();
   return (
     <MessageScrollerProvider
       autoScroll={follow}
@@ -793,6 +865,27 @@ export function AgentChatTranscript({
                   </MessageScrollerItem>
                 );
               const { id, from, message } = receivedMessage;
+              const {
+                note,
+                noteError,
+                preparing,
+                edit,
+                attachedFiles = [],
+              } = receivedMessage as ReceivedMessage &
+                Pick<Said, 'note' | 'noteError' | 'preparing' | 'edit'> & {
+                  attachedFiles?: SentFile[];
+                };
+              const local = attachedFiles[0];
+              // A repaired movie must replace the recorder's broken timeline on this page too.
+              const localNote = local instanceof File && !note?.retime ? local : undefined;
+              const flags = receivedMessage.attributes;
+              const pending =
+                flags?.['viv.note'] ??
+                (attachedFiles.length === 1 &&
+                !flags?.['viv.beside'] &&
+                (isGif(local) || flags?.['viv.gif'] === '1')
+                  ? 'gif'
+                  : undefined);
               if (
                 receivedMessage.attributes?.['viv.approval.choice'] ||
                 (receivedMessage.attributes?.['viv.approval.code'] &&
@@ -801,6 +894,8 @@ export function AgentChatTranscript({
                     receivedMessage.message === 'No longer needed.'))
               )
                 return null;
+              // (a note that waits and whose recording is not read back: nothing to show yet)
+              if (flags?.['viv.note'] && !note && !local && !message && !noteError) return null;
               const interruption = speechStatus(receivedMessage);
               if (interruption === 'live')
                 return (
@@ -812,6 +907,7 @@ export function AgentChatTranscript({
                 );
               const isUser = from?.isLocal;
               const approvalFormat = receivedMessage.attributes?.['viv.approval'];
+              const media = note?.kind ?? preparing ?? pending;
               // (a laugh alone is a message of hers without a word: heard, and nothing to read)
               if (
                 !isUser &&
@@ -821,6 +917,19 @@ export function AgentChatTranscript({
               )
                 return null;
               const result = results.get(approvalCode(receivedMessage));
+              const words =
+                message &&
+                (isUser ? (
+                  <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">
+                    {menu && message.includes('@') ? <menu.SentPlaces text={message} /> : message}
+                  </p>
+                ) : (
+                  <OfferedInReply.Provider
+                    value={fileOnlyAnswer(messages, index) ? 'only' : files.get(receivedMessage)}
+                  >
+                    <HerWords>{message}</HerWords>
+                  </OfferedInReply.Provider>
+                ));
               let _scrollAnchor = false;
 
               if (
@@ -848,13 +957,35 @@ export function AgentChatTranscript({
                       >
                         <BubbleContent>
                           {/* Files sent with a chat message (LiveKit's attachments), above its words */}
-                          <AttachedFiles
-                            files={
-                              (receivedMessage as { attachedFiles?: SentFile[] }).attachedFiles ??
-                              []
-                            }
-                            className={message ? 'mb-1' : undefined}
-                          />
+                          {preparing ? (
+                            <div role="status">
+                              <span className="sr-only">Preparing {preparing} reply…</span>
+                              <div aria-hidden>
+                                <ChatMedia kind={preparing} reply />
+                              </div>
+                            </div>
+                          ) : note || (pending && localNote) ? (
+                            <ChatMedia
+                              key={isUser && localNote ? id : note?.id}
+                              reply={!isUser}
+                              note={note}
+                              turn={id}
+                              file={localNote}
+                              cover={local instanceof File ? videoCovers.get(local) : undefined}
+                              kind={note?.kind ?? pending!}
+                            />
+                          ) : attachedFiles.length && !noteError ? (
+                            <SentFiles
+                              files={attachedFiles}
+                              caption={!!message}
+                              mask={flags?.['viv.beside'] ? '' : flags?.['viv.gifs']}
+                            />
+                          ) : null}
+                          {noteError && (
+                            <span role="status" className="text-muted-foreground text-xs">
+                              {noteError}
+                            </span>
+                          )}
                           {/* The user's words exactly as they typed them (pasted code too: never read as markdown), every
                               line break and space kept. Hers keep their markdown, with every line break she wrote
                               (HER_MARKDOWN), read as written: Streamdown's repair of unfinished markdown added a stray _
@@ -871,22 +1002,26 @@ export function AgentChatTranscript({
                                 result={result?.message}
                                 said={result?.id}
                               />
-                            ) : isUser ? (
-                              <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">
-                                {message}
-                              </p>
+                            ) : media === 'voice' || media === 'video' ? (
+                              <NoteCaption text={message}>{words}</NoteCaption>
                             ) : (
-                              <OfferedInReply.Provider
-                                value={
-                                  fileOnlyAnswer(messages, index)
-                                    ? 'only'
-                                    : files.get(receivedMessage)
-                                }
-                              >
-                                <HerWords>{message}</HerWords>
-                              </OfferedInReply.Provider>
+                              words
                             ))}
+                          {edit !== undefined && edit !== '0' && (
+                            <span className="vx-edited">Edited</span>
+                          )}
                         </BubbleContent>
+                        {isUser && edit && startEdit && (
+                          <button
+                            type="button"
+                            className="vx-edit"
+                            data-latest={index === latestEdit || undefined}
+                            aria-label="Edit message"
+                            onClick={() => startEdit({ turn: id, revision: edit, text: message })}
+                          >
+                            <Pencil size={15} />
+                          </button>
+                        )}
                       </Bubble>
                       {interruption === 'history' && (
                         <Marker className="text-xs">
@@ -898,6 +1033,19 @@ export function AgentChatTranscript({
                 </MessageScrollerItem>
               );
             })}
+            {localCard && (
+              <MessageScrollerItem className={DRAWN}>
+                <Message align="start">
+                  <MessageContent>
+                    <Bubble align="start" variant="ghost">
+                      <BubbleContent>
+                        <InSight>{localCard(hold)}</InSight>
+                      </BubbleContent>
+                    </Bubble>
+                  </MessageContent>
+                </Message>
+              </MessageScrollerItem>
+            )}
           </MessageScrollerContent>
         </MessageScrollerViewport>
 

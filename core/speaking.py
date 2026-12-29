@@ -119,8 +119,8 @@ def spelled(text: str) -> str:
     return _LAST.sub(lambda found: _number(int(found[1])) if found[1] else found[0], text)
 
 
-def _ask(program: subprocess.Popen, text: str) -> None:
-    program.stdin.write(json.dumps(spelled(text)).encode() + b"\n")
+def _ask(program: subprocess.Popen, text: str, voice: str | None) -> None:
+    program.stdin.write(json.dumps([voice, spelled(text)]).encode() + b"\n")
     program.stdin.flush()
 
 
@@ -170,7 +170,7 @@ def awaited(voice) -> bool:
     return getattr(one, "_provider", "") == "phonon" and one.waits and not here() and downloads.first_voice()
 
 
-async def say(text: str, *, timeout: float = 10.0, wait: bool = True):
+async def say(text: str, *, voice: str | None = None, timeout: float = 10.0, wait: bool = True):
     """The sound of `text` as it is made: 16-bit samples, one channel, RATE a second. Raises Unavailable. wait: for its files,
     while they still come and will be here in time (WAIT at most); not where another voice had its turn already, she would be silent in a talk."""
     if not any(letter.isalnum() for letter in text):  # (nothing to pronounce: a pause, never a made-up word)
@@ -197,7 +197,7 @@ async def say(text: str, *, timeout: float = 10.0, wait: bool = True):
         try:
             async with asyncio.timeout(max(timeout, STARTING)):
                 program = await own.program()
-                await asyncio.to_thread(_ask, program, text)
+                await asyncio.to_thread(_ask, program, text, voice)
                 sound = await asyncio.to_thread(_piece, program)
             while sound:
                 yield sound
@@ -281,7 +281,7 @@ def english(text: str, before: bool | None = None) -> bool:
 def main() -> None:
     out = os.fdopen(os.dup(1), "wb")
     os.dup2(2, 1)  # (a line some library prints is never taken for sound)
-    from core import downloads
+    from core import downloads, phonon_voices
     model, voice = (downloads.snapshot(key, check=True) for key in downloads.FIRST_VOICE)  # (every byte, each time)
     import numpy as np
     import ptts
@@ -289,9 +289,15 @@ def main() -> None:
     speaker = ptts.TTS(str(model), device="cpu", quant="q8", lang="en")
     speaker.add_voice(VOICE, str(voice / next(iter(downloads.MANIFEST["hf"][downloads.FIRST_VOICE[1]]["files"]))))
     while select.select([0], [], [], QUIET)[0] and (line := sys.stdin.buffer.readline()):
-        text = json.loads(line)
+        requested, text = json.loads(line)
+        selected = VOICE
+        if requested in phonon_voices.VOICES and requested != phonon_voices.DEFAULT:
+            if requested not in speaker.voices and phonon_voices.ready(requested):
+                speaker.add_voice(requested, str(phonon_voices.file(requested)))
+            if requested in speaker.voices:
+                selected = requested
         left = int(RATE * (4 + 0.4 * len(text)))  # (four times its usual pace: a sound that never ends is cut here)
-        with speaker.stream(text, voice=VOICE) as made:
+        with speaker.stream(text, voice=selected) as made:
             for sound in made:
                 piece = (np.clip(sound[:left], -1, 1) * 32767).astype("<i2").tobytes()
                 out.write(SIZE.pack(len(piece)) + piece)

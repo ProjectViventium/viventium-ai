@@ -22,6 +22,7 @@ What is only for now (a key or a subscription refused, a limit, a server error, 
 backup's to answer, at a start and in ./vx ready alike; only NOT_THERE is never covered by a backup (vx mind_answers).
 Either way an answer is a word: a stream that ends with none (usage only, or nothing) is not one."""
 import asyncio
+import contextlib
 import os
 import select
 import stat
@@ -156,7 +157,9 @@ def answer(*, attended=False) -> int:
             else:
                 from brain import greeting
                 try:
-                    if asyncio.run(greeting.write_first(attended=live_setup)):
+                    with contextlib.redirect_stdout(sys.stderr):  # (its own lines are for the log: vx reads what happened first)
+                        written = asyncio.run(greeting.write_first(attended=live_setup))
+                    if written:
                         return 0
                     if not live_setup():
                         print("connected")
@@ -164,7 +167,7 @@ def answer(*, attended=False) -> int:
                     state = "stream_ended"
                 except Exception as error:
                     state = getattr(error, "plan_state", "unavailable")
-        status_code = {"limited": 429, "model_unavailable": 404, "unavailable": 503,
+        status_code = {"limited": 429, "refused": 403, "model_unavailable": 404, "unavailable": 503,
                        "refresh_unavailable": 503, "stream_ended": 503, "timeout": 504}.get(state, 401)
         tell(provider, f"{'failed' if status_code >= 500 else 'refused'} {status_code}",
              chatgpt_sign_in.STOP_WORDS.get(state, chatgpt_sign_in.STOP_WORDS["unavailable"]), off=state == "off")
@@ -187,7 +190,6 @@ def answer(*, attended=False) -> int:
 
 def next_answers() -> int:
     """Whether one of their other subscriptions answers, in the order her chat goes on with them."""
-    import contextlib
     import io
     from brain import fastmind
     from brain.queen import KEY_OF, _next_subscriptions, first_reset

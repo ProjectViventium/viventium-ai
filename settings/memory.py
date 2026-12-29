@@ -14,7 +14,7 @@ import os
 import re
 import sys
 
-from core import life, memory
+from core import attachments, life, memory
 
 CONVERSATIONS = 12  # the latest conversation summaries shown
 # Where a fact of a conversation was that you asked not to bring up: said in its place (never as if never said).
@@ -57,17 +57,33 @@ def _standing(live: list[dict] | None = None) -> list[dict]:
         if not left or not left.strip():
             continue  # (forgotten)
         out.append({"id": f"{rel}:{number}", "section": SHOWN.get(section, section), "text": left.strip().lstrip("-*• ").strip(),
-                    "mark": life.line_mark(line), **({"now": fix["said"], "corrected": fix["at"]} if fix else {})})
+                    "mark": life.line_mark(line),
+                    **({"now": fix["said"], "corrected": fix["at"], "change": fix["id"]} if fix else {})})
     return out
+
+
+# A line you put right carries what is true now before its own words, in a note that is for her (core/life.tagged).
+_FIXED = re.compile(r'\[the user corrected this on ([^\]"]*): "([^"]*)"\]')
+
+
+def _put_right(text: str) -> tuple[str, str]:
+    """(a line as it was written, how you corrected it, said to you) of a line as she reads it; "" with no correction."""
+    m = life.ANNOTATION.match(text)
+    fix = _FIXED.search(m.group(2)) if m else None
+    return (m.group(1) + text[m.end():], f"corrected by you on {fix[1]}: “{fix[2]}”") if fix else (text, "")
 
 
 def _facts(text: str) -> list[str]:
     """A summary's "Facts the user stated" lines (Light's own summary format), from every part of a long one (before,
     only the first part's were read, so a fact said in its second part never showed)."""
-    lines = [l.strip().lstrip("-*• ").strip()
-             for part in re.findall(r"(?ms)^#{1,5}\s*Facts the user stated[^\n]*\n(.*?)(?=^#{1,5} |\Z)", text)
-             for l in part.split("\n")]
-    return [l for l in lines if l and l.lower() not in ("none", "none.")][:6]
+    lines, theirs = [], False
+    for l in life.units(text):  # (a correction of several lines stays one, also where one of them begins like a title)
+        if re.match(r"#{1,5}\s", l):
+            theirs = re.match(r"#{1,5}\s*Facts the user stated", l) is not None
+        elif theirs:
+            lines.append(l.strip().lstrip("-*• ").strip())
+    facts = [_put_right(l) for l in lines if l and l.lower() not in ("none", "none.")][:6]
+    return [f"{fact} ({fixed[0].upper()}{fixed[1:]})" if fixed else fact for fact, fixed in facts]
 
 
 def _conversations(live: list[dict] | None = None) -> list[dict]:
@@ -99,7 +115,7 @@ def _conversations(live: list[dict] | None = None) -> list[dict]:
         if lines is None:
             raise life.Unreadable("a conversation summary cannot be read")
         text = life.marked(lines, rel, live, gone=LEFT_OUT, part=PART_LEFT_OUT)
-        title = next((l.lstrip("# ").strip() for l in text.split("\n") if l.startswith("# ")), plain)
+        title = next((_put_right(l)[0].lstrip("# ").strip() for l in life.units(text) if l.startswith("# ")), plain)
         out.append({"id": life.name_of(rel, root), "title": title, "source": source["label"], "date": source["date"],
                     "facts": _facts(text)})
     return out
@@ -155,16 +171,41 @@ def _receipt(answer: dict) -> dict:
 def _for_page(items: list[dict]) -> list[dict]:
     """Places as the page gets them: a summary by its name alone (its id: its date and a short id), never by its file's
     place in Life, which came from its title (the page showed it when the pointer rested on a line). A line she learned
-    from another app: its words, and where it was learned in words (_learned); `whole` is that line as it stands, which a
-    change names."""
+    from another app: its words, and where it was learned in words (_learned). A line you put right: as it was written,
+    and beside it how you corrected it (`fixed`). A message: how it was said (_said_how). `whole` is a line as it stands,
+    which a change names. No `date`: `source` ends with the day (core/life.cite), and the page wrote it a second time."""
     out = []
     for item in items:
+        text = item.get("text", "")
+        words, fixed = _put_right(text)
         if life.kind_of(item.get("path", "")) == "summary":
             item = {**item, "path": ""}
-        elif learned := _learned(item.get("text", "")):
-            item = {**item, "text": learned[0], "whole": item["text"], "source": learned[1] or item.get("source", "")}
-        out.append(item)
+        elif item.get("kind") == "conversation":
+            item = {**item, "source": _said_how(item)}
+        elif learned := _learned(words):
+            words = learned[0]
+            item = {**item, "source": learned[1] or item.get("source", "")}
+        if words != text:
+            item = {**item, "text": words, "whole": text, **({"fixed": fixed} if fixed else {})}
+        out.append({**item, "date": ""})
     return out
+
+
+def _said_how(item: dict) -> str:
+    """Who said a message, how and when, as a person would say it. The page's own conversation is one room for typed words,
+    recordings and a call, and she is told "on a call" for all of it (core/memory._said)."""
+    rows, n = life.record_rows(), int(item["id"].split(":")[1])
+    row = (rows[n - 1] if 0 < n <= len(rows) else None) or {}
+    if row.get("channel") not in ("call", "typed") or row.get("notice") or row.get("heard"):
+        return item["source"]
+    recorded = {"voice": " in a voice note", "video": " in a video note"}.get((row.get("note") or {}).get("kind"))
+    who, how = "a result of background work", ""
+    if row["role"] == "assistant":  # (nothing says of a line of hers without `reply` whether it was heard or read)
+        who, how = "Viventium AI said", recorded or (" in the chat" if row.get("reply") or row["channel"] == "typed" else "")
+    elif row["role"] == "user":
+        typed = row["channel"] == "typed" or bool(attachments.line_key(row.get("item", "")))
+        who, how = ("you typed" if typed and not recorded else "you said"), recorded or (" in the chat" if typed else " on a call")
+    return f"{who}{how}, {item['source'].rsplit(', ', 1)[1]}"
 
 
 def _learned(text: str) -> tuple[str, str] | None:
@@ -187,8 +228,12 @@ def _learned(text: str) -> tuple[str, str] | None:
 
 
 def _changes() -> list[dict]:
-    """The latest changes as the page lists them: a learned line in its words, as it is shown everywhere here."""
-    return [{**c, **{k: found[0] for k in ("said", "words") if (found := _learned(c[k]))}} for c in memory.changes(20)]
+    """The latest changes as the page lists them: a learned line in its words, and one put right as it was written, as
+    they are shown everywhere here."""
+    def words(text: str) -> str:
+        text = _put_right(text)[0]
+        return (_learned(text) or [text])[0]
+    return [{**c, **{k: words(c[k] or "") for k in ("said", "words")}} for c in memory.changes(20)]
 
 
 def _still(what: str, passages: tuple, issues: set[str]) -> list[dict]:
@@ -216,7 +261,7 @@ def apply(want: dict) -> dict:
             found = memory.older_look(str(want["older"] or ""))
         except life.Unreadable as e:
             return no(f"Nothing can be shown: {e}.")
-        return {"ok": True, **(found or {"look": None})}
+        return {"ok": True, **({**found, "look": _for_page(found["look"])} if found else {"look": None})}
     if "still" in want:  # (a look of its own, after the forget: her helper reads every place found, and that takes seconds)
         change, issues = dict(want["still"] or {}), set()
         what = str(change.get("what", "")).strip()
@@ -229,7 +274,7 @@ def apply(want: dict) -> dict:
         if not new:
             return no("Write what it should say instead, or use Forget.")
         answer = memory.correct(str(change.get("old", "")), new, tuple(change.get("passages") or ()), by="page",
-                                shown=_shown(change))
+                                shown=_shown(change), later=change.get("later", ""), after=change.get("after"))
     elif "forget" in want:
         change = dict(want["forget"] or {})
         what, passages = str(change.get("what", "")), tuple(change.get("passages") or ())
@@ -250,7 +295,7 @@ def apply(want: dict) -> dict:
         changed = "changed since" in answer.get("why", "")
         return {**no("That conversation changed since it was shown: here are its messages now." if changed else
                      "This older summary does not say which messages it was written from, so nothing is forgotten "
-                     "yet: here they are."), "look": answer["look"], "all": answer["all"]}
+                     "yet: here they are."), "look": _for_page(answer["look"]), "all": answer["all"]}
     notice = {"warning": answer["warning"]} if answer.get("warning") else {}
     if not answer.get("ok"):
         return {**no(answer.get("why", "That could not be changed.")), **notice,

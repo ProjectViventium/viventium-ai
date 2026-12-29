@@ -20,10 +20,11 @@ const OnMac = () => <span className="vs-hint">Set up on Mac</span>;
 // company not connected is under Add account. Nothing it could do before is gone: each is one click deeper.
 
 // How a line was last found when it is not answering (core/accounts.py), in a word or two.
+const NOT_USABLE = 'This account cannot be used with Viventium AI';
 const FOUND: Record<string, string> = {
   limited: 'Limit reached',
   sign_in: 'Log in again',
-  refused: 'Refused',
+  refused: NOT_USABLE,
   down: 'Not answering',
 };
 
@@ -37,19 +38,19 @@ const LAST: Record<string, string> = {
   expired: 'The code expired before it was approved.',
   failed: 'The sign-in could not finish.',
   ended: 'The sign-in ended at its provider.',
-  keychain_locked:
-    'Your Mac’s Keychain is locked. Unlock it by logging in to your Mac, then try again.',
+  keychain_locked: 'Your Mac’s saved passwords are locked. Log in to your Mac, then try again.',
 };
 
 const CHATGPT_STATE: Record<string, string> = {
   limited: 'Limit reached',
   unavailable: 'Not answering',
+  keychain_locked: 'Saved passwords locked',
   refresh_unavailable: 'Sign-in could not refresh',
   session_expired: 'Sign-in expired',
   unauthorized: 'Sign-in rejected',
   scope_missing: 'Plan access missing',
   sign_in: 'Log in again',
-  refused: 'Plan access refused',
+  refused: NOT_USABLE,
   revoked: 'Disconnected',
   revocation_unconfirmed: 'Disconnected',
   revoking: 'Disconnecting',
@@ -641,9 +642,13 @@ function Company({
   const both = !!(mind && plan);
   // (its tool to install is not a sign-in to ask for: that button says so itself)
   const asks = plan?.needed === false ? missing.filter((which) => which !== 'plan') : missing;
+  // (one its provider does not let in is never asked for the same sign-in again)
+  const signWord = (which: string) =>
+    which === 'mind' && mind?.state === 'refused' ? 'Use another account' : 'Sign in';
   const ask =
     next &&
     asks.includes(next) &&
+    signWord(next) === 'Sign in' &&
     (both
       ? asks.length === 2
         ? next === 'mind'
@@ -664,7 +669,22 @@ function Company({
       disabled={asked === (which === 'mind' ? mind?.id : plan?.id)}
       onClick={() => start(which)}
     >
-      Sign in
+      {signWord(which)}
+    </button>
+  );
+  // (its page was closed or lost: a press opens it again, as in setup, but not while the first is still on its way)
+  const finish = (again: () => void) => (
+    <button
+      type="button"
+      className="vs-act"
+      aria-label={`Finish in browser, open the ${name} sign-in again`}
+      onClick={() => {
+        if (Date.now() - opened.current <= 3000) return;
+        opened.current = Date.now();
+        again();
+      }}
+    >
+      Finish in browser
     </button>
   );
   const planActs = companion ? (
@@ -685,25 +705,18 @@ function Company({
       </button>
     </>
   ) : chatgpt?.pending ? (
-    <button
-      className="vs-co-link"
-      type="button"
-      onClick={() => save({ chatgpt: { action: 'cancel' } })}
-    >
-      Cancel
-    </button>
+    <>
+      <button
+        className="vs-co-link"
+        type="button"
+        onClick={() => save({ chatgpt: { action: 'cancel' } })}
+      >
+        Cancel
+      </button>
+      {finish(() => save({ chatgpt: { action: 'again' } }))}
+    </>
   ) : plan && next === 'plan' && (waiting || plan.signing_in) ? (
-    // (its page was closed or lost: a press opens it again, as in setup, but not while the first is still on its way)
-    <button
-      type="button"
-      className="vs-act"
-      aria-label={`Finish in browser, open the ${name} sign-in again`}
-      onClick={() => {
-        if (Date.now() - opened.current > 3000) connect(plan.id);
-      }}
-    >
-      Finish in browser
-    </button>
+    finish(() => connect(plan.id))
   ) : (
     <>
       {chatgpt?.state === 'limited' && chatgpt.usage && (
@@ -711,7 +724,7 @@ function Company({
           ChatGPT Usage
         </a>
       )}
-      {chatgpt?.on && !connecting && (
+      {chatgpt?.on && !connecting && (chatgpt.state !== 'refused' || next === 'plan') && (
         <button className="vs-co-link" type="button" onClick={another}>
           Use another account
         </button>
@@ -843,9 +856,7 @@ function Company({
           {mind?.setup?.url && (
             <small className="vs-hint">Approve it in your browser with this code.</small>
           )}
-          {(companion ? mind : chatgpt)?.pending && (
-            <small className="vs-hint">{companion ? 'Signing in' : 'Finish in your browser'}</small>
-          )}
+          {companion && mind?.pending && <small className="vs-hint">Signing in</small>}
           {!signing && problem && <small className="vs-warn">{problem}</small>}
           {!signing && said && <small className="vs-warn">{said}</small>}
           {!signing && ask && !mind?.setup?.url && !chatgpt?.pending && (
@@ -938,6 +949,7 @@ function Company({
                   className="vs-act"
                   type="button"
                   onClick={async () => {
+                    opened.current = Date.now();
                     if (
                       await save({
                         chatgpt: { action: 'connect', account: registration || undefined },
@@ -1012,7 +1024,7 @@ function Company({
                   ? 'Replace key'
                   : jobs
                     ? 'Sign in for Workers'
-                    : 'Sign in'}
+                    : signWord(closed.act)}
             </button>
           )
         )}
@@ -1236,16 +1248,19 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
     window.addEventListener(OPEN_ACCOUNT, called);
     return () => window.removeEventListener(OPEN_ACCOUNT, called);
   }, []);
-  const row = (name: 'login' | 'menubar', title: string) => (
+  const row = (name: 'login' | 'menubar' | 'update_count', title: string, detail?: string) => (
     <label className="vs-toggle">
       <Switch
         label={title}
-        on={settings.system[name]}
+        on={settings.system[name] === true}
         onChange={(on) =>
           save({ [name]: on }, (s) => ({ ...s, system: { ...s.system, [name]: on } }))
         }
       />
-      <span className="vs-name">{title}</span>
+      <span className="vs-words">
+        <span className="vs-name">{title}</span>
+        {detail && <span className="vs-sub">{detail}</span>}
+      </span>
     </label>
   );
   const parts = { talk: settings.parts.talk.name, listen: settings.parts.listen.name };
@@ -1382,6 +1397,12 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
             <div className="vs-toggles">
               {row('menubar', 'Show in the menu bar')}
               {row('login', 'Open at login')}
+              {settings.system.update_count !== undefined &&
+                row(
+                  'update_count',
+                  'Share a daily count',
+                  'Once a day: this version, and roughly how long since the last count. No ID.'
+                )}
               {/* (only what macOS was told no to; the press makes macOS ask again) */}
               {settings.system.refused?.map(({ id, asking }) => (
                 <div key={id} className="vs-toggle">

@@ -1,12 +1,13 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { BookOpen, Brain, ChevronRight, Clock, MessagesSquare, Search } from 'lucide-react';
 import { Expand, Pane } from '../components/glass';
 import { Sheet } from '../components/mind';
 import { useOnPhone } from '../components/on-phone';
 import { askPage } from '../lib/api';
 import { useKept } from '../lib/kept';
+import { owe, settle } from '../lib/last';
 import './memory.css';
 
 // Memory: what Viventium remembers about you, where it comes from, and putting it right. Every line can be corrected in
@@ -22,7 +23,8 @@ type Item = {
   source: string;
   date: string;
   text: string; // as Viventium reads it (what you forgot is not in it)
-  whole?: string; // (a line learned from another app, as it stands with its item's number: what a change names)
+  whole?: string; // (a line learned from another app or put right, as it stands with its marks: what a change names)
+  fixed?: string; // (how they corrected it, in words)
   mark?: string; // stands for the line as your file has it (never its words): what a change from this page names
 };
 type Standing = {
@@ -32,6 +34,7 @@ type Standing = {
   mark: string;
   now?: string;
   corrected?: number;
+  change?: string;
 };
 type Conversation = {
   id: string;
@@ -140,6 +143,22 @@ const KEPT = 'Viventium AI goes by this from now on. Your own notes are not chan
 const GONE =
   "Forgotten here: Viventium AI won't bring it up again. Your notes and backups stay as they are, and a Worker you send can still read your notes.";
 
+type Correct = (next: string, current?: Item) => Promise<Answer>;
+
+// (a Mac that is there but could not save it just now is asked again by itself, ever more slowly; one that was away, as it is back)
+async function sendLater(
+  change: Correct,
+  words: string,
+  warn?: (why: string) => void,
+  wait = 5_000
+) {
+  const answer = await change(words);
+  if (answer.ok) return;
+  if (answer.why) return warn?.(answer.why);
+  owe(() => void sendLater(change, words, warn, Math.min(wait * 2, 60_000)));
+  window.setTimeout(settle, wait);
+}
+
 // One line of memory. Click its words to put them right. Forget applies to this line, and so does Return on a line
 // emptied (leaving it empty any other way brings it back). It dims at the press, until the forget is answered.
 function Line({
@@ -153,44 +172,124 @@ function Line({
   undo,
   state,
   onGone,
+  fresh,
 }: {
   text: string;
   source?: string;
   hint?: string;
   title?: string;
-  change?: (next: string) => Promise<Answer>;
+  change?: Correct;
   forget?: () => Promise<Answer>;
   forgetFrom?: (item: Item) => Promise<Answer>; // (a summary's line gone: forget a message it may have come from)
   undo: (id: string) => Promise<Answer>;
   state?: Memory; // (what the page shows, for a line of it: a forgotten one stays dim until a newer one comes)
   onGone?: (answer: Answer) => void; // (a line of the page's own state leaves it: the page shows it gone, with its undo)
+  fresh?: number; // (a new search, independent of edits to its results)
 }) {
   const [editing, setEditing] = useState(false);
   const [shown, setShown] = useState(text);
   const [taken, setTaken] = useState(false);
   const [done, setDone] = useState<(Receipt & { words: string; warning?: string }) | null>(null);
   const field = useRef<HTMLTextAreaElement>(null);
-  const away = !!useOnPhone()?.offline;
-  useEffect(() => setShown(text), [text]);
+  const phone = useOnPhone();
+  const offline = !!phone?.offline;
+  const [unsent, setUnsent] = useState('');
+  const [refusal, setRefusal] = useState<Answer>();
+  const waiting = !!unsent && !refusal;
+  const [sending, setSending] = useState('');
+  // Keep the revision they opened, even if a newer read arrives before Retry.
+  const draft = {
+    change,
+    text,
+    draft: '',
+    left: false,
+    writing: false,
+  };
+  const edit = useRef(draft);
+  useEffect(() => setShown(text), [text, fresh]);
   useEffect(() => setTaken(false), [state]);
+  useEffect(() => setDone(null), [fresh]);
   useEffect(() => {
-    if (!editing || !field.current) return;
+    if (!editing || !field.current || waiting) return;
     field.current.focus();
     field.current.setSelectionRange(field.current.value.length, field.current.value.length);
-  }, [editing]);
-  const keep = async (next: string) => {
+  }, [editing, waiting]);
+  const discard = () => {
+    edit.current.draft = '';
+    setUnsent('');
+    setRefusal(undefined);
     setEditing(false);
-    if (!change || !next.trim() || next.trim() === text.trim()) return setShown(text);
-    setShown(next.trim());
-    const answer = await change(next.trim());
-    if (!answer.ok) return setShown(text);
+    setShown(text);
+  };
+  const keep = async (next: string) => {
+    const words = next.trim();
+    const opened = edit.current;
+    if (opened.writing) return;
+    if (!opened.change || !words || words === opened.text.trim()) return discard();
+    opened.draft = words;
+    setRefusal(undefined);
+    if (offline) return setUnsent(words);
+    setUnsent('');
+    setEditing(false);
+    opened.writing = true;
+    setSending(words);
+    setShown(words);
+    const answer = await opened.change(words);
+    opened.writing = false;
+    setSending('');
+    if (opened.left) {
+      if (phone && !answer.ok) {
+        if (answer.why) phone.warn(answer.why);
+        else void sendLater(opened.change, words, phone.warn);
+      }
+      return;
+    }
+    if (!answer.ok) {
+      const current = answer.look?.[0];
+      setShown(current?.text ?? text);
+      if (phone || current) {
+        if (answer.why) {
+          opened.draft = '';
+          if (current && change) {
+            opened.text = current.text;
+            opened.change = (next) => change(next, current);
+          }
+          setRefusal(answer);
+        }
+        setUnsent(words);
+        setEditing(true);
+      }
+      return;
+    }
+    opened.draft = '';
     if (answer.receipt) setDone({ ...answer.receipt, words: KEPT, warning: answer.warning });
   };
-  // (words left in their box as a phone's Mac went away: sent once it is back)
-  useEffect(() => {
-    if (!away && editing && field.current && field.current !== document.activeElement)
-      void keep(field.current.value);
-  }, [away]);
+  const leaving = useRef({ offline, editing });
+  useLayoutEffect(() => {
+    const back = leaving.current.offline && !offline;
+    leaving.current = { offline, editing };
+    if (!back || !editing || !field.current || refusal) return;
+    if (unsent || field.current !== document.activeElement) void keep(field.current.value);
+  });
+  useEffect(
+    () => () => {
+      const opened = edit.current;
+      opened.left = true;
+      const words = opened.draft.trim();
+      const send = opened.change;
+      if (
+        !send ||
+        !leaving.current.editing ||
+        opened.writing ||
+        !words ||
+        words === opened.text.trim()
+      )
+        return;
+      if (leaving.current.offline) owe(() => void sendLater(send, words, phone?.warn));
+      else void sendLater(send, words, phone?.warn);
+    },
+    [phone?.warn]
+  );
   const drop = async () => {
     if (!forget || taken) return;
     setTaken(true);
@@ -242,24 +341,33 @@ function Line({
   return (
     <div className="vsm-line" title={title} aria-busy={taken || undefined}>
       <div className="vsm-words">
-        {editing ? (
+        {editing || (offline && sending) ? (
           <textarea
             ref={field}
             className="vs-input vsm-edit"
-            defaultValue={shown}
+            defaultValue={unsent || sending || shown}
+            readOnly={!editing || waiting}
             aria-label="What it should say"
-            rows={Math.min(6, Math.ceil(shown.length / 70) + 1)}
-            onBlur={(e) => !away && keep(e.target.value)}
+            rows={Math.min(6, Math.ceil((unsent || shown).length / 70) + 1)}
+            onChange={(e) => {
+              edit.current.draft = e.target.value;
+              if (refusal) {
+                setRefusal(undefined);
+                setUnsent('');
+              }
+            }}
+            onBlur={(e) => editing && !unsent && keep(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === 'Enter' && !e.shiftKey) {
                 e.preventDefault();
                 const emptied = !(e.target as HTMLTextAreaElement).value.trim();
                 (e.target as HTMLTextAreaElement).blur();
                 if (emptied) void drop();
+                else if (refusal?.look?.length) void keep(unsent);
               }
               if (e.key === 'Escape') {
                 (e.target as HTMLTextAreaElement).value = text;
-                setEditing(false);
+                discard();
               }
             }}
           />
@@ -267,7 +375,11 @@ function Line({
           <button
             type="button"
             className="vsm-text"
-            onClick={() => setEditing(true)}
+            disabled={!!sending}
+            onClick={() => {
+              edit.current = draft;
+              setEditing(true);
+            }}
             aria-label={`Correct: ${shown}`}
           >
             {shown}
@@ -276,6 +388,11 @@ function Line({
           <span className="vsm-text" data-still="true">
             {shown}
           </span>
+        )}
+        {refusal && (
+          <p className="vs-hint" role="alert">
+            {refusal.why} {refusal.look?.[0]?.text}
+          </p>
         )}
         {(source || hint || done) && (
           <span className="vsm-from">
@@ -316,7 +433,19 @@ function Line({
           </div>
         )}
       </div>
-      {forget && !editing && (
+      {unsent && !offline && (
+        <div className="vsm-retry">
+          {(waiting || !!refusal?.look?.length) && (
+            <button type="button" className="vs-act" onClick={() => void keep(unsent)}>
+              Try again
+            </button>
+          )}
+          <button type="button" className="vs-quiet-btn" onClick={discard}>
+            Discard
+          </button>
+        </div>
+      )}
+      {forget && !editing && !sending && (
         <button
           type="button"
           className="vs-missing vsm-forget"
@@ -382,19 +511,58 @@ function HowItRuns({ status }: { status: Status }) {
   );
 }
 
-function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer> }) {
+function Look({
+  save,
+  undo,
+  changes,
+}: {
+  save: Save;
+  undo: (id: string) => Promise<Answer>;
+  changes: Change[];
+}) {
   const phone = !!useOnPhone();
   const [about, setAbout] = useState('');
   const [found, setFound] = useState<Item[] | null>(null);
   const [why, setWhy] = useState(''); // (a look that could not be made says so; never "nothing holds those words")
-  const [looked, setLooked] = useState('');
-  const look = async (words = about) => {
-    if (!words.trim()) return setFound(null);
-    const answer = await ask({ look: words.trim() }, phone);
-    setWhy(answer.ok ? answer.warning || '' : answer.why || NO_LOOK);
-    setFound(answer.ok ? (answer.found ?? []) : []);
-    setLooked(words.trim());
-  };
+  const looked = useRef(''); // (the words asked for last)
+  const looks = useRef(0);
+  const answered = useRef(0);
+  const look = useCallback(
+    async (words: string) => {
+      const turn = ++looks.current;
+      looked.current = words.trim();
+      if (!words.trim()) {
+        answered.current = turn;
+        return setFound(null);
+      }
+      const answer = await ask({ look: words.trim() }, phone);
+      if (turn !== looks.current) return; // (another look was asked for meanwhile)
+      answered.current = turn;
+      setWhy(answer.ok ? answer.warning || '' : answer.why || NO_LOOK);
+      setFound(answer.ok ? (answer.found ?? []) : []);
+    },
+    [phone]
+  );
+  // Refresh results after an outside change. Keep local Undo in the row.
+  const own = useRef(new Set<string>());
+  const here: Save = (change) =>
+    save(change).then((answer) => {
+      if (answer.receipt) own.current.add(answer.receipt.id);
+      // (a look still on its way may have read what was there before it)
+      if (answer.receipt && answered.current !== looks.current) void look(looked.current);
+      return answer;
+    });
+  const made = useMemo(() => changes.map((c) => (c.undone ? `${c.id} undone` : c.id)), [changes]);
+  const had = useRef(made);
+  useEffect(() => {
+    // (behind the answer to a change made in here, which names it)
+    const timer = setTimeout(() => {
+      const others = made.some((c) => !had.current.includes(c) && !own.current.has(c));
+      had.current = made;
+      if (others && looked.current) void look(looked.current);
+    });
+    return () => clearTimeout(timer);
+  }, [made, look]);
   return (
     <>
       <form
@@ -402,7 +570,7 @@ function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer
         role="search"
         onSubmit={(e) => {
           e.preventDefault();
-          look();
+          void look(about);
         }}
       >
         <Search aria-hidden="true" strokeWidth={1.7} />
@@ -427,23 +595,44 @@ function Look({ save, undo }: { save: Save; undo: (id: string) => Promise<Answer
               <Line
                 key={item.id}
                 text={item.text}
-                source={[item.source, item.kind === 'summary' ? '' : day(item.date)]
+                source={[item.source, item.kind === 'summary' ? '' : day(item.date), item.fixed]
                   .filter(Boolean)
                   .join(', ')}
                 title={item.path || undefined}
-                change={(next) =>
-                  save({
+                change={(next, current = item) =>
+                  here({
                     correct: {
-                      old: item.whole ?? item.text,
+                      later: 'look',
+                      after: current.change,
+                      old: current.whole ?? current.text,
                       new: next,
                       passages: [item.id],
                       shown: named(item),
                     },
+                  }).then((answer) => {
+                    const saved = answer.receipt
+                      ? { text: next, change: answer.receipt.id }
+                      : answer.look?.[0];
+                    if (saved) {
+                      const update = (row: Item) =>
+                        row.id === item.id && row.mark === item.mark
+                          ? { ...row, whole: undefined, fixed: undefined, ...saved }
+                          : row;
+                      setFound((rows) => rows?.map(update) ?? null);
+                    }
+                    return answer;
                   })
                 }
-                forget={() => save({ forget: { ...offered(item) } })}
-                forgetFrom={(left) => save({ forget: { ...offered(left) } })}
-                undo={(id) => undo(id).then((a) => (a.ok && look(looked), a))}
+                forget={() => here({ forget: { ...offered(item) } })}
+                forgetFrom={(left) => here({ forget: { ...offered(left) } })}
+                undo={(id) =>
+                  undo(id).then((a) => {
+                    if (a.ok) own.current.add(`${id} undone`);
+                    if (a.ok) void look(looked.current);
+                    return a;
+                  })
+                }
+                fresh={answered.current}
               />
             ))
           ) : !why ? (
@@ -929,10 +1118,12 @@ export default function MemoryPage() {
                       hint={
                         line.corrected ? `Corrected by you, ${when(line.corrected)}` : undefined
                       }
-                      change={(next) =>
+                      change={(next, current) =>
                         save({
                           correct: {
-                            old: line.now ?? line.text,
+                            later: 'standing',
+                            after: current?.change ?? line.change ?? '',
+                            old: current?.text ?? line.now ?? line.text,
                             new: next,
                             passages: [line.id],
                             shown: named(line),
@@ -984,7 +1175,7 @@ export default function MemoryPage() {
                 </span>
               }
             >
-              <Look save={save} undo={undo} />
+              <Look save={save} undo={undo} changes={state.changes} />
             </Pane>
           )}
           {(state.conversations.length > 0 || gone.some((g) => g.where === 'talk')) && (

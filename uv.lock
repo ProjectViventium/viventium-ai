@@ -1845,6 +1845,7 @@ dependencies = [
     { name = "livekit-agents", extra = ["anthropic", "assemblyai", "openai", "silero", "turn-detector", "xai"] },
     { name = "ptts" },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "truststore" },
 ]
 
 [package.dev-dependencies]
@@ -1852,6 +1853,7 @@ sign-in = [
     { name = "httpx" },
     { name = "numpy" },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "truststore" },
 ]
 test = [
     { name = "playwright" },
@@ -1863,6 +1865,7 @@ requires-dist = [
     { name = "livekit-agents", extras = ["openai", "silero", "turn-detector", "assemblyai", "anthropic", "xai"], specifier = "~=1.8.11" },
     { name = "ptts", specifier = "==0.10.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "truststore", specifier = ">=0.10" },
 ]
 
 [package.metadata.requires-dev]
@@ -1870,6 +1873,7 @@ sign-in = [
     { name = "httpx", specifier = ">=0.27" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "truststore", specifier = ">=0.10" },
 ]
 test = [{ name = "playwright", specifier = ">=1.48" }]
 

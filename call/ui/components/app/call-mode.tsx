@@ -7,7 +7,7 @@ import { motion } from 'motion/react';
 import { useSessionContext } from '@livekit/components-react';
 import type { Settings } from '@/app/settings/lib/api';
 import { chosenSince, remember, sending } from '@/app/settings/lib/last';
-import { LOOK_AGAIN } from '@/lib/live';
+import { ACCOUNTS_MOVED, LOOK_AGAIN } from '@/lib/live';
 import { wishMicrophone } from '@/lib/microphone-wish';
 import { pageModes } from '@/lib/mode-choice';
 import { nativePair } from '@/lib/native-call';
@@ -46,7 +46,8 @@ export function useCallMode() {
   useEffect(() => {
     if (!here || nativePair()) return;
     // A return from Settings keeps the room. A pending plan check needs a fresh answer. The line looks again by itself
-    // each minute, as presence.tsx does; and while it says Needs setup or Check connection, once when the person comes
+    // each minute, as presence.tsx does; within seconds when her agent tells that an account met its limit, was refused or
+    // answers again (lib/live.ts); and while it says Needs setup or Check connection, once when the person comes
     // back to this window (a sign-in made outside the app) and once when a reply of hers ends (that very plan may have
     // given it): never on a clock of its own, since such a state can stay for days. Such a look sets the line alone:
     // the mode it carries can be older than the one lit now.
@@ -56,10 +57,14 @@ export function useCallMode() {
     let amiss = false;
     let delay = 1000;
     let started = 0;
+    let left = false; // (this page: a look still waiting then asks nothing more)
+    let whole = false; // (one that sets the mode too has not come back yet: the one that takes its place does so)
     const look = (lineOnly: boolean) => {
+      if (left) return;
       window.clearTimeout(retry);
       current?.abort();
       if (document.hidden) return;
+      whole ||= !lineOnly;
       const request = new AbortController();
       const began = (started = Date.now());
       current = request;
@@ -88,7 +93,8 @@ export function useCallMode() {
               // (a first setup's start chooses it while this page stands)
               pending ? 4000 : 60_000
             );
-          if (lineOnly) return;
+          if (!whole) return;
+          whole = false;
           // (not where it was read before the page's own choice was kept: it says the mode as it was)
           if (s?.call_mode && !chosenSince(began) && !pageModes.choseSince(began))
             setMode(s.call_mode);
@@ -105,10 +111,12 @@ export function useCallMode() {
         });
     };
     const refresh = () => look(false);
-    const again = () => {
-      if (!amiss) return;
+    const soon = () => {
       window.clearTimeout(retry); // (never two looks within 4 s: the later one waits)
       retry = window.setTimeout(() => look(true), Math.max(0, started + 4000 - Date.now()));
+    };
+    const again = () => {
+      if (amiss) soon();
     };
     // (her agent's own state, as LiveKit tells it: listening again once a reply has ended, typed or spoken)
     const answered = (now: Record<string, string>) => {
@@ -118,14 +126,17 @@ export function useCallMode() {
     room?.on(RoomEvent.ParticipantAttributesChanged, answered);
     window.addEventListener('focus', again);
     window.addEventListener(LOOK_AGAIN, refresh);
+    window.addEventListener(ACCOUNTS_MOVED, soon);
     document.addEventListener('visibilitychange', refresh);
     return () => {
+      left = true;
       window.clearTimeout(retry);
       current?.abort();
       room?.off(RoomEvent.ParticipantAttributesChanged, answered);
       window.removeEventListener('focus', again);
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener(LOOK_AGAIN, refresh);
+      window.removeEventListener(ACCOUNTS_MOVED, soon);
     };
   }, [here, room]);
   return { mode, setMode, modes, mind, hasSettings };

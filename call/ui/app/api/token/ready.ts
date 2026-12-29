@@ -218,6 +218,6 @@ export async function claim(seconds: number): Promise<boolean | 'full'> {
       if (!(await restarting())) return true;
     }
     if (Date.now() > until) return false;
-    await new Promise((done) => setTimeout(done, now === 'free' ? 400 : 150));
+    await new Promise((done) => setTimeout(done, now === 'free' ? 100 : 150));
   }
 }

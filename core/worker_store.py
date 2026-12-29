@@ -8,8 +8,9 @@ Ends with 0 when something was set aside (another start is worth it), and with 3
 another one, and nothing was touched.
 
 Only SQLite's own word counts as damage ("malformed", "not a database", a failed integrity check), never a file that is
-locked, unreadable or on a full disk. Each file is looked at on a clone with its journal, which takes no room: opening the
-file itself would write that journal into it. A damaged one is renamed with its journal into brain/damaged/ (outside the
+locked, unreadable or on a full disk; and an owner without a password (UNFINISHED). Each file is looked at on a clone
+with its journal, which takes no room: opening the file itself would write that journal into it. A damaged
+one is renamed with its journal into brain/damaged/ (outside the
 manager's folder, which every update backs up), never deleted. The copies are the ones each update makes while no job runs
 (core/backup.save_update); one counts only if it is the file its list names and SQLite finds it sound. What came after that
 copy is not in it; her reminders and her record of a job are kept by her, not there.
@@ -30,6 +31,9 @@ from pathlib import Path
 ENDINGS = (".db", ".sqlite3")
 JOURNALS = ("-wal", "-shm")  # (its journal and that journal's index: they belong to the file, and move with it)
 CORRUPT, NO_DATABASE = 11, 26  # SQLite's own codes (SQLITE_CORRUPT, SQLITE_NOTADB)
+# The manager's first start writes its owner, then the owner's password. Ended between the two it refuses every later start.
+UNFINISHED = """SELECT 1 FROM auth_principals WHERE subject = 'owner' AND disabled_at IS NULL
+    AND (SELECT COUNT(*) FROM auth_principals) = 1 AND NOT EXISTS (SELECT 1 FROM auth_local_credentials)"""
 
 
 def _clone(source: Path, target: Path) -> None:
@@ -47,6 +51,8 @@ def damage(path: Path, beside: Path | None = None) -> str:
         try:
             with closing(sqlite3.connect(copy)) as db:
                 said = str(db.execute("PRAGMA integrity_check(1)").fetchone()[0])
+                if said == "ok" and db.execute("SELECT 1 FROM sqlite_master WHERE name = 'auth_local_credentials'").fetchone():
+                    said = "its owner has no password" if db.execute(UNFINISHED).fetchone() else said
         except sqlite3.DatabaseError as error:
             if getattr(error, "sqlite_errorcode", 0) & 0xFF not in (CORRUPT, NO_DATABASE):
                 raise

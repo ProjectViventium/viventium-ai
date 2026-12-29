@@ -106,12 +106,21 @@ export function WorkerApproval({
   said,
   onReply,
   onHold,
+  decision,
 }: {
   message: string;
   structured: boolean;
   result?: string;
   said?: string; // (the number of that word: the same one can come twice)
   onReply?: ApprovalReply;
+  /** A local card has its own decision. It never sends an approval code to a Worker. */
+  decision?: {
+    label: string;
+    note: string;
+    details?: React.ReactNode;
+    disabled?: boolean;
+    decide: (yes: boolean) => Promise<void>;
+  };
   /** The pointer moves on this open request or its Details stand open (true), or neither: the page stands still meanwhile. */
   onHold?: (held: boolean) => void;
 }) {
@@ -168,7 +177,7 @@ export function WorkerApproval({
     locked.current = false;
     setSending(false);
   }, [unsure, said]);
-  const open = !!approval && !expired && !closed && !!onReply;
+  const open = (!!decision || (!!approval && !!onReply)) && !expired && !closed;
   useEffect(() => {
     if (!open) return;
     look();
@@ -239,38 +248,44 @@ export function WorkerApproval({
           ? result
           : '';
   // 'once', 'job' (this request now, and the rest of its kind for this job: the agent checks the kind), or 'deny'
-  const choose = async (reply: 'once' | 'job' | 'deny', press?: { detail: number }) => {
+  const choose = async (
+    reply: 'once' | 'job' | 'deny',
+    press?: { detail: number; isTrusted?: boolean }
+  ) => {
     if (
-      !approval ||
-      !onReply ||
+      !open ||
+      (decision && (!press?.isTrusted || (decision.disabled && reply === 'once'))) ||
       locked.current ||
-      closed ||
       (press?.detail && !look()) || // (0: a key, or a screen reader)
-      Date.now() >= approval.expires_at * 1000
+      (approval && Date.now() >= approval.expires_at * 1000)
     )
       return;
     locked.current = true;
     setSending(true);
     setError('');
     try {
+      if (decision) return await decision.decide(reply === 'once');
+      if (!onReply || !approval) return;
       const words =
         reply === 'once' ? 'Allow once' : reply === 'job' ? 'Allow for this job' : 'Deny';
       await onReply(`${words} ${approval.code}`, approval.code);
     } catch {
       locked.current = false;
       setSending(false);
-      setError('The reply was not sent. Try again.');
+      if (!decision) setError('The reply was not sent. Try again.');
     }
   };
   return (
     <div
       ref={card}
-      data-worker-approval={open ? 'open' : answered ? 'answered' : ''}
+      // (the Mac app makes no new page over an 'open' request of a Worker; a local card is kept on this Mac and comes back)
+      data-worker-approval={open ? (decision ? 'open local' : 'open') : answered ? 'answered' : ''}
       onPointerMove={() => open && hold(true)}
       onPointerDown={() => open && hold(true)} // (a finger, or a hand that had rested, moves nothing first)
       onPointerLeave={() => hold(false)}
     >
       <p className="[overflow-wrap:anywhere] whitespace-pre-wrap">{text}</p>
+      {decision && <p className="text-muted-foreground mt-2">{decision.note}</p>}
       {(settled || expired || result || error) && (
         // (its answer stands where its buttons stood, as tall as they were: nothing above it moves)
         <p role="status" className={approval && !open ? 'mt-3 flex min-h-11 items-center' : 'mt-2'}>
@@ -278,22 +293,22 @@ export function WorkerApproval({
             (expired ? 'This request has run out.' : (unsure && error) || result || error)}
         </p>
       )}
-      {approval && open && (
+      {open && (
         <div
           ref={row}
           className={`mt-3 flex flex-wrap gap-2 transition-opacity ${ready ? '' : 'opacity-50'}`}
         >
-          {approval.choices.includes('allow_once') && (
+          {(decision || approval?.choices.includes('allow_once')) && (
             <Button
               type="button"
               className="min-h-11"
-              disabled={sending}
+              disabled={sending || decision?.disabled}
               onClick={(e) => void choose('once', e)}
             >
-              Allow
+              {decision?.label ?? 'Allow'}
             </Button>
           )}
-          {approval.choices.includes('allow_once') && approval.job_scope && (
+          {approval?.choices.includes('allow_once') && approval.job_scope && (
             <Button
               type="button"
               variant="secondary"
@@ -304,7 +319,7 @@ export function WorkerApproval({
               Allow {approval.job_scope} for this job
             </Button>
           )}
-          {approval.choices.includes('reject_once') && (
+          {(decision || approval?.choices.includes('reject_once')) && (
             <Button
               type="button"
               variant="secondary"
@@ -323,7 +338,7 @@ export function WorkerApproval({
           )}
         </div>
       )}
-      {details.length > 0 && (
+      {(decision?.details || details.length > 0) && (
         <details
           ref={more}
           className="text-muted-foreground mt-3"
@@ -341,6 +356,7 @@ export function WorkerApproval({
           }}
         >
           <summary className="cursor-pointer text-sm">Details</summary>
+          {decision?.details}
           {details.map(([name, value], i) => (
             <div key={i} className="mt-2">
               {name && (

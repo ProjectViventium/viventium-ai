@@ -42,6 +42,8 @@ def voice() -> str:
     provider = os.environ.get("TTS", "mlx_local")
     if provider in ("xai", "xai_plan"):
         return "xai-" + os.environ.get("TTS_VOICE", "eve")
+    if provider == "phonon":
+        return "phonon"
     if provider == "mac_say":
         return "mac-speech"
     if provider != "mlx_local":
@@ -126,7 +128,7 @@ def heard() -> list[str]:
     return list(INLINE[name]) if name in INLINE else [t.strip("[]") for t in native_controls(name).get("exact_tokens", ())]
 
 
-INLINE = {"mac-speech": ()}
+INLINE = {"mac-speech": (), "phonon": ()}
 
 
 def native_controls(name: str | None = None) -> dict:

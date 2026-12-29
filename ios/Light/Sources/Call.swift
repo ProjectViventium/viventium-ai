@@ -52,6 +52,13 @@ final class CallSession: NSObject {
     #endif
 
     private(set) var phase: Phase = .idle
+    // A failure is a notice left after releasing the call, not a claim on the microphone.
+    var rests: Bool {
+        switch phase {
+        case .idle, .failed: true
+        case .joining, .on, .ending: false
+        }
+    }
     private(set) var micMuted = false
     private(set) var soundOff = false
     @ObservationIgnored private let kept = UserDefaults.standard
@@ -149,7 +156,8 @@ final class CallSession: NSObject {
     @ObservationIgnored private var openRelay: (() async throws -> Relay)?
     @ObservationIgnored private var firstWords: PreConnectAudioBuffer?
     @ObservationIgnored private var recording: Task<Void, Never>?
-    @ObservationIgnored private var hushed: UUID?  // (the call he pressed Mute on before it was open: nothing from before is kept)
+    @ObservationIgnored private var taken = false
+    @ObservationIgnored private var lines: Set<String> = []
     @ObservationIgnored private var finished: (() -> Void)?
     @ObservationIgnored private var relay: Relay?  // (open only while this call starts or runs)
     private var readiness: CallReadiness?
@@ -225,12 +233,7 @@ final class CallSession: NSObject {
     func start(_ given: CallHandOff, initialMode: String? = nil, alternate: String?, preferAlternate: Bool, nearby: PeerRoute? = nil,
                readReplies: (@MainActor ([String: String]) async -> String?)? = nil,
                trusts check: @escaping @Sendable (SecTrust, String) -> Bool, finished: @escaping () -> Void) {
-        switch phase {
-        case .joining, .on, .ending:
-            return
-        case .idle, .failed:
-            break
-        }
+        guard rests else { return }
         initialSelection = initialMode
         selected = initialMode ?? given.mode ?? "talk"
         handOff = given
@@ -242,6 +245,8 @@ final class CallSession: NSObject {
         words = WordsOnce()  // (a page that never says it is back, an older Mac's, leaves nothing over from before)
         talked = false
         micMuted = Self.simulator && !TestVoice.on
+        (askedMuted, micChange) = (micMuted, nil)
+        presses = []
         soundOff = Self.simulator
         let id = UUID()
         readiness = CallReadiness(id)
@@ -308,8 +313,9 @@ final class CallSession: NSObject {
     }
 
     private func audioOn(activate: Bool) throws {
-        if TestVoice.quiet && !AudioManager.shared.isManualRenderingMode { throw CancellationError() }
         if TestVoice.quiet {
+            guard AudioManager.shared.isManualRenderingMode else { throw CancellationError() }
+            // No-device rendering uses a fixed virtual graph, with no microphone.
             try AudioManager.shared.setEngineAvailability(.default)
             return
         }
@@ -320,8 +326,7 @@ final class CallSession: NSObject {
         }
         AudioManager.shared.mixer.outputVolume = soundOff || Self.simulator || TestVoice.quiet ? 0 : 1
         if Self.simulator { AudioManager.shared.mixer.micVolume = 0 }
-        try AudioManager.shared.setEngineAvailability(
-            Self.simulator ? AudioEngineAvailability(isInputAvailable: false, isOutputAvailable: true) : .default)
+        try AudioManager.shared.setEngineAvailability(.init(isInputAvailable: !micMuted, isOutputAvailable: true))
     }
 
 
@@ -468,68 +473,150 @@ final class CallSession: NSObject {
         guard joining(id), readiness?.beginPublishing(id) == true else { return }
         do {
             mark("publishing microphone")
-            let publish = Task { [self, micMuted] () -> LocalTrackPublication? in
+            let publish = Task { [self] () -> LocalTrackPublication? in
                 try Task.checkCancellation()
                 guard joining(id), modeStillApproved else { throw CancellationError() }
                 if TestVoice.quiet && !AudioManager.shared.isManualRenderingMode { throw CancellationError() }
-                if !micMuted, let track = await firstTrack() {
-                    guard joining(id) else { throw CancellationError() }
-                    return try await room.localParticipant.publish(audioTrack: track, options: AudioPublishOptions(preConnect: true))
+                try? await room.localParticipant.setTrackSubscriptionPermissions(allParticipantsAllowed: confirmedSID == nil,
+                    trackPermissions: confirmedSID.map { [ParticipantTrackPermission(participantSid: $0, allTracksAllowed: true)] } ?? [])
+                // A mute can arrive during either wait. Decide at the microphone, not at entry.
+                let track = micMuted ? nil : await firstTrack()
+                guard joining(id), modeStillApproved else { throw CancellationError() }
+                if micMuted {
+                    // The Mac identifies a call by its track, even on mute. The
+                    // engine cannot open input and the track starts disabled.
+                    let silent = await LocalAudioTrack.createTrack()
+                    try await silent.mute()
+                    guard joining(id), inputBlocked else {
+                        throw CancellationError()
+                    }
+                    return try await room.localParticipant.publish(audioTrack: silent)
                 }
-                guard joining(id) else { throw CancellationError() }
-                return try await room.localParticipant.setMicrophone(enabled: !micMuted)
+                if let track {
+                    let sent = try await room.localParticipant.publish(audioTrack: track, options: AudioPublishOptions(preConnect: true))
+                    if !micMuted { handOver(track) }
+                    return sent
+                }
+                return try await room.localParticipant.setMicrophone(enabled: true)
             }
             publication = publish
             let track = try await publish.value
             guard joining(id) else { return }
+            // If the request crossed a publication already in flight, input is
+            // blocked at the engine. Silence the publication before showing On.
+            if micMuted, let track, !track.isMuted {
+                try await track.mute()
+                guard joining(id) else { return }
+            }
             publication = nil
             guard modeStillApproved else {
                 return await failed(id, "Voice changed on your Mac. Try again.")
             }
             if TestVoice.quiet { AudioManager.shared.mixer.micVolume = 0 }
-            let published = track != nil && room.localParticipant.isMicrophoneEnabled()
-            // In a recorded QA call LiveKit intentionally runs without the device engine.
-            // Require manual rendering and real track publication. Normal calls still require hardware.
+            let enabled = room.localParticipant.isMicrophoneEnabled()
+            // A muted start has no input and may have nothing to play yet.
+            // Unmuted calls still require a running engine.
             let ready = TestVoice.quiet ? AudioManager.shared.isManualRenderingMode
                                         : Self.simulator || AudioManager.shared.isEngineRunning
-            guard room.connectionState == .connected,
+                                            || (micMuted && AudioManager.shared.engineAvailability.isOutputAvailable)
+            guard room.connectionState == .connected, track != nil,
+                  !micMuted || inputBlocked,
                   readiness?.connected(id, engineRunning: ready,
-                                       microphonePublished: published || (Self.simulator && micMuted)) == true
+                                       microphonePublished: enabled, muted: micMuted) == true
             else { return await failed(id, "The microphone didn’t start. Try the call again.") }
             deadline.cancel()
-            mark("microphone ready")
+            mark(micMuted ? "joined muted" : "microphone ready")
             connectedAt = Date()
             phase = .on
             soundMoved(nil)  // (opening the microphone can move it back to the ear)
-            if initialSelection != nil && !micMuted && playout.listening != true {
-                // Publication alone does not prove the Mac is taking input.
-                // Bound the first acknowledgement, never a running exchange.
-                modeDeadline.arm(after: .seconds(8)) { [weak self] in
-                    guard let self, self.callID == id, self.phase == .on,
-                          self.audioActive, !self.micMuted, self.playout.listening != true else { return }
-                    self.mark("timeout listening")
-                    await self.failed(id, "Your Mac didn’t start listening. Try again.")
-                }
-            }
+            awaitFirstInput(id)
             offerPlayout()
             if withCallKit { provider.reportOutgoingCall(with: id, connectedAt: nil) }
             if TestVoice.on { Task { await sayOnceGreeted(id) } }
         } catch { await failed(id) }
     }
 
-    /// What he says from the tap on, before the way to his Mac is open: LiveKit keeps it on this iPhone and sends it to her
-    /// once, with the microphone's first publishing. A call that ends before that throws it away.
+    /// A muted start can receive audio before the Mac has any input to acknowledge.
+    private func awaitFirstInput(_ id: UUID) {
+        guard initialSelection != nil, !micMuted, playout.listening != true else { return }
+        modeDeadline.arm(after: .seconds(8)) { [weak self] in
+            guard let self, self.callID == id, self.phase == .on,
+                  self.audioActive, !self.micMuted, self.playout.listening != true else { return }
+            self.mark("timeout listening")
+            await self.failed(id, "Your Mac didn’t start listening. Try again.")
+        }
+    }
+
+    /// LiveKit keeps the first words on the phone until the microphone is published.
+    /// A call that ends before then discards the recording.
     private func keepFirstWords(_ id: UUID) {
-        guard firstWords == nil, hushed != id, !micMuted, joining(id), publication == nil else { return }
+        guard firstWords == nil, !micMuted, joining(id), publication == nil else { return }
         let kept = PreConnectAudioBuffer(room: room)
         firstWords = kept
         recording = Task { [weak self] in
-            try? await kept.startRecording(timeout: 20)
+            try? await kept.startRecording(timeout: 30)  // (the longest start, 20 s, and handOver's 8)
+            self?.room.remove(delegate: kept)
             guard let self, firstWords === kept, callID == id, phase == .joining || phase == .on else {
                 return kept.stopRecording(flush: true)
             }
             mark("hearing from the tap")
         }
+    }
+
+    /// Wait for both the microphone and the receiving track to be ready.
+    private func handOver(_ track: LocalAudioTrack) {
+        guard let id = callID, let kept = firstWords, kept.recorder?.track === track else { return }
+        let most = ContinuousClock.now.advanced(by: .seconds(8))
+        Task { [weak self] in
+            while let self, firstWords === kept, ContinuousClock.now < most {
+                if let agent = (confirmedAgent ?? room.remoteParticipants.values.first(where: { $0.kind == .agent && $0.state == .active })),
+                   agent.state == .active, let identity = agent.identity {
+                    do {
+                        guard callID == id, !micMuted, firstWords === kept, modeStillApproved else { return }
+                        try await kept.sendAudioData(to: room, agents: [identity])
+                        if firstWords === kept { mark("first words handed over") }
+                    } catch {
+                        if firstWords === kept { mark("first words not sent") }
+                    }
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+        Task { [weak self] in
+            var flowing: ContinuousClock.Instant?
+            while let self, firstWords === kept, ContinuousClock.now < most {
+                if taken || playout.listening == true {
+                    if flowing == nil, await Self.flows(track) { flowing = .now }
+                    if let flowing, lineMade(track) || flowing.advanced(by: .seconds(3)) < .now { break }
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+            kept.stopRecording()
+        }
+    }
+
+    private static func flows(_ track: LocalAudioTrack) async -> Bool {
+        #if VIV_FRESH_RTP
+        await track.soundFlows()
+        #else
+        true
+        #endif
+    }
+
+    /// The agent advertises support for viv.line and acknowledges each microphone. A Mac that does not
+    /// say so never tells: there the sound's own start has to do, and nothing waits.
+    private func lineMade(_ track: LocalAudioTrack) -> Bool {
+        let agent = room.remoteParticipants.values.first { $0.kind == .agent && $0.state == .active }
+        return agent?.attributes["viv.line"] != "1" || track.sid.map { lines.contains($0.stringValue) } == true
+    }
+
+    fileprivate func told(line: String, by from: Room) {
+        if from === room, phase == .joining || phase == .on { lines.insert(line) }
+    }
+
+    fileprivate func microphoneTaken(_ from: Room) {
+        if from === room, phase == .joining || phase == .on { taken = true }
     }
 
     private func firstTrack() async -> LocalAudioTrack? {
@@ -899,26 +986,106 @@ final class CallSession: NSObject {
 
     // -- The controls --
 
+    /// What was pressed last, in the app or on the system's call screen. `micMuted` says what is true, and follows.
+    @ObservationIgnored private var askedMuted = false
+    @ObservationIgnored private var micChange: Task<Bool, Never>?
+    @ObservationIgnored private var presses: Set<UUID> = []  // (made here, on their way through the system)
+
     func toggleMic() {
-        guard phase == .on else { return }
-        if withCallKit, let id = callID {
-            controller.request(CXTransaction(action: CXSetMutedCallAction(call: id, muted: !micMuted))) { _ in }
-        } else {
-            if let id = callID { Task { await setMic(muted: !micMuted, id: id) } }
+        guard let id = callID, phase == .on || joining(id) else { return }
+        let muted = !askedMuted
+        ask(muted: muted, id)
+        if withCallKit { tellSystem(muted: muted, id) } else { setMic(muted: muted, id: id) }
+    }
+
+    private func ask(muted: Bool, _ id: UUID) {
+        askedMuted = muted
+        if joining(id) { openingMic(muted: muted, id: id) }
+    }
+
+    /// The system's call screen shows the same. It hands the press back (CXSetMutedCallAction), or refuses it: it counts all the same.
+    private func tellSystem(muted: Bool, _ id: UUID) {
+        let action = CXSetMutedCallAction(call: id, muted: muted)
+        presses.insert(action.uuid)
+        controller.request(CXTransaction(action: action)) { [weak self] error in
+            guard error != nil else { return }
+            Task { @MainActor in _ = self?.setMic(muted: muted, id: id) }
         }
     }
 
-    /// The microphone as asked, shown only once LiveKit did it (a failed change keeps what is true).
+    /// Block capture immediately, including an engine starting on another queue.
+    /// Activation will use the same choice if the system still owns the audio session.
+    private func openingMic(muted: Bool, id: UUID) {
+        guard joining(id), micMuted != muted else { return }
+        // Once it is being published it opens as soon as the call is on (setMic).
+        guard muted || (publication == nil && (!Self.simulator || TestVoice.on)) else { return }
+        if muted {
+            firstWords?.stopRecording(flush: true)
+            firstWords = nil
+        }
+        do {
+            try setInput(!muted)
+            micMuted = muted
+            if !muted, soundOn { keepFirstWords(id) }  // (heard from this press on, as from the tap that began the call)
+        } catch {
+            if muted { end() }
+        }
+    }
+
+    private var inputBlocked: Bool {
+        let audio = AudioManager.shared
+        return audio.isManualRenderingMode || !audio.engineAvailability.isInputAvailable
+    }
+
+    private func setInput(_ enabled: Bool) throws {
+        let audio = AudioManager.shared
+        guard !audio.isManualRenderingMode else { return }
+        let current = audio.engineAvailability
+        guard current.isInputAvailable != enabled, !enabled || current.isOutputAvailable else { return }
+        try audio.setEngineAvailability(.init(isInputAvailable: enabled, isOutputAvailable: current.isOutputAvailable))
+    }
+
+    /// The microphone as asked, shown only once LiveKit did it (a failed change keeps what is true). One change at a time,
+    /// in the order of the presses: one that a later press took back is passed over, so the last one always stands.
     @discardableResult
-    private func setMic(muted: Bool, id: UUID) async -> Bool {
+    private func setMic(muted: Bool, id: UUID) -> Task<Bool, Never> {
+        let change = Task { [weak self, micChange] in
+            _ = await micChange?.value
+            return await self?.change(muted: muted, id: id) ?? false
+        }
+        micChange = change
+        return change
+    }
+
+    private func change(muted asked: Bool, id: UUID) async -> Bool {
+        // (pressed while the microphone is being published: made as soon as the call is on)
+        while joining(id), publication != nil, asked == askedMuted, asked != micMuted { try? await Task.sleep(for: .milliseconds(20)) }
+        guard id == callID, phase == .on || joining(id) else { return false }
+        guard asked == askedMuted else { return false }  // (taken back since: the call screen is not to show it either)
+        let muted = asked || (Self.simulator && !TestVoice.on)  // (the Simulator's microphone is the Mac's: never on)
+        let done = muted == micMuted ? true : phase == .on ? await switchMic(muted: muted, id: id) : false
+        if !done || muted != asked, id == callID, askedMuted == asked { askedMuted = micMuted }
+        return done
+    }
+
+    private func switchMic(muted: Bool, id: UUID) async -> Bool {
+        if muted {
+            firstWords?.stopRecording(flush: true)
+            firstWords = nil
+        } else {
+            do { try setInput(true) } catch { return false }
+        }
+        guard (try? await room.localParticipant.setMicrophone(enabled: !muted)) != nil else {
+            if !muted, id == callID, micMuted { try? setInput(false) }
+            return false
+        }
         guard id == callID, phase == .on else { return false }
-        let muted = muted || (Self.simulator && !TestVoice.on)  // (the Simulator's microphone is the Mac's: never on)
-        guard (try? await room.localParticipant.setMicrophone(enabled: !muted)) != nil else { return false }
-        guard id == callID, phase == .on else { return false }
-        if muted { firstWords?.stopRecording() }  // (what came before stays said; nothing after)
         micMuted = muted
         playout.invalidateInput()
-        if !muted { offerPlayout() }
+        if !muted {
+            if playout.mode == nil { awaitFirstInput(id) }
+            offerPlayout()
+        }
         return true
     }
 
@@ -945,6 +1112,13 @@ final class CallSession: NSObject {
             defer { if self.callID == callID { changingMode = false } }
             do {
                 _ = try await room.localParticipant.sendText(id, for: "viv.mode")
+                guard !Task.isCancelled, self.callID == callID, phase == .on else { return }
+                // No playout snapshot exists before the first unmute. The selection
+                // stays local until then. Only a Mac snapshot can set the live mode.
+                if micMuted && playout.mode == nil {
+                    selected = id
+                    return
+                }
                 for step in 0..<40 {
                     guard !Task.isCancelled, self.callID == callID, phase == .on else { return }
                     if mode == id { talked = false; return }
@@ -1001,6 +1175,7 @@ final class CallSession: NSObject {
         connection?.cancel()
         publication?.cancel()
         firstWords?.stopRecording(flush: true)
+        (taken, lines) = (false, [])
         if starting, recording != nil { try? AudioManager.shared.stopLocalRecording() }  // (kept, and never sent)
         firstWords = nil
         recording = nil
@@ -1116,6 +1291,8 @@ extension CallSession: CXProviderDelegate {
             withCallKit = true
             provider.reportOutgoingCall(with: id, startedConnectingAt: nil)
             action.fulfill()
+            // A tap in the app can precede the system's start action.
+            if micMuted { tellSystem(muted: true, id) }
             Task { await self.join(id) }
         }
     }
@@ -1137,17 +1314,11 @@ extension CallSession: CXProviderDelegate {
     nonisolated func provider(_: CXProvider, perform action: CXSetMutedCallAction) {
         MainActor.assumeIsolated {
             let id = action.callUUID, muted = action.isMuted
-            guard id == callID, phase == .on else {
-                // Too early to mute the microphone itself. What he said until now is not sent.
-                if muted, joining(id) {
-                    hushed = id
-                    firstWords?.stopRecording(flush: true)
-                    firstWords = nil
-                }
-                return action.fail()
-            }
+            guard id == callID, phase == .on || joining(id) else { return action.fail() }
+            if presses.remove(action.uuid) == nil { ask(muted: muted, id) }  // (pressed on the system's own screen)
+            let change = setMic(muted: muted, id: id)
             Task {
-                let applied = await self.setMic(muted: muted, id: id)
+                let applied = await change.value
                 guard !action.isComplete, action.timeoutDate > Date() else { return }
                 if applied { action.fulfill() } else { action.fail() }
             }
@@ -1253,6 +1424,17 @@ final class RoomEvents: NSObject, RoomDelegate, TrackDelegate, @unchecked Sendab
     func room(_ room: Room, participant _: LocalParticipant, didPublishTrack publication: LocalTrackPublication) {
         guard publication.source == .microphone else { return }
         DispatchQueue.main.async { [weak self] in self?.call?.microphonePublished(room) }
+    }
+
+    func room(_ room: Room, participant _: LocalParticipant, remoteDidSubscribeTrack publication: LocalTrackPublication) {
+        guard publication.source == .microphone else { return }
+        DispatchQueue.main.async { [weak self] in self?.call?.microphoneTaken(room) }
+    }
+
+    func room(_ room: Room, participant: RemoteParticipant?, didReceiveData data: Data, forTopic topic: String,
+              encryptionType _: EncryptionType) {
+        guard topic == "viv.line", participant?.kind == .agent, let line = String(data: data, encoding: .utf8) else { return }
+        DispatchQueue.main.async { [weak self] in self?.call?.told(line: line, by: room) }
     }
 
     // Preserve the SDK's serial order with participant attribute notifications.

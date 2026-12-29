@@ -45,25 +45,31 @@ WHOLE_KEPT = 2 * 86400     # a whole-text file no carried message names is remov
 
 def append(role: str, text: str, channel: str, call_id: str = "", files: list[dict] | None = None,
            heard: bool = False, item: str = "", file_offer: str = "", once: bool = False, at: float | None = None,
-           notice: bool = False, opener: bool = False, own: list[str] | None = None) -> int:
+           notice: bool = False, opener: bool = False, own: list[str] | None = None, note: dict | None = None,
+           reply: str = "", meant: list[dict] | None = None, beside: str = "") -> int:
     """One message into the log. Her replies are kept exactly as she wrote them, their outer spaces and line breaks too
     (literal text); his words and Worker results as they came, trimmed at their ends. The log is
     only ever appended to, so the row a message lands on is its one identity for her memory (every
     reader carries it, a change names it): returned, 0 when nothing was kept. heard: words only heard (Quiet,
     Listen), maybe not said to her, maybe someone else's: a summary says so. item: the live conversation's own id
-    of the message (its row is found by it). file_offer links a delivery receipt to an existing offer.
+    of the message (its row is found by it). beside: the page’s id for a file sent with that speech.
+    file_offer links a delivery receipt to an existing offer.
     at: the event's time when a call queues the write off its audio loop. notice: a notice of Light's shown to the
     person (who answers for her mind, and why), kept with its line and read back to her mind as a fact, not her words.
     opener: her line written on their return, the next call's hello until said or answered (brain/greeting.py shown).
     own: for a message that also holds words they passed on (forwarded, quoted): the pieces of it they said themself,
-    [] for none; the rest is content, never their order (core/life.own_now). None: all of it is theirs."""
+    [] for none; the rest is content, never their order (core/life.own_now). None: all of it is theirs.
+    meant: the older files of theirs it answers to, each with the row it came in: not sent with it, so never in files."""
     if not text or not text.strip() or role not in ("user", "assistant", "worker"):
         return 0
     line = (json.dumps({"t": time.time() if at is None else at, "role": role, "text": text if role == "assistant" else text.strip(),
                         # (exact: a rounded time could fall before a channel's last look and never reach it)
                         "channel": channel, "call_id": call_id,
-                        **({"files": files} if files else {}), **({"heard": True} if heard else {}),
-                        **({"item": item} if item else {}), **({"file_offer": file_offer} if file_offer else {}),
+                        **({"files": files} if files else {}), **({"meant": meant} if meant else {}), **({"heard": True} if heard else {}),
+                        **({"note": note} if note else {}),  # (a recording in this row, never a file offer)
+                        **({"reply": reply} if reply else {}),  # (the streamed answer, before LiveKit assigned the item)
+                        **({"item": item} if item else {}), **({"beside": beside} if beside else {}),
+                        **({"file_offer": file_offer} if file_offer else {}),
                         **({"notice": True} if notice else {}), **({"opener": True} if opener else {}),
                         **({"own": own} if own is not None else {})}) + "\n").encode()
     with closed_file(LOG, "ab") as f:  # (the user's words and their folder are private from creation, core/state.py)

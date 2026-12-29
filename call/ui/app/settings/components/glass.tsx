@@ -17,6 +17,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { cn } from '@/lib/shadcn/utils';
 import type { Where } from '../lib/api';
+import { useOnPhone } from './on-phone';
 import { useTyped } from './typed';
 
 // The page's small parts. Each is plain: a pane of glass, a choice between a few, a switch, a check, a mark.
@@ -434,6 +435,7 @@ export function Play({
 }) {
   const [on, setOn] = useState(false);
   const [waiting, setWaiting] = useState(false);
+  const phone = useOnPhone();
   const audio = useRef<HTMLAudioElement | null>(null);
   useEffect(() => () => audio.current?.pause(), []);
   const toggle = (e: React.MouseEvent) => {
@@ -443,7 +445,10 @@ export function Play({
       return;
     }
     playing?.pause();
-    const a = (audio.current ??= new Audio(`/samples/${sample}.wav${by ? `?by=${by}` : ''}`));
+    const url = phone
+      ? `/api/token/settings?sample=${encodeURIComponent(sample)}`
+      : `/samples/${sample}.wav${by ? `?by=${by}` : ''}`;
+    const a = (audio.current ??= new Audio(url));
     a.currentTime = 0;
     a.onended = a.onpause = () => {
       setOn(false);

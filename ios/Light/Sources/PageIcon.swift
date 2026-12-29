@@ -4,8 +4,8 @@ import SwiftUI
 /// The icons of the page's own bar, drawn from the same set's 24-point outlines (Lucide, ISC licence, as the page's:
 /// docs/dependencies.csv), so nothing changes shape when the native bar takes the page bar's place.
 enum PageIcon: Shape {
-    case settings, microphone, microphoneOff, speaker, speakerOff, waiting
-    case iphone, loudspeaker, headphones, car, elsewhere  // (where her voice plays)
+    case settings, microphone, microphoneOff, speaker, speakerOff, waiting, clip
+    case iphone, loudspeaker, headphones, car, elsewhere
 
     init(_ place: SoundOutput.Place) {
         self = switch place {
@@ -45,6 +45,14 @@ enum PageIcon: Shape {
             line(19, 7, 10, 7)
             p.addEllipse(in: CGRect(x: 14, y: 14, width: 6, height: 6))
             p.addEllipse(in: CGRect(x: 4, y: 4, width: 6, height: 6))
+        case .clip:
+            line(16, 6, 7.586, 14.586)
+            turn(9, 16, 2, 225, 45)
+            p.addLine(to: CGPoint(x: 18.829, y: 8.829))
+            turn(16, 6, 4, 45, -135)
+            p.addLine(to: CGPoint(x: 4.793, y: 11.723))
+            turn(9.035, 15.965, 6, 225, 45)
+            p.addLine(to: CGPoint(x: 21.657, y: 11.657))
         case .microphone:
             line(12, 19, 12, 22)
             line(19, 10, 19, 12)

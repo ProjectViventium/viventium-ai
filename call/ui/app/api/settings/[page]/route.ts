@@ -3,7 +3,7 @@ import { allowed, headers, settings } from '../carry';
 import { PAGES, changePage } from '../pages';
 
 // The pages of their own (Subconscious, Scheduling, Prompts): the same two calls, each answered by its own module
-// of the settings package (settings/subconscious.py, settings/scheduling.py, settings/prompts.py: shown, never changed).
+// of the settings package (settings/subconscious.py, settings/scheduling.py, settings/prompts.py).
 export const dynamic = 'force-dynamic';
 
 type Where = { params: Promise<{ page: string }> };

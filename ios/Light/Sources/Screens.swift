@@ -40,12 +40,13 @@ enum Look {
 
     /// Inter Tight, xPerfect.ai's own face (the page's too), at a weight on its variable axis: 450 for words, 560 for
     /// a control, 620 for a title. It follows the person's text size.
-    static func type(_ size: CGFloat, _ weight: CGFloat = 450) -> Font {
+    static func type(_ size: CGFloat, _ weight: CGFloat = 450, grows: Bool = true) -> Font {
         let face = UIFontDescriptor(fontAttributes: [
             .name: "InterTight-Regular",
             UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x7767_6874: weight],  // (wght)
         ])
-        return Font(UIFontMetrics.default.scaledFont(for: UIFont(descriptor: face, size: size)) as CTFont)
+        let font = UIFont(descriptor: face, size: size)
+        return Font((grows ? UIFontMetrics.default.scaledFont(for: font) : font) as CTFont)
     }
 
     /// Loaded once at launch from the app's own copy (SIL OFL, Fonts/InterTight-OFL.txt).
@@ -58,18 +59,21 @@ enum Look {
     }
 }
 
-/// A button as on the Mac's page: ivory with ink on it (the one thing to do), or a quieter tonal one. Pressed, it
+/// A button as on the Mac's page: ivory on graphite, ink on pearl, or a quieter tonal one. Pressed, it
 /// gives under the finger on the one spring. No outline.
 struct Pill: ButtonStyle {
     var main = true
+    @Environment(\.colorScheme) private var scheme
 
     func makeBody(configuration: Configuration) -> some View {
+        let dark = scheme == .dark
+        let surface = dark ? Look.surface : Look.ink.opacity(0.07)
         configuration.label
             .font(Look.type(main ? 17 : 15, main ? 620 : 560))
-            .foregroundStyle(main ? Look.ink : Look.text)
+            .foregroundStyle(main ? (dark ? Look.ink : Look.on) : (dark ? Look.text : Look.ink))
             .padding(.horizontal, main ? 30 : 22)
             .frame(minHeight: main ? 52 : 44)
-            .background(main ? Look.on : Look.surface, in: Capsule())
+            .background(main ? (dark ? Look.on : Look.ink) : surface, in: Capsule())
             .scaleEffect(configuration.isPressed ? 0.96 : 1)
             .opacity(configuration.isPressed ? 0.9 : 1)
             .animation(Look.spring, value: configuration.isPressed)
@@ -99,6 +103,8 @@ struct PhoneSettings: View {
     @State private var given = false  // (this opening of the sheet showed Light or Dark)
     @State private var microphone = access(.audio)
     @State private var camera = access(.video)
+    @State private var alone = false  // (its Mac has not answered for a while)
+    @State private var reviewUnsent = false
 
     private static func access(_ media: AVMediaType) -> String? {  // (said only when it is off)
         switch AVCaptureDevice.authorizationStatus(for: media) {
@@ -110,7 +116,7 @@ struct PhoneSettings: View {
 
     var body: some View {
         NavigationStack {
-            MacSettings(paired: paired, phone: controls)
+            MacSettings(paired: paired, alone: alone || paired.needsPair, phone: controls)
                 .background((scheme == .dark ? Look.page : Look.pearl).ignoresSafeArea())
                 .navigationTitle("Settings")
                 .navigationBarTitleDisplayMode(.inline)
@@ -119,12 +125,20 @@ struct PhoneSettings: View {
         }
         // (an open sheet never lets go of a scheme it was given: only then is System said to it as what the iPhone shows)
         .preferredColorScheme(appearance.scheme ?? (given ? behind : nil))
+        .phoneNotice(paired, visible: phase == .active)
+        .sheet(isPresented: $reviewUnsent) { UnsentMessages(words: paired.earlierWords) }
         .onChange(of: appearance, initial: true) { _, value in if value != .system { given = true } }
         .onChange(of: phase) { _, value in
             if value == .active {
                 microphone = Self.access(.audio)
                 camera = Self.access(.video)
             }
+        }
+        .task(id: paired.chatReady) {
+            alone = false
+            guard !paired.chatReady else { return }
+            try? await Task.sleep(until: paired.quietSince + .seconds(8))
+            alone = !Task.isCancelled
         }
     }
 
@@ -144,18 +158,37 @@ struct PhoneSettings: View {
                 }
             }
 
-            if [microphone, camera].contains(where: { $0 != nil }) {
+            // (without its Mac: another one, or this one set up anew. The chat's own page stands meanwhile, and has no way there)
+            if alone || paired.needsPair, !paired.calling {
+                Divider()
+                Button {
+                    let scan = { close(); paired.startScan() }
+                    if let page = paired.page { page.keepBox(then: scan) } else { scan() }
+                } label: {
+                    row("Scan a new code", "qrcode.viewfinder", ink)
+                }
+                .buttonStyle(.plain)
+            }
+            if !paired.earlierWords.isEmpty {
+                Button { reviewUnsent = true } label: { row("Unsent messages", "text.bubble", ink) }
+                    .buttonStyle(.plain)
+            }
+            if let policy = URL(string: "https://www.viventium.ai/privacy") {
+                Link(destination: policy) {
+                    row("Privacy", "hand.raised", ink)
+                }
+                .buttonStyle(.plain)
+            }
+            if microphone != nil || camera != nil || paired.localNetworkOff {
                 Divider()
                 VStack(alignment: .leading, spacing: 9) {
                     if let microphone { LabeledContent("Microphone", value: microphone) }
                     if let camera { LabeledContent("Camera", value: camera) }
+                    if paired.localNetworkOff { LabeledContent("Local Network", value: "Off") }
                     Button {
                         if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                     } label: {
-                        Label("Open iOS Settings", systemImage: "arrow.up.forward.app")
-                            .font(Look.type(16, 560))
-                            .frame(maxWidth: .infinity, minHeight: 44)
-                            .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15))
+                        row("Open iOS Settings", "arrow.up.forward.app", ink)
                     }
                     .buttonStyle(.plain)
                 }
@@ -167,6 +200,13 @@ struct PhoneSettings: View {
         .background(Color.white.opacity(dark ? 0.055 : 0.68), in: RoundedRectangle(cornerRadius: 24))
         .padding(.horizontal, 10)  // (as wide as the Mac's cards above it)
         .padding(.bottom, 16)
+    }
+
+    private func row(_ title: String, _ image: String, _ ink: Color) -> some View {
+        Label(title, systemImage: image)
+            .font(Look.type(16, 560))
+            .frame(maxWidth: .infinity, minHeight: 44)
+            .background(ink.opacity(0.06), in: RoundedRectangle(cornerRadius: 15))
     }
 
     private func choices<Choice: RawRepresentable & Hashable>(
@@ -270,6 +310,8 @@ struct ModeCapsule: View {
     let ready: Bool
     let settled: Bool
     let tap: (String) -> Void
+    var muted = false
+    var seen = true  // (false: it can be tapped where a picture shows it)
     let resting: (Bool) -> Bool  // (whether a mode cannot be pressed now, given whether it is the chosen one)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Namespace private var highlight
@@ -281,7 +323,7 @@ struct ModeCapsule: View {
                 Button { tap(item.id) } label: {
                     HStack(spacing: 4) {
                         if current && !ready { Waiting() }
-                        Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.5)
+                        if seen { Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.5) } else { Color.clear }
                     }
                     .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(current ? Look.chatGround : Look.chatInk)
@@ -289,7 +331,7 @@ struct ModeCapsule: View {
                         if current { Capsule(style: .circular).fill(Look.chatInk).matchedGeometryEffect(id: "mode", in: highlight) }
                     }
                     .overlay(alignment: .leading) {
-                        if place > 0 && !current && CallSession.modes[place - 1].id != selection {
+                        if seen && place > 0 && !current && CallSession.modes[place - 1].id != selection {
                             Look.chatLine.frame(width: 1, height: 16)
                         }
                     }
@@ -297,18 +339,76 @@ struct ModeCapsule: View {
                 }
                 .accessibilityIdentifier("voice-" + item.id)
                 .accessibilityLabel(item.name)
-                .accessibilityValue(current ? (ready ? "On" : "Connecting") : "Off")
+                .accessibilityValue(current ? (ready ? (muted ? "Muted" : "On") : "Connecting") : "Off")
                 .accessibilityHint(current ? "Tap again to turn off voice" : selection == nil ? "Start a voice call" : "Change voice mode")
                 .accessibilityAddTraits(current && ready ? [.isSelected] : [])
                 .disabled(resting(current))
             }
         }
         .padding(2)
-        .modifier(BarGlass())
+        .modifier(BarGlass(seen: seen))
         .frame(maxWidth: 252)
         .frame(maxWidth: .infinity)
         .animation(reduceMotion ? nil : Look.spring, value: selection)
         .animation(reduceMotion ? nil : Look.spring, value: settled)
+    }
+}
+
+/// The conversation's screen with nothing in it yet, until the page has drawn itself: no picture of last time fits (LastLook), or
+/// this is a paired iPhone's first opening after an update. Bar and message box stand where the page has them (its style sheet's
+/// measures), in the look chosen; a tap on a mode, Settings or the box is kept for the page (Paired.swift).
+struct FirstLook: View {
+    let paired: Paired
+    var seen = true  // (false: over the picture of last time, draw only the controls that can change)
+    private static var place: some View { Color.clear.frame(width: 44, height: 44).contentShape(Rectangle()) }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 4) {
+                Button(action: paired.tapSettings) {
+                    if seen { PageIcon.settings.shown } else { Self.place }
+                }
+                .accessibilityLabel("Settings")
+                Color.clear.frame(width: 44, height: 44)
+                ModeCapsule(selection: paired.tapped, ready: false, settled: false, tap: paired.tap,
+                            seen: seen || paired.tapped != nil) { _ in false }
+                Color.clear.frame(width: 44, height: 44)
+                Button(action: paired.tapSound) {
+                    (paired.chatMuted ? PageIcon.speakerOff : .speaker).shown
+                        .foregroundStyle(Look.chatSoft)
+                }
+                .background { if !seen { Circle().fill(Look.chatGround).frame(width: 30, height: 30) } }
+                .accessibilityLabel("Speaker")
+                .accessibilityValue(paired.chatMuted ? "Off" : "On")
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 58)
+            Spacer(minLength: 0)
+            HStack(spacing: 0) {
+                Button(action: paired.tapClip) {
+                    PageIcon.clip.drawn(16).frame(width: 44, height: 44).opacity(seen ? 1 : 0)
+                }
+                .accessibilityLabel("Attach files")
+                Button(action: paired.tapBox) {
+                    Text("What’s on your mind?").font(Look.type(16, grows: false)).foregroundStyle(Look.chatSoft)
+                        .lineLimit(1).padding(.leading, 8).opacity(seen ? 1 : 0)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                }
+                // A press on a picture must never start a recording or raise the keyboard.
+                Group {
+                    Image(systemName: "face.smiling").frame(width: 44, height: 44)
+                    PageIcon.microphone.drawn(16).foregroundStyle(Look.chatGround).frame(width: 44, height: 44)
+                        .background(Look.chatInk, in: Circle())
+                }
+                .opacity(seen ? 0.53 : 0).accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).frame(height: 58)
+            .modifier(BarGlass(round: 24, seen: seen))
+            .padding(.horizontal, 9).padding(.bottom, 9)
+        }
+        .buttonStyle(PagePress())
+        .foregroundStyle(Look.chatInk)
+        .background { if seen { Look.chatGround.ignoresSafeArea() } }
     }
 }
 
@@ -319,12 +419,7 @@ struct CallBar: View {
     @Environment(\.scenePhase) private var scene
 
     /// Nobody talks: each control presses the page's own (Shell.press) and shows what the page says of it.
-    private var rests: Bool {
-        switch call.phase {
-        case .idle, .failed: true
-        default: false
-        }
-    }
+    private var rests: Bool { call.rests }
 
     private var status: String {
         if let issue = call.modeIssue { return issue }
@@ -337,8 +432,9 @@ struct CallBar: View {
 
     private var modes: some View {
         ModeCapsule(selection: rests ? paired.bar?.waits : call.selection,
-                    ready: call.mediaReady && !call.mode.isEmpty && !call.changingMode, settled: call.mediaReady,
-                    tap: { mode in if rests { paired.page?.press(.mode(mode)) } else { call.tap(mode) } }) { current in
+                    ready: call.mediaReady && (call.micMuted || !call.mode.isEmpty) && !call.changingMode, settled: call.mediaReady,
+                    tap: { mode in if rests { paired.page?.press(.mode(mode)) } else { call.tap(mode) } },
+                    muted: !rests && call.micMuted) { current in
             rests ? !current && paired.bar?.pressable == false
                 : call.phase == .ending || (!current && (call.phase != .on || call.changingMode))
         }
@@ -368,7 +464,7 @@ struct CallBar: View {
                                 .background(Look.chatInk.opacity(call.heSpeaks && !call.micMuted ? 0.12 : 0), in: Circle())
                         }
                         .foregroundStyle(call.micMuted ? Look.chatSoft : Look.chatInk)
-                        .disabled(call.phase != .on)
+                        .disabled(call.phase == .ending)
                         .accessibilityIdentifier("Mute")
                         .accessibilityAddTraits(call.micMuted ? [.isSelected] : [])
                         .accessibilityLabel(call.micMuted ? "Unmute microphone" : "Mute microphone")
@@ -425,9 +521,13 @@ struct CallBar: View {
 /// What the bar's controls stand on: Apple's own glass from iOS 26 on, which takes its light from what lies under it and
 /// gives way under a finger; before it, the page's own capsule.
 private struct BarGlass: ViewModifier {
+    var round: CGFloat?  // (its corners; none: a capsule)
+    var seen = true
     func body(content: Content) -> some View {
-        if #available(iOS 26, *) {
-            content.glassEffect(.regular.interactive(), in: .capsule)
+        if !seen {
+            content
+        } else if #available(iOS 26, *) {
+            content.glassEffect(.regular.interactive(), in: round.map { AnyShape(RoundedRectangle(cornerRadius: $0)) } ?? AnyShape(Capsule()))
         } else {
             content.background { PageGlass() }
         }
@@ -528,15 +628,11 @@ struct PairScreen: View {
                     .buttonStyle(Pill())
                     .padding(.top, 22)
                 }
-                Spacer().frame(height: 52)
+                Spacer().frame(height: paired.canReturn ? 20 : 52)
             }
         }
         .preferredColorScheme(.dark)
         .onAppear(perform: standIn)
-        .task {
-            camera = await Camera.ask()
-            Nearby.shared.ask()  // (Local Network next, here on the first screen: a scan never waits on it)
-        }
         .onChange(of: phase) { _, now in if now == .active { camera = Camera.now() } }  // (back from Settings)
     }
 
@@ -591,13 +687,15 @@ enum Camera: Equatable {
         }
     }
 
-    /// The pairing screen asks for camera access before starting the scanner.
-    @MainActor static func ask() async -> Camera {
-        guard Scanner.works else { return .off }
-        if AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
+    /// Request each system choice once. Declining either still allows text chat.
+    @MainActor static func askAtSetup() async {
+        if Scanner.works && AVCaptureDevice.authorizationStatus(for: .video) == .notDetermined {
             _ = await AVCaptureDevice.requestAccess(for: .video)
         }
-        return now()
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        }
+        Nearby.shared.ask()
     }
 }
 
@@ -664,7 +762,7 @@ struct Scanner: UIViewControllerRepresentable {
             look(allItems)
             guard !done else { return }
             for item in items {
-                if case let .barcode(code) = item, let text = code.payloadStringValue, Address.origin(text) != nil {
+                if case let .barcode(code) = item, let text = code.payloadStringValue, PhoneLink.isScan(text) {
                     done = true
                     found(text, Self.box(item))
                     return

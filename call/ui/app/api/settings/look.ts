@@ -63,8 +63,11 @@ export async function seen(asked: URLSearchParams) {
   let now = held.last;
   const moved = !!now && changed(now);
   const stale = !afresh && moved && asked.has('now');
-  if (afresh || !now || (moved && !stale)) now = await look();
-  else if (stale || Date.now() - now.at > AGE) look().catch(() => undefined);
+  if (afresh || !now || (moved && !stale)) {
+    const before = held.asking;
+    now = await look();
+    if (before && changed(now)) now = await look(); // (one already under way can have read a file before it changed)
+  } else if (stale || Date.now() - now.at > AGE) look().catch(() => undefined);
   return {
     body: now.body,
     said: {

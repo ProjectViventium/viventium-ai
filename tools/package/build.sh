@@ -103,6 +103,7 @@ cat >"$app/Contents/Info.plist" <<EOF
   <key>NSDesktopFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent work on your Desktop, to help you pick up where you left off. What it reads here can go to the AI you connect.</string>
   <key>NSDownloadsFolderUsageDescription</key><string>Files you ask for can be saved here. Viventium AI also looks for recent notes and files, to know what you are working on. What it reads here can go to the AI you connect.</string>
   <key>NSMicrophoneUsageDescription</key><string>So you can talk with Viventium AI. It listens only while the microphone is on.</string>
+  <key>NSCameraUsageDescription</key><string>Record a video note to send in your conversation.</string>
   <key>ViventiumPackaged</key><true/>
   <key>ViventiumSource</key><string>$source</string>
 </dict></plist>
@@ -122,6 +123,10 @@ info.update(SUFeedURL=url, SUPublicEDKey=key, SUEnableAutomaticChecks=True,
             SUAutomaticallyUpdate=True, SUVerifyUpdateBeforeExtraction=True, SURequireSignedFeed=True)
 with open(sys.argv[1], 'wb') as f: plistlib.dump(info, f)
 PYLIST
+  if [[ "${VX_PUBLIC_UPDATE_COUNT:-}" == yes && "$VX_UPDATE_FEED" == https://www.viventium.ai/updates/appcast.xml &&
+        -z "${VX_SIGN_STANDIN:-}" && ( -n "$own" || "${VX_SIGN_IDENTITY:-}" == "Developer ID Application: "* ) ]]; then
+    plutil -insert ViventiumCountUpdates -bool YES "$app/Contents/Info.plist"
+  fi
 fi
 plutil -lint "$app/Contents/Info.plist"
 ln -s /Applications "$layout/Applications"
@@ -136,6 +141,7 @@ app_options=()
 # for the microphone only with its own (her voice in the menu bar: call/mac_voice.py, the app's child).
 calendar_entitlement='<key>com.apple.security.personal-information.calendars</key><true/>'
 microphone_entitlement='<key>com.apple.security.device.audio-input</key><true/>'
+camera_entitlement='<key>com.apple.security.device.camera</key><true/>'
 if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
   library=""
   if [ -n "$own" ]; then
@@ -146,7 +152,7 @@ if [ "$identity" != - ]; then sign_options=(--options runtime --timestamp)
   cat >"$tmp/app.entitlements" <<APP
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$library</dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$camera_entitlement$library</dict></plist>
 APP
   app_options=(--entitlements "$tmp/app.entitlements")
 elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
@@ -156,7 +162,7 @@ elif [ -n "${VX_SIGN_STANDIN:-}" ]; then
   cat >"$tmp/standin.entitlements" <<STANDIN
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$library</dict></plist>
+<plist version="1.0"><dict>$calendar_entitlement$microphone_entitlement$camera_entitlement$library</dict></plist>
 STANDIN
   app_options=(--entitlements "$tmp/standin.entitlements")
 fi

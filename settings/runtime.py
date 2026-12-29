@@ -18,6 +18,7 @@ import fcntl
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import stat
@@ -28,6 +29,7 @@ import threading
 import time
 import urllib.request
 from pathlib import Path
+from xml.parsers.expat import ExpatError
 
 from core.paths import data
 
@@ -475,13 +477,15 @@ def signing_in(name: str) -> bool:
 
 def recheck(plan: str) -> None:
     """A sign-in, sign-out or account change of this subscription made here: what was last found of it (signed in, who)
-    is asked again at the next look, never kept for the rest of its minute."""
+    is asked again at the next look, never kept for the rest of its minute. (That their own settings name a key is no
+    sign-in: it stays known, so the next look asks once, not twice.)"""
     with _cache_lock:
         for path, mine in ((_sign_ins(), lambda k: k == plan), (_identities(), lambda k: k.startswith(f"{plan}:"))):
             known = _kept(path)
             if any(mine(k) for k in known):
                 with contextlib.suppress(OSError):
-                    private_write(path, json.dumps({k: v for k, v in known.items() if not mine(k)}))
+                    private_write(path, json.dumps({k: {**v, "t": 0} if mine(k) else v for k, v in known.items()
+                                                    if not mine(k) or v.get("chat") is False}))
 
 
 def signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool:
@@ -543,29 +547,40 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
     again = patient and last.get("unavailable") or last.get("absent") and said_out  # (its program came since: nobody was asked)
     if not waiting and not again and name in known and 0 <= time.time() - known[name]["t"] < max_age:
         row = known[name]
+        if chat and row["ok"] and "chat" in row:
+            return row["chat"] is True
         if not chat or not row["ok"] or row.get("unavailable"):
             return row["ok"]
-        if "chat" in row:
-            return row["chat"] is True
-    eligible = True
+    # (her chat's part of the last answer stands until this look has one; None: never told. For a minute after its program
+    # named a key of theirs, a look asks only whether a plan is there beside it: one start, not two, every four seconds)
+    eligible, key = last.get("chat"), last.get("key", 0)
+    keyed = chat and 0 <= time.time() - key < 60
     ok, plan, unavailable, began = False, "", False, None
     if tool := install.tool_path(name):
         try:
             # (one that gave setup no answer in 4 s, on a slow or busy Mac, is waited for the next time as in every other look;
             # what an earlier day's look found of it says nothing about now)
             slow = last.get("unavailable") and 0 <= time.time() - last.get("t", 0) < 300
-            done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=4 if setup and not slow and not patient else PATIENT)
-            status = connection(name, done.returncode)
-            ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
-            plan = _plan_said(name, done.stdout) if ok else ""
-            if chat and ok:
-                try:
-                    auth = json.loads(done.stdout)
-                except (TypeError, ValueError):
-                    auth = None
-                eligible = (isinstance(auth, dict) and auth.get("loggedIn") is True
-                            and auth.get("authMethod") == "claude.ai")
-            began = getattr(done, "began", None)
+            wait = 4 if setup and not slow and not patient else PATIENT
+            if keyed:
+                ok, plan = True, last.get("plan", "")
+            else:
+                done = _tool_says(tool, spec["check"][1:], clean_env(), timeout=wait)
+                status = connection(name, done.returncode)
+                ok, unavailable = status == Connection.CONNECTED, status == Connection.UNAVAILABLE
+                plan = _plan_said(name, done.stdout) if ok else ""
+                began = getattr(done, "began", None)
+                if chat and ok:
+                    keyed = not _on_claude_plan(done.stdout)
+                    eligible, key = not keyed or eligible is True, time.time()
+            if keyed:  # (settings of theirs name a key or another provider for their own use of it: her chat reads none,
+                alone = _tool_says(tool, ["--setting-sources", "", *spec["check"][1:]], clean_env(), timeout=wait)  # brain/fastmind)
+                status = connection(name, alone.returncode)
+                on_plan = _on_claude_plan(alone.stdout)
+                if status == Connection.UNAVAILABLE or on_plan is None:
+                    unavailable = True
+                elif eligible := status == Connection.CONNECTED and on_plan:
+                    plan, began = _plan_said(name, alone.stdout), getattr(alone, "began", None)
         except (OSError, subprocess.TimeoutExpired):
             unavailable = True
     if ok and not unavailable:  # (its program said signed in: an older "sign in" mark on this Mac's own no longer holds,
@@ -584,14 +599,25 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
             known[name]["unavailable"] = True
         elif not tool:
             known[name]["absent"] = True
-        elif chat and ok:
-            known[name]["chat"] = eligible
+        if chat and ok and eligible is not None:
+            known[name].update({"chat": True} if eligible else {"chat": False, "key": key})
         private_write(_sign_ins(), json.dumps(known))
         if ok and waiting:  # (signed in: nothing is under way any more)
             stamps = _kept(_signing())
             stamps.pop(name, None)
             private_write(_signing(), json.dumps(stamps))
-    return ok and eligible
+    return ok and (not chat or eligible is not False)
+
+
+def _on_claude_plan(said: str) -> bool | None:
+    """Whether Claude Code's own answer names a plan's sign-in. None when it gave no readable status."""
+    try:
+        auth = json.loads(said)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(auth, dict) or not isinstance(auth.get("loggedIn"), bool):
+        return None
+    return auth["loggedIn"] and auth.get("authMethod") == "claude.ai"
 
 
 def sign_in_unavailable(name: str) -> bool:
@@ -958,6 +984,8 @@ def _chatgpt_status() -> dict:
         status = ({"state": "connected" if own_signed_in(sign_in.NEEDS) else "signed_out"} if OFFLINE
                   else sign_in.connection.status())
         registrations = [] if OFFLINE else sign_in.connection.registrations()
+    except sign_in.KeychainShut as error:
+        status, registrations = {"state": "keychain_locked", "code": error.status}, []
     except (OSError, ValueError, sign_in.SignInError):
         status, registrations = {"state": "unavailable"}, []
     health = status["state"]
@@ -1198,6 +1226,22 @@ def media_weights(model: str) -> bool:
 KEEPER_NOTE = Path.home() / "Library" / "Application Support" / "Viventium Light" / "keep.json"  # (tools/menubar/main.swift)
 
 
+COUNT_EXCLUDED = Path("/Library/Preferences/ai.viventium.no-update-count")
+
+
+def update_count() -> dict:
+    day = data("state/update-count", ROOT)
+    if BENCH or not day.is_file() or COUNT_EXCLUDED.exists():
+        return {}
+    try:  # (whether the installed app is a build that counts, by its own word: main.swift UpdateCount)
+        app = plistlib.loads((Path(read(data(".vx-app", ROOT)).strip()) / "Contents/Info.plist").read_bytes())
+    except (OSError, ValueError, ExpatError):
+        return {}
+    if app.get("ViventiumCountUpdates") is not True:
+        return {}
+    return {"update_count": not day.with_suffix(".off").exists()}
+
+
 def system() -> dict:
     """The menu bar and starting with this Mac; and whether macOS is letting the keeper read this folder (it asks
     once when the folder is in Documents, Desktop or Downloads; until you allow it, nothing starts by itself)."""
@@ -1214,7 +1258,7 @@ def system() -> dict:
             blocked = False
     from core.updates import status
     return {"login": login, "menubar": "menubar: on" in menubar.stdout, "blocked": login and blocked,
-            "refused": refused(), "update": status(ROOT)}
+            "refused": refused(), "update": status(ROOT), **update_count()}
 
 
 # What macOS asks for this app at setup (tools/menubar/main.swift): the folders, then your calendar.
@@ -1266,6 +1310,14 @@ def set_system(name: str, on: bool) -> str:
     if BENCH:
         return ("This is the test bench. It never changes this Mac's menu bar, what starts with this Mac or the app, "
                 "so nothing changed.")
+    if name == "update_count":
+        if type(on) is not bool or not update_count():
+            return "Daily update counts are unavailable."
+        try:
+            write(data("state/update-count.off", ROOT), "" if on else "off\n")
+        except OSError:
+            return "Viventium AI could not change daily update counts."
+        return ""
     command = {"login": "autostart", "menubar": "menubar"}[name]
     if ran(f"{command} {'on' if on else 'off'}", vx(command, "on" if on else "off", timeout=120)):
         return ""

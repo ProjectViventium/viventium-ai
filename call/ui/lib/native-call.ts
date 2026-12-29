@@ -11,13 +11,17 @@ declare global {
   interface Window {
     vivCallActive?: boolean;
     vivInlineVoice?: boolean;
+    vivNoteCamera?: boolean; // A second, camera-only request is allowed during this note.
+    vivFeedback?: (kind: 'selection' | 'snap') => void;
     vivTapped?: { mode: string; left?: number };
     vivDraft?: boolean;
     vivHolds?: boolean; // of that draft, what a page made anew would not have
     vivWake?: () => void;
     vivChatMuted?: boolean;
+    vivSetChatMuted?: (muted: boolean) => void;
     vivSheet?: boolean;
     vivLast?: Said[]; // the last lines of the conversation, from the app (components/app/earlier.ts)
+    vivMac?: string; // The same root fingerprint at both addresses of the paired Mac.
     vivUnsent?: Left[]; // what they sent and she does not have yet (lib/outbox.ts)
     vivKeeps?: boolean; // the app gives what waits, and the words in the box, to the page that comes next
     vivStarts?: boolean; // the app opened this window as it began to start her: she comes to this page by herself
@@ -37,24 +41,37 @@ export type Said = {
   role: 'user' | 'assistant';
   turn?: string;
   text: string;
+  edit?: string | null; // null keeps the Edited label after the revision leaves the edit window
+  editSince?: number; // oldest time in the full record when only the newest lines were sent
+  note?: {
+    id: string;
+    kind: 'voice' | 'video' | 'gif';
+    type: string;
+    retime?: true;
+    credit?: string;
+    title?: string;
+  };
+  preparing?: 'voice' | 'video';
+  noteError?: string;
   gone?: (Pick<Said, 't' | 'role' | 'turn'> & { text?: string })[]; // on the first: what was forgotten (core/last_lines.py told)
   elsewhere?: boolean; // (said in another window or on Telegram, not in this page's room: core/last_lines.py told)
   interrupted?: boolean;
   spoken?: boolean; // (theirs, said aloud: lib/one-bubble.ts)
   said?: string; // (theirs, said aloud with files beside: the turn that the page's own line of those files names)
-  files?: { name: string; type: string; bytes: number }[];
+  files?: { name: string; type: string; bytes: number; gif?: string; photo?: string }[];
 };
 
 // Audio routing hint for the local paired page. Never an authority to join a room.
 export const NATIVE_AUDIO = 'viv.native-audio.v1';
 export const LEG_OF = 'viv.leg_of'; // (call/agent.py LEG_OF; app/api/token/route.ts)
 
-type Bridge<Message = unknown> = { postMessage: (message: Message) => void };
+type Bridge<Message = unknown> = { postMessage: (message: Message) => void | Promise<boolean> };
 type CallBridge = Bridge<{ serverUrl: string; token: string; mode: string; inline?: true }>;
 type PairBridge = Bridge<
   | 'retry'
   | 'scan'
   | 'lost'
+  | 'unpaired'
   | 'joined'
   | 'apart'
   | 'muteChat'
@@ -63,6 +80,8 @@ type PairBridge = Bridge<
   | ThreadPosition
   | { glass: string }
   | { box: number[] }
+  | { voices: number[][] }
+  | { soulMenu: string; center: number; diameter: number }
   | { said: string }
   | { unsent: string }
 >;
@@ -85,7 +104,7 @@ export function nativePair(where: unknown = globalThis): PairBridge | null {
 // line with one its words are kept and what it was called, and they go back into the box (left), never to her alone.
 const UNSENT = 'viventium.unsent';
 // (the bridge both windows of the Mac's app carry, as in lib/start-call.ts; said here again, for this file runs as it is in Node too)
-const macWindow = () => {
+export const macWindow = () => {
   const host = globalThis as { webkit?: { messageHandlers?: { appearance?: Partial<Bridge> } } };
   return typeof host.webkit?.messageHandlers?.appearance?.postMessage === 'function';
 };
@@ -96,34 +115,60 @@ const inWindow = () => {
     return [];
   }
 };
-export type Left = Pick<Unsent, 'key' | 'text' | 'at' | 'later'> & { names?: string[] };
+export type Left = Pick<Unsent, 'key' | 'text' | 'at' | 'later' | 'note' | 'failed'> & {
+  origin?: string; // Only the phone mirror needs to distinguish a stale local entry.
+  names?: string[];
+  edit?: {
+    turn: string;
+    revision: string;
+    was?: number;
+    conflict?: string | null;
+    replacement: string;
+  };
+};
 const kept = (): Left[] => {
   const lines = nativePair() ? window.vivUnsent : macWindow() && inWindow();
   return Array.isArray(lines) ? lines : [];
 };
 export const unsentBefore = (): Unsent[] =>
   kept()
-    .filter((line) => !line.names)
-    .map((line) => ({ ...line, files: [] }));
+    .filter((line) => !line.names && !line.note)
+    .map((line) => ({ ...line, files: [], saved: true }));
+export const notesBefore = () =>
+  kept()
+    .filter((line) => line.note)
+    .map((line) => (nativePair() ? line : { ...line, origin: window.location.origin }));
 export const leftBefore = () => kept().filter((line) => line.names);
-export function keepUnsent(lines: Unsent[], left: Left[] = []) {
+export async function keepUnsent(lines: Unsent[], left: Left[] = [], mirror: Left[] = []) {
+  const phone = nativePair();
   const unsent = JSON.stringify([
     ...left,
+    ...mirror,
     ...lines
-      .filter((line) => !line.files.length || !line.working) // (she has all of one she is at)
-      .map(({ key, text, at, later, files }) => ({
+      .filter((line) =>
+        line.note
+          ? line.saved && !line.otherMac && (phone || line.failed)
+          : !line.files.length || !line.working
+      )
+      .map(({ key, text, at, later, files, note, failed }) => ({
         key,
         text,
         at,
         ...(later ? { later } : {}),
-        ...(files.length ? { names: files.map((file) => file.name) } : {}),
+        ...(note
+          ? { note, failed, origin: globalThis.window?.location?.origin }
+          : files.length
+            ? { names: files.map((file) => file.name) }
+            : {}),
       })),
   ]);
-  nativePair()?.postMessage({ unsent });
   try {
+    // Older apps post without a reply.
+    if (phone) return (await phone.postMessage({ unsent })) !== false;
     if (macWindow()) window.localStorage.setItem(UNSENT, unsent);
+    return true;
   } catch {
-    /* (no room there: they wait in the open page only) */
+    return false;
   }
 }
 
@@ -271,7 +316,8 @@ export async function handOff(
     if (cancel?.aborted) return '';
     const pairing = nativePair();
     if (!pairing) return 'Could not reach your Mac. Check your connection and try again.';
-    if (window.vivDraft) return 'Could not reach your Mac. Your draft is still here.';
+    if (window.vivHolds ?? window.vivDraft)
+      return 'Could not reach your Mac. Your draft is still here.';
     if (!window.vivStays) pairing.postMessage('lost');
     return 'Could not reach your Mac. Viventium AI is reconnecting.';
   };
@@ -285,7 +331,8 @@ export async function handOff(
         leg: { room: page.room, identity: page.identity, ...(inline ? { mode } : {}) },
       }),
       cache: 'no-store',
-      signal: cancel && timeout ? AbortSignal.any([cancel, timeout]) : (cancel ?? timeout),
+      signal:
+        cancel && timeout ? (AbortSignal.any?.([cancel, timeout]) ?? timeout) : (cancel ?? timeout), // (not there before iOS 17.4)
     });
     if (reply.status === 502 || reply.status === 504) return lost();
     if (reply.ok) said = await reply.json().catch(() => null);

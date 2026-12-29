@@ -42,11 +42,22 @@ export function useSettings(phone = false, offline = false, covered = false) {
   useLayoutEffect(() => {
     if (!phone) return;
     const kept = recallHere<Settings>(); // (one kept before a phone had the accounts whole is not drawn)
-    setSettings((had) => had ?? (kept?.accounts.every((a) => a.companion) ? kept : null)); // (before the first picture)
+    if (
+      kept?.parts &&
+      kept.choices &&
+      (['listen', 'talk', 'mind', 'manager', 'hands'] as const).every(
+        (part) => Array.isArray(kept.parts[part]?.options) && kept.choices[part]
+      ) &&
+      Array.isArray(kept.profiles) &&
+      Array.isArray(kept.accounts) &&
+      kept.accounts.every((a) => a?.companion)
+    ) {
+      setSettings((had) => had ?? kept);
+    }
   }, [phone]);
   useEffect(() => {
-    remember('settings', settings);
     if (phone && settings) keepHere(settings);
+    remember('settings', settings);
   }, [phone, settings]);
 
   const say = useCallback((text: string) => {

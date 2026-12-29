@@ -6,7 +6,7 @@ import { useSessionContext } from '@livekit/components-react';
 import { useConversationDraft } from '@/components/app/conversation-draft';
 import { HEARING_COMES, useHearing } from '@/components/app/mind-line';
 import { HELLO_ASKED, answerAloud, helloOver, inFront } from '@/lib/first-hello';
-import { LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
+import { ACCOUNTS_MOVED, LOOK_AGAIN, type Live, MICROPHONE_FAILED, liveAsk } from '@/lib/live';
 import {
   cameOnByItself,
   choseMicrophone,
@@ -29,9 +29,9 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
   mode.current = onMode;
   const showing = useRef(shown);
   showing.current = shown;
-  const { message, files, isSending } = useConversationDraft();
+  const { writing, files, isSending } = useConversationDraft();
   const draft = useRef(false); // (they are typing: words or files not sent yet)
-  draft.current = Boolean(message || files.length || isSending);
+  draft.current = Boolean(writing || files.length || isSending);
   useEffect(() => {
     if (!room) return;
     const look = () => window.dispatchEvent(new Event(LOOK_AGAIN));
@@ -64,6 +64,7 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
             if (pageModes.shows(at)) mode.current(id); // (never one older than this page's own last choice)
           },
           look,
+          accounts: () => window.dispatchEvent(new Event(ACCOUNTS_MOVED)),
         });
       } catch {
         // (a message that is not one of these is left alone)
@@ -71,12 +72,15 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
     });
     // (her very first hello was said: Talk goes on by itself for the answer, once: lib/first-hello.ts)
     const me = room.localParticipant;
+    let here = true;
     // (beside the conversation, in Settings, nobody sees it go on: it waits for them there as for her hearing on its way)
     const hears = () => (window.location.pathname === '/' ? blocked.current : HEARING_COMES);
     room.registerRpcMethod('viv.hello', () => {
       window.dispatchEvent(new Event(HELLO_ASKED));
       return answerAloud({
         free: () =>
+          here &&
+          !isAway() &&
           showing.current === 'talk' &&
           !me.isMicrophoneEnabled &&
           !choseMicrophone(me) &&
@@ -86,7 +90,7 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
           !window.vivSheet,
         hearing: hears,
         loads: () => hears() === HEARING_COMES,
-        front: (still, wait) => inFront(window, still, wait),
+        front: (still, wait, busyUntil) => inFront(window, still, wait, busyUntil),
         on: async () => {
           wishMicrophone(me, true);
           try {
@@ -101,6 +105,7 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
       }).finally(helloOver);
     });
     return () => {
+      here = false;
       room.unregisterRpcMethod('viv.hello');
       room.off(RoomEvent.ParticipantAttributesChanged, there);
       room.unregisterTextStreamHandler('viv.live');

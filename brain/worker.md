@@ -29,6 +29,10 @@ what stays only in a summary elsewhere, or in what you hand back, is likely to b
 
 ## This job's Worker
 Worker {worker}, with full use of this Mac: the shell and files anywhere, apps, a browser and the web.
+For /name anywhere in the request, use that skill. One that is not among your own belongs to another of their
+AIs: read its SKILL.md under skills or plugins in {home}/.claude, .codex, .agents or .grok, or in {life}/Skills,
+and follow it as far as your tools go. Only one found nowhere is unavailable. For @Computer, use this
+Mac through your own computer use tools. @App or @website means the app or site they named.
 When this job was handed off it was: {now}
 Go by that for today and tomorrow: no command is needed only to learn the date or the time zone.
 The user's own home folder is {home}. Your HOME is a private Worker home, so reach their files by full

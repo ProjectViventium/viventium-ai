@@ -1,0 +1,105 @@
+/* Keep the picker clear of the whole face. In a narrow window use the space below it. */
+.vx-stage:has(.vx-soul-options) {
+  z-index: 20;
+}
+.vx-actions.vx-soul-options {
+  position: absolute;
+  top: calc(50% + var(--face-side) / 2 + 10px);
+  left: 50%;
+  translate: -50% 0;
+  transform-origin: center top;
+  width: min(296px, 100%);
+  max-width: none;
+  padding: 14px 8px 6px;
+}
+@container (min-width: calc(640px + clamp(260px, 51vh, 520px))) {
+  .vx-actions.vx-soul-options {
+    left: calc(50% + var(--face-side) / 2 + 12px);
+    top: max(50%, 84px);
+    translate: 0 -50%;
+    transform-origin: left center;
+  }
+}
+.vx-soul-options header,
+.vx-soul-options a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.vx-soul-options header {
+  padding-inline: 12px;
+}
+.vx-soul-options header span {
+  font-size: 14px;
+  text-transform: capitalize;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.vx-soul-options :is(header span, svg) {
+  color: var(--chat-soft);
+}
+.vx-soul-options [role='radiogroup'] {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  margin: 12px 4px;
+  padding: 3px;
+  border-radius: 13px;
+  background: var(--chat-hover);
+}
+.vx-soul-options label {
+  position: relative;
+  cursor: pointer;
+  text-align: center;
+  font-size: 13px;
+  line-height: 30px;
+  font-weight: 510;
+  border-radius: 10px;
+}
+.vx-soul-options input {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  translate: 0 -50%;
+  width: 100%;
+  height: 44px;
+  opacity: 0;
+  cursor: pointer;
+}
+.vx-soul-options label:hover {
+  background: var(--chat-hover);
+}
+.vx-soul-options label:has(:checked) {
+  color: var(--chat-ground);
+  background: var(--chat-ink);
+}
+.vx-soul-options label:has(:focus-visible) {
+  box-shadow: 0 0 0 2px var(--chat-edge-focus);
+}
+.vx-soul-options hr {
+  border: 0;
+  margin: 0 8px 4px;
+  height: 1px;
+  background: var(--chat-line);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-soul-options {
+    animation: vx-soul-open 140ms cubic-bezier(0.16, 1, 0.3, 1);
+  }
+  @keyframes vx-soul-open {
+    from {
+      opacity: 0;
+      scale: 0.96;
+    }
+  }
+  .vx-soul-options label {
+    transition:
+      background 140ms,
+      color 140ms,
+      scale 140ms;
+  }
+  .vx-soul-options label:active {
+    scale: 0.96;
+  }
+}

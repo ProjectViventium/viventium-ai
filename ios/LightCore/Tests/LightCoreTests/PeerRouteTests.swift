@@ -7,6 +7,19 @@ final class PeerRouteTests: XCTestCase {
     private let pin = Data(0..<32)
     private let home = URL(string: "https://desk.local:4543")!
 
+    func testDirectRescanKeepsOnlyTheSameIdlePinnedMacBeforeEnrollment() throws {
+        let account = try XCTUnwrap(CompanionRelay.account(origin: home, pin: pin))
+        let page = PeerRoute.DirectPage(account: account)
+        XCTAssertTrue(page.matches(account, awaitingEnrollment: true, idle: true))
+        XCTAssertFalse(page.matches(account, awaitingEnrollment: false, idle: true))
+        XCTAssertFalse(page.matches(account, awaitingEnrollment: true, idle: false))
+        for (origin, root) in [(home, Data(count: 32)), (URL(string: "https://other.local:4543")!, pin),
+                               (URL(string: "https://desk.local:4544")!, pin)] {
+            let other = try XCTUnwrap(CompanionRelay.account(origin: origin, pin: root))
+            XCTAssertFalse(page.matches(other, awaitingEnrollment: true, idle: true))
+        }
+    }
+
     func testRefusedListenerCanStartInsideWindowButRetriesStayBounded() {
         let now = DispatchTime.now()
         let window = PeerRoute.ProbeWindow(start: now)

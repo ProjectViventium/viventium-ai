@@ -21,8 +21,9 @@ import { OLD, chosenSince, recall, remember, settle, tell, toldAt } from '../lib
 // (app/api/token/settings). On the Mac each is a page with its address, as ever.
 // offline: its Mac does not answer. covered: another page stands over this one, which rests until it is seen again.
 type Here = {
-  go: (page: string) => void;
+  go: (page: string, from: HTMLElement) => void;
   back: () => void;
+  warn: (why: string) => void;
   from: string;
   offline: boolean;
   covered: boolean;
@@ -55,14 +56,37 @@ export function OnPhone({
   children: (covered: boolean) => ReactNode; // covered: a page of its own stands in its place
 }) {
   const [open, setOpen] = useState<string[]>([]); // the pages opened one from another, the last on top
-  const at = useRef<number[]>([]); // where each was left
+  const [warning, warn] = useState('');
+  useEffect(() => {
+    if (!warning) return;
+    const timer = setTimeout(() => warn(''), 7000);
+    return () => clearTimeout(timer);
+  }, [warning]);
+  const deep = useRef(0);
+  const at = useRef<{ from: HTMLElement; top: number; scroll: number }[]>([]); // where each was left
   const want = useRef(''); // the page asked for last: one that comes late never opens over another
+  const face = useRef(false);
+  useEffect(() => {
+    const show = () => {
+      want.current = '';
+      face.current = true;
+      setOpen([]);
+    };
+    window.addEventListener('viv:choose-soulface', show);
+    return () => window.removeEventListener('viv:choose-soulface', show);
+  }, []);
   const lost = useRef(offline); // (as it is when a page has come, not when it was asked for)
   useEffect(() => {
     lost.current = offline;
     if (!offline) settle();
   }, [offline]);
-  const go = useCallback(async (page: string) => {
+  const go = useCallback(async (page: string, from: HTMLElement) => {
+    // Save the actual row when tapped. A scroll event may still be queued and an earlier card can resize.
+    at.current[deep.current] = {
+      from,
+      top: from.getBoundingClientRect().top,
+      scroll: window.scrollY,
+    };
     want.current = page;
     const it = await get(page).catch(() => null);
     if (want.current !== page) return;
@@ -74,23 +98,26 @@ export function OnPhone({
     want.current = '';
     setOpen((had) => had.slice(0, -1));
   }, []);
-  const deep = useRef(0);
   useLayoutEffect(() => {
-    window.scrollTo(0, open.length < deep.current ? (at.current[open.length] ?? 0) : 0);
+    const left = open.length < deep.current ? at.current[open.length] : undefined;
+    const back = left?.from.isConnected
+      ? window.scrollY + left.from.getBoundingClientRect().top - left.top
+      : (left?.scroll ?? 0);
+    const target = face.current && document.getElementById('personality');
+    face.current = false;
+    if (target) target.scrollIntoView({ block: 'start', behavior: 'instant' });
+    else window.scrollTo({ top: back, behavior: 'instant' });
+    at.current.length = open.length;
     deep.current = open.length;
     // (the iPhone's own controls stand below the settings, never below a page of its own: its app reads the title)
     const part = PAGES[open[open.length - 1]]?.name;
     document.title = part ? `Settings · ${part}` : 'Viventium AI';
   }, [open]);
-  useEffect(() => {
-    const left = () => (at.current[deep.current] = window.scrollY);
-    window.addEventListener('scroll', left, { passive: true });
-    return () => window.removeEventListener('scroll', left);
-  }, []);
   // (each page is told of itself: whether another stands over it, and where its way back leads)
   const here = (n: number): Here => ({
     go,
     back,
+    warn,
     from: PAGES[open[n - 1]]?.name ?? 'Settings',
     offline,
     covered: n < open.length - 1,
@@ -111,6 +138,11 @@ export function OnPhone({
           </Phone.Provider>
         );
       })}
+      {warning && (
+        <div className="vs-toast" data-tone="warn" role="alert">
+          {warning}
+        </div>
+      )}
     </>
   );
 }
@@ -155,7 +187,7 @@ export function To({
 }) {
   const phone = useOnPhone();
   return phone ? (
-    <button type="button" className={className} onClick={() => phone.go(page)}>
+    <button type="button" className={className} onClick={(e) => phone.go(page, e.currentTarget)}>
       {children}
     </button>
   ) : (

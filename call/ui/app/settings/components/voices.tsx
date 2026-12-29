@@ -1,13 +1,10 @@
 'use client';
 
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Check as CheckIcon, ChevronDown } from 'lucide-react';
-import type { GrokVoice, Option } from '../lib/api';
+import type { Option, VoiceChoice } from '../lib/api';
 import { Expand, Play, useChoiceKeys } from './glass';
 import './voices.css';
-
-// Grok has more voices than Eve. Its row stays one row: the name in it opens the others in place, each to hear and to
-// pick. xAI's own list (core/grok_voices.py): the few it names for an assistant first, the rest behind More choices.
 
 export const voiceOf = (option: Option) => option.voices?.find((v) => v.id === option.voice);
 
@@ -60,12 +57,15 @@ export function Voices({
   onPick: (voice: string) => void;
 }) {
   const [more, setMore] = useState(false);
+  useEffect(() => {
+    if (!few) setMore(false);
+  }, [few]);
   const keys = useChoiceKeys<HTMLDivElement>();
   const rest = useId();
   const all = option.voices ?? [];
-  const mine = (voice: GrokVoice) => `${option.id}/${voice.id}`; // (apart from its row's own button)
+  const mine = (voice: VoiceChoice) => `${option.id}/${voice.id}`; // (apart from its row's own button)
   const mute = all.find((v) => mine(v) === silent);
-  const one = (voice: GrokVoice) => {
+  const one = (voice: VoiceChoice) => {
     const picked = on && voice.id === option.voice;
     return (
       <div key={voice.id} className="vs-voice">
@@ -83,7 +83,7 @@ export function Voices({
           aria-checked={picked}
           aria-label={voice.name}
           className="vs-voice-pick"
-          onClick={() => !picked && onPick(voice.id)}
+          onClick={() => (!picked || voice.failed) && onPick(voice.id)}
         >
           <span>
             <span className="vs-name">{voice.name}</span>
@@ -94,7 +94,8 @@ export function Voices({
       </div>
     );
   };
-  const later = all.filter((v) => !few?.includes(v.id));
+  const others = all.filter((v) => !few?.includes(v.id));
+  const later = [...others.filter((v) => !v.character), ...others.filter((v) => v.character)];
   return (
     <div className="vs-voices" onClick={(e) => e.stopPropagation()}>
       <Expand open={!!few}>

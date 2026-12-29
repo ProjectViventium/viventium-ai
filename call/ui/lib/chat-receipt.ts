@@ -1,6 +1,7 @@
 import type { LocalParticipant, Room } from 'livekit-client';
 import { ParticipantKind } from 'livekit-client';
 import type { ReceivedMessage } from '@livekit/components-react';
+import type { Left } from './native-call';
 import type { Unsent } from './outbox';
 
 /** Whether her program in this room says when a line is hers (viv.chat.saved). */
@@ -22,6 +23,7 @@ export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
     from: me,
     attributes: {
       'viv.turn': line.key,
+      ...(line.note && { 'viv.note': line.note }),
       [working ? (line.stopped ? 'viv.stopped' : 'viv.working') : 'viv.unsent']: '1',
       ...(line.later && { 'viv.later': '1' }), // (she is not at it, and nothing she says now is about it)
     },
@@ -39,9 +41,10 @@ export function confirmed(
 ): ReceivedMessage[] {
   const seen = new Set([...earlier.map((m) => m.id), ...waiting.map((line) => line.key)]);
   return messages.flatMap((m) => {
-    const key = m.from?.isLocal && m.attributes?.['viv.turn'];
+    const key = m.attributes?.['viv.turn'];
     if (!key) return [m];
     if (seen.has(key)) return [];
+    if (!m.from?.isLocal) return [m]; // a reply still streaming can have several parts
     seen.add(key);
     return [{ ...m, id: key }];
   });
@@ -70,4 +73,55 @@ export function inPlace(
     if (from >= 0 && to > from) out.splice(to, 0, ...out.splice(from, 1));
   }
   return out;
+}
+
+/** A saved or withdrawn turn is also a receipt. Project it before appending local files, even
+ * in the render before the outbox hears about it. */
+export function chatMessages(
+  received: ReceivedMessage[],
+  earlier: ReceivedMessage[],
+  known: ReceivedMessage[],
+  withdrawn: ReadonlyMap<string, string | null> | undefined,
+  unsent: Unsent[],
+  me: LocalParticipant,
+  behind: Map<string, string>,
+  awaitingEcho: Set<string>,
+  other: Left[] = []
+) {
+  const saved: string[] = [];
+  const waiting = unsent.filter(({ key }) => {
+    if (!withdrawn?.has(key) && !known.some((line) => line.id === key)) return true;
+    saved.push(key);
+    awaitingEcho.add(key);
+    return false;
+  });
+  const delivered = inPlace(confirmed(received, earlier, waiting), behind);
+  // If the upload has not returned, use the saved row until the local echo takes its place.
+  for (const key of awaitingEcho) {
+    const row = known.find((line) => line.id === key);
+    if (
+      !row ||
+      withdrawn?.get(key) === null ||
+      earlier.some((line) => line.id === key) ||
+      delivered.some((line) => line.id === key)
+    )
+      awaitingEcho.delete(key);
+    else delivered.push(row);
+  }
+  standing(behind, delivered.at(-1)?.id, waiting);
+  // A hint from the phone is never a waiting line or a receipt.
+  const hints = other
+    .filter(({ key }) => !withdrawn?.has(key) && !known.some((row) => row.id === key))
+    .map(({ key, note, at, failed }) => ({
+      id: key,
+      type: 'chatMessage' as const,
+      timestamp: at,
+      message: '',
+      from: me,
+      attributes: { 'viv.elsewhere': '1' },
+      noteError: `${note === 'video' ? 'Video' : 'Voice'} note kept. ${failed ? 'Tap Retry' : 'It sends'} once you are back on the connection you recorded it on.`,
+    }));
+  // (a note kept for another Mac belongs to that conversation: here it is named beside the box alone)
+  const here = waiting.filter((line) => !line.otherMac).map((line) => asSent(line, me));
+  return { messages: [...delivered, ...hints, ...here], saved };
 }

@@ -14,14 +14,13 @@ export const SAY = {
   waiting: 'You can type already.',
   starting: 'Viventium AI is still getting ready.',
   unpaired: 'Pair again. Copy your draft and remove attachments before clearing it to continue.',
-  // (the app keeps what was sent and what stands in the box, for the same Mac; of a file only its name)
-  unpairedKept: 'Pair this iPhone again in Settings. What you wrote is kept.',
+  unpairedKept: 'Pair this iPhone again in Settings.',
   refused: 'This device could not join yet.',
   full: 'Viventium AI has as many conversations open as this Mac takes at once. Close one you no longer use; this one opens by itself.',
   failed: 'Viventium AI could not be reached yet. Trying again.',
   again: 'Viventium AI could not join. Trying again…',
   lost: 'Viventium AI could not answer. Try now, or open Settings.',
-  away: 'Your Mac is not answering. What you write is kept and goes to it by itself.',
+  away: 'Your Mac is not answering. What you send waits here and goes to it by itself.',
   // (an iPhone app that does not keep the words itself: they wait in the open page alone)
   awayOpen: 'Your Mac is not answering. What you write goes to it by itself while this stays open.',
   updating: 'Viventium AI is updating and comes back by itself.',

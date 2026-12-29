@@ -19,6 +19,7 @@ struct Field: View {
     var calm = false
     var window: CGRect?
     var interactive = false
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var born = Date()
     @State private var found: Date?
@@ -126,7 +127,9 @@ struct Field: View {
         let burst = max(0, 1 - since / 1.6)  // (the ripple from a found code, gone in 1.6 s)
         let ping = calm ? (t.truncatingRemainder(dividingBy: 2.6)) / 2.6 : 0  // (0 to 1: the listening ring's age)
 
-        let sea = Color(red: 0.32, green: 0.94, blue: 0.85)
+        // The scanner always draws light over the lens. On pearl the same ripples need ink.
+        let pearl = calm && scheme == .light
+        let sea = pearl ? Color(red: 0.08, green: 0.49, blue: 0.44) : Color(red: 0.32, green: 0.94, blue: 0.85)
         let ice = Color(red: 0.55, green: 0.81, blue: 1)
         let amplitude = ripple?.intensity(at: now, duration: 1.1) ?? 0
         let radius = (1 - amplitude) * min(480, wide * 0.56)
@@ -267,7 +270,7 @@ struct Field: View {
                 dots[level].addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
             }
         }
-        context.blendMode = .plusLighter
+        context.blendMode = pearl ? .normal : .plusLighter
         if calm {  // (her glow in the middle, breathing)
             let r = wide * (interactive ? 0.30 : 0.24) * (1 + 0.06 * sin(t * 1.6))
             let colors: [Color] = interactive
@@ -301,21 +304,19 @@ struct Field: View {
         }
         for level in 1 ..< Self.steps {
             let strength = Double(level) / Double(Self.steps - 1)
-            context.stroke(lines[level], with: .color(Look.text.opacity(0.04 + 0.24 * strength)), lineWidth: 0.6)
-            context.fill(dots[level], with: .color(Look.on.opacity(0.14 + 0.72 * strength)))
+            context.stroke(lines[level], with: .color((pearl ? Look.ink : Look.text).opacity(0.04 + 0.24 * strength)), lineWidth: 0.6)
+            context.fill(dots[level], with: .color((pearl ? Look.ink : Look.on).opacity(0.14 + 0.72 * strength)))
         }
     }
 }
 
-/// While connecting after a scan or launch, show the mark in the field's glow instead of a blank screen, and the page's
-/// three modes in their own place: a tap on one counts at once and starts when the page is there. An ordinary connect
-/// says nothing; a wait that has become one is said. If the Mac is unreachable, show the connection state and possible
-/// actions while retrying automatically.
+/// While connecting without a page of last time. A paired iPhone shows its ordinary screen (FirstLook), where a tap counts at
+/// once and is done when the page is there; after a scan the mark alone stands in the field's glow. An ordinary connect says
+/// nothing; a wait that has become one is said, for a paired iPhone with the page's three modes in their own place. If the Mac
+/// is unreachable, show the connection state and possible actions while retrying automatically.
 struct Reaching: View {
     let paired: Paired
-    private var needsLocalNetwork: Bool {
-        paired.away == nil && paired.address?.host?.lowercased().hasSuffix(".local") == true && Nearby.shared.refused
-    }
+    private var needsLocalNetwork: Bool { paired.localNetworkOff }
     private var miss: String {  // (the phone's own error, for a Debug build's UI test only)
         ""
     }
@@ -323,6 +324,7 @@ struct Reaching: View {
     @State private var long = false  // (this connect has taken long enough to be said)
     @Environment(\.scenePhase) private var phase
     private var told: Bool { long || needsLocalNetwork || paired.missed > 0 || paired.problem != nil }
+    private var plain: Bool { !paired.pendingScan && !told }
     private var retrying: Bool {
         phase == .active && !needsLocalNetwork && paired.problem == .unreachable
     }
@@ -337,38 +339,15 @@ struct Reaching: View {
     }
 
     var body: some View {
-        Notice(title: title, line: line, interactive: true, quiet: !told) {  // (one screen whose words change: the field and her mark stay)
-            if needsLocalNetwork {
-                Button("Open Settings") {
-                    if let settings = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(settings) }
-                }
-                .buttonStyle(Pill())
-            }
-            if told && (!paired.pendingScan || paired.missed > 0) {  // (a first scan too, once its Mac has not answered: nothing else leads on)
-                Button("Scan a new code") { paired.startScan() }
-                    .buttonStyle(Pill(main: false))
-            }
+        ZStack {
+            if plain { FirstLook(paired: paired) } else { notice }
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("viv-reaching")
         .accessibilityValue(miss)
-        .overlay(alignment: .top) {
-            // (the places of the page's bar: LightApp's CallBar and the page's own .vx-phone-tools)
-            HStack(spacing: 4) {
-                Color.clear.frame(width: 92, height: 44)
-                if (paired.problem == nil || paired.problem == .unreachable) && !needsLocalNetwork && !paired.pendingScan {
-                    ModeCapsule(selection: paired.tapped, ready: false, settled: false, tap: paired.tap) { _ in false }
-                        .environment(\.colorScheme, .dark)  // (this screen is dark in every look, and glass takes its light from it)
-                } else {
-                    Spacer(minLength: 0)
-                }
-                Color.clear.frame(width: 92, height: 44)
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 58)
-        }
         .task {
-            try? await Task.sleep(for: .milliseconds(2500))
+            // (a paired phone keeps its message box and Settings meanwhile)
+            try? await Task.sleep(for: .milliseconds(paired.pendingScan ? 2500 : 8000))
             if !Task.isCancelled { long = true }
         }
         .onChange(of: Nearby.shared.endpoints) { old, new in
@@ -393,29 +372,65 @@ struct Reaching: View {
             paired.retry()
         }
     }
+
+    private var notice: some View {
+        Notice(title: title, line: line, interactive: true, quiet: !told) {
+            if needsLocalNetwork {
+                Button("Open Settings") {
+                    if let settings = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(settings) }
+                }
+                .buttonStyle(Pill())
+            }
+            if told && (!paired.pendingScan || paired.missed > 0) {  // (a first scan too, once its Mac has not answered: nothing else leads on)
+                Button("Scan a new code") { paired.startScan() }
+                    .buttonStyle(Pill(main: false))
+            }
+        }
+        .overlay(alignment: .top) {
+            // (the places of the page's bar: LightApp's CallBar and the page's own .vx-phone-tools)
+            HStack(spacing: 4) {
+                Color.clear.frame(width: 92, height: 44)
+                if (paired.problem == nil || paired.problem == .unreachable) && !needsLocalNetwork && !paired.pendingScan {
+                    ModeCapsule(selection: paired.tapped, ready: false, settled: false, tap: paired.tap) { _ in false }
+                } else {
+                    Spacer(minLength: 0)
+                }
+                Color.clear.frame(width: 92, height: 44)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 58)
+        }
+    }
 }
 
 /// Every message of the app, in one shape: her calm field, her mark in its glow, the title, one line, and what to do
-/// (the one thing first, ivory; a quieter one under it). The words change in place; the screen never goes blank.
+/// (the main action first, a quieter one under it). The words change in place; the screen never goes blank.
 struct Notice<Actions: View>: View {
     let title: String
     let line: String?
     var interactive = false
     var quiet = false  // (the words wait: only the field and her mark)
     @ViewBuilder let actions: Actions
+    @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var breathe = false
     @State private var shown = false
 
+    // The same render and light treatment as the mark on the Mac's pearl page.
+    @ViewBuilder private var mark: some View {
+        let glass = Image("Glass").resizable().scaledToFit()
+        if scheme == .light { glass.colorInvert().hueRotation(.degrees(180)).contrast(1.35) }
+        else { glass }
+    }
+
     var body: some View {
+        let ground = scheme == .dark ? Look.page : Look.pearl
         ZStack {
-            Look.page.ignoresSafeArea()
+            ground.ignoresSafeArea()
             Field(calm: true, interactive: interactive)
                 .ignoresSafeArea()
                 .overlay {
-                    Image("Glass")  // (the glass V as rendered: its outline never moves; only its light breathes)
-                        .resizable()
-                        .scaledToFit()
+                    mark
                         .frame(width: 96, height: 96)
                         .shadow(color: .mint.opacity(interactive ? (breathe ? 0.36 : 0.14) : 0), radius: 14)
                         .opacity(breathe ? 1 : 0.84)
@@ -423,7 +438,7 @@ struct Notice<Actions: View>: View {
                         .allowsHitTesting(false)
                         .accessibilityHidden(true)
                 }
-            LinearGradient(colors: [.clear, Look.page.opacity(0.72), Look.page.opacity(0.9)],  // (the words stand clear)
+            LinearGradient(colors: [.clear, ground.opacity(0.72), ground.opacity(0.9)],  // (the words stand clear)
                            startPoint: UnitPoint(x: 0.5, y: 0.52), endPoint: .bottom)
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -433,13 +448,13 @@ struct Notice<Actions: View>: View {
                     Text(title)
                         .font(Look.type(24, 620))
                         .tracking(-0.8)
-                        .foregroundStyle(Look.text)
+                        .foregroundStyle(scheme == .dark ? Look.text : Look.ink)
                         .multilineTextAlignment(.center)
                         .accessibilityAddTraits(.isHeader)
                     if let line {
                         Text(line)
                             .font(Look.type(15))
-                            .foregroundStyle(Look.soft)
+                            .foregroundStyle(scheme == .dark ? Look.soft : Look.chatSoft)
                             .multilineTextAlignment(.center)
                             .lineSpacing(2)
                     }
@@ -458,7 +473,6 @@ struct Notice<Actions: View>: View {
             .animation(still ? nil : Look.settle, value: quiet)
             .accessibilityHidden(quiet)
         }
-        .preferredColorScheme(.dark)
         .onAppear {
             breathe = !still
             withAnimation(still ? nil : Look.settle) { shown = true }
@@ -470,9 +484,11 @@ struct Notice<Actions: View>: View {
 }
 
 /// One quiet confirmation over the centre of the toolbar. The chat is
-/// immediately usable. Brief transport updates never replay the arrival.
+/// immediately usable. Brief transport updates never replay the arrival. Where nothing was paired (stood), nobody waited for
+/// anything: said only when the Mac was away for a while.
 struct Arrival: View {
     let ready: Bool
+    let stood: Bool
     let quiet: Bool
     @Environment(\.accessibilityReduceMotion) private var still
     @State private var seen = false
@@ -511,7 +527,8 @@ struct Arrival: View {
             }
             let returning = seen
             seen = true
-            guard !quiet, !returning || (lost?.duration(to: .now) ?? .zero) >= .milliseconds(650) else { return }
+            let least: Duration = stood ? .seconds(8) : returning ? .milliseconds(650) : .zero
+            guard !quiet, (lost?.duration(to: .now) ?? .zero) >= least else { return }
             withAnimation(still ? nil : .spring(duration: 0.32, bounce: 0.26)) {
                 label = returning ? "Back online" : "Connected"
             }
