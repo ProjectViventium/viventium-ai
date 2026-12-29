@@ -32,6 +32,7 @@ PROGRAM = {"claude_plan": "claude-code", "anthropic": "claude-code", "chatgpt_pl
            "xai_plan": "grok-build", "xai": "grok-build", "ollama": "local"}
 _seen: dict = {"key": None, "programs": {}}
 _asker = None
+_asking = threading.Lock()
 _started = -1e9  # (when this process last asked for a fresh one)
 
 
@@ -129,10 +130,12 @@ def fast_said(program: str = "", why: str | None = None) -> dict:
 def asker():
     """xPerfect's own module that asks the programs: from its own folder, else the one this version comes with."""
     global _asker
-    if _asker is None and (found := next((file for file in (ASKER, EARLY) if file.is_file()), None)):
-        spec = importlib.util.spec_from_file_location("vx_native_models", found)
-        _asker = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(_asker)
+    with _asking:  # (two first questions at once: the second waits for the whole module, never takes a half loaded one)
+        if _asker is None and (found := next((file for file in (ASKER, EARLY) if file.is_file()), None)):
+            spec = importlib.util.spec_from_file_location("vx_native_models", found)
+            made = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(made)
+            _asker = made
     return _asker
 
 

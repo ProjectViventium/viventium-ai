@@ -17,7 +17,7 @@ const PICKED = 'viventium.soul.picked'; // (when a face was last picked by hand 
 const SENDING = 'viventium.soul.sending'; // (when a face picked by hand set out for the Mac; gone once that save is over)
 const CHANGED = 'viv:soul-body';
 type Choice = { body: SoulBody; art?: string; name?: string; dots?: boolean };
-const initial: Choice = { body: 'field' };
+const initial: Choice = { body: 'brain' };
 let current: Choice | undefined;
 let temporary = false;
 let wanted: string | undefined; // (the Mac's face, as last told or picked)
@@ -31,7 +31,7 @@ function saved(): Choice {
   try {
     const art = savedArt(window.localStorage.getItem(ART));
     const value = window.localStorage.getItem(STANDS) ? 'art' : window.localStorage.getItem(KEY);
-    const body = SOUL_BODIES.find((id) => id === value && (id !== 'art' || art)) ?? 'field';
+    const body = SOUL_BODIES.find((id) => id === value && (id !== 'art' || art)) ?? initial.body;
     const name = (art && window.localStorage.getItem(NAME)) || undefined;
     return { body, art, name, dots: window.localStorage.getItem(SHOWN) === 'dots' };
   } catch {
@@ -130,7 +130,7 @@ function hold(art?: string, name?: string) {
 export function takeAway() {
   if (snapshot().name) return; // (followSoul lets that one go, with the face from before)
   if (snapshot().body === 'art')
-    choose(wanted && wanted !== 'art' ? (wanted as SoulBody) : 'field');
+    choose(wanted && wanted !== 'art' ? (wanted as SoulBody) : initial.body);
   hold();
 }
 
@@ -184,7 +184,7 @@ export function followSoul(
   const hand = older && tries < 3 && since > 30000; // (one that did not arrive is handed over again)
   if (face && !(older && body === 'art' && (hand || since < 30000))) choose(face as SoulBody);
   if (kept === '' && name) {
-    if (snapshot().body === 'art') choose('field');
+    if (snapshot().body === 'art') choose(initial.body);
     hold();
   }
   let own: string | null = null;

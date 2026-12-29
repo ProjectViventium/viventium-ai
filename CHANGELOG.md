@@ -2,6 +2,26 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 175 · 29 December 2026
+
+You can connect a second AI during setup and keep going until you press Done.
+
+- During setup, press Connect once to use ChatGPT for chat and longer jobs. Follow the sign-in steps in your browser.
+- The sign-in page can open sooner while Viventium AI finishes setup on your Mac.
+- If your chosen AI has reached its limit, another connected AI can say hello.
+- With one AI connected, Viventium AI waits longer for a long answer to begin.
+- Choose Sand, Mono or Ginger in Settings under Accounts.
+- On your Mac, choose Help > Save a Report to see what went wrong. You decide whether to share it.
+
+### Also in this release
+
+- Finder shows you the saved report, one small file. It leaves out the words of your conversations.
+- Watch the wave move as a voice note plays and see how far along you are.
+- Setup starts again less often while you connect your AIs.
+- ChatGPT’s sign-in and answers can go through a proxy that is set in macOS.
+- A notice keeps clear of the last words in your conversation.
+- If you never finished the setup of release 174, it goes on in this one.
+
 ## 0.5.3 · release 174 · 28 December 2026
 
 Setup now works on many Macs where the last release got stuck or asked for a newer Mac. 8 GB of memory is enough.

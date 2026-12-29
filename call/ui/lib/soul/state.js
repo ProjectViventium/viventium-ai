@@ -203,7 +203,7 @@ export function createState(overrides = {}) {
     audio: { in: 0, out: 0 },
     workload: 0,
     attention: { x: 0, y: 0, strength: 0 },
-    body: 'field',
+    body: 'brain',
     motion: 'fluid',
     world: 'water',
     ...overrides,

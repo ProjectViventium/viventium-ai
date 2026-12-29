@@ -55,3 +55,12 @@
     display: none;
   }
 }
+@media (max-width: 350px) {
+  .vx-toolbar[data-chat] {
+    padding-inline: 2px;
+    gap: 1px;
+  }
+  .vx-toolbar[data-chat] .vx-mode-choices button {
+    padding-inline: 4px;
+  }
+}

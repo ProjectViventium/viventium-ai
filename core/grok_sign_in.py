@@ -117,6 +117,10 @@ class Unavailable(Exception):
     backup answers meanwhile; tried again later."""
 
 
+class Unreached(Unavailable):
+    """No answer at all came from auth.x.ai."""
+
+
 # -- Where: xAI's own hosts only (a stand-in on this Mac for tests, with stand-in places of its own) --
 
 def _loopback(url: str) -> bool:
@@ -198,7 +202,7 @@ def discovery(wait: float = AUTH_WAIT) -> dict:
             raise Unavailable("no auth.x.ai here")
         status_, said = _ask(issuer() + "/.well-known/openid-configuration", wait=wait)
         if status_ != 200 or not all(trusted(str(said.get(k, ""))) for k in ("device_authorization_endpoint", "token_endpoint")):
-            raise Unavailable(f"discovery {status_}")
+            raise (Unavailable if status_ else Unreached)(f"discovery {status_}")
         _found.clear()
         _found.update(said, _issuer=issuer())
     return _found
@@ -748,7 +752,7 @@ def begin() -> dict:
     device, code, page = (str(said.get(k) or "") for k in ("device_code", "user_code", "verification_uri"))
     full = str(said.get("verification_uri_complete") or page)
     if status_ != 200 or not (device and code and page) or not trusted(page) or not trusted(full):
-        raise Unavailable(f"device code {status_}")
+        raise (Unavailable if status_ else Unreached)(f"device code {status_}")
     try:
         lasts, every = float(said.get("expires_in") or 600), max(1.0, float(said.get("interval") or 5))
     except (TypeError, ValueError):
@@ -759,7 +763,8 @@ def begin() -> dict:
 def login(show=None, open_page: bool = True, sleep=None, *, browser_only: bool = False) -> str:
     """Sign her in: a code from auth.x.ai, its page opened in your browser (the code filled in), then asked every few
     seconds until you approve, refuse, cancel or its time is up (a server error in between ends nothing). "signed_in",
-    "denied", "expired", "failed", "cancelled", "keychain_locked" or "busy" (another sign-in is under way on this Mac).
+    "denied", "expired", "failed", "unreachable" (no answer from auth.x.ai), "browser_failed" (its page did not open), "cancelled",
+    "keychain_locked" or "busy" (another sign-in is under way on this Mac).
     show(url, code): where a terminal says them."""
     try:
         device_lock = _locked("grok-sign-in.device.lock", wait=0)
@@ -786,16 +791,16 @@ def _login(show, open_page: bool, sleep, *, browser_only: bool = False) -> str:
         while time.monotonic() < end and not cancelled():
             time.sleep(min(0.25, max(0.0, end - time.monotonic())))
 
+    def failed_open(how="failed"):  # (the row says "failed" for each: only who asked for it hears which)
+        return how if _pending(cancel_for=me, state="failed") else "cancelled"
+
     try:
         flow = begin()
     except (Unavailable, ValueError) as e:
         if cancelled():
             return "cancelled"
         log.warning("her Grok sign-in could not start (%s)", e)
-        return "failed" if _pending(cancel_for=me, state="failed") else "cancelled"
-
-    def failed_open():
-        return "failed" if _pending(cancel_for=me, state="failed") else "cancelled"
+        return failed_open("unreachable" if isinstance(e, Unreached) else "failed")
 
     # Only Settings and the interactive login can show the page and code for manual approval.
     if browser_only and (not open_page or flow["url"] == flow["page"]):
@@ -811,7 +816,7 @@ def _login(show, open_page: bool, sleep, *, browser_only: bool = False) -> str:
         except (OSError, subprocess.SubprocessError):
             opened = False
         if browser_only and not opened:
-            return failed_open()
+            return failed_open("browser_failed")
     if cancelled():
         return "cancelled"
     try:
@@ -915,7 +920,8 @@ def main():
         if terminal:
             print({"signed_in": "Signed in: her mind can use your Grok subscription.", "denied": "The sign-in was refused.",
                    "expired": "The code expired before it was approved. Run this again.",
-                   "failed": "The sign-in could not finish. Try again in a moment.", "cancelled": "The sign-in was cancelled.",
+                   "failed": "The sign-in could not finish. Try again in a moment.", "browser_failed": "Could not open the browser.",
+                   "unreachable": "Grok did not answer. Check your connection.", "cancelled": "The sign-in was cancelled.",
                    "keychain_locked": UNLOCK_KEYCHAIN,
                    "busy": "Another sign-in is waiting for approval on this Mac: finish or cancel that one first."}[said])
         else:

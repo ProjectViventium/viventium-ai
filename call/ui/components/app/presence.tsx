@@ -12,9 +12,11 @@ import {
 } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
 import { chosenSince, keepHere } from '@/app/settings/lib/last';
+import { applyPalette } from '@/app/settings/lib/palette';
 import { usePhonePresence } from '@/hooks/use-phone-presence';
 import { useSoulWork } from '@/hooks/use-soul-work';
 import { useSpeakerOff } from '@/hooks/use-speaker';
+import { FACE, callLevel, shown } from '@/lib/call-level';
 import { LOOK_AGAIN } from '@/lib/live';
 import { legIn, nativePair } from '@/lib/native-call';
 import { cn } from '@/lib/shadcn/utils';
@@ -28,6 +30,7 @@ import {
   reaction,
   type soulView,
 } from '@/lib/soul-signals';
+import { macWindow } from '@/lib/start-call';
 import { useConversationDraft } from './conversation-draft';
 import { useOrbitReport } from './conversation-orbit';
 
@@ -58,7 +61,10 @@ export function usePresence(): Choice {
           if (reply.status === 403) keepHere(null); // (removed on the Mac: its last settings go from this phone too)
           const told = reply.ok ? await reply.json() : {};
           // (a choice just made in this phone's Settings is still on its way to the Mac: asked again when it is there)
-          if (mine === turn && !older()) followSoul(told, true);
+          if (mine === turn && !older()) {
+            if (told.palette) applyPalette(told.palette);
+            followSoul(told, true);
+          }
         } catch {
           // Away from the Mac, its last choice stays.
         }
@@ -104,6 +110,7 @@ export function usePresence(): Choice {
         if (!reply.ok) throw Error();
         const value: Choice = await reply.json();
         if (request.signal.aborted) return;
+        if (value.palette && !chosenSince(asked)) applyPalette(value.palette);
         // Keep a newer room observation, but always honor a switch to dots.
         if (value.shown === 'soulface' && latest && latest !== before) value.bands = latest;
         else if (Number(reply.headers.get('X-Settings-Age')) > 120000) value.bands = {};
@@ -153,19 +160,32 @@ export function usePresence(): Choice {
   return choice;
 }
 
+const graphMeter = (track: Track) =>
+  createAudioAnalyser(track as Parameters<typeof createAudioAnalyser>[0], {
+    fftSize: 256,
+    smoothingTimeConstant: 0.5,
+    minDecibels: -70,
+    maxDecibels: -16,
+    cloneTrack: false,
+  });
+
+/** The same from the call's own count, eased between two counts as the analyser eased between two looks. */
+function countedMeter(track: Track) {
+  const level = callLevel(track);
+  let eased = 0;
+  return {
+    calculateVolume: () => (eased += (shown(level.db(), FACE) - eased) * 0.5),
+    cleanup: async () => level.close(),
+  };
+}
+
 // Sample only existing call tracks, on the draw clock. No capture request, clones or per-frame React updates.
 function useLevel(track: Track | undefined, enabled: boolean) {
   const read = useRef<() => number>(() => 0);
   useEffect(() => {
     if (!enabled || !track || track.kind !== 'audio') return;
     try {
-      const meter = createAudioAnalyser(track as Parameters<typeof createAudioAnalyser>[0], {
-        fftSize: 256,
-        smoothingTimeConstant: 0.5,
-        minDecibels: -70,
-        maxDecibels: -16,
-        cloneTrack: false,
-      });
+      const meter = macWindow() ? countedMeter(track) : graphMeter(track); // (lib/sound-graph.ts)
       let tail = 0;
       read.current = () => {
         if (

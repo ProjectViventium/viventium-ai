@@ -12,7 +12,7 @@ import {
   Star,
 } from 'lucide-react';
 import { Tip } from '@/components/ui/tooltip';
-import { type Many, type One, type Option, type Settings, type Where, program } from '../lib/api';
+import { type Many, type Option, type Settings, type Where, program } from '../lib/api';
 import {
   type Role,
   asking,
@@ -87,19 +87,6 @@ function readyList(role: Role, settings: Settings): Option[] {
 
 function words(list: string[]) {
   return list.length < 2 ? (list[0] ?? '') : `${list.slice(0, -1).join(', ')} and ${list.at(-1)}`;
-}
-
-// Match the local coordinator to its model. In a mixed setup the chosen manager handles online work.
-function together(settings: Settings, next: { manager?: One; hands?: Many }) {
-  const local = (role: Role, id: string) =>
-    settings.parts[role].options.find((o) => o.id === id)?.where === 'mac';
-  const manager = next.manager ?? settings.choices.manager;
-  const hands = next.hands ?? settings.choices.hands;
-  if (local('manager', manager.id) === hands.use.every((id) => local('hands', id)))
-    return { manager, hands };
-  return next.manager
-    ? { manager, hands: { use: [manager.id], effort: {} } }
-    : { manager: { id: hands.use.find((id) => !local('hands', id)) ?? hands.use[0] }, hands };
 }
 
 // Thinking, under the AI it is for.
@@ -209,10 +196,9 @@ function Choice({
     const first = hands.use[0] === option.id;
     const effort = hands.effort[option.id] ?? option.effort ?? '';
     const set = (next: Many) => {
-      const both = together(settings, { hands: next });
       return save({ hands: next, had: hands.use }, (s) => ({
         ...s,
-        choices: { ...s.choices, ...both },
+        choices: { ...s.choices, hands: next },
       }));
     };
     // Any of them together: the Worker on this Mac beside online ones too (each job runs where its Worker lives).
@@ -299,11 +285,9 @@ function Choice({
     const next = { id: option.id, effort: option.effort };
     if (role === 'mind')
       save({ mind: next }, (s) => ({ ...s, choices: { ...s.choices, mind: next } }));
-    else
-      save({ manager: next }, (s) => ({
-        ...s,
-        choices: { ...s.choices, ...together(settings, { manager: next }) },
-      }));
+    else if (chosenOptions('manager', settings)[0]?.where !== option.where)
+      save({ manager: next }); // The service explains which Workers to choose first.
+    else save({ manager: next }, (s) => ({ ...s, choices: { ...s.choices, manager: next } }));
   };
   return (
     <div
@@ -464,7 +448,7 @@ function Line({
                     else
                       save({ manager: next }, (s) => ({
                         ...s,
-                        choices: { ...s.choices, ...together(settings, { manager: next }) },
+                        choices: { ...s.choices, manager: next },
                       }));
                   }}
                 />

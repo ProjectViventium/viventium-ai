@@ -27,6 +27,7 @@ import os
 import select
 import stat
 import sys
+import time
 
 from core import accounts
 from core.accounts import codes
@@ -126,7 +127,7 @@ def refused_as(provider: str, happened: str) -> str:
 def tell(provider: str, happened: str, words: str, *, off=False) -> None:
     """What `answer` prints: what happened, its plain words, and for a refusal the whole sentence a person reads."""
     print(happened)
-    print(words)
+    print(words.removesuffix("."))  # vx finishes the sentence after any news of the backup
     if off and provider in accounts.PLAN_NAMES:
         print(f"Your {accounts.PLAN_NAMES[provider]} is turned off: turn it on or {accounts.CONNECT}")
     elif why := refused_as(provider, happened):
@@ -154,6 +155,8 @@ def answer(*, attended=False) -> int:
             elif not attended or not live_setup():
                 print("connected")
                 return 2
+            elif (end := os.environ.get("VX_FIRST_DEADLINE")) and time.time() >= float(end):
+                state = "timeout"
             else:
                 from brain import greeting
                 try:
@@ -164,7 +167,7 @@ def answer(*, attended=False) -> int:
                     if not live_setup():
                         print("connected")
                         return 2
-                    state = "stream_ended"
+                    state = "timeout" if end and time.time() >= float(end) else "stream_ended"
                 except Exception as error:
                     state = getattr(error, "plan_state", "unavailable")
         status_code = {"limited": 429, "refused": 403, "model_unavailable": 404, "unavailable": 503,

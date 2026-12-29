@@ -96,6 +96,7 @@ const index: Result[] = [
     'openai login sign in plans chatgpt grok key api billing pay cost usage',
   ],
   ['This Mac', '/settings#system', 'startup login menu bar status'],
+  ['Theme', '/settings#theme', 'palette colors colours sand mono ginger'],
 ];
 function Finder({
   go,
@@ -415,13 +416,15 @@ export function CallChrome({
               }}
             >
               {chat ? (
-                <Settings2 size={17} />
+                <Settings2 size={19} />
               ) : settings ? (
                 <MessageCircle size={17} />
               ) : (
                 <ArrowLeft size={16} />
               )}
-              <span>{chat ? 'Settings' : settings ? 'Conversation' : views[parent]}</span>
+              <span className={chat ? 'sr-only' : undefined}>
+                {chat ? 'Settings' : settings ? 'Conversation' : views[parent]}
+              </span>
             </button>
             {!chat && talking && (
               <Tip text={muteError ? 'Could not mute. Try again.' : 'Microphone on · Mute'}>

@@ -793,23 +793,46 @@ export function AgentChatTranscript({
   // A note that opens or closes says so before the page is drawn with it (app/file-text.tsx). One that opens comes into view
   // below its name and stays there; whatever comes after it is offered by the button to the end.
   useLayoutEffect(() => {
+    let notice: MutationObserver | undefined;
     const reads = (event: Event) => {
+      notice?.disconnect();
       const note = (event as CustomEvent<HTMLElement | null>).detail;
       if (!note) return hold(false, 0);
       const view = note.closest<HTMLElement>(VIEW);
       if (!view || !inView(note.parentElement!.firstElementChild!)) return; // (they have gone on while it came)
       hold(true, 0, true);
-      const at = view.getBoundingClientRect();
-      // (clear of the fade at either edge, and of the arrow's place at the lower one: conversation.css)
-      const below = note.getBoundingClientRect().bottom + 68 - at.bottom;
-      const held = view.querySelector('[data-pinned]')?.getBoundingClientRect().bottom; // (a request that waits)
-      const clear = held ? held + 28 - at.top : 32;
-      const above = note.parentElement!.getBoundingClientRect().top - clear - at.top;
       view.dispatchEvent(new WheelEvent('wheel', { bubbles: true }));
-      view.scrollTop += Math.max(0, Math.min(below, above));
+      let top = view.scrollTop;
+      const fit = () => {
+        if (!note.isConnected || view.scrollTop !== top) return notice?.disconnect();
+        const at = view.getBoundingClientRect();
+        // (clear of the fade at either edge, and of the arrow's place at the lower one: conversation.css)
+        const style = getComputedStyle(view);
+        const px = (name: string) => parseFloat(style.getPropertyValue(name)) || 0;
+        const edge = Math.max(68, px('--clear-under') + px('--fade-under'));
+        const below = note.getBoundingClientRect().bottom + edge - at.bottom;
+        const held = view.querySelector('[data-pinned]')?.getBoundingClientRect().bottom; // (a request that waits)
+        const clear = held ? held + 28 - at.top : 32;
+        const above = note.parentElement!.getBoundingClientRect().top - clear - at.top;
+        view.scrollTop += Math.max(0, Math.min(below, above));
+        top = view.scrollTop;
+      };
+      fit();
+      // Even a one-line notice lifts the arrow without resizing the view.
+      const told = document.querySelector('.vx-told');
+      if (!told) return;
+      notice = new MutationObserver(fit);
+      notice.observe(told, {
+        childList: true,
+        subtree: true,
+        attributeFilter: ['data-problem', 'data-late'],
+      });
     };
     window.addEventListener('vx-reads', reads);
-    return () => window.removeEventListener('vx-reads', reads);
+    return () => {
+      notice?.disconnect();
+      window.removeEventListener('vx-reads', reads);
+    };
   }, [hold]);
   const wentOn = held?.spoken !== undefined && !!localSpokenId && localSpokenId !== held.spoken;
   const follow = autoScroll && !(held && held.send === localSendId && !wentOn);

@@ -15,6 +15,7 @@ import os
 import subprocess
 
 from core import offered
+from core.live import first_conversation
 from core.paths import data
 from settings import models
 from speech import live
@@ -24,7 +25,7 @@ LAST = tuple(line for provider in models.MINDS for line in (models.mind_line(pro
 # (which of its models a subscription was left on, and whether you chose its fast replies)
 KEYS = ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT", "QUEEN_URL", "QUEEN_FALLBACK", "CALL_QUEEN", *LAST)
 PLANS = ("claude_plan", "chatgpt_plan", "xai_plan")
-RETIRED = 60.0  # s an old mind is kept for what it is still answering (a thought, a hand-off's own check), then closed
+RETIRED = 250.0  # s an old mind is kept for what it is still answering, then closed: a step may take 120 s to its first word and 120 behind it
 
 
 def followed(values: dict) -> bool:
@@ -66,8 +67,9 @@ def apply(chosen: dict) -> None:
 
 def now() -> bool:
     """A conversation that opens while a choice still waits for its restart (another call was on, her Workers were
-    busy) starts with that choice. Whether it changed anything."""
-    if not waiting() or not (chosen := read()):
+    busy) starts with that choice, and so does her very first one: setup moves her chat with no restart (settings
+    chat_follows). Whether it changed anything."""
+    if not (waiting() or first_conversation(claim=False)) or not (chosen := read()):
         return False
     apply(chosen)
     return True

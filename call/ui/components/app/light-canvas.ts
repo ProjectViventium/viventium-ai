@@ -30,7 +30,7 @@ export function lightCanvas(
     gl: WebGL2RenderingContext,
     uniform: (name: string) => WebGLUniformLocation | null
   ) => Light,
-  { still = false, compact = false, glass = false } = {}
+  { still = false, glass = false } = {}
 ) {
   const context = canvas.getContext('webgl2', {
     alpha: true,
@@ -74,8 +74,7 @@ export function lightCanvas(
   let seen = false,
     raf = 0,
     last = 0,
-    due = 0,
-    movingUntil = 0;
+    due = 0;
   let x = 0.5,
     y = 0.5,
     targetX = x,
@@ -93,7 +92,7 @@ export function lightCanvas(
     if (ms + 2 < due) return;
     const dt = last ? Math.min(0.05, (ms - last) / 1000) : 0;
     last = ms;
-    due = Math.max(ms - 2, Math.min(due, ms + 2)) + 1000 / (compact && ms > movingUntil ? 30 : 60);
+    due = Math.max(ms - 2, Math.min(due, ms + 2)) + 1000 / 60;
     const ease = 1 - Math.exp(-dt * 11);
     x += (targetX - x) * ease;
     y += (targetY - y) * ease;
@@ -112,7 +111,7 @@ export function lightCanvas(
     if (!w || !h) return;
     const density = glass
       ? Math.min(3, Math.max(2, devicePixelRatio))
-      : Math.min(devicePixelRatio, 2, Math.sqrt((compact ? 780000 : 1600000) / (w * h)));
+      : Math.min(devicePixelRatio, 2, Math.sqrt(1600000 / (w * h)));
     const width = Math.round(w * density),
       height = Math.round(h * density);
     if (canvas.width !== width || canvas.height !== height) {
@@ -132,17 +131,13 @@ export function lightCanvas(
     const v = (event.clientY - box.top) / box.height;
     const distance = glass ? Math.hypot(u - 0.5, v - 0.5) / 1.55 : Math.abs(v - 0.5) / 0.76;
     target = Math.max(0, Math.min(1, (1 - distance) * 3));
-    if (!target || (compact && Math.abs(u - 0.5) < 0.12)) {
-      target = 0;
-      return;
-    }
+    if (!target) return;
     if (near < 0.002) {
       x = u;
       y = v;
     }
     targetX = u;
     targetY = v;
-    movingUntil = performance.now() + 450;
   }
   const leave = () => {
     target = 0;

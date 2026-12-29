@@ -39,6 +39,7 @@ import {
 } from '@/lib/microphone-wish';
 import { NATIVE_AUDIO, PairedReconnectPolicy, legIn, nativePair } from '@/lib/native-call';
 import { useAway } from '@/lib/put-away';
+import { noGraphOfItsOwn } from '@/lib/sound-graph';
 import { SAY, claimResult, open, ready, saidNow } from '@/lib/start-call';
 import './composer.css';
 import './conversation.css';
@@ -89,7 +90,16 @@ const AWAY_MS = 30 * 60 * 1000;
 // settings restart back, and a restart may be what fixes it) and says so, with one way to ask again.
 const MOST_FAILURES = 3;
 
-const returning = (pass: string): Record<string, string> => (pass ? { 'X-Viv-Pass': pass } : {});
+// A reload can reclaim its own place immediately. A second window must still wait for the first.
+function returning(pass: string): Record<string, string> {
+  const headers: Record<string, string> = pass ? { 'X-Viv-Pass': pass } : {};
+  try {
+    headers['X-Viv-Window'] = sessionStorage['viv.window'] ||= crypto.randomUUID();
+  } catch {
+    // Storage unavailable: keep the ordinary duplicate-window guard.
+  }
+  return headers;
+}
 
 function AppSetup(at: {
   onFailed: () => void;
@@ -124,13 +134,16 @@ export function App({
   const pass = useRef('');
   const [visits] = useState(pageJoins);
   useEffect(() => keptAlone(() => pass.current), []);
-  const waits = useRef(false); // (a conversation of this Mac waits for the page that joins now: lib/joins.ts)
+  const waits = useRef<boolean | 'claimed'>(false); // (only the real join can meet the menu bar, never a prefetch)
   const tokenSource = useMemo(() => {
     if (tokenServerId)
       return visits.askedAnew(TokenSource.developmentTokenServer(tokenServerId), () => false);
     const endpoint = TokenSource.endpoint(tokenEndpoint, {
       get headers() {
-        return { ...returning(pass.current), ...(waits.current && { [JOINS]: '1' }) };
+        return {
+          ...returning(pass.current),
+          ...(waits.current && { [JOINS]: waits.current === true ? '1' : waits.current }),
+        };
       },
       // The SDK fetches a token before connecting, and prefetches on
       // disconnect. Each request needs its own deadline, including prefetch.
@@ -144,6 +157,7 @@ export function App({
       const signal = visits.signalFor(options);
       signal.throwIfAborted();
       pass.current ||= keptPass();
+      const joining = waits.current;
       try {
         const said = await endpoint.fetch(options, true);
         signal.throwIfAborted();
@@ -151,10 +165,10 @@ export function App({
         keepPass(pass.current);
         return said;
       } finally {
-        if (!signal.aborted) waits.current = false;
+        if (joining && !signal.aborted) waits.current = false; // a late prefetch must not clear the join
       }
     });
-    return visits.askedAnew(source, () => waits.current);
+    return visits.askedAnew(source, () => !!waits.current);
   }, [tokenServerId, tokenEndpoint, visits]);
 
   // The microphone the person picked last time. LiveKit keeps it in this page's storage when they pick one and leaves
@@ -191,6 +205,7 @@ export function App({
       }),
     [input] // (read once, when the page opens: a pick made here goes to the room by itself)
   );
+  useMemo(() => noGraphOfItsOwn(ownRoom), [ownRoom]); // (before it joins)
   useEffect(() => keepMicrophonePreferences(ownRoom), [ownRoom]);
   useEffect(() => {
     const owner = ownRoom.localParticipant;
@@ -433,11 +448,13 @@ export function App({
           // (asked with its own place from the first moment: without it, the conversation it comes back to counts as another's)
           pass.current ||= keptPass();
           // A phone that is not paired yet goes to its pairing page (/pair) and learns nothing else (app/api/token GET).
-          const probe = await fetch('/api/token', {
-            cache: 'no-store',
-            headers: { ...returning(pass.current), [JOINS]: '1' },
-            signal,
-          });
+          const check = () =>
+            fetch('/api/token', {
+              cache: 'no-store',
+              headers: { ...returning(pass.current), [JOINS]: '1' },
+              signal,
+            });
+          const probe = await check();
           const look = await probe.json().catch(() => null);
           signal.throwIfAborted();
           waits.current = look?.waits === true;
@@ -464,11 +481,20 @@ export function App({
           }
           if (!probe.ok) return claimResult(probe.status);
           if (typeof look?.ready !== 'boolean') return 'failed';
-          if (look.kept) return true; // (she is in this page's room already: nothing to claim)
+          if (look.kept) {
+            if (look.here === 'mac') waits.current = true;
+            return true;
+          }
           if (!look.ready) setProblem((previous) => previous || SAY.waiting);
           // Every conversation she takes at once is open (app/api/token: her agent's own load): said, nothing claimed, and
           // asked again by itself. She is up and answering, so a room she did not join before this is no failure of hers.
-          const busy = () => {
+          const busy = async () => {
+            // The menu bar can have taken the last place since we looked. It is ours.
+            const latest = look.here === 'mac' && (await check());
+            if (latest && latest.ok && (await latest.json()).waits) {
+              waits.current = true;
+              return true;
+            }
             failures.current = 0;
             return 'full' as const;
           };
@@ -476,6 +502,8 @@ export function App({
           signal.throwIfAborted();
           const reply = await fetch('/api/token', { method: 'PUT', signal });
           signal.throwIfAborted();
+          // Voice can start while this claim waits. Choose the room at connection, not at prefetch.
+          if (look.here === 'mac' && reply.status === 204) waits.current = 'claimed';
           return reply.status === 429 ? busy() : claimResult(reply.status);
         },
       });

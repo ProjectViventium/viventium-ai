@@ -19,6 +19,7 @@ import AppKit
 import Darwin
 import Network
 
+let firstLine = Date()  // (this app's own first moment: Opening)
 let given = CommandLine.arguments.count > 1 && !CommandLine.arguments[1].hasPrefix("-") ? CommandLine.arguments[1] : nil
 let built = Bundle.main.object(forInfoDictionaryKey: "ViventiumRoot") as? String
 let appSource = Bundle.main.object(forInfoDictionaryKey: "ViventiumSource") as? String ?? ""
@@ -880,6 +881,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         guard message.name == "appearance", trusted(message.frameInfo) else { return }
         if let told = message.body as? [String: String], let box = told["box"] { return inBox = box }
         guard let theme = message.body as? String else { return }
+        if theme == "report" { return savesReport() }  // (Settings, This Mac)
         // Her very first hello was said: her page asks whether Talk may go on by itself (call/ui/lib/first-hello.ts). Only
         // with this window in front, the microphone allowed already, and none in use by any program: one that takes dictation
         // puts its words in after it has let the microphone go. A busy microphone or a window behind another can be asked about again.
@@ -2132,6 +2134,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     }
     return item
   }
+  @objc func reportPressed() { savesReport() }
   func menus() {
     let main = NSMenu()
     func add(_ t: String) -> NSMenu {
@@ -2170,6 +2173,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     NSApp.windowsMenu = wm
     let help = add("Help")
     _ = entry(help, "Help with Viventium AI…", #selector(command(_:)), "?", "help")
+    entry(help, "Save a Report", #selector(reportPressed)).target = self
     NSApp.helpMenu = help
     NSApp.mainMenu = main
   }
@@ -2392,6 +2396,7 @@ final class SilentUpdates: NSObject, SPUUpdaterDelegate, SPUUserDriver {
     }
     func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         if error != nil { stopped() }
+        lookedForUpdate(error, brought: coming || held != nil)
         coming = false
         if !installingApp { finished?(); finished = nil }
     }
@@ -2655,7 +2660,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "36faad05924bdbd37dcbdecf002c8bebd8964fd27c5562b1214f42d60ec17993 packaged",  // release 165
                                  "7f2f973c29f069fba7f8f489787f330e3ad75810f7628b24cebd526d4f9d75fe packaged",  // release 166
                                  "511534afa4b51aea2bd199f97e980d1a8a635f6660c4d5c283e28569cb4bf8f5 packaged",  // release 168
-                                 "0fce0bd6edd2db25d4001348fcc3f9a008cb8054d447b67c42ad09af5e2f36e9 packaged"  // release 173
+                                 "0fce0bd6edd2db25d4001348fcc3f9a008cb8054d447b67c42ad09af5e2f36e9 packaged",  // release 173
+                                 "3f4b829c45109b2ffde0ccb0fb60ce7861be784d40fd95f7dbf270e1f268649b packaged"  // release 174
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -2891,7 +2897,13 @@ func startHer(place: String? = nil, setupInput: Pipe? = nil, useSavedKey: Bool =
         env["VX_SETUP_WINDOW"] = "1"
         if useSavedKey { env["VX_SETUP_PAID_KEY"] = "1" }
     }
+    env["VX_ASKED_BY"] = "the app: \(Asked.now())"
     run.environment = env
+    let began = ProcessInfo.processInfo.systemUptime
+    func ended(_ code: Int32) {  // (for "Save a report": how long it took, and how this Mac was when it failed)
+        fact(logs, "end", [("code", "\(code)"), ("s", String(format: "%.0f", ProcessInfo.processInfo.systemUptime - began))])
+        if code != 0 { fact(logs, "mac", MacNow().values) }
+    }
     let out = Pipe()
     run.standardOutput = out
     run.standardError = out
@@ -2907,8 +2919,12 @@ func startHer(place: String? = nil, setupInput: Pipe? = nil, useSavedKey: Bool =
     run.terminationHandler = { finished in
         out.fileHandleForReading.readabilityHandler = nil
         DispatchQueue.main.async { done(finished.terminationStatus) }
+        ended(finished.terminationStatus)  // (behind it: nothing waits for a note)
     }
-    do { try run.run() } catch { DispatchQueue.main.async { done(127) } }
+    do { try run.run() } catch {
+        DispatchQueue.main.async { done(127) }
+        ended(127)
+    }
     return run
 }
 
@@ -3001,9 +3017,10 @@ func note(_ what: String) {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(what)\n"
     let file = URL(fileURLWithPath: "\(logs)/app.log")
     if let handle = try? FileHandle(forWritingTo: file) {
-        handle.seekToEndOfFile()
+        let size = handle.seekToEndOfFile()
         handle.write(line.data(using: .utf8)!)
         try? handle.close()
+        if size > 1_000_000 { rename(file.path, file.path + ".1") }  // (one older copy, never more)
     } else {
         try? line.write(to: file, atomically: true, encoding: .utf8)
     }
@@ -3016,6 +3033,669 @@ func freeGB() -> Int {
     if let said = ProcessInfo.processInfo.environment["VX_FREE_GB"], let gb = Int(said) { return gb }  // (a test's)
     let values = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey])
     return (values?.volumeAvailableCapacity ?? 0) / 1_073_741_824
+}
+
+// -- The saved report (tests/report_test.py builds this part alone, up to its end mark) --
+// "Save a report" makes one small file the person can open, read and send to whoever helps them. Nothing here sends it.
+// The app makes it from its logs folder by itself, so it comes while nothing of Viventium AI runs, and before its Python is here.
+import IOKit.ps
+import SystemConfiguration
+
+/// One piece of a line in the report. It is made only of text that stands in this file, a number, a time, yes or no, a version's
+/// digits, or a word that is on a list here. Whatever else a log holds has no way in: a log's own text is no StaticString.
+struct Piece {
+    typealias List = [(StaticString, StaticString)]
+    let said: String
+    private init(_ said: String) { self.said = said }
+
+    static func text(_ ours: StaticString) -> Piece { Piece("\(ours)") }
+    static func all(_ pieces: Piece...) -> Piece { Piece(pieces.map(\.said).joined()) }
+    static func number(_ n: Double?, _ digits: Int = 0) -> Piece {
+        guard let n, n.isFinite, abs(n) < 10_000_000 else { return Piece("?") }
+        return Piece(String(format: "%.\(digits)f", n))
+    }
+    static func yes(_ on: Bool?) -> Piece { Piece(on.map { $0 ? "yes" : "no" } ?? "not known") }
+    static func time(_ t: Double, day: Bool = false) -> Piece {
+        let clock = DateFormatter()
+        clock.locale = Locale(identifier: "en_US_POSIX")
+        clock.dateFormat = day ? "d MMM yyyy, HH:mm:ss" : "d MMM HH:mm:ss"
+        return Piece(clock.string(from: Date(timeIntervalSince1970: t)))
+    }
+    /// The words this list has for what a log says, or "other". Nothing said at all is "-".
+    static func word(_ raw: String?, _ list: List) -> Piece {
+        guard let raw, !raw.isEmpty else { return Piece("-") }
+        return Piece(list.first { "\($0.0)" == raw }.map { "\($0.1)" } ?? "other")
+    }
+    /// A server's no with its number, and what the usual ones mean.
+    static func http(_ n: Double?) -> Piece {
+        guard let n, n >= 100, n < 600 else { return Piece("") }
+        let means = Known.noes.first { "\($0.0)" == String(Int(n)) }
+        return .all(.text(", HTTP "), .number(n), means.map { .all(.text(", "), .text($0.1)) } ?? .text(""))
+    }
+    enum Shape: String {
+        case version = #"^[0-9]{1,4}(\.[0-9]{1,5}){0,3}$"#, macBuild = #"^[0-9]{2}[A-Z][0-9]{1,5}[a-z]?$"#
+        case model = #"^[A-Z][A-Za-z]{2,12}[0-9]{1,3},[0-9]{1,3}$"#, stamp = #"^[0-9a-f]{8}$"#
+    }
+    static func shaped(_ raw: String?, _ shape: Shape) -> Piece {
+        Piece(raw.flatMap { $0.range(of: shape.rawValue, options: .regularExpression) != nil ? $0 : nil } ?? "?")
+    }
+}
+
+/// The words the report has for what the logs say. A word that is on no list is "other" there.
+enum Known {
+    static let parts: Piece.List = [
+        ("agent", "conversation"), ("ui", "page"), ("livekit", "calls"), ("stt", "hearing"), ("tts", "voice"), ("telegram", "Telegram"),
+        ("chat", "Telegram"), ("workers", "Workers"), ("xperfect", "Workers"), ("life-core", "memory"), ("life-index", "memory index"),
+        ("embed-model", "memory's model"), ("model", "this Mac's model"), ("worker-model", "this Mac's small model"),
+        ("doorbell", "clock's bell"), ("clock", "clock"), ("doors", "phone"), ("menubar", "app"), ("first-look", "first look"),
+        ("first-greeting", "first hello"), ("first-voice", "first voice"), ("first-hearing", "first hearing"), ("first-load", "first load"),
+        ("first-workers", "first Workers"), ("first-parts", "first parts"), ("first-programs", "accounts' programs"),
+        ("first-engine", "Workers' engine"), ("first-page", "first page"), ("first-grok", "Grok's program"), ("page-look", "page's program"),
+        ("call-look", "calls' program"), ("hearing-setup", "hearing setup"), ("hearing-files", "hearing's files"),
+        ("setup-memory", "memory setup"), ("setup-deep-memory", "deep memory setup"), ("setup-later", "later setup"),
+        ("media-check", "pictures' check"), ("workers-later", "later Workers"), ("old-requests", "old records"), ("whisper-try", "hearing try")]
+    static let downloads: Piece.List = [
+        ("the_system_tools", "system tools"), ("Viventium_AI_s_parts", "Viventium AI's parts"), ("the_Workers__manager", "Workers' manager"),
+        ("Grok_Build", "Grok's program"), ("the_voice", "voice"), ("the_page", "page"), ("voice", "voice"), ("first-voice", "first voice"),
+        ("hearing", "hearing"), ("ears", "hearing on this Mac"), ("harnesses", "accounts' programs"), ("preferred", "accounts' programs"),
+        ("claude", "Claude's program"), ("codex", "ChatGPT's program"), ("xperfect", "Workers' manager")]
+    static let steps: Piece.List = [
+        ("start", "begins"), ("tools", "system tools"), ("choice_of_mind", "chooses the AI"), ("sign-in", "sign-ins"),
+        ("keys_and_folders", "keys and folders"), ("choice_of_mind_again", "chooses the AI again"), ("Grok_s_program", "Grok's program"),
+        ("her_page", "page"), ("waits_for_her_page", "waits for the page"), ("waits_for_her_agent", "waits for the conversation"),
+        ("her_page_s_first_answer", "page's first answer"), ("waits_for_her_mind", "waits for the AI"), ("asks_her_mind", "asks the AI"),
+        ("Ready", "ready"), ("the_Workers__settings", "Workers' settings"), ("the_Workers__engine", "Workers' engine"),
+        ("the_Workers__engine_up", "Workers' engine is up"), ("the_Workers__engine_not_up", "Workers' engine is not up"),
+        ("the_Workers__files", "Workers' files"), ("the_Workers__files_whole", "Workers' files are whole"),
+        ("the_Workers__files_unpacked", "Workers' files are unpacked"), ("setup_done", "setup is done"),
+        ("the_Workers__own_settings:_local", "Workers' own settings"), ("the_Workers__own_settings:_cloud", "Workers' own settings, online"),
+        ("her_libraries:_loaded_once", "libraries loaded once"), ("the_Workers__programs", "accounts' programs"),
+        ("the_Workers__programs_whole", "accounts' programs are whole"),
+        ("the_Workers__programs_asked_for_their_models", "accounts' programs asked for their models"),
+        ("her_page_ready", "page is ready"), ("her_hello_begins", "hello begins"), ("her_hello_sounds", "hello sounds")]
+    static let stops: Piece.List = [
+        ("chip", "this Mac's chip was read as Intel"), ("memory", "not enough memory (GB)"), ("disk", "not enough free space (GB needed)"),
+        ("signin", "a sign-in is needed"), ("small-signin", "a sign-in is needed"), ("key", "a key is needed"), ("small-key", "a key is needed"),
+        ("held", "another program is in the way, or a call is on"), ("tools", "Apple's tools are missing"), ("offline", "no internet"),
+        ("terminal", "needs a press"), ("download", "a download did not finish"), ("trust", "a download server's certificate was not accepted"),
+        ("proxy", "a proxy that cannot be used"), ("stalled", "a download kept stopping"), ("page-build", "the page's files"),
+        ("failed", "a step failed"), ("refused", "a download was refused"), ("restore", "a restore is not finished"),
+        ("mind", "the AI did not answer"), ("preparing", "still getting ready")]
+    static let servers: Piece.List = [
+        ("releases.astral.sh", "astral.sh"), ("github.com", "github.com"), ("codeload.github.com", "github.com"), ("raw.githubusercontent.com", "github.com"),
+        ("objects.githubusercontent.com", "github.com"), ("release-assets.githubusercontent.com", "github.com"), ("ghcr.io", "ghcr.io"),
+        ("pkg-containers.githubusercontent.com", "ghcr.io"), ("huggingface.co", "huggingface.co"), ("cdn-lfs.huggingface.co", "huggingface.co"),
+        ("cas-bridge.xethub.hf.co", "huggingface.co"), ("nodejs.org", "nodejs.org"), ("registry.npmjs.org", "npmjs.org"),
+        ("pypi.org", "pypi.org"), ("files.pythonhosted.org", "pypi.org"), ("registry.ollama.ai", "ollama.ai"), ("brew.sh", "brew.sh"),
+        ("formulae.brew.sh", "brew.sh"), ("conda.anaconda.org", "anaconda.org"), ("repo.prefix.dev", "prefix.dev"),
+        ("auth.openai.com", "auth.openai.com"), ("chatgpt.com", "chatgpt.com"), ("api.openai.com", "api.openai.com"),
+        ("api.anthropic.com", "api.anthropic.com"), ("claude.ai", "claude.ai"), ("downloads.claude.ai", "claude.ai"),
+        ("api.x.ai", "api.x.ai"), ("auth.x.ai", "auth.x.ai"), ("accounts.x.ai", "x.ai"), ("x.ai", "x.ai"), ("api.grok.com", "grok.com"),
+        ("api.telegram.org", "telegram.org"), ("viventium.ai", "viventium.ai"), ("www.viventium.ai", "viventium.ai")]
+    static let providers: Piece.List = [
+        ("claude", "Claude"), ("codex", "ChatGPT's program"), ("grok", "Grok"), ("chatgpt_mind", "ChatGPT"), ("grok_mind", "Grok"),
+        ("chatgpt_plan", "ChatGPT"), ("xai_plan", "Grok"), ("claude_plan", "Claude"), ("anthropic", "Claude (key)"), ("openai", "OpenAI (key)"),
+        ("xai", "xAI (key)"), ("ollama", "this Mac's model"), ("local", "this Mac"), ("OPENAI_API_KEY", "OpenAI (key)"),
+        ("ANTHROPIC_API_KEY", "Claude (key)"), ("XAI_API_KEY", "xAI (key)"), ("elevenlabs", "ElevenLabs"), ("cartesia", "Cartesia"),
+        ("claude-code", "Claude"), ("codex-cli", "ChatGPT's program"), ("grok-build", "Grok")]
+    /// The sign-in's own words (core/chatgpt_sign_in Unopened), and what else can end a download (core/facts why, vx fetch_note).
+    static let causes: Piece.List = [
+        ("certificate_failed", "certificate not accepted"), ("dns_failed", "server name not found"), ("proxy_failed", "the proxy let nothing through"),
+        ("unreachable", "no connection"), ("timed_out", "no answer in time"), ("cut", "connection cut"), ("secure_line", "no secure line"),
+        ("http", "the server said no, HTTP"), ("stalled", "stopped at the same point"), ("space", "not enough space"),
+        ("file", "a file could not be saved"), ("unverified", "the file was not whole"), ("program", "the program did not start"),
+        ("other", "another fault")]
+    static let signIns: Piece.List = [
+        ("begun", "begun"), ("connected", "connected"), ("signed_in", "connected"), ("not_connected", "not connected"), ("off", "off here"), ("busy", "another one is open"),
+        ("keychain_locked", "macOS kept the passwords locked"), ("keychain_save", "macOS did not save it"), ("unavailable", "no answer"),
+        ("provider_error", "a fault at the provider, HTTP"), ("too_many", "too many tries, HTTP"), ("not_accepted", "not accepted, HTTP"),
+        ("unreachable", "no connection"),
+        ("certificate_failed", "no connection, certificate not accepted"), ("callback_failed", "the browser's answer had no way back"),
+        ("failed", "failed"), ("browser_failed", "the browser did not open"), ("cancelled", "cancelled"), ("denied", "said no in the browser"),
+        ("expired", "not finished in time"), ("timed_out", "not finished in time"), ("signed_out", "signed out"),
+        ("scope_missing", "the plan's access is missing"), ("limited", "at its limit"),
+        // (the browser said yes, and the chat cannot use it: core/chatgpt_sign_in.py STOP_WORDS)
+        ("model_unavailable", "connected, but this plan has no model the chat can use"), ("session_expired", "connected, but the sign-in has run out"),
+        ("unauthorized", "connected, but the sign-in was turned away"), ("sign_in", "connected, but it asks for a new sign-in"), ("refused", "connected, but refused"),
+        ("revoked", "connected, but the sign-in was taken back"), ("revoking", "it is being taken back"), ("revocation_unconfirmed", "taken back here, not confirmed there"),
+        ("account_changed", "connected, but another account is signed in now"), ("grant_changed", "connected, but what it allows has changed"),
+        ("consent_changed", "connected, but what was agreed to has changed"), ("authorization_required", "connected, but not allowed to ask"),
+        ("stale_session", "it belongs to a sign-in from before"), ("refresh_unavailable", "connected, but it could not be renewed"),
+        ("stream_ended", "connected, but its answer broke off"), ("timeout", "no answer in time")]
+    /// Which step of a sign-in failed behind the browser (core/chatgpt_sign_in.py SignInError's reasons).
+    static let signSteps: Piece.List = [
+        ("approval_error", "the browser came back with an error"), ("other_registration", "it came back for another registration"),
+        ("identity_missing", "no identity came"), ("identity_unverified", "the identity could not be checked"), ("other_account", "another account came"),
+        ("scope_invalid", "what it allows could not be read"), ("credentials_incomplete", "the sign-in that came was not whole"),
+        ("identity_scope_missing", "it did not allow the identity"), ("registration_unknown", "its registration is unknown here"),
+        ("not_saved", "it could not be saved"), ("local_error", "a fault on this Mac"), ("other", "another fault")]
+    static let states: Piece.List = [
+        ("up", "answers"), ("limited", "at its limit"), ("sign_in", "sign-in needed"), ("refused", "refused"), ("down", "does not answer")]
+    static let kinds: Piece.List = [
+        ("plan", "plan"), ("account", "added account"), ("key", "key"), ("signin", "sign-in"), ("program", "program"), ("workers", "Workers' sign-in")]
+    static let askers: Piece.List = [
+        ("pressed", "a press"), ("opened", "the app was opened"), ("itself", "the app by itself"), ("app", "the app"), ("keeper", "the keeper"),
+        ("settings", "a change in Settings"), ("update", "an update")]
+    static let openers: Piece.List = [("person", "a person"), ("update", "an update"), ("itself", "macOS at login or the app itself")]
+    static let places: Piece.List = [
+        ("applications", "Applications"), ("image", "the disk image"), ("moved", "a place macOS moved it to"), ("elsewhere", "another folder")]
+    static let looks: Piece.List = [
+        ("none", "nothing new"), ("found", "a new version"), ("brought", "a new version is downloaded"), ("failed", "it failed")]
+    static let updates: Piece.List = [
+        ("updated", "updated"), ("rolled_back", "went back to the version before"), ("waiting", "waits"), ("way_back_kept", "way back kept"),
+        ("not_removed", "an old folder stays")]
+    static let outcomes: Piece.List = [
+        ("first_token", "answered"), ("answered", "answered"), ("empty", "said nothing"), ("timeout", "no answer in time"),
+        ("provider_error", "a fault at the provider"), ("cancelled", "stopped"),
+        ("not_authorized", "not asked, this conversation may not use it"), ("key_unavailable", "not asked, no key or sign-in for it here"),
+        ("hung_before", "not asked, it had given no word a moment before"), ("no_word_in_grace", "no word in the time it had left"), ("silent", "did not answer"),
+        ("failed", "failed"), ("refused", "refused"), ("connected", "ChatGPT connected"), ("offline", "no internet"), ("off", "off"),
+        ("load", "this Mac could not run the model"), ("absent", "this Mac's model was not up"), ("coming", "this Mac's model is still being downloaded"),
+        ("key", "no key or sign-in for it here")]
+    static let noes: Piece.List = [
+        ("401", "it asks for a new sign-in or another key"), ("402", "its credit is used up"), ("403", "this account may not use it"),
+        ("404", "it has no such model"), ("429", "its limit is reached or it was asked too fast")]
+    /// Where a fault in a conversation was: the code's own name for the place (brain/, call/, speech/).
+    static let faults: Piece.List = [
+        ("ClaudePlan", "the AI"), ("_OnlineMind", "the AI"), ("_OpenAIBackup", "the AI"), ("_XaiKey", "the AI"), ("_ChatGPTPlan", "the AI"), ("LLM", "the AI"),
+        ("_KeySTT", "the hearing"), ("Hearing", "the hearing"), ("STT", "the hearing"), ("_StreamedTTS", "the voice"), ("_LocalTTS", "the voice"),
+        ("_AlloyTTS", "the voice"), ("_LightSpeech", "the voice"), ("Voice", "the voice"), ("TTS", "the voice"), ("StreamAdapter", "the voice"),
+        ("FallbackAdapter", "the AI or the voice, and what stands behind it"), ("voice parts", "the voice's start"), ("voice change", "a change of the voice"),
+        ("mind change", "a change of the AI"), ("mind_silent", "the word that the AI is silent"), ("hearing_silent", "the word that the hearing is gone"),
+        ("hearing_plan", "the word about the hearing's plan"), ("voice_plan", "the word about the voice's plan"),
+        ("worker_sign_in_notice", "the word about a Worker's sign-in"), ("quiet told", "telling a result"), ("files told", "telling of files"),
+        ("telling", "telling a result"), ("jobs listen", "the Workers' news"), ("said elsewhere", "words from another window"), ("timing", "the timing"),
+        ("status loop", "the status"), ("call place", "where the call is"), ("call waits", "a call that waits"), ("stop", "Stop"), ("resume", "going on after a break")]
+    static let channels: Piece.List = [("typed", "typed"), ("voice", "spoken"), ("call", "spoken"), ("page", "page"), ("telegram", "Telegram"), ("phone", "phone")]
+    static let heats: Piece.List = [("nominal", "normal"), ("fair", "warm"), ("serious", "hot"), ("critical", "too hot")]
+    static let pressures: Piece.List = [("1", "normal"), ("2", "short"), ("4", "very short")]
+    /// How setup found an account as it started, and why it started once more (its two lines in logs/app.log).
+    static let connections: Piece.List = [
+        ("off", "switched off"), ("signing-in", "signing in"), ("no-answer", "gave no answer"), ("was-on", "was connected before"), ("key", "its key"),
+        ("not-looked", "not known yet"), ("not-connected", "not connected"), ("on", "connected"), ("cannot-chat", "connected and cannot chat"), ("hers", "the chat's")]
+    static let again: Piece.List = [
+        ("key", "a key was saved"), ("hers-is-off", "the chat's account was switched off"), ("own-model", "this Mac's own model"),
+        ("found", "an account answered again"), ("connected", "an account was connected")]
+    /// The app's own notes (logs/app.log) that say what happened: how one begins, and what the report says of it.
+    static let notes: Piece.List = [
+        ("window: Viventium AI did not start", "window: did not start"), ("window: Viventium AI needs Apple silicon", "window: needs Apple silicon"),
+        ("window: Connect your AI", "window: connect your AI"), ("window: Not enough space", "window: not enough space"),
+        ("window: Viventium AI cannot reach the internet", "window: no internet"), ("window: Finishing setup", "window: tries a download again"),
+        ("window: Getting ", "window: tries a download again"), ("window: Waiting for the download service", "window: waits for a download"),
+        ("window: Viventium AI’s mind did not answer", "window: the AI did not answer"), ("window: Chat could not open", "window: the chat could not open"),
+        ("window: Updating Viventium AI", "window: updating"), ("window: Restore needs help", "window: a restore needs help"),
+        ("window: macOS is not letting", "window: macOS does not let it open its folder"),
+        ("window: opened as it was last seen", "the conversation's window opened"), ("window: this WebKit ends a page", "the page's program ended"),
+        ("window: the microphone gave nothing", "the microphone gave nothing"), ("window: the microphone opened again", "the microphone opened again"),
+        ("her voice here: live", "voice in the menu bar is on"), ("her voice here: ended", "voice in the menu bar ended"),
+        ("her voice here would not start", "voice in the menu bar did not start"), ("this Mac said it logs out", "this Mac logs out or shuts down"),
+        ("Update waits", "an update waits"), ("Update check paused", "looking for updates stopped"), ("set up: Done", "setup: Done was pressed"),
+        ("set up: her window", "setup: the conversation opened"), ("started the ", "a sign-in was begun"),
+        ("a start would not stop", "a start would not stop"), ("ended an older build", "an older copy of the app was ended")]
+}
+
+/// What is read, from where. A test gives its own folders; nothing here has a default.
+struct ReportFrom {
+    var root: String, logs: String, state: String
+    var mac = MacNow()
+    var version: String?, build: String?
+    var now = Date()
+}
+
+/// One line of logs/facts.log: `seconds kind name=value ...`, numbers and single words of ours (vx fact, core/facts.py, the page's own).
+@discardableResult
+func fact(_ logs: String, _ kind: String, _ values: [(String, String)], at: Date = Date()) -> Bool {
+    let line = ([String(format: "%.1f", at.timeIntervalSince1970), kind] + values.map { "\($0.0)=\($0.1)" }).joined(separator: " ") + "\n"
+    let file = open("\(logs)/facts.log", O_WRONLY | O_APPEND | O_CREAT, 0o600)
+    guard file >= 0 else { return false }
+    _ = line.withCString { write(file, $0, strlen($0)) }
+    let size = lseek(file, 0, SEEK_END)
+    close(file)
+    if size > factsMost { rename("\(logs)/facts.log", "\(logs)/facts.log.1") }
+    return true
+}
+let factsMost: off_t = 262_144  // bytes, and one older copy (vx fact, core/facts.py FILE_MOST)
+
+/// Claude's or Codex' own program ended its sign-in in setup. Why, it says in words alone, which nobody keeps: here its code, and whether the
+/// person closed it. (The other two write their own line: settings/service.py noted_sign_in.)
+func noteOwnSignIn(_ logs: String, _ who: String, code: Int, closed: Bool, after seconds: TimeInterval) {
+    guard ["claude", "codex"].contains(who) else { return }
+    let how = code == 0 ? "connected" : closed ? "cancelled" : "failed"
+    fact(logs, "signin", [("who", who), ("by", "setup"), ("how", how)] + (how == "failed" ? [("n", "\(code)")] : []) + [("s", String(format: "%.1f", seconds))])
+}
+
+/// How this Mac is now. Read from macOS in place: no program is run and nothing goes over the network.
+struct MacNow {
+    var system = ""  // (in front of macOS's own folders: a test's)
+    var network = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
+    private func number(_ name: String) -> Double? {
+        var small: Int32 = 0, large: Int64 = 0, size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0 else { return nil }
+        if size == 4 { return sysctlbyname(name, &small, &size, nil, 0) == 0 ? Double(small) : nil }
+        return size == 8 && sysctlbyname(name, &large, &size, nil, 0) == 0 ? Double(large) : nil
+    }
+    private func word(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1, size < 200 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        return sysctlbyname(name, &bytes, &size, nil, 0) == 0 ? String(cString: bytes) : nil
+    }
+    private func here(_ path: String) -> Bool { FileManager.default.fileExists(atPath: system + path) }
+
+    var load: Double? { var one = 0.0; return getloadavg(&one, 1) == 1 ? one : nil }
+    var pressure: String? { number("kern.memorystatus_vm_pressure_level").map { String(Int($0)) } }
+    var heat: String { ["nominal", "fair", "serious", "critical"][min(max(ProcessInfo.processInfo.thermalState.rawValue, 0), 3)] }
+    var saving: Bool { ProcessInfo.processInfo.isLowPowerModeEnabled }
+    var battery: Bool? {
+        guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+              let from = IOPSGetProvidingPowerSourceType(info)?.takeUnretainedValue() as String? else { return nil }
+        return from == kIOPSBatteryPowerValue
+    }
+    var free: Double? {
+        (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityKey]))?.volumeAvailableCapacity
+            .map { Double($0) / 1_073_741_824 }
+    }
+    /// Whether a VPN is this Mac's way out, and whether there is a way out at all: by the kind of its first interface, never its name.
+    var way: (net: Bool, vpn: Bool) {
+        let first = ["IPv4", "IPv6"].lazy.compactMap { (SCDynamicStoreCopyValue(nil, "State:/Network/Global/\($0)" as CFString) as? [String: Any])?["PrimaryInterface"] as? String }.first
+        return (first != nil, ["utun", "ipsec", "ppp", "tun", "tap"].contains { first?.hasPrefix($0) == true })
+    }
+    var proxies: (set: Bool, automatic: Bool) {
+        let on = { (key: String) in (network[key] as? Int ?? 0) != 0 }
+        return (on("HTTPEnable") || on("HTTPSEnable") || on("SOCKSEnable"), on("ProxyAutoConfigEnable") || on("ProxyAutoDiscoveryEnable"))
+    }
+    /// How many programs filter this Mac's network or guard it, as antivirus programs and VPNs do. How many, never which.
+    var filters: (network: Int, guards: Int)? {
+        guard let data = FileManager.default.contents(atPath: system + "/Library/SystemExtensions/db.plist"),
+              let all = (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])?["extensions"] as? [[String: Any]] else { return nil }
+        let on = all.filter { ($0["state"] as? String)?.hasPrefix("activated_enabled") == true }.map { $0["categories"] as? [String] ?? [] }
+        return (on.filter { $0.contains { $0.hasSuffix(".network_extension") } }.count, on.filter { $0.contains { $0.hasSuffix(".endpoint_security") } }.count)
+    }
+    /// For logs/facts.log, at a start's end: what was beside it.
+    var values: [(String, String)] {
+        let yes = { (on: Bool) in on ? "yes" : "no" }
+        return [("load", String(format: "%.1f", load ?? -1)), ("memory", pressure ?? "-"), ("heat", heat), ("saving", yes(saving)),
+                ("battery", battery.map(yes) ?? "-"), ("free", String(format: "%.0f", free ?? -1)), ("net", yes(way.net)), ("vpn", yes(way.vpn)),
+                ("proxy", yes(proxies.set)), ("automatic", yes(proxies.automatic)), ("filters", filters.map { String($0.network) } ?? "-"),
+                ("guards", filters.map { String($0.guards) } ?? "-")]
+    }
+
+    func lines(_ add: (Piece...) -> Void) {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        add(.text("macOS "), .shaped("\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", .version), .text(" ("), .shaped(word("kern.osversion"), .macBuild),
+            .text("), model "), .shaped(word("hw.model"), .model), .text(", memory "), .number(number("hw.memsize").map { $0 / 1_073_741_824 }),
+            .text(" GB, processors "), .number(number("hw.ncpu")), .text(", on for hours: "), .number(ProcessInfo.processInfo.systemUptime / 3600))
+        add(.text("Apple silicon: "), .yes(number("hw.optional.arm64") == 1), .text(", this app runs translated: "), .yes(number("sysctl.proc_translated") == 1),
+            .text(", Rosetta is here: "), .yes(here("/Library/Apple/usr/share/rosetta/rosetta")), .text(", Homebrew for Intel: "), .yes(here("/usr/local/bin/brew")),
+            .text(", Homebrew: "), .yes(here("/opt/homebrew/bin/brew")))
+        add(.text("Load "), .number(load, 1), .text(", memory "), .word(pressure, Known.pressures), .text(", heat "), .word(heat, Known.heats),
+            .text(", low power mode: "), .yes(saving), .text(", on battery: "), .yes(battery), .text(", free space "), .number(free), .text(" GB"))
+        add(.text("Network: "), .yes(way.net), .text(", through a VPN: "), .yes(way.vpn), .text(", proxy: "), .yes(proxies.set),
+            .text(", automatic proxy: "), .yes(proxies.automatic), .text(", programs that filter the network: "), .number(filters.map { Double($0.network) }),
+            .text(", programs that guard this Mac: "), .number(filters.map { Double($0.guards) }))
+    }
+}
+
+/// The report's words, whole.
+func reportText(_ from: ReportFrom) -> String {
+    var top = [String](), happened = [(at: Double, said: String)]()
+    func add(_ pieces: Piece...) { top.append(pieces.map(\.said).joined()) }
+    func at(_ t: Double, _ pieces: Piece...) { happened.append((t, pieces.map(\.said).joined())) }
+    func read(_ path: String) -> String? { FileManager.default.contents(atPath: path).map { String(decoding: $0.prefix(65_536), as: UTF8.self) } }
+    func first(_ path: String) -> String? { read(path)?.split(whereSeparator: \.isNewline).first.map(String.init) }
+    /// The end of a log, however long it is.
+    func tail(_ name: String, _ most: UInt64 = 1_000_000) -> [Substring] {
+        guard let file = FileHandle(forReadingAtPath: "\(from.logs)/\(name)") else { return [] }
+        defer { try? file.close() }
+        let size = (try? file.seekToEnd()) ?? 0
+        try? file.seek(toOffset: size > most ? size - most : 0)
+        let lines = String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self).split(whereSeparator: \.isNewline)
+        return size > most ? Array(lines.dropFirst()) : lines
+    }
+    func rows(_ name: String) -> [[String: Any]] {
+        tail(name).compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+    }
+    /// A number only where the log has a number: digits in quotes are a word.
+    func number(_ row: [String: Any], _ key: String) -> Double? {
+        guard let n = row[key] as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { return nil }
+        return n.doubleValue
+    }
+    func yes(_ row: [String: Any], _ key: String) -> Bool? {
+        guard let n = row[key] as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+        return n.boolValue
+    }
+
+    add(.text("VIVENTIUM AI REPORT, "), .time(from.now.timeIntervalSince1970, day: true))
+    add(.text("What Viventium AI noted about itself: what failed, how long things took, and when you talked in the last two days."))
+    add(.text("It holds nothing you said or wrote, no names, no files and no keys."))
+    add(.text("It was not sent anywhere. Send it to whoever helps you, if you like."))
+    add()
+    add(.text("THIS MAC"))
+    from.mac.lines { (pieces: Piece...) in top.append(pieces.map(\.said).joined()) }
+    add()
+
+    add(.text("VIVENTIUM AI"))
+    let stamp = first("\(from.root)/.vx-release")
+    add(.text("App "), .shaped(from.version, .version), .text(" ("), .shaped(from.build, .version), .text("), in use "), .shaped(first("\(from.root)/.vx-version"), .version),
+        .text(" "), .shaped(stamp.map { String($0.prefix(8)) }, .stamp), .text(", version before "), .shaped(first("\(from.root)-previous/.vx-version"), .version))
+    var python = [String: String]()
+    for line in (read("\(from.root)/.venv/pyvenv.cfg") ?? "").split(whereSeparator: \.isNewline) {
+        let pair = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+        if pair.count == 2 { python[pair[0]] = pair[1] }
+    }
+    let made = python["home"] ?? ""
+    let kind = made.isEmpty ? "" : made.contains("/.viventium") || made.contains("/uv/python/") ? "own" : made.hasPrefix("/Library/Frameworks/Python.framework") ? "org"
+        : made.hasPrefix("/opt/homebrew") || made.hasPrefix("/usr/local") ? "brew" : "else"
+    add(.text("Its Python: "), .word(kind, [("own", "its own"), ("org", "from python.org"), ("brew", "from Homebrew"), ("else", "another one")]),
+        .text(" "), .shaped(python["version_info"] ?? python["version"], .version))
+    let stop = (first("\(from.logs)/blocked") ?? "").split(separator: " ").map(String.init)
+    add(.text("The last start stopped because of: "), .word(stop.first, Known.stops), .text(" "), stop.count > 1 && Double(stop[1]) != nil ? .number(Double(stop[1])) : .text(""))
+    let mind = (first("\(from.logs)/mind-answer") ?? "").split(separator: " ").map(String.init)
+    add(.text("The AI at startup: "), .word(mind.first, Known.outcomes), .http(mind.count > 1 ? Double(mind[1]) : nil))
+    // (each part's own record, logs/launched/PID: its name on the first line)
+    for name in ((try? FileManager.default.contentsOfDirectory(atPath: "\(from.logs)/launched")) ?? []).sorted() {
+        guard let pid = Int32(name), pid > 1, kill(pid, 0) == 0 else { continue }
+        var used = rusage_info_v2()
+        guard withUnsafeMutablePointer(to: &used, { $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V2, $0) } }) == 0 else { continue }
+        var base = mach_timebase_info_data_t()
+        mach_timebase_info(&base)
+        let seconds = Double(used.ri_user_time + used.ri_system_time) * Double(base.numer) / Double(base.denom) / 1e9
+        add(.text("Runs: "), .word(first("\(from.logs)/launched/\(name)"), Known.parts), .text(", memory "), .number(Double(used.ri_phys_footprint) / 1_048_576),
+            .text(" MB, processor time "), .number(seconds, 1), .text(" s"))
+    }
+    add()
+
+    let talked = from.now.timeIntervalSince1970 - 172_800  // (when they talked: of the last two days alone, and the sentence beside the press says so)
+    add(.text("ACCOUNTS, AS LAST FOUND"))
+    let heading = top.count
+    let accounts = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(from.state)/core/accounts.json") ?? Data())) as? [String: Any] ?? [:]
+    for (route, found) in accounts.sorted(by: { $0.key < $1.key }) {
+        guard let found = found as? [String: Any], route.contains(":") else { continue }
+        let halves = route.split(separator: ":", maxSplits: 1).map(String.init)
+        guard halves.count == 2, Known.kinds.contains(where: { "\($0.0)" == halves[0] }) else { continue }
+        let who = halves[0] == "account" ? found["of"] as? String : halves[1]
+        let seen = number(found, "seen") ?? number(found, "answered").flatMap { $0 >= talked ? $0 : nil }
+        add(.word(who, Known.providers), .text(", "), .word(halves[0], Known.kinds), .text(": "), .word(found["state"] as? String ?? "up", Known.states),
+            .text(", seen "), seen.map { .time($0) } ?? .text("-"))
+    }
+    for (route, seen) in (accounts["sign_in_answers"] as? [String: Any] ?? [:]).sorted(by: { $0.key < $1.key }) {
+        let halves = route.split(separator: ":", maxSplits: 1).map(String.init)
+        guard halves.count == 2, let seen = seen as? Double, seen >= talked else { continue }
+        add(.word(halves[0] == "account" ? "" : halves[1], Known.providers), .text(", "), .word(halves[0], Known.kinds), .text(": answered "), .time(seen))
+    }
+    if top.count == heading { add(.text("none noted")) }
+    add()
+
+    // What was noted as it happened (logs/facts.log).
+    var began: Double?, last = 0.0, first: Double?, stages = Set<String>()
+    for line in tail("facts.log.1") + tail("facts.log") {
+        let words = line.split(separator: " ").map(String.init)
+        guard words.count > 1, let clock = Double(words[0]), clock > 1_600_000_000, clock < 9_999_999_999 else { continue }
+        let t = words[1] == "open" ? clock : max(clock, clock - last > -2 ? last : clock)  // (vx notes whole seconds, the app tenths: in the order they were written)
+        if words[1] != "open" { last = t }  // (written once its window stood, and dated at the app's first line)
+        first = min(first ?? clock, clock)
+        var has = [String: String]()
+        for word in words.dropFirst(2) {
+            let pair = word.split(separator: "=", maxSplits: 1).map(String.init)
+            if pair.count == 2 { has[pair[0]] = pair[1] }
+        }
+        func n(_ key: String, _ digits: Int = 0) -> Piece { .number(has[key].flatMap(Double.init), digits) }
+        func number() -> Piece { has["n"] == nil ? .text("") : .all(.text(" ("), n("n"), .text(")")) }
+        func on(_ key: String) -> Piece { .yes(["yes": true, "no": false][has[key] ?? ""]) }
+        let since = began.map { max(t - $0, 0) }
+        let way: Piece = has["proxy"] == "yes" ? .text(", through this Mac's proxy") : .text(has["proxy"] == "no" ? ", without a proxy" : "")
+        switch words[1] {
+        case "open":
+            at(t, .text("THE APP OPENED, by "), .word(has["who"], Known.openers), .text(", from "), .word(has["from"], Known.places),
+               .text(": macOS and what it asked took "), n("launch", 1), .text(" s from this opening to the app's first line"),
+               has["copy"] == nil ? .text("") : .all(.text(", "), n("copy", 1), .text(" s with laying itself into Applications")),
+               has["window"] == nil ? .text("") : has["window"] == "none" ? .text(", no window in the first minute")
+                   : .all(.text(", its first window stood "), n("window", 1), .text(" s after that")))
+        case "start":
+            began = t
+            at(t, .text("START, asked by "), .word(has["who"], Known.askers))
+        case "down": at(t, .text("Turned off, asked by "), .word(has["who"], Known.askers))
+        case "stage":
+            let part = has["part"] ?? "", halves = part.split(separator: ":", maxSplits: 1).map(String.init)
+            stages.insert(part)
+            if halves.count == 2, ["started", "download"].contains(halves[0]) {
+                let name = String(halves[1].drop { $0 == "_" })
+                at(t, .text("  +"), .number(since), .text(" s: "), .text(halves[0] == "started" ? "started " : "gets "),
+                   .word(name, halves[0] == "started" ? Known.parts : Known.downloads))
+            } else { at(t, .text("  +"), .number(since), .text(" s: "), .word(part, Known.steps)) }
+        case "stop":
+            at(t, .text("  STOPPED: "), .word(has["why"], Known.stops),
+               has["how"] != nil ? .text("") : has["why"] == "download" && has["n"] != nil ? .all(.text(", it asked for a pause of "), n("n"), .text(" s")) : number(),
+               has["at"] == nil ? .text("") : .all(.text(", at "), .word(has["at"], Known.servers)),
+               has["how"] == nil ? .text("") : .all(.text(": "), .word(has["how"], Known.outcomes), .http(has["n"].flatMap(Double.init))))
+        case "end": at(t, .text("  the start ended after "), n("s"), .text(" s, code "), n("code"))
+        case "mac":
+            at(t, .text("  this Mac then: load "), n("load", 1), .text(", memory "), .word(has["memory"], Known.pressures), .text(", heat "), .word(has["heat"], Known.heats),
+               .text(", low power "), on("saving"), .text(", battery "), on("battery"), .text(", free GB "), n("free"), .text(", network "), on("net"),
+               .text(", VPN "), on("vpn"), .text(", proxy "), on("proxy"), .text(", automatic proxy "), on("automatic"), .text(", filters "), n("filters"), .text(", guards "), n("guards"))
+        case "heat": at(t, .text("This Mac's heat: "), .word(has["is"], Known.heats))
+        case "download":
+            at(t, .text("  DOWNLOAD of "), .word(has["part"], Known.downloads), .text(" failed: "), .word(has["why"], Known.causes),
+               number(), .text(", at "), .word(has["at"], Known.servers), way)
+        case "way":
+            at(t, .text("  NO CONNECTION to "), .word(has["at"], Known.servers), way, .text(": "), .word(has["why"], Known.causes), number())
+        case "signin":
+            at(t, .text("SIGN-IN to "), .word(has["who"], Known.providers), .text(has["by"] == "settings" ? " in Settings: " : ": "), .word(has["how"], Known.signIns),
+               has["step"] == nil ? .text("") : .all(.text(", "), .word(has["step"], Known.signSteps)), number(), has["s"] == nil ? .text("") : .all(.text(", after "), n("s", 1), .text(" s")))
+        case "account":
+            if t < talked && has["is"] == "up" { continue }
+            at(t, .text("Account "), .word(has["who"], Known.providers), .text(" ("), .word(has["as"], Known.kinds), .text("): "), .word(has["is"], Known.states))
+        case "look": at(t, .text("Looked for an update: "), .word(has["how"], Known.looks), number())
+        case "voice":
+            if t < talked { continue }
+            at(t, .text("  spoken answer of "), n("s", 1), .text(" s: sound late "), n("lost"), .text(" ms in all, the page stood still "), n("still"),
+               .text(" ms at most, load "), n("load", 1))
+        default: continue
+        }
+    }
+    // The very first start's steps: what facts.log has not. The conversation notes its own there alone (call/agent.py FIRST_START), the first
+    // hello among them, and a Mac from before facts.log has them all there.
+    for line in tail("first-start.log") {
+        let words = line.split(separator: " ", maxSplits: 2).map(String.init)
+        guard words.count == 3, let t = Double(words[0]), t > 1_600_000_000, t < 9_999_999_999 else { continue }
+        let part = String(words[2].map { $0.isASCII && ($0.isLetter || $0.isNumber || ":-".contains($0)) ? $0 : "_" })
+        if let first, t >= first - 2, stages.contains(part) { continue }
+        if t < talked, part.hasPrefix("her_hello") { continue }
+        let halves = part.split(separator: ":", maxSplits: 1).map(String.init)
+        if halves.count == 2, halves[0] == "started" { at(t, .text("  first start, started "), .word(String(words[2].dropFirst(9)), Known.parts)) }
+        else if halves.count == 2, halves[0] == "download" { at(t, .text("  first start, gets "), .word(String(halves[1].drop { $0 == "_" }), Known.downloads)) }
+        else { at(t, .text("  first start: "), .word(part, Known.steps)) }
+    }
+    let zoned = ISO8601DateFormatter()
+    for line in tail("app.log.1", 200_000) + tail("app.log", 200_000) {
+        let halves = line.split(separator: " ", maxSplits: 1).map(String.init)
+        guard halves.count == 2, let t = zoned.date(from: halves[0])?.timeIntervalSince1970 else { continue }
+        let has = Dictionary(halves[1].split(separator: " ").map { $0.split(separator: "=", maxSplits: 1).map(String.init) }.filter { $0.count == 2 }
+            .map { ($0[0], $0[1]) }, uniquingKeysWith: { first, _ in first })
+        if halves[1].hasPrefix("setup starts by=") {
+            func how(_ id: String) -> Piece {
+                let words = (has[id] ?? "").split(separator: ",").map { Piece.word(String($0), Known.connections) }
+                return .all(words.first ?? .text("-"), words.count > 1 ? .all(.text(" and "), words[1]) : .text(""))
+            }
+            at(t, .text("Setup starts it. Claude: "), how("anthropic"), .text("; ChatGPT: "), how("openai"), .text("; Grok: "), how("xai"),
+               has["codex"] == nil ? .text("") : .all(.text("; Codex: "), how("codex")))
+            continue
+        }
+        if halves[1].hasPrefix("setup asks for one more start why=") {
+            at(t, .text("Setup starts it once more: "), .word(has["why"], Known.again))
+            continue
+        }
+        if halves[1].hasPrefix("setup: her chat ") {
+            let words = halves[1].dropFirst("setup: her chat ".count).split(separator: " ").map(String.init)
+            if words.starts(with: ["goes", "on", "with"]) { at(t, .text("Setup: the chat goes on with "), .word(words.last, Known.providers)) }
+            else if words.first == "could" { at(t, .text("Setup: where the chat goes on could not be asked")) }
+            continue
+        }
+        guard let known = Known.notes.first(where: { halves[1].hasPrefix("\($0.0)") }) else { continue }
+        if t < talked, ["her voice here", "window: the microphone"].contains(where: { "\(known.0)".hasPrefix($0) }) { continue }
+        at(t, .text("App: "), .text(known.1))
+    }
+    for row in rows("updates.jsonl") {
+        guard let t = number(row, "at") ?? number(row, "started"), t > 1_600_000_000 else { continue }
+        at(t, .text("UPDATE from "), .shaped(row["from"] as? String, .version), .text(" to "), .shaped(row["to"] as? String, .version), .text(": "),
+           .word(row["result"] as? String, Known.updates))
+    }
+    // How long each answer took (logs/turns.jsonl): its numbers, never its words.
+    var asked = [String: Double]()
+    for row in rows("turns.jsonl") {
+        guard let t = number(row, "t"), t > talked, t < 9_999_999_999 else { continue }
+        func n(_ key: String, _ digits: Int = 1) -> Piece { .number(number(row, key), digits) }
+        let room = row["room"] as? String ?? ""
+        switch row["kind"] as? String {
+        case "turn":
+            let how = row["metrics"] as? [String: Any] ?? [:]
+            guard row["role"] as? String == "assistant" else {
+                guard row["role"] as? String == "user" else { continue }
+                asked[room] = t
+                at(t, .text("They wrote or spoke ("), .word(row["channel"] as? String, Known.channels), .text(")"))
+                continue
+            }
+            let speaks = number(how, "started_speaking_at"), ends = number(how, "stopped_speaking_at")
+            let wait = asked.removeValue(forKey: room).map { max((speaks ?? t) - $0, 0) }
+            at(t, .text("ANSWER ("), .word(row["channel"] as? String, Known.channels), .text(")"),
+               wait.map { .all(.text(" after "), .number($0, 1), .text(" s")) } ?? .text(""),
+               .text(", first word of the AI "), .number(number(how, "llm_node_ttft"), 1), .text(" s, first sound "), .number(number(how, "tts_node_ttfb"), 1),
+               .text(" s, whole wait "), .number(number(how, "e2e_latency"), 1), .text(" s, spoken for "),
+               .number(speaks.flatMap { s in ends.map { max($0 - s, 0) } }, 1), .text(" s, stopped by them: "), .yes(yes(row, "interrupted")))
+        case "llm":
+            at(t, .text("  the AI: first word "), n("ttft"), .text(" s, whole "), n("duration"), .text(" s, tokens in "), n("prompt", 0), .text(", out "), n("completion", 0))
+        case "mind_attempt":
+            // (in the order they are asked in, brain/queen.py slots; one that nobody asked is no fault, and is not here)
+            for (key, what) in [("primary", "chosen AI"), ("sibling", "second AI"), ("sibling2", "third AI"), ("fresh", "chosen AI once more"),
+                                ("backup", "backup AI")] as [(String, StaticString)] {
+                guard let one = row[key] as? [String: Any], let outcome = one["outcome"] as? String, outcome != "not_attempted" else { continue }
+                let seconds = { (words: StaticString, key: String) -> Piece in number(one, key).map { .all(.text(words), .number($0, 1), .text(" s")) } ?? .text("") }
+                at(t, .text("  "), .text(what), .text(" "), .word(one["provider"] as? String, Known.providers), .text(": "), .word(outcome, Known.outcomes),
+                   .http(number(one["error"] as? [String: Any] ?? [:], "status")), seconds(", first word ", "first_token_seconds"), seconds(", ended after ", "elapsed_seconds"))
+            }
+        case "stood_still":
+            at(t, .text("  the conversation stood still "), n("s", 2), .text(" s, of it at work "), n("cpu", 2), .text(" s, this Mac gave it no processor: "), .yes(yes(row, "taken")))
+        case "spoken_by": at(t, .text("  the voice: "), .word(row["provider"] as? String, Known.providers), .text(", first sound "), n("ttfb", 2), .text(" s"))
+        case "greeting_tts": at(t, .text("  the hello: "), n("audio"), .text(" s of sound, first after "), n("ttfb", 2), .text(" s"))
+        case "voice_late": at(t, .text("  THE VOICE WAS LATE, "), n("seconds"), .text(" s"))
+        case "hearing_late": at(t, .text("  the hearing was late, "), n("seconds"), .text(" s"))
+        case "hearing_ready": at(t, .text("  the hearing was ready after "), n("seconds"), .text(" s"))
+        case "no_network": at(t, .text("  NO NETWORK in a conversation"))
+        case "error": at(t, .text("  a fault in a conversation, in "), .word(row["source"] as? String, Known.faults))
+        case "greeting": if yes(row, "said") == false { at(t, .text("  NO HELLO: the AI was too late for it, or the person spoke first")) }  // (one row for both)
+        case "call_start":
+            asked[room] = nil
+            at(t, .text("A conversation began"))
+        default: continue
+        }
+    }
+
+    // The newest is what is asked about: where there is too much, the oldest goes.
+    var order = [(at: Double, said: String, times: Int)]()
+    for one in happened.enumerated().sorted(by: { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }).map(\.element) {
+        if order.last?.said == one.said { order[order.count - 1].times += 1 } else { order.append((one.at, one.said, 1)) }
+    }
+    var size = 0, kept = [String]()
+    for one in order.reversed() {
+        let line = "\(Piece.time(one.at).said)  \(one.said)" + (one.times > 1 ? " (\(one.times) times)" : "")
+        size += line.utf8.count + 1
+        guard kept.count < 1500, size < reportMost - 20_000 else { break }
+        kept.append(line)
+    }
+    add(.text("WHAT HAPPENED, OLDEST FIRST ("), .number(Double(kept.count)), .text(" of "), .number(Double(order.count)), .text(")"))
+    return String((top + kept.reversed()).joined(separator: "\n").prefix(reportMost)) + "\n"
+}
+let reportMost = 200_000  // bytes
+
+/// The report as a file, in the first folder that takes it. A folder macOS closed to this app is not asked for again.
+func saveReport(_ from: ReportFrom, into folders: [String]) -> URL? {
+    let clock = DateFormatter()
+    clock.locale = Locale(identifier: "en_US_POSIX")
+    clock.dateFormat = "yyyy-MM-dd HH.mm.ss"
+    let words = Data(reportText(from).utf8), name = "Viventium AI report \(clock.string(from: from.now)).txt"
+    for folder in folders {
+        let file = URL(fileURLWithPath: folder).appendingPathComponent(name)
+        if (try? words.write(to: file, options: .atomic)) != nil { return file }
+    }
+    return nil
+}
+
+/// Who asked for a start, in one word: a press a moment ago, the app opening, or the app by itself (a retry, a wait that is over).
+enum Asked {
+    static var pressed = -60.0, before = false
+    static func press() { pressed = ProcessInfo.processInfo.systemUptime }
+    static func now() -> String {
+        defer { before = true }
+        return ProcessInfo.processInfo.systemUptime - pressed < 5 ? "pressed" : before ? "itself" : "opened"
+    }
+}
+// -- End of the saved report --
+
+/// For "Save a report": how a look for an update ended (1001: Sparkle's own number for "nothing new").
+func lookedForUpdate(_ error: Error?, brought: Bool) {
+    let code = (error as NSError?)?.code
+    fact(logs, "look", code == nil ? [("how", brought ? "brought" : "found")] : code == 1001 ? [("how", "none")] : [("how", "failed"), ("n", "\(code!)")])
+}
+
+/// For "Save a report": how long macOS took before this app's first line (its own check of the app, and what it asked the person), how
+/// long this app then took to its first window, and where it was opened from. One line for each time the app starts.
+enum Opening {
+    static var stands: (NSWindow) -> Bool = { $0.styleMask.contains(.titled) && $0.occlusionState.contains(.visible) }
+    private static var values = [(String, String)](), watch: NSObjectProtocol?
+
+    static func from(_ path: String) -> String {
+        path.hasPrefix("/Volumes/") ? "image" : path.contains("/AppTranslocation/") ? "moved"
+            : ["/Applications/", home.path + "/Applications/"].contains { path.hasPrefix($0) } ? "applications" : "elsewhere"
+    }
+    static func begins(who: String) {
+        let seconds = { (from: Date?, to: Date) in from.map { String(format: "%.1f", max(0, to.timeIntervalSince($0))) } ?? "-" }
+        let laid = ProcessInfo.processInfo.environment[laidMark].flatMap(Double.init).map { Date(timeIntervalSince1970: $0) }  // (the copy in the disk image)
+        values = [("who", who), ("from", laid == nil ? from(Bundle.main.bundlePath) : "image"),
+                  ("launch", seconds(processStarted(getpid()), firstLine))] + (laid == nil ? [] : [("copy", seconds(laid, firstLine))])
+        guard who == "person" else { return keep() }
+        watch = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { said in
+            guard let window = said.object as? NSWindow, stands(window) else { return }
+            stood(at: Date())
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { stood(at: nil) }  // (none in a minute: that is said)
+    }
+    /// Told by macOS when this Mac grows hot or cools down, which slows everything on it.
+    static func heats() {
+        NotificationCenter.default.addObserver(forName: ProcessInfo.thermalStateDidChangeNotification, object: nil, queue: .main) { _ in
+            fact(logs, "heat", [("is", MacNow().heat)])
+        }
+    }
+    private static func stood(at: Date?) {
+        guard let on = watch else { return }
+        NotificationCenter.default.removeObserver(on)
+        watch = nil
+        values.append(("window", seconds(at)))
+        keep()
+    }
+    private static func seconds(_ at: Date?) -> String { at.map { String(format: "%.1f", $0.timeIntervalSince(firstLine)) } ?? "none" }
+    /// On a new Mac her folder is made behind the first window: the line waits for it.
+    private static func keep(_ tries: Int = 150) {
+        if fact(logs, "open", values, at: firstLine) || tries == 0 { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { keep(tries - 1) }
+    }
+}
+
+/// "Save a report", pressed: one small file in Downloads (the home folder where macOS keeps that one closed), shown in Finder. It asks
+/// nothing of its own and sends nothing, and needs neither her core nor Python: it works where a start did not.
+func savesReport() {
+    let of = { (key: String) in Bundle.main.object(forInfoDictionaryKey: key) as? String }
+    let from = ReportFrom(root: root, logs: logs, state: dataPath("state"), version: of("CFBundleShortVersionString"), build: of("CFBundleVersion"))
+    if dry { return print("report \(saveReport(from, into: [logs])?.lastPathComponent ?? "not saved")") }
+    DispatchQueue.global(qos: .userInitiated).async {
+        let file = saveReport(from, into: [home.appendingPathComponent("Downloads").path, home.path, logs])
+        DispatchQueue.main.async {
+            if let file { return NSWorkspace.shared.activateFileViewerSelecting([file]) }
+            let sorry = NSAlert()
+            sorry.messageText = "The report could not be saved"
+            sorry.informativeText = "Try again."
+            sorry.runModal()
+        }
+    }
 }
 
 // -- How things look (the design language: graphite, no outlines, no warm fill on any control, a crisp mark) --
@@ -3034,21 +3714,9 @@ let offFill = tone(NSColor(white: 1, alpha: 0.075), hex(0x15171c, 0.06))
 let hoverFill = tone(NSColor(white: 1, alpha: 0.13), hex(0x15171c, 0.11))
 let graphite = tone(hex(0x15171b), hex(0xeef0f3))  // (renders only: the glass macOS draws is not in a picture)
 
-/// The sites' and settings page's type, Inter Tight, from the app's own copy (SIL OFL, beside the font); the system face
-/// only when that file is missing. Weights as the design language sets them: text 450, names 590, titles 620.
-enum InterTight {
-    static let descriptor: CTFontDescriptor? = {
-        let inside = Bundle.main.resourceURL?.appendingPathComponent("Light/call/ui/fonts/InterTight-Variable.woff2").path
-        return [inside, root + "/call/ui/fonts/InterTight-Variable.woff2"].compactMap { $0 }.lazy
-            .compactMap { FileManager.default.contents(atPath: $0) }
-            .compactMap { CTFontManagerCreateFontDescriptorFromData($0 as CFData) }.first
-    }()
-}
+// Let macOS choose the system face, optical size and language fallback.
 func face(_ size: CGFloat, _ weight: NSFont.Weight = .regular) -> NSFont {
-    guard let descriptor = InterTight.descriptor else { return NSFont.systemFont(ofSize: size, weight: weight) }
-    let axis: CGFloat = weight.rawValue >= NSFont.Weight.bold.rawValue ? 700
-        : weight.rawValue >= NSFont.Weight.semibold.rawValue ? 620 : weight.rawValue >= NSFont.Weight.medium.rawValue ? 560 : 450
-    return CTFontCreateWithFontDescriptor(CTFontDescriptorCreateCopyWithVariation(descriptor, 0x77676874 as CFNumber, axis), size, nil)
+    NSFont.systemFont(ofSize: size, weight: weight)
 }
 
 // Her mark, traced from the logo (a V whose right stroke is an i), drawn `wide` points across, centred in `box`
@@ -3781,13 +4449,14 @@ func sayDrag(_ app: URL, older: URL?, into place: URL?) {
 /// copy with its window first, and it settles no further. (macOS can lend one that lies in Applications too, until it was moved
 /// by hand: it would open itself without end)
 let settledMark = "VX_SETTLED"
+let laidMark = "VX_LAID"  // (when the copy that laid this one into Applications began: Opening)
 
 /// macOS opens that copy, a program of its own beside this one. Whether it did.
 func openCopy(_ app: URL) -> Bool {
     let how = NSWorkspace.OpenConfiguration(), answered = DispatchSemaphore(value: 0)
     var opened = false
     how.createsNewApplicationInstance = true
-    how.environment = [settledMark: "\(getpid())"]
+    how.environment = [settledMark: "\(getpid())", laidMark: "\(processStarted(getpid())?.timeIntervalSince1970 ?? 0)"]
     NSWorkspace.shared.openApplication(at: app, configuration: how) { copy, _ in
         opened = copy != nil
         answered.signal()
@@ -3907,6 +4576,7 @@ struct Control {
         case "life": return "Open your Life folder"
         case "settings": return "Open Settings"
         case "doctor": return "Check what needs repair"
+        case "report": return "Save a report in Downloads"
         case "quit": return "Turn off"
         default: return name
         }
@@ -4260,6 +4930,7 @@ func controls(_ now: Now, _ look: Look, bot: Bool) -> (her: [Control], places: [
         return ([], [], [
             Control(name: "Settings", glyph: "gearshape", on: false, dim: false, say: "", act: "settings"),
             Control(name: "Doctor", glyph: "stethoscope", on: false, dim: false, say: "", act: "doctor"),
+            reportControl,
             Control(name: "Turn off", glyph: "power", on: false, dim: false, say: "", act: "quit"),
         ])
     }
@@ -4283,10 +4954,12 @@ func controls(_ now: Now, _ look: Look, bot: Bool) -> (her: [Control], places: [
         bot && now == .ready ? Control(name: "Telegram", glyph: "paperplane", on: false, dim: false, say: "", act: "telegram") : nil,
         Control(name: "Life folder", glyph: "folder", on: false, dim: false, say: "", act: "life"),
         Control(name: "Settings", glyph: "gearshape", on: false, dim: false, say: "", act: "settings"),
+        now == .silent ? reportControl : nil,
         Control(name: "Turn off", glyph: "power", on: false, dim: false, say: "", act: "quit"),
     ].compactMap { $0 }
     return (her, places, small)
 }
+let reportControl = Control(name: "Save a report", glyph: "square.and.arrow.down", on: false, dim: false, say: "", act: "report")  // (only while something is wrong)
 
 /// The one line the panel writes, only when the moment needs it ("" when she is ready and nothing waits).
 func stateLine(_ now: Now, _ look: Look) -> String {
@@ -4477,6 +5150,7 @@ struct SetupAccount: Decodable, Equatable {
     var staysOn: Bool?  // (its press off could only be refused here: settings setup_accounts; no switch, Settings changes it)
     var checking: Bool?
     var checkDelayed: Bool?  // (set locally after an unanswered account check)
+    var talks: Bool?  // (her chat is set to it)
     var wasOn: Bool?  // (set locally while that check lasts: it was on for her chat at the last look that could tell)
     var unsure: Bool?  // (nobody knows yet whether it is signed in: a program still to come that this Mac has used before,
                        // settings setup_accounts; or set locally, drawn before any look could tell)
@@ -4498,6 +5172,12 @@ struct SetupAccount: Decodable, Equatable {
     /// ...or was on at the last look that could tell (wasOn): one that came back without an answer switches nobody off.
     var onForChat: Bool {
         signedIn == true && disabled != true && signingIn != true && (checking == true ? wasOn == true : carriesMind ?? !background)
+    }
+
+    /// What the last look said of it, in one word, for the log of each start of setup ("hers": her chat is set to it).
+    var looked: String {
+        disabled == true ? "off" : signingIn == true ? "signing-in" : checking == true ? (wasOn == true ? "no-answer,was-on" : "no-answer")
+            : signedIn != true ? (keySaved == true ? "key" : signedIn == nil ? "not-looked" : "not-connected") : (canStartChat || background ? "on" : "cannot-chat") + (talks == true ? ",hers" : "")
     }
 
     // A temporarily unavailable chat account still belongs beside the other chat choices.
@@ -4874,6 +5554,30 @@ final class ActionButton: NSButton {
 /// One account's switch in the setup window: on, it is in use.
 final class UseSwitch: NSSwitch {
     private let run: (Bool) -> Void
+    override var state: NSControl.StateValue { didSet { needsDisplay = true } }
+    override var wantsUpdateLayer: Bool { false }
+
+    override func layout() {
+        super.layout()
+        subviews.forEach { $0.isHidden = true }  // Keep the native switch's tracking, draw its face here.
+    }
+    override func draw(_ dirty: NSRect) {
+        let on = state == .on, radius = bounds.height / 2
+        (on ? onFill : offFill).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+        let x = on ? bounds.maxX - bounds.height : bounds.minX
+        let knob = NSRect(x: x, y: 0, width: bounds.height, height: bounds.height).insetBy(dx: 3, dy: 3)
+        (on ? onInk : soft).setFill()
+        NSBezierPath(ovalIn: knob).fill()
+        guard window?.firstResponder === self else { return }
+        // (Tab stands here: macOS drew its frame round the face this one replaces)
+        let here = NSBezierPath(roundedRect: bounds.insetBy(dx: 1.5, dy: 1.5), xRadius: radius - 1.5, yRadius: radius - 1.5)
+        here.lineWidth = 1.5
+        (on ? onInk : soft).setStroke()
+        here.stroke()
+    }
+    override func becomeFirstResponder() -> Bool { needsDisplay = true; return super.becomeFirstResponder() }
+    override func resignFirstResponder() -> Bool { needsDisplay = true; return super.resignFirstResponder() }
 
     init(on: Bool, run: @escaping (Bool) -> Void) {
         self.run = run
@@ -4911,6 +5615,7 @@ final class Face: NSView {
     var getting: (id: String?, says: String) = (nil, "")  // (only that program's row says what stopped it)
     var savingKeys = Set<String>()  // (a key on its way: its row says so in its buttons' place)
     var comingPages: Set<String> = []  // (a Connect whose page is on its way to the browser: setupHeading)
+    var ownPage = ""  // (the Workers' sign-in that opened by itself: its plan stands connected, and the button keeps its words)
     var voiceComes = false  // (Done can stand already and the voice row is still to come: its place is kept)
     var voice: SetupVoice?, voiceSays = "", voicePlays = false  // (the voice row; what came of its last press, and whether its recording plays)
     var opens: (NSMenu, NSMenuItem?, NSView) -> Void = { menu, on, button in  // (as a Mac's own choice opens: the one that is on over its name)
@@ -5022,7 +5727,9 @@ final class Face: NSView {
         }
         if !title.isEmpty { stack.addArrangedSubview(label(title, size: 23, weight: .semibold, wide: 380)) }
         if let detail, !detail.isEmpty {
-            let line = label(detail, size: 13, color: soft, wide: 380)
+            let width: CGFloat
+            if case .downloadWait = moment { width = 260 } else { width = 380 }
+            let line = label(detail, size: 13, color: soft, wide: width)
             if searching || saysSo || waitsFor != nil {
                 let spinner = NSProgressIndicator()
                 spinner.style = .spinning
@@ -5099,12 +5806,17 @@ final class Face: NSView {
                 stack.addArrangedSubview(room)
             }
         case .installing(let installer, true): action("Try again", installer.rawValue)
-        case .failed, .downloadRetry, .offline(left: 0): action("Try again", "again")
+        case .failed, .offline(left: 0):
+            action("Try again", "again")
+            report()
+        case .downloadRetry: action("Try again", "again")
+        case .chip, .pageBuild: report()
         case .recovery:
             action("Choose backup", "settings")
             stack.addArrangedSubview(row([
                 ActionButton("Try again", quiet: true) { [weak self] in self?.act?("again") },
                 ActionButton("Doctor", quiet: true) { [weak self] in self?.act?("doctor") },
+                reportButton(),
             ]))
         case .recoverySettings(_, let copies):
             if !copies.isEmpty {
@@ -5130,7 +5842,9 @@ final class Face: NSView {
                 ActionButton("Doctor", quiet: true) { [weak self] in self?.act?("doctor") },
             ]))
         case .recoveryDoctor: action("Back to Settings", "settings")
-        case .mind(_, let again): action(again ? "Try again" : "Choose another AI", again ? "again" : "mind")
+        case .mind(_, let again):
+            action(again ? "Try again" : "Choose another AI", again ? "again" : "mind")
+            report()
         case .privacy: action(ownFolder() == nil ? "Open System Settings" : "Allow", "privacy")
         default: break
         }
@@ -5200,7 +5914,7 @@ final class Face: NSView {
         for case let button as NSControl in actions { button.ignoresMultiClick = true }
         let detail = pending || account.signingIn == true ? nil : error
         // (beside an open sign-in there is no room for more words; nor does a row say "Connected" while its own is ending)
-        let filled = plain || pending && account.signedIn == true || jobsPending || jobs?.signingIn == true
+        let filled = plain || pending && account.signedIn == true || (jobsPending || jobs?.signingIn == true) && jobs?.id != ownPage
         let cell = accountCell(account.product, symbol: "mark:\(account.mark)", detail: detail ?? (filled ? nil : setupDetail(account)),
                                controls: actions, room: actions.count > 1 ? 136 : 174)
         greet(cell, account, pending: pending)
@@ -5284,7 +5998,7 @@ final class Face: NSView {
             let why = getting.id == account.id && !comingPages.contains(account.id) ? getting.says : ""
             actions.append(label(why.isEmpty ? ProgramWait.coming : why, size: 12, color: soft, wide: 115))
         } else if pending {  // (opened from here: pressed, its page comes again)
-            let page = ActionButton(account.connectionProgress) { [weak self] in self?.act?("page-again:\(account.id)") }
+            let page = ActionButton(account.id == ownPage ? setupJobsWords : account.connectionProgress) { [weak self] in self?.act?("page-again:\(account.id)") }
             page.setAccessibilityLabel("Open \(account.product) sign-in again")
             actions.append(page)
         } else {
@@ -5408,6 +6122,10 @@ final class Face: NSView {
         keyField.stringValue = ""
         submitKey?(keyName, value)
     }
+
+    /// Under a window that says it did not start: one small file for whoever helps (savesReport).
+    private func reportButton() -> NSView { ActionButton("Save a report", quiet: true) { [weak self] in self?.act?("report") } }
+    private func report() { stack.addArrangedSubview(reportButton()) }
 
     private func action(_ title: String, _ what: String, onReturn: Bool = false) {
         stack.setCustomSpacing(16, after: stack.arrangedSubviews.last!)
@@ -5856,7 +6574,6 @@ func recordFirstConversation(in folder: String, context: [String: Any], ready: B
     }
     if ready && previous != nil {
         unlinkat(dir, pending, 0)
-        unlinkat(dir, ".first-plan", 0)
     }
     return !ready
 }
@@ -6067,6 +6784,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var calendarAskingAtSetup = false  // (that question still unanswered: her page waits for its answer)
     var pageWaitsForCalendar = false  // (her page asked for meanwhile: it opens on that answer)
     var startsOver = false  // (the start at work was ended for another: leaveModel)
+    var unreadStarts = 0  // (begun again behind Done for an account their own look could not read: five at most, two where the rows cannot read it either)
+    var seenOn = Set<String>()  // (accounts a look of this setup has seen on for her chat)
     var signedInWhileStarting = false  // (an account arrived while a start ran: it begins again if that one wanted one)
     var acquaintAsking = false
     var allowing = ""  // (what macOS is asked for again now, by a press on Allow)
@@ -6159,6 +6878,16 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var canOpenConversation: Bool {
         firstWindow ? (up && didAnswer && !startsAnew) : (up || connected)
     }
+    /// Setup's step is left only where somebody can reply: what she answered before counts no more once every AI is off or signed out.
+    /// (a look that could not tell, or finds the limit of the one she talks on, switches nobody off; a switch just pressed on again
+    /// counts before it is saved)
+    var somebodyReplies: Bool {
+        !accountsChecked || canRunLocal || setupHasChatAccount(accounts)
+            || accounts.contains { $0.keySaved == true } && !accounts.contains { $0.talks == true }  // (she answered on that key)
+            || accounts.contains {
+            $0.isChatPlan && ($0.signedIn == true && ($0.carriesMind != false || $0.talks == true) || $0.wasOn == true) && ($0.disabled != true || $0.use.flatMap { switched[$0]?.on } == true)
+        }
+    }
     /// Her voice here may start: she is up, or after setup her mind is connected and still to give its first answer, which is then
     /// what she says to him (a plan alone answers first only when asked). In the first setup that answer is setup's own.
     var voiceCanStart: Bool { firstWindow ? up : (up || connected) }
@@ -6187,7 +6916,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var leftAt: TimeInterval = 0  // (when Done was pressed last)
     /// Whose sign-in Done waits for while no plan here can chat yet (a saved key alone waits too): one opened in the browser within
     /// three minutes (recent), or a Connect still kept. That account is hers before her page comes, as any other connected on this
-    /// step. With one on, an open page holds nobody: it goes on behind her window, and moves nothing of hers there (chose). Only a
+    /// step. With one on, an open page holds nobody: it goes on behind her window, and her chat follows it there (chatOpen). Only a
     /// Connect still kept, which her page would drop, is waited for then too, a minute at most.
     var waitsFor: SetupAccount? { accounts.first { awaited($0.id) } }
     /// Done waits, a minute at most, until a switch pressed there is saved and a look has seen it, and until a voice picked there is
@@ -6195,15 +6924,6 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var switchHolds: Bool {
         accountsStep == .done && (!switched.isEmpty || voiceSaving > 0) && ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost
     }
-    /// Done stands, and nobody begins her: what she had answered on went meanwhile without a look to tell (a switch pressed off and on
-    /// again, a start that ended between two looks, one a sign-in page held). She starts then as Done starts her, once for each press
-    /// of it. Not while anything is still waited for, and not where a start stopped: that says why, or tries again by itself.
-    func nobodyBegins() -> Bool {
-        accountsStep == .done && moment == .accounts && begunFor != leftAt && !here("mind-answer") && !startsAnew
-            && starter == nil && starting == nil && installer == nil && networkWait == nil && watching?.isValid != true
-            && waitsFor == nil && !switchHolds && !atApproval && accountErrors["setup"] == nil
-    }
-    var begunFor: TimeInterval = 0  // (the press of Done that was done for: leftAt)
     /// Its name in the window: that of the row its page stands on (setupJobs).
     var waitsForName: String? {
         waitsFor.map { one in accounts.first { setupJobs($0, accounts)?.id == one.id }?.product ?? one.product }
@@ -6214,7 +6934,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if !pageFirst { accountsDone = false }
     }
     func awaited(_ id: String) -> Bool {
-        guard accountsStep == .done, !leavesNow, openApprovals.contains(id) else { return false }
+        guard accountsStep == .done, !leavesNow, id != ownPage?.id, openApprovals.contains(id) else { return false }
         let on = accounts.contains { $0.onForChat }
         if queuedAccounts.contains(id) { return !on || ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost }
         return !on && recent([id])
@@ -6233,6 +6953,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var approvalBegan = [String: TimeInterval]()  // (when each open sign-in was first seen, here or in another window)
     var approvalLocks = [String: Int32](), approvalRuns = [String: Process]()  // (the sign-ins this window opened)
     var connectedHere = false  // (another account, or a key, was connected in this window since)
+    var jobsBehind: String?  // (the row pressed in this window, until its Workers' sign-in opens or the press ends)
+    var ownPage: (id: String, row: String)?  // (that sign-in while it is open, and its plan's row: nobody pressed for it, so it holds nobody who is not at it)
     var startWaits = false  // (an account arrived meanwhile: her start follows once nothing holds it)
     /// The person can still be at a sign-in in the browser: nothing of hers takes the front. A closed tab is never
     /// reported, so this ends three minutes after that sign-in opened.
@@ -6241,13 +6963,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var atApproval: Bool { accountsStep == .done ? signInPageOpen && browserInFront() : approvalRecent }
     func recent(_ approvals: Set<String>) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
-        return approvals.contains { now - (approvalBegan[$0] ?? now) < 180 }
+        return approvals.contains { now - (approvalBegan[$0] ?? now) < 180 && ($0 != ownPage?.id || browserInFront()) }
     }
     /// A sign-in page can stand in the browser (a press that is only kept opened none).
     var signInPageOpen: Bool { firstWindow && recent(activeApprovals) }
     /// The sign-ins somebody can still be at: three minutes long (a closed tab is never reported), and not those opened before
     /// another Connect pressed here: whoever pressed it was back.
     var atPages: Set<String> { activeApprovals.filter { recent([$0]) && (approvalBegan[$0] ?? .infinity) >= backHere } }
+    /// At a sign-in page or back from one, and not gone on to other work.
+    var stillHere: Bool { browserInFront() || NSApp.isActive }
+    /// Setup's window stands in front of them. (macOS may keep the browser the active app behind it: backFromBrowser)
+    var inFront: Bool { NSApp.isActive || browserInFront() && window?.occlusionState.contains(.visible) == true }
     /// They hold back a press that is kept; so does a page on its way or being ended, and any open one until the person is back here.
     var pageHolds: Bool {
         !comingPages.isEmpty || !cancellingAccounts.isEmpty || !atPages.isEmpty || !activeApprovals.isEmpty && !NSApp.isActive
@@ -6358,6 +7084,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             .applicationName: "Viventium AI"])
     }
 
+    @objc func reportPressed() { savesReport() }
+
     func applicationMenu() {
         let menu = NSMenu(title: "Viventium AI")
         let appMenu = NSMenu(title: "Viventium AI")
@@ -6371,6 +7099,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let quitItem = NSMenuItem(title: "Turn off", action: #selector(turnOff(_:)), keyEquivalent: "q")
         quitItem.target = self
         appMenu.addItem(quitItem)
+        let help = NSMenu(title: "Help")
+        help.addItem(withTitle: "Save a Report", action: #selector(reportPressed), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "Help", action: nil, keyEquivalent: "").submenu = help
         NSApp.mainMenu = menu
     }
 
@@ -7001,8 +7732,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func act(_ what: String) {
+        if what == "report" { return savesReport() }
         guard !repairing else { return }
         endTour()
+        Asked.press()
         if popover.isShown && (what == "page" || what == "settings") {
             returnFocus = nil
             popover.performClose(nil)
@@ -7063,6 +7796,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             if cancellingAccounts.contains(id) { pageAgain = id }
         case let item where item.hasPrefix("cancel-signin:"):
             let id = String(item.dropFirst("cancel-signin:".count))
+            if jobsBehind == id { jobsBehind = nil }
             if pageAgain == id { pageAgain = nil }
             if pendingAccounts.contains(id) || queuedAccounts.contains(id) || accounts.contains(where: { $0.id == id && $0.canCancel }) {
                 onceHere { try? FileManager.default.removeItem(atPath: "\(logs)/.first-pressed-\(id)") }
@@ -7123,9 +7857,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         case let use where use.hasPrefix("use:"):  // (a found account's switch: "use:ID:LINE:1", as Settings' own switch)
             let parts = use.split(separator: ":").map(String.init)
             guard parts.count == 4 else { return }
-            let on = parts[3] == "1", line = AccountLine(id: parts[1], line: parts[2])
+            let on = parts[3] == "1", line = AccountLine(id: parts[1], line: parts[2]), pressed = Date()
             takesDoneBack()
-            if let account = accounts.first(where: { $0.use == line }) { accountErrors[account.id] = nil }
+            if let account = accounts.first(where: { $0.use == line }) {
+                accountErrors[account.id] = nil
+                if !on, [jobsBehind, ownPage?.row].contains(account.id) { endsJobs() }
+            }
             note("set up: \(parts[1]) \(on ? "on" : "off")")
             switched[line] = (on, (switched[line]?.left ?? 0) + 1)
             settles.remove(line)
@@ -7139,7 +7876,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     if on {
                         self.withdrawQueued()
                         if let account = self.accounts.first(where: { $0.use == line }) {
-                            self.keepPress(account)
+                            self.keepPress(account, at: pressed)  // (not when that save ended: another row may be pressed meanwhile)
                             self.chose(account)
                         }
                     }
@@ -7333,7 +8070,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                     }
                     self.connectedHere = true
                     if plan == nil { self.freeSetup() }
-                    if carries || self.takesVoice(result.said) { self.late = try? Data(contentsOf: URL(fileURLWithPath: "\(logs)/.first-key")) }
+                    if carries || self.takesVoice(result.said) { self.startsOnceMore("key", account.id, try? Data(contentsOf: URL(fileURLWithPath: "\(logs)/.first-key"))) }
                     self.readTalks()  // (a key can bring her voice: setup's own moment then asks for the microphone)
                     self.connectionChanged()
                 } else {
@@ -7447,10 +8184,6 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if deferredOpen && accountsStep != .open && firstWindow && waitsFor == nil && !switchHolds && !atApproval && canOpenConversation && window?.isVisible == true {
             return openConversation()
         }
-        if nobodyBegins() {
-            begunFor = leftAt
-            return begin()
-        }
         if firstWindow && !checkDeadlines.isEmpty {
             let fresh = trackChecks(accounts)
             if accounts != fresh {
@@ -7462,7 +8195,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         statusInFlight = true
         signedDuringLook = []
         settles = Set(switched.filter { $0.value.left == 0 }.keys)
-        let asks = ["setup-accounts"] + (settingUp ? ["voice"] : []), pressed = voiceSaving == 0 ? voicePresses : nil
+        let asks = ["setup-accounts"] + (settingUp ? ["voice"] : []), pressed = voiceSaving == 0 ? voicePresses : nil, moves = chatMoves
         DispatchQueue.global().async {
             let result = vx(asks)
             let look = result.code == 0 ? setupLook(result.said.data(using: .utf8)) : nil
@@ -7470,6 +8203,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 self.statusInFlight = false
                 guard !self.turningOff, let look else { return }
                 var rows = look.accounts
+                if moves != self.chatMoves { for at in rows.indices { rows[at].talks = rows[at].connect == self.chatNow ? true : nil } }
                 let off = self.settles.contains { self.switched[$0]?.on == false }
                 self.settles.forEach { self.switched[$0] = nil }
                 for (j, row) in rows.enumerated() where row.signedIn != true && self.signedDuringLook.contains(row.id) {
@@ -7520,15 +8254,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                        (account.signedIn == true && old.signedIn != true) {
                         self.accountErrors[account.id] = nil
                         if account.signedIn == true && old.signingIn == true && account.via != "codex" {
-                            self.chose(old, chats: account.canStartChat || account.connect == "codex")
+                            self.chose(old)
                         }
-                    }
-                    if let old = self.accounts.first(where: { $0.id == account.id }), account.canStartChat && !old.onForChat
-                        && account.pressedHere && self.late == nil {
-                        self.chose(account, found: true)
                     }
                 }
                 self.accounts = ready
+                self.seenOn.formUnion(ready.filter(\.onForChat).map(\.id))
                 for id in self.cancelsSoon where ready.contains(where: { $0.id == id && ($0.canCancel || $0.ownTool) }) {
                     self.cancelsSoon.remove(id)
                     self.act("cancel-signin:\(id)")
@@ -7538,16 +8269,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 for id in open where self.approvalBegan[id] == nil { self.approvalBegan[id] = now }
                 self.openKept()
                 if self.firstWindow && !self.setupPassDone { self.contextAtSetup() }  // (questions a sign-in page held back)
-                // (the last one that could chat was switched off: the step stays, and Done again goes on without one)
-                if off && self.accountsStep == .done && self.waitsFor == nil && !self.canRunLocal && !setupHasChatAccount(ready)
+                // (the last one that could chat was switched off, or is signed out once her start was refused: the step stays, and Done again goes on without one)
+                if (off || self.mindFailed && self.starter == nil) && self.accountsStep == .done && self.waitsFor == nil && !self.canRunLocal && !setupHasChatAccount(ready)
                     && !ready.contains(where: { $0.onForChat }) {
                     self.takesDoneBack()
                 }
                 if changed && self.moment == .accounts { self.say(.accounts) }
-                // (the one that had answered is off, and another can: settings/service.py _setup_chat_switch)
-                let anew = off && (self.up || self.behind != nil) && self.starter == nil && !here("mind-answer")
-                if anew && self.late == nil { self.late = Data() }  // (the start behind her waits for a hello only the next one brings: begin lets it go)
-                if arrived || anew || ((approving || self.startWaits) && ready.contains { $0.canStartChat }) { self.connectionChanged() }
+                self.chatFollows(look: true)
+                if arrived || ((approving || self.startWaits) && ready.contains { $0.canStartChat }) { self.connectionChanged() }
                 if !self.settles.isEmpty && self.accountsStep == .done { self.deferredOpen ? self.readAccounts() : self.pageAtDone() }  // (Done waited for it)
             }
         }
@@ -7556,7 +8285,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// A Connect pressed early goes on once its program is here and answers, and macOS asks nothing more.
     var anotherPressed = Set<String>()  // (of the presses that wait: those on "Another account")
     func openKept() {
-        guard let first = queuedAccounts.first else { return }
+        guard let first = queuedAccounts.first else { return opensJobs() }
         if accountsDone && !awaited(first) {  // (Done no longer names this wait)
             withdrawQueued()
             return getProgram()
@@ -7581,8 +8310,36 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if first != queuedAccounts.first { getProgram() }
     }
 
+    /// One press connects a chat plan whole: behind its yes the sign-in its Workers need opens by itself, as the button on its row
+    /// would open it, once on this Mac. Its program comes behind all her first word waits for (vx first-codex), and is waited for
+    /// while setup's window stands in front of them. All of it is asked here, directly before it opens: never beside another
+    /// sign-in, over a talk, a key being typed or a question of macOS, nor where the plan has gone meanwhile. Whoever pressed Done,
+    /// or is at other work by now, has the button.
+    func opensJobs() {
+        guard let row = jobsBehind, !pendingAccounts.contains(row) else { return }
+        guard accountsStep == .open, moment == .accounts, !turningOff, window?.isVisible == true, stillHere, !here(".jobs-page") else {
+            jobsBehind = nil
+            return
+        }
+        guard let jobs = accounts.first(where: { $0.id == row }).flatMap({ setupJobs($0, accounts) }), canOpen(jobs.id),
+              openApprovals.isEmpty, !pageHolds, !holdsPage, editingKey == nil, inFront, !talkedJustNow() else { return }
+        jobsBehind = nil
+        ownPage = (jobs.id, row)
+        accountErrors[jobs.id] = nil
+        pendingAccounts.insert(jobs.id)
+        note("set up: the sign-in for Workers opens behind \(row)'s")
+        startSignIn(jobs)
+    }
+
+    /// Nobody waits for that page any more (Done, the plan switched off, setup's window closed): its program ends with it.
+    func endsJobs() {
+        jobsBehind = nil
+        if let own = ownPage { act("cancel-signin:\(own.id)") }
+    }
+
     func connect(_ account: SetupAccount, again: Bool = false) {
         guard !turningOff, !pageFirst else { return }
+        if account.connect == "codex" { jobsBehind = nil }  // (that button, pressed before its page came by itself)
         // (whoever presses here is back from the page before: only one on its way or being ended comes first, and an earlier press)
         let waits = !comingPages.isEmpty || !cancellingAccounts.isEmpty || (!again && queuedAccounts.contains(where: canOpen))
         // (a row that could not be read stands as it was last drawn, with its Connect: that press is kept too)
@@ -7612,13 +8369,21 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             if approval >= 0 { Darwin.close(approval) }
             if accountsDone { takesDoneBack() }
             pendingAccounts.remove(account.id)
-            accountErrors[account.id] = "Could not connect. Try again."
+            accountErrors[account.id] = ownPage?.id == account.id ? nil : "Could not connect. Try again."
+            if ownPage?.id == account.id { ownPage = nil }
             if moment == .accounts { say(.accounts) }
             return
         }
-        let command = ["subscriptions", account.connect] + (another ? ["--another"] : [])
-        approvalBegan[account.id] = ProcessInfo.processInfo.systemUptime
+        let command = ["subscriptions", account.connect] + (another ? ["--another"] : []), began = ProcessInfo.processInfo.systemUptime
+        approvalBegan[account.id] = began
         approvalLocks[account.id] = approval
+        // Remember the press now. A late yes cannot bring it back after Cancel, Done or the window closing.
+        if account.connect == "chatgpt_mind", accountsStep == .open { jobsBehind = account.id }
+        if account.background {  // (that program knows no end of its own, and an update waits for it: as long as the plan's own page)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
+                if self?.approvalBegan[account.id] == began { self?.act("cancel-signin:\(account.id)") }
+            }
+        }
         if firstWindow { comingPages.insert(account.id) }
         if moment == .accounts { say(.accounts) }
         if firstWindow { giveWay(account.id) }
@@ -7627,28 +8392,38 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 DispatchQueue.main.async {
                     guard self.pendingAccounts.contains(account.id) else { return }
                     self.approvalRuns[account.id] = run
+                    if self.ownPage?.id == account.id { FileManager.default.createFile(atPath: "\(logs)/.jobs-page", contents: nil) }
                     if account.ownTool && self.cancellingAccounts.contains(account.id) { run.terminate() }
                 }
             }
-            let chatgptState = account.connect == "chatgpt_mind" ? parse(result.said)?["state"] as? String : nil
+            let answer = account.connect == "chatgpt_mind" ? parse(result.said) : nil, chatgptState = answer?["state"] as? String
             DispatchQueue.main.async {
                 if let lock = self.approvalLocks.removeValue(forKey: account.id) { Darwin.close(lock) }
                 self.approvalRuns[account.id] = nil
-                let awaited = self.awaited(account.id), behind = self.accountsStep == .done && !awaited
+                let awaited = self.awaited(account.id)
+                defer { self.chatSettles() }
                 self.pendingAccounts.remove(account.id)
                 self.comingPages.remove(account.id)
                 let soon = self.cancelsSoon.remove(account.id) != nil
                 let ended = self.cancellingAccounts.remove(account.id) != nil || soon
                 let again = self.pageAgain == account.id
                 if again { self.pageAgain = nil }
+                noteOwnSignIn(logs, account.connect, code: Int(result.code), closed: ended || again, after: ProcessInfo.processInfo.systemUptime - began)
+                let unasked = self.ownPage?.id == account.id
+                if unasked { self.ownPage = nil }
+                if self.jobsBehind == account.id, ended || result.code != 0 || chatgptState != "connected" || answer?["found"] != nil {
+                    self.jobsBehind = nil
+                }
                 if result.code == 0 && (account.connect != "chatgpt_mind"
                     || chatgptState == "connected" || chatgptState == "limited") {
                     // A rejected registration has to be checked again. Only the new usable row starts setup.
                     self.connectedHere = true
                     self.backFromBrowser(account.id)
-                    self.chose(account, behind: behind, chats: chatgptState != "limited")
-                    if self.late == nil && !behind && self.takesVoice(result.said) { self.late = Data() }
-                    if account.needsLogin == true || another { return self.readAccounts() }
+                    self.chose(account)
+                    if account.needsLogin == true || another {
+                        self.chatFollows(signedIn: true)  // (Done may come before that look)
+                        return self.readAccounts()
+                    }
                     if let index = self.accounts.firstIndex(where: { $0.id == account.id }) {
                         self.accounts[index].signedIn = true
                         self.accounts[index].signingIn = false
@@ -7661,9 +8436,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                         self.accounts[index].checkDelayed = nil
                         self.signedDuringLook.insert(account.id)
                     }
+                    self.chatFollows()  // (Done may come before the next look)
                     // (any sign-in, Workers' too: vx's setup-mind alone decides whether it can carry her mind; Claude's
                     // can. If it cannot, the start stops again at this same window.)
                     self.connectionChanged()
+                    self.opensJobs()
                 } else if again, !self.turningOff, let index = self.accounts.firstIndex(where: { $0.id == account.id }) {
                     self.accounts[index].signingIn = false
                     return self.connect(account.stuck ? account : self.accounts[index], again: true)
@@ -7673,19 +8450,20 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                         "browser_failed": "Could not open the browser.",
                         "keychain_locked": "Your Mac’s saved passwords are locked. Try again.", "busy": "Sign-in is already open.",
                         "keychain_save": "Could not save sign-in. Try again.", "provider_error": "ChatGPT has a problem. Try again in a few minutes.",
-                        "scope_missing": "Plan access missing.", "unreachable": "ChatGPT did not answer. Check your connection.",
+                        "scope_missing": "Plan access missing.", "unreachable": "\(account.connect == "grok_mind" ? "Grok" : "ChatGPT") did not answer. Check your connection.",
+                        "certificate_failed": "No secure connection to ChatGPT. Check your antivirus, VPN and Mac’s date.",
                         "too_many": "Too many tries at ChatGPT. Try again in a few minutes.",
                         "not_accepted": "ChatGPT did not accept this sign-in. Try again.",
                     ]
                     let outcome = chatgptState ?? result.said.trimmingCharacters(in: .whitespacesAndNewlines)
                     // (signed in, and that account cannot chat (either): its row says why by itself)
                     let on = account.stuck || self.accounts.contains { $0.id == account.id && $0.signedIn == true }
-                    let taken = ended || outcome == "cancelled"
+                    let taken = ended || unasked || outcome == "cancelled"  // (a page nobody pressed for ends without a word)
                     self.accountErrors[account.id] = taken || (on && ["unavailable", "limited"].contains(outcome))
                         ? nil : (known[outcome] ?? "Could not connect.")
                     if awaited && !taken { self.takesDoneBack() }  // (as in trackChecks)
                     // (one that ran out by itself calls nobody away from another page)
-                    if outcome != "expired" || self.activeApprovals.subtracting([account.id]).isEmpty { self.backFromBrowser(account.id) }
+                    if !(unasked && ended), outcome != "expired" || self.activeApprovals.subtracting([account.id]).isEmpty { self.backFromBrowser(account.id) }
                 }
                 if self.firstWindow && self.moment == .accounts { self.say(.accounts) }
                 if self.deferredOpen || !self.queuedAccounts.isEmpty { self.readAccounts() }
@@ -7714,7 +8492,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func backFromBrowser(_ done: String) {
         let now = ProcessInfo.processInfo.systemUptime, began = approvalBegan[done] ?? now
         guard !turningOff, !activeApprovals.contains(where: { $0 != done && approvalBegan[$0] ?? now >= began }), let window, window.isVisible,
-              browserInFront() || NSApp.isActive else { return }  // (or it is this app's own turn, its window behind)
+              stillHere else { return }  // (or it is this app's own turn, its window behind)
         window.orderFrontRegardless()  // (macOS may keep the browser the active app: her window is seen all the same)
         window.makeKeyAndOrderFront(nil)
         comeForward()
@@ -7728,18 +8506,17 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     /// The press on a row, kept across Quit (setupDetail). One for Workers alone has no time to count by (settings _last_plan).
-    func keepPress(_ account: SetupAccount) {
-        FileManager.default.createFile(atPath: "\(logs)/.first-pressed-\(account.id)", contents: nil,
-                                       attributes: forWorkersAlone(account) ? [.modificationDate: Date(timeIntervalSince1970: 0)] : nil)
+    func keepPress(_ account: SetupAccount, at time: Date? = nil) {
+        let time = forWorkersAlone(account) ? Date(timeIntervalSince1970: 0) : time
+        FileManager.default.createFile(atPath: "\(logs)/.first-pressed-\(account.id)", contents: nil, attributes: time.map { [.modificationDate: $0] })
     }
 
     /// Tell setup about the last sign-in even if a plan found earlier has already answered.
     /// A queued press that found an existing account keeps its original time, not the time the check finished.
-    /// `chats`: her chat can run on it now. What works goes on until it can; a later look says so (readAccounts).
-    func chose(_ account: SetupAccount, behind: Bool = false, found: Bool = false, chats: Bool = true) {
+    /// However late behind Done its page ends: it was begun before (a Connect takes Done back).
+    func chose(_ account: SetupAccount, found: Bool = false) {
         let answers = answersAlready(besides: account) != nil || accounts.contains { $0.keySaved == true }  // (or a key she pays for)
         let plan = account.connect == "codex" ? "chatgpt_mind" : account.connect
-        let chats = chats && (account.connect != "codex" || accounts.contains { $0.connect == plan && $0.canStartChat })
         guard firstWindow, !forWorkersAlone(account), account.connect == "codex" || account.needsLogin == true || account.stuck || (account.carriesMind ?? !account.background),
               plan != "grok_mind" || !answers || !accounts.contains(where: { $0.canStartChat && $0.id != account.id && $0.connect != "grok_mind" }) else { return }
         if !found {
@@ -7755,7 +8532,91 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         }
         let failed = mindFailed
         mindFailed = false  // (this one is meant for her chat now)
-        if accountsStep != .none && (failed || answers && chats && !behind && (starter != nil || !here(".first-run"))) || onOwnModel(besides: account) { late = Data() }
+        // (nobody has answered yet: a start alone asks an account for her first answer)
+        if accountsStep != .none && failed && starter == nil || onOwnModel(besides: account) { startsOnceMore(found ? "found" : "connected", account.id) }
+    }
+
+    /// Setup starts her once more behind the start at work, or at once (`why`: for the log).
+    func startsOnceMore(_ why: String, _ row: String = "-", _ key: Data? = Data()) {
+        late = key
+        if key != nil { note("setup asks for one more start why=\(why) row=\(row)") }
+    }
+
+    /// Her chat goes to the account the person means while she runs, and nothing starts again: asked wherever the rows show it elsewhere,
+    /// once for all they say at that moment, and twice more by the looks behind it, for Settings' own look at that account can fail like any
+    /// other (`signedIn`: a sign-in just ended with a yes, before any row says so). One ask at a time. Settings decides, by facts
+    /// (chat_follows). Her page waits for it a moment as it opens, and what comes later still counts (chatOpen).
+    var following: TimeInterval?, asksChat = false, asksNext = false, followed = "", followedTimes = 0
+    var chatNow = "", chatMoves = 0  // (whom that word named last, and how often one came: a look begun before it knows nothing of it)
+    let followMost: TimeInterval = 5
+    func chatFollows(look: Bool = false, signedIn: Bool = false) {
+        guard !turningOff, accountsStep != .none || chatOpen, !here(".first-run"), late == nil, !mindFailed else { return }
+        if asksChat { return asksNext = asksNext || signedIn }
+        if !signedIn && (chatStands(accounts) || !accounts.contains { $0.onForChat && $0.talks != true }) { return followed = "" }
+        let rows = accounts.map { "\($0.id)=\($0.looked),\($0.pressedAt?.timeIntervalSince1970 ?? 0)" }.joined(separator: " ")
+        guard signedIn || rows != followed || look && followedTimes < 3 else { return }
+        (asksChat, followed, followedTimes) = (true, rows, rows == followed ? followedTimes + 1 : 1)
+        func back(_ mind: String, _ failed: String?) {
+            asksChat = false
+            let stays = mind.isEmpty || accounts.contains { $0.connect == mind && $0.talks == true }
+            note("setup: her chat " + (failed.map { "could not be asked about (\($0))" } ?? (stays ? "stays where it is" : "goes on with \(mind)")))
+            // (the rows may be older than this word)
+            if !stays {
+                (chatNow, chatMoves) = (mind, chatMoves + 1)
+                for at in accounts.indices { accounts[at].talks = accounts[at].connect == mind ? true : nil }
+            }
+            let next = asksNext
+            asksNext = false
+            chatFollows(look: following ?? 0 > 0 || chatOpen, signedIn: next)
+            pageFollows()
+            chatSettles()
+        }
+        DispatchQueue.global().async {
+            let one = vx(["settings", "chat-follows"]), mind = one.said.trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async { back(mind, one.code == 0 ? nil : "\(one.code)") }
+        }
+    }
+
+    /// Her page waits for that word as it opens, `followMost` at most (`following`: since when, 0 once that time is over).
+    func waitsForChat() -> Bool {
+        if accounts.contains(where: { $0.talks == true }) { chatFollows(look: true) }  // (else no row says yet whom her start chose just now)
+        guard asksChat else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        if following == nil {
+            following = now
+            DispatchQueue.main.asyncAfter(deadline: .now() + followMost) { [weak self] in
+                if let self, self.following == now { self.pageFollows(over: true) }
+            }
+        }
+        return following! > 0
+    }
+    /// Her page opens behind that wait, once: that word is there, or its time is over, whichever comes first.
+    func pageFollows(over: Bool = false) {
+        guard following ?? 0 > 0, over || !asksChat else { return }
+        following = 0
+        if window?.isVisible == true || pageFirst, canOpenConversation { openConversation() }
+    }
+    /// Her page never opens on an AI that was switched off while another is on. No ask brought her chat to that one in time: a start does.
+    func chatIsOff() -> Bool {
+        guard let hers = accounts.first(where: { $0.talks == true && $0.disabled == true }), accounts.contains(where: \.onForChat) else { return false }
+        for at in accounts.indices { accounts[at].talks = nil }  // (whom that start chooses, the next look says)
+        startsOnceMore("hers-is-off", hers.id)
+        return true
+    }
+    /// Her page stands, and what was begun before Done, a sign-in in the browser or that ask, may still move her chat: setup's note of it
+    /// stays until then, and the conversation goes on with the other AI from its next reply on (brain/live_mind.py).
+    var chatOpen: Bool { here(".first-ready") && here(".first-plan") }
+    func chatSettles() {
+        guard chatOpen, !asksChat, pendingAccounts.isEmpty else { return }
+        try? FileManager.default.removeItem(atPath: "\(logs)/.first-plan")
+    }
+
+    /// Her chat is set to the account pressed last, and it has not just failed (one for Workers alone has no time, keepPress; before Grok comes any
+    /// other, settings _last_plan).
+    func chatStands(_ rows: [SetupAccount]) -> Bool {
+        let none = Date(timeIntervalSince1970: 0), on = rows.filter { $0.onForChat && $0.connect != "grok_mind" }
+        guard !mindFailed, let hers = on.first(where: { $0.talks == true }) else { return false }
+        return !on.contains { $0.pressedAt ?? none > hers.pressedAt ?? none }
     }
 
     /// She speaks or hears with what was just connected (`said`: its settings' own word), and takes that up only as she starts:
@@ -7768,7 +8629,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// on this step does.
     func onOwnModel(besides account: SetupAccount) -> Bool {
         accountsStep != .none && canRunLocal && !here(".first-run")
-            && !accounts.contains { $0.keySaved == true || $0.id != account.id && $0.signedIn == true && $0.carriesMind == true }
+            && !accounts.contains { $0.talks == true || $0.keySaved == true || $0.id != account.id && $0.signedIn == true && $0.carriesMind == true }
     }
 
     /// The plan her chat can use now, unless her first answer failed here (then the next one chosen is meant for it): the one
@@ -7805,7 +8666,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         joinWorkers()
         if accountsStep != .none, late == nil, !here(".first-run"),
            (try? String(contentsOfFile: "\(logs)/profile", encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) == "local" {
-            late = (try? Data(contentsOf: URL(fileURLWithPath: "\(logs)/.first-key"))) ?? Data()
+            startsOnceMore("own-model", "-", (try? Data(contentsOf: URL(fileURLWithPath: "\(logs)/.first-key"))) ?? Data())
         }
         startWaits = approvalHolds
         guard !startWaits else { return }
@@ -7827,6 +8688,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if MacWorkspace.shared.visible && accountsStep != .open && !turningOff {  // (Done is still to be pressed: setup's window)
             return MacWorkspace.shared.applicationShouldHandleReopen(sender, hasVisibleWindows:hasVisibleWindows)
         }
+        Asked.press()
         openAsked()
         return false
     }
@@ -8114,15 +8976,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func leaveAccounts() {
         guard firstWindow, moment == .accounts, !leavesOnceSaved else { return }  // (pressed twice: the key is on its way)
         hush()
+        endsJobs()
         leavesOnceSaved = !savingKeys.isEmpty || editingKey != nil && face.saveTyped()
         if leavesOnceSaved { return }
         leavesNow = waitsFor != nil
+        following = nil
         // Only the sign-in named by Done may still open. Done again skips that wait too.
         pageAgain = nil
         if leavesNow || !atPages.isEmpty { withdrawQueued() }
         else { let next = nextKept; for id in queuedAccounts where id != next { withdrawQueued(id) } }
         getProgram()
         leftAt = ProcessInfo.processInfo.systemUptime
+        unreadStarts = 0
         accountsDone = true
         cameBack = false
         opensNow()
@@ -8189,6 +9054,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         joinWorkers()
         if firstWindow && late != nil { return begin() }  // (connected while she was starting)
         if accountsStep == .open && didAnswer { return say(.accounts) }  // (she is ready; the step is the person's to leave)
+        if firstWindow && waitsForChat() { return }
+        if firstWindow && didAnswer && chatIsOff() { return begin() }
         if pageAfterMoment { return }
         if catchingUp { pageAfterMoment = true; return }
         if !foldersMayAsk && (!firstWindow || didAnswer) { foldersMayAsk = true; contextAtSetup() }
@@ -8239,6 +9106,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 _ = try recordFirstConversation(in: logs, context: context, ready: true)
             } catch { saveFailed(); return }
             withdrawQueued()
+            chatSettles()
             hush()
             firstWindow = false
             // (her very first words are not said behind another app; a sign-in open in the browser is not covered)
@@ -8376,7 +9244,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if !MainActor.assumeIsolated({ MacWorkspace.shared.open }) && workspaceEndsApp() { exit(0) }  // (closed meanwhile, her mark switched off: nothing is left to show)
     }
 
-    func begin(place: String? = nil, useSavedKey: Bool = false) {
+    func begin(place: String? = nil, useSavedKey: Bool = false, by caller: String = #function) {
         guard !turningOff else { return }
         if setupWriteFailed { opening(); return }
         if resumingFirstInstall() { return }
@@ -8419,6 +9287,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             late = nil
         }
         if dry { return print("start" + (place.map { " \($0)" } ?? "")) }
+        if firstWindow { note("setup starts by=\(caller.prefix { $0 != "(" }) " + accounts.map { "\($0.id)=\($0.looked)" }.joined(separator: " ")) }
         watching?.invalidate()
         networkWait?.cancel()
         networkWait = nil
@@ -8490,6 +9359,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let voice = voiceAfterStart && !firstWindow
         voiceAfterStart = false
         voiceRetry = false
+        // (hers was switched off while that start came up, so it asked nobody: the next one asks the account that is on, once. None is, as
+        // far as the rows can tell yet: her accounts, where the next look begins with the one it finds)
+        if code == 0 && firstWindow && !mindFailed && mindSaid == "off" {
+            guard accounts.contains(where: \.onForChat) else { return stopped("signin", last: "") }
+            mindFailed = true
+            return begin()
+        }
         if code == 0 { startsAnew = false; mindFailed = false }
         leftAtDone()
         // Her window stands open by another door than Done (her Settings, from the menu bar's mark): she gets ready there too, and what
@@ -8659,11 +9535,19 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         case "chip": say(.chip)
         case "small-signin", "signin", "small-key", "key":
             firstWindow = true
-            accountsDone = false
-            if signedInWhileStarting {  // (an account arrived while that start ran: setup moves on, once)
+            if signedInWhileStarting {  // (an account arrived while that start ran: setup moves on, once, and Done pressed meanwhile stands)
                 signedInWhileStarting = false
                 if !approvalHolds { return connectionChanged() }
             }
+            // (Done is pressed and an account is on by its row: that start's own look could not read it just then, and the next one looks again)
+            if accountsDone, ["small-signin", "signin"].contains(parts[0]), unreadStarts < (accounts.contains(where: \.onForChat) ? 5
+                : accounts.contains { seenOn.contains($0.id) && $0.disabled != true && !$0.stuck } ? 2 : 0) {
+                unreadStarts += 1
+                return DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+                    if let self, self.starter == nil, self.accountsDone { self.connectionChanged() }
+                }
+            }
+            accountsDone = false
             say(.accounts)
             readAccounts()
         case "tools":
@@ -8674,6 +9558,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             waitToRetry(in: offlineTries == 1 ? 1 : 30)
         case "download":
             if parts.count == 2, let seconds = Int(parts[1]), (1...3600).contains(seconds) {
+                guard downloadTries < 4 else {
+                    say(.failed(said: "Viventium AI tried again four times. The download service still needs time. Try again later."))
+                    return
+                }
+                downloadTries += 1
                 // A reconnect does not cancel a service's explicit Retry-After.
                 say(.downloadWait(next: Date().addingTimeInterval(TimeInterval(seconds))))
                 watching = Timer.scheduledTimer(withTimeInterval: TimeInterval(seconds), repeats: false) {
@@ -8773,6 +9662,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         if window == nil || Finger.free(again: { [weak self] in self.map { $0.say($0.moment) } }) {
             face.getting = (program.id, program.says)
             (face.savingKeys, face.switched, face.comingPages) = (savingKeys, switched.mapValues { $0.on }, comingPages)
+            face.ownPage = ownPage?.id ?? ""
             (face.voice, face.voiceSays, face.voicePlays, face.voiceComes) = (voiceRow, voiceSays, hearing != nil, voiceComes)
             face.show(moment, accounts: accounts, local: canRunLocal, pending: pendingAccounts, queued: comingPages.union(queuedAccounts),
                       errors: accountErrors, key: editingKey,
@@ -8780,7 +9670,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                       checked: accountsChecked, more: moreAccounts,
                       looking: looking || (moment == .accounts && accountsChecked && !accountsWaited),  // (still discovering)
                       openingConversation: openingConversation || opens, openingLine: opens ? "" : openingLine,
-                      step: opens ? .done : accountsStep, ready: canOpenConversation,
+                      step: opens ? .done : accountsStep, ready: canOpenConversation && somebodyReplies,
                       waitsFor: waitsForName, refusedKey: refusedKey, justDone: (opensSince != nil || waitingForAccess) && (opens || ["", longWord].contains(openingLine)))  // (a download is said at once)
         }
         face.submitKey = { [weak self] name, value in self?.saveKey(name, value) }
@@ -8851,6 +9741,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         pageWaitsForCalendar = false
         endOpenAccess()
         deferredOpen = false
+        following = nil
+        endsJobs()
         withdrawQueued()
         getProgram()  // (nothing waits for a program now: its download ends)
         closeSetupInput()
@@ -10142,7 +11034,7 @@ if let at = flag("--tour-dry") {
 // or a moment of the window: "setup", "setup:DETAIL" ("setup:none": this Mac looked at, nothing found, no mind here;
 // "setup:none-local": the same with a mind on this Mac; "setup:step": one account on, until Done; "setup:step-all": every
 // row, all on; "setup:step-key": a key being typed; "setup:step-done": Done pressed, she gets ready;
-// "setup:step-jobs": ChatGPT on, its Workers' own sign-in to make, "setup:step-jobs-open": that one open in the browser;
+// "setup:step-jobs": ChatGPT on, its Workers' own sign-in to make, "setup:step-jobs-open": that one open in the browser ("-own": by itself);
 // "setup:step-waits": Done pressed with Grok's sign-in still open), "starting", "ready", "disk:GB", "small-signin:GB", "chip", "signin",
 // "failed:WORDS", "privacy", "terminal", "mind:WORDS" (another mind), "mind-again:WORDS" (Try again). The window's sign-ins
 // are the stand-in's (./vx subscriptions).
@@ -10181,6 +11073,7 @@ if let at = flag("--render"), CommandLine.arguments.count > at + 2 {
             "offline": .offline(left: rest == "long" ? 0 : 6),
             "download": .downloadRetry(part: rest, next: Date().addingTimeInterval(30)),
             "wait": .downloadWait(next: Date().addingTimeInterval(180)),
+            "page": .pageBuild,
             "mind": .mind(said: "This Mac could not run its model.", again: false),
             "mind-again": .mind(said: "This Mac’s model is not answering.", again: true)]
         guard let moment = moments[parts[0]] else { print("unknown: \(what)"); exit(2) }
@@ -10198,8 +11091,9 @@ if let at = flag("--render"), CommandLine.arguments.count > at + 2 {
         }
         let waits = rest == "step-waits"
         if waits, let grok = accounts.firstIndex(where: { $0.connect == "grok_mind" }) { accounts[grok].signingIn = true }
+        if rest == "step-jobs-own" { view.ownPage = "codex" }
         view.show(moment, accounts: accounts, local: parts[0] != "small-signin" && rest != "small" && rest != "none" && !["step", "step-done"].contains(rest) && !waits,
-                  pending: rest == "connecting" || waits ? ["xai"] : rest == "step-jobs-open" ? ["codex"] : [], errors: rest == "failure" ? ["xai": "Sign-in expired."] : [:],
+                  pending: rest == "connecting" || waits ? ["xai"] : ["step-jobs-open", "step-jobs-own"].contains(rest) ? ["codex"] : [], errors: rest == "failure" ? ["xai": "Sign-in expired."] : [:],
                   key: rest == "key" ? accounts.last?.key : rest == "step-key" ? accounts.first { !$0.key.isEmpty && $0.connect != "claude" }?.key : nil,
                   waiting: [.opening, .starting, .accounts].contains(moment), checked: rest == "none" || rest == "none-local" || step,
                   more: rest == "step-all" || rest == "step-key", step: !step ? .none : rest == "step-done" || waits ? .done : .open,
@@ -10267,6 +11161,32 @@ if let at = flag("--act"), CommandLine.arguments.count > at + 1 {
         clicked.talksHere = said["VX_VOICE"] != "no"
     }
     switch CommandLine.arguments[at + 1] {
+    case "report-menus":  // ("Save a Report" pressed in the Help menu of the mark's app, then in the conversation window's)
+        for made in [{ clicked.applicationMenu() }, { MainActor.assumeIsolated { MacWorkspace.shared.menus() } }] as [() -> Void] {
+            made()
+            for help in NSApp.mainMenu?.items.compactMap(\.submenu) ?? [] where help.title == "Help" {
+                for (index, item) in help.items.enumerated() where item.title == "Save a Report" { help.performActionForItem(at: index) }
+            }
+        }
+    case "report-noted":  // (looks for an update that ended each way, this Mac's heat told by macOS, and a log at its limit)
+        for (code, brought) in [(nil, true), (nil, false), (1001, false), (2001, false)] as [(Int?, Bool)] {
+            lookedForUpdate(code.map { NSError(domain: "SUSparkleErrorDomain", code: $0) }, brought: brought)
+        }
+        Opening.heats()
+        NotificationCenter.default.post(name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        note("a")
+        note("b")
+    case "report-opened":  // (a person opened it and its first window stands: both are stand-ins, nothing is on a screen)
+        Opening.begins(who: "person")
+        Opening.stands = { $0.title == "stands" }
+        let window = NSWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: true)
+        for title in ["does not", "stands", "stands"] {
+            window.title = title
+            NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(3.5))
+        print([Bundle.main.bundlePath, "/Applications/V.app", "/Volumes/V/V.app", "/private/var/folders/x/AppTranslocation/y/d/V.app"].map(Opening.from).joined(separator: " "))
     case "back": clicked.resumeVoice()  // (the two-second look: her voice here back by itself, or not)
     case let answered where answered.hasPrefix("held-answered:"):  // (this build's moment answered a held tap)
         clicked.voiceHeld = "talk"
@@ -10758,6 +11678,8 @@ if personOpen, here("menubar.off"), Bundle.main.object(forInfoDictionaryKey: "SU
     exit(0)
 }
 #endif
+Opening.begins(who: personOpen ? "person" : updateRelaunch ? "update" : "itself")
+Opening.heats()
 app.delegate = bar
 // (opened by a person: its window and its Dock icon while it opens her; else no Dock icon, no window)
 app.setActivationPolicy(personOpen ? .regular : .accessory)

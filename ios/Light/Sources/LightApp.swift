@@ -15,7 +15,6 @@ struct LightApp: App {
     @State private var call = CallSession()
 
     init() {
-        Look.loadType()
     }
 
     var body: some Scene {

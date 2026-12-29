@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import { type LocalAudioTrack, type Room, RpcError } from 'livekit-client';
+import { Monitor } from 'lucide-react';
 import {
   type ReceivedMessage,
   useAgent,
@@ -53,6 +54,7 @@ import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
 import { useAway } from '@/lib/put-away';
 import { cn } from '@/lib/shadcn/utils';
+import { followHer } from '@/lib/sound-graph';
 import { speechStatus } from '@/lib/speech-status';
 import { SAY, macWindow, microphoneSentence } from '@/lib/start-call';
 import { TileLayout } from './tile-view';
@@ -431,8 +433,12 @@ export function AgentSessionView_01({
     `${whole?.id} ${whole?.message}`,
     localSendId,
     over,
-    !hers
+    !hers,
+    agent.state === 'thinking' ? 'thinks' : agent.state === 'speaking' ? 'speaks' : ''
   );
+  // (no sound graph opens or closes while she is to be heard: lib/sound-graph.ts)
+  const herTrack = agent.microphoneTrack?.publication?.track;
+  useEffect(() => followHer(herTrack), [herTrack]);
   const notice =
     (micBusy && 'Your microphone is in use by another app. Close it there.') ||
     micProblem ||
@@ -487,6 +493,7 @@ export function AgentSessionView_01({
       className={cn('vx-conversation', className)}
       data-compact={compact}
       data-size={shownSize}
+      data-empty={!shown.length || undefined}
       // (the room for her first words is there before them, so her face keeps its place as they come)
       data-thread={!paired || shown.length > 0 || shownSize === 'large'}
       {...props}
@@ -585,6 +592,7 @@ export function AgentSessionView_01({
                   prefetch={false}
                   data-state={mind?.state}
                 >
+                  {mind?.local && <Monitor size={13} strokeWidth={1.5} aria-hidden />}
                   <span>{mind?.label ?? 'Choose a mind'}</span>
                 </Link>
               </Tip>

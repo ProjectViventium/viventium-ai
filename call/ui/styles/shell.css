@@ -78,12 +78,14 @@ body {
 }
 /* Every other button and link-button of her page answers the press the same way, light and dark: a small step smaller
    (`scale`, which adds to a button's own transform instead of replacing it). Never a disabled one; only where motion is
-   welcome (none with reduced motion). Inline text links stay still (a transform does not apply to them). */
+   welcome (none with reduced motion). Inline text links stay still (a transform does not apply to them), and the theme pills,
+   whose picture stands where the place below would. */
 @media (prefers-reduced-motion: no-preference) {
   :is(button, [role='button'], [role='tab'], [role='switch'], a[href]):active:not(
       :disabled,
       [aria-disabled='true'],
-      .vx-colors *
+      .vx-colors *,
+      .vs-palettes *
     ) {
     scale: 0.97;
   }

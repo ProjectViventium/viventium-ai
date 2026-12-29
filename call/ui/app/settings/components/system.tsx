@@ -1,16 +1,25 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronRight, GripVertical, Plus, X } from 'lucide-react';
+import { ArrowRight, Check, ChevronRight, GripVertical, Plus, X } from 'lucide-react';
 import { Reorder, useDragControls } from 'motion/react';
 import type { Account, Added, Settings } from '../lib/api';
 import { type Connection, type Uses, connectionUses } from '../lib/connection';
 import { refused as keyRefused } from '../lib/needed';
+import { PALETTES } from '../lib/palette';
 import './accounts.css';
 import { OPEN_ACCOUNT, type Save } from './choices';
 import { AddCredit, Connect, outOfCredit } from './connect';
 import { Disc, Expand, Pane, Switch } from './glass';
 import { Install } from './install';
+
+// The Mac's app makes the file itself (tools/menubar/main.swift savesReport), so the row stands in its window alone.
+const macApp = () =>
+  (
+    globalThis as {
+      webkit?: { messageHandlers?: { appearance?: { postMessage: (said: string) => void } } };
+    }
+  ).webkit?.messageHandlers?.appearance;
 
 // On a paired phone the same rows, with what keeps or ends a sign-in, a key or a program left to the Mac.
 const OnMac = () => <span className="vs-hint">Set up on Mac</span>;
@@ -1234,6 +1243,15 @@ function Company({
 }
 
 export function System({ settings, save }: { settings: Settings; save: Save; saving?: boolean }) {
+  // Show the latest press immediately, but only the Mac's answer can change either device's cache.
+  const [preview, setPreview] = useState<Settings['palette']>();
+  const latest = useRef(0);
+  const pickPalette = async (palette: Settings['palette']) => {
+    const press = ++latest.current;
+    setPreview(palette);
+    await save({ palette });
+    if (latest.current === press) setPreview(undefined);
+  };
   const [adding, setAdding] = useState(false);
   const [open, setOpen] = useState<string>();
   // (a company not connected yet, chosen under Add account or called from elsewhere: shown while you set it up)
@@ -1418,6 +1436,21 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
                   <span className="vs-name">{REFUSED[id]}</span>
                 </div>
               ))}
+              {macApp() && (
+                <div className="vs-toggle">
+                  <button
+                    type="button"
+                    className="vs-act"
+                    data-quiet="true"
+                    onClick={() => macApp()?.postMessage('report')}
+                  >
+                    Save a report
+                  </button>
+                  <span className="vs-sub">
+                    What failed, and when you talked in the last two days. No words, no names.
+                  </span>
+                </div>
+              )}
             </div>
             {/* macOS asks once before a background program may read Documents, Desktop or Downloads */}
             <Expand open={settings.system.blocked}>
@@ -1435,6 +1468,23 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
           </div>
         </div>
       )}
+      <div id="theme" className="vs-theme">
+        <h3 className="vs-h3">Theme</h3>
+        <div className="vs-palettes" role="group" aria-label="Theme">
+          {PALETTES.map((palette) => (
+            <button
+              key={palette}
+              type="button"
+              data-color={palette}
+              aria-pressed={(preview ?? settings.palette ?? 'sand') === palette}
+              onClick={() => pickPalette(palette)}
+            >
+              {palette[0].toUpperCase() + palette.slice(1)}
+              <Check aria-hidden="true" size={18} strokeWidth={2.35} />
+            </button>
+          ))}
+        </div>
+      </div>
     </Pane>
   );
 }

@@ -85,11 +85,27 @@ export function ahead() {
 // One change, and what it answered with is the last look; one that answered without a look is looked at afresh next.
 export async function apply(change: unknown): Promise<Record<string, unknown>> {
   try {
-    const { watch, ...answer } = (await settings(['apply'], JSON.stringify(change))) as Record<
-      string,
-      unknown
-    >;
+    const { watch, partial, ...answer } = (await settings(
+      ['apply'],
+      JSON.stringify(change)
+    )) as Record<string, unknown>;
     held.saves += 1;
+    if (partial) {
+      // A local choice leaves the age and watches of the last full look intact.
+      const last = held.last ?? (await look());
+      const state = answer.state as { system?: object; channels?: { telegram: object } };
+      const body = { ...last.body, ...state };
+      if (state.system) body.system = { ...(last.body.system as object), ...state.system };
+      if (state.channels) {
+        const channels = last.body.channels as { telegram: object };
+        body.channels = {
+          ...channels,
+          telegram: { ...channels.telegram, ...state.channels.telegram },
+        };
+      }
+      held.last = { ...last, body };
+      return { ...answer, state: body };
+    }
     held.last = answer.state ? kept({ ...(answer.state as object), watch }) : null;
     return answer;
   } catch (error) {

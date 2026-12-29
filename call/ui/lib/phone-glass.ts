@@ -184,15 +184,16 @@ function voiceGlass(thread: HTMLElement, post: (message: { voices: number[][] })
     const bottom = edges.bottom - px('--clear-under') - px('--fade-under') + 0.5;
     const rows: HTMLElement[] = [];
     const voices: number[][] = [];
-    for (const player of view.getElementsByClassName('vx-voice')) {
-      const row = player.closest<HTMLElement>('[data-slot="bubble-content"]');
-      if (!row || row === rows.at(-1)) continue;
+    // Only the waveform gets material. Captions can wrap independently below it.
+    for (const row of view.querySelectorAll<HTMLElement>('.vx-voice')) {
       const at = row.getBoundingClientRect();
       if (at.top >= bottom) break;
       if (!at.width || at.top < top || at.bottom > bottom) continue;
       const shape = getComputedStyle(row);
-      const round = parseFloat(shape.borderTopLeftRadius);
-      if (!round) continue; // A mixed row can instead take its shape from a movie or GIF.
+      const radius = (value: string) =>
+        parseFloat(value) * (value.split(' ')[0].endsWith('%') ? at.width / 100 : 1);
+      const round = radius(shape.borderTopLeftRadius);
+      if (!round) continue;
       rows.push(row);
       voices.push([
         at.left - page.left,
@@ -200,8 +201,8 @@ function voiceGlass(thread: HTMLElement, post: (message: { voices: number[][] })
         at.width,
         at.height,
         round,
-        parseFloat(shape.borderBottomLeftRadius),
-        parseFloat(shape.borderBottomRightRadius),
+        radius(shape.borderBottomLeftRadius),
+        radius(shape.borderBottomRightRadius),
       ]);
     }
     if (!rows.length || rows.length > 12) return clear();

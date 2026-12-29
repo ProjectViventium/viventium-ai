@@ -12,6 +12,7 @@ export type Live = {
   presence?: string;
   face?: string;
   art?: string;
+  palette?: boolean;
   accounts?: boolean;
 };
 
@@ -31,6 +32,10 @@ export function liveAsk(
 ): void {
   if (typeof said.ears === 'boolean') page.microphone(said.ears);
   if (typeof said.mode === 'string' && said.mode) page.mode(said.mode, said.mode_at); // (when it was chosen: lib/mode-choice.ts)
-  if ([said.presence, said.face, said.art].some((moved) => typeof moved === 'string')) page.look();
+  if (
+    said.palette === true ||
+    [said.presence, said.face, said.art].some((moved) => typeof moved === 'string')
+  )
+    page.look();
   if (said.accounts === true) page.accounts();
 }

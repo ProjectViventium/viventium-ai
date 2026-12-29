@@ -26,7 +26,7 @@ export async function mount(element, initial = {}) {
   // A media change owns the transition. No media query reads in the draw loop.
   let prefersReduced = query.matches;
   const reduced = () => options.reduced ?? prefersReduced;
-  const initialBody = options.body ?? 'field';
+  const initialBody = options.body ?? 'brain';
   const state = createState({ motion, world: 'water', bands: noMood() });
   const expr = createExpression({ motion, reduced: reduced() });
   const hand = createHand();

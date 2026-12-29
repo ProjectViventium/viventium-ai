@@ -437,23 +437,32 @@ def first_key(setup: dict, controls: tuple[str, ...], voice: bool, *, approval=N
     return json.dumps(key)
 
 
+def _hers(file: Path, setup: dict, controls: tuple[str, ...], voice: bool):
+    """Her line kept for this person, page and place, whichever AI wrote it: her chat can have moved since (settings
+    chat_follows), and to say it asks nobody. One ChatGPT wrote only while that sign-in is kept: it may name its person."""
+    try:
+        made = _saved(file)["key"]
+        was, now = json.loads(made), json.loads(first_key(setup, controls, voice))
+        mind = len(controls) + 4  # (first_key: who, their language, the controls, voice and place stand before her mind)
+        if was[:mind] != now[:mind]:
+            return ""
+        if was[mind] == "chatgpt_plan":
+            from core import chatgpt_authorization as auth
+            if was[-1] or not auth.same_sign_in(*was[-4:-1]):
+                return ""
+    except (KeyError, IndexError, TypeError, ValueError):
+        return ""
+    return kept(file=file, made=made)
+
+
 def take_first(setup: dict, controls: tuple[str, ...], *, voice: bool) -> tuple[tuple[Segment, ...], tuple[Segment, ...]]:
     """Consume the setup draft without waiting for what is still being written: her first line, and her lines on the
     controls when they are there too (else late_lines)."""
     with contextlib.suppress(OSError, ValueError, TypeError):
-        from core import chatgpt_authorization as auth
-
-        approval = first_admission()
-        if approval:
-            try:
-                auth.require(approval, (auth.Purpose.FIRST_GREETING,))
-            except auth.sign_in.SignInError:
-                return (), ()
-        made = first_key(setup, controls, voice, approval=approval)
-        value = kept(file=FIRST_FILE, made=made)
+        value = _hers(FIRST_FILE, setup, controls, voice)
         used(file=FIRST_FILE)
         lines = tour_segments(value, controls)
-        if not lines and (lines := tour_segments(kept(file=LINES_FILE, made=made), controls)):
+        if not lines and (lines := tour_segments(_hers(LINES_FILE, setup, controls, voice), controls)):
             used(file=LINES_FILE)
         return first_segments(value), lines
     return (), ()
@@ -463,8 +472,8 @@ async def late_lines(setup: dict, controls: tuple[str, ...], ask, *, voice: bool
     """Her lines on the controls for a page that opened before setup had them: those its writer is still at, so they are asked
     for once; from ask where nobody writes them, or they did not come. Given up (they answered first), none is left."""
     try:
-        made, ended = first_key(setup, controls, voice, approval=first_admission()), False
-        while isinstance(value := kept(file=LINES_FILE, made=made), dict):
+        ended = False
+        while isinstance(value := _hers(LINES_FILE, setup, controls, voice), dict):
             if lines := tour_segments(value, controls):
                 return lines
             if ended:  # (read once more behind its writer's end)
@@ -481,8 +490,8 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     for a first look. Nor does the start wait for the second: her first line is kept as it is written
     (FIRST_FILE), and lines not there by then follow it (LINES_FILE), also to a page that opened meanwhile (late_lines).
     later: the background writer (vx up's first-greeting process), which also starts her chat's first
-    look beside setup; the attended ChatGPT probe starts none, and returns with both. attended: whether the person is at
-    the setup window, without which a ChatGPT plan is asked nothing."""
+    look beside setup. The attended probe returns with the opening even if the tour is still coming.
+    attended: whether the person is at the setup window, without which a ChatGPT plan is asked nothing."""
     from core import chatgpt_authorization as auth, chatgpt_sign_in, grok_sign_in, relationship
     from settings.service import setup_accounts
 
@@ -505,6 +514,11 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     tour = not (logs() / "menubar.off").exists()
     controls = answer_controls(voice_controls=setup["voice_controls"], tour=tour)
     chatgpt = os.environ.get("QUEEN") == "chatgpt_plan"
+    budget = WRITE_WAIT
+    if chatgpt and (end := os.environ.get("VX_FIRST_DEADLINE")):
+        budget = min(budget, float(end) - time.time())
+    loop = asyncio.get_running_loop()
+    shared_deadline = loop.time() + budget
     if chatgpt and not attended():
         return False
     approval = first_admission()
@@ -523,8 +537,9 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     segments: tuple[Segment, ...] = ()
     tour_task = None
 
-    async def quietly(draft):  # (her lines on the controls are optional: without them, she writes them as she opens)
+    async def quietly():  # (her lines on the controls are optional: without them, she writes them as she opens)
         try:
+            draft = plan_tour(mind, tour_instructions(setup, voice=voice, controls=controls), controls, APIConnectOptions(timeout=WRITE_WAIT))
             return await timed(draft, "her lines on the controls written")
         except Exception:  # noqa: BLE001
             return ()
@@ -535,19 +550,19 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
             first_start(part)
         return words
     try:
-        # Unattended, during setup: nobody waits on it, so it has WRITE_WAIT and one more try (before, her Grok
-        # mind took over FIRST_WAIT for her new words, so the page opened with no draft and she wrote it live).
+        # Only the ChatGPT plan shares one wait across both attempts and the setup check.
         for _ in range(2):
-            if ready.exists() or not pending.exists() or (chatgpt and not attended()):
+            deadline = shared_deadline if chatgpt else loop.time() + WRITE_WAIT
+            if loop.time() >= deadline or ready.exists() or not pending.exists() or (chatgpt and not attended()):
                 break
             first_start("her first line asked for")
             try:
                 with auth.use(approval):
                     if tour_task is None or tour_task.done() and not tour_task.result():
-                        tour_task = asyncio.ensure_future(quietly(plan_tour(
-                            mind, tour_instructions(setup, voice=voice, controls=controls), controls, APIConnectOptions(timeout=WRITE_WAIT))))
-                    segments = await timed(plan_first(mind, first_instructions(setup, voice=voice, tour=tour), (),
-                                                      APIConnectOptions(timeout=WRITE_WAIT)), "her first line written")
+                        tour_task = asyncio.create_task(quietly())
+                    async with asyncio.timeout_at(deadline):
+                        segments = await timed(plan_first(mind, first_instructions(setup, voice=voice, tour=tour), (),
+                                                          APIConnectOptions(timeout=WRITE_WAIT)), "her first line written")
             except TimeoutError:
                 if not tour_task.done():  # (as slow as her first line: both are asked anew)
                     tour_task.cancel()
@@ -564,11 +579,12 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
             return False
         by_control = lambda lines: {line.control or "close": line.words for line in lines}  # noqa: E731
         coming = not tour_task.done()
-        if coming:  # (said before her first line stands: a page that takes it knows that they are being written)
+        follow = coming and (later or not chatgpt)
+        if follow:  # (said before her first line stands: a page that takes it knows that they are being written)
             keep({"writer": os.getpid()}, made, file=LINES_FILE)
         keep({"opening": segments[0].words, **({} if coming else by_control(tour_task.result()))}, made, file=FIRST_FILE)
         first_start("her first line kept")
-        if coming:
+        if follow:
             lines = by_control(await tour_task)
             if LINES_FILE.exists():  # (given up on the page: nobody reads them any more)
                 keep(lines or {"writer": None}, made, file=LINES_FILE)

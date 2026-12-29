@@ -1,11 +1,10 @@
 /* The settings page. Three sources, each for one thing:
-   colour   xPerfect.ai's locked palette: graphite and pearl, cool neutrals. Sand is for a few words of type
-            only (a region's name, "Preferred", a link). No control, tick, switch, line or surface is ever gold,
-            sand or tan: what is on is white on graphite, ink on pearl
-   type     xPerfect.ai's own: Inter Tight, big tight titles, plain weights
+   colour   graphite and pearl, with Sand, Mono or Ginger accents. Controls stay ivory or ink
+            except for the three swatches in Accounts.
+   type     system UI, optical sizing, plain weights
    surface  no drawn boxes. A surface is a tone lighter than what it sits on, with a rim that catches light
             (bright where the light falls, gone elsewhere) and that leans toward the pointer; never glass on glass
-   Every colour is a token in the first two blocks; nothing below names a colour. */
+   The colour tokens follow. */
 
 .vs {
   --bg: #eef0f3;
@@ -13,7 +12,6 @@
   --soft: #555963;
   --quiet: #7a7f89;
   --accent: #8a6a3c;
-  --sand: #a8844f;
   --select: #15171c;
   --select-ink: #ffffff;
   --on-glow: rgb(20 24 34 / 0.22);
@@ -69,7 +67,7 @@
   min-height: 100svh;
   background: var(--bg);
   color: var(--text);
-  font-family: var(--font-ui), 'Inter Tight', system-ui, sans-serif;
+  font-family: var(--font-ui), sans-serif;
   font-size: 15px;
   font-weight: 450;
   line-height: 1.4;
@@ -84,7 +82,6 @@
   --soft: #b8bbc2;
   --quiet: #8b8f97;
   --accent: #e2c69c;
-  --sand: #e2c69c;
   --select: #f5f6f8;
   --select-ink: #0d0e11;
   --on-glow: rgb(255 255 255 / 0.2);
@@ -124,6 +121,19 @@
   --orb-shade: rgb(0 0 0 / 0.55);
   --qr-plate: #f5f6f8;
   --qr-ink: #0d0e11;
+}
+
+[data-palette='mono'] .vs {
+  --accent: #414249;
+}
+[data-palette='ginger'] .vs {
+  --accent: #b74129;
+}
+.dark[data-palette='mono'] .vs {
+  --accent: #d9dbde;
+}
+.dark[data-palette='ginger'] .vs {
+  --accent: #ef9979;
 }
 
 .vs *,
@@ -1197,7 +1207,7 @@ textarea.vs-input {
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--text) 23%, transparent);
 }
 .vs-preset[data-on='true'] .vs-preset-sign {
-  color: var(--accent);
+  color: var(--text);
 }
 .vs-preset .vs-name {
   color: inherit;

@@ -17,6 +17,7 @@ import {
   useMultibandTrackVolume,
 } from '@livekit/components-react';
 import { useAgentAudioVisualizerBarAnimator } from '@/hooks/agents-ui/use-agent-audio-visualizer-bar';
+import { useCountedBands } from '@/hooks/agents-ui/use-counted-bands';
 import { cn } from '@/lib/shadcn/utils';
 
 /**
@@ -177,14 +178,15 @@ export function AgentAudioVisualizerBar({
     }
   }, [barCount, size]);
 
-  const multibandVolume = useMultibandTrackVolume(audioTrack, {
+  const counted = useCountedBands(audioTrack, _barCount);
+  const multibandVolume = useMultibandTrackVolume(counted ? undefined : audioTrack, {
     bands: _barCount,
     loPass: 100,
     hiPass: 200,
   });
   const resolvedVolumeBands = volumeBands
     ? normalizeVolumeBands(volumeBands, _barCount)
-    : multibandVolume;
+    : (counted ?? multibandVolume);
 
   const sequencerInterval = useMemo(() => {
     switch (state) {

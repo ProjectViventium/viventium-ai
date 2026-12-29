@@ -55,7 +55,9 @@ On an Apple silicon Mac without Homebrew, the same tools come from conda-forge t
 from Homebrew's bottle. They go into Viventium AI's own data folder, with each package's own licence; conda-forge's
 FFmpeg is its GPL build. There, the upgrade owner in the table below is Viventium AI's maintainers, through that lock.
 The one Node.js file that serves the page on the first day comes from [its makers](https://nodejs.org) (MIT), as
-`tools/system/node-first.txt` pins it; that lock's own takes its place.
+`tools/system/node-first.txt` pins it; that lock's own takes its place. The Python that a first sign-in runs on comes from
+[python-build-standalone](https://github.com/astral-sh/python-build-standalone) (Python-2.0, with each library's own licence
+in it), as `tools/system/sign-in.txt` pins it: the same one uv brings.
 
 | Tool | Licence | Upgrade owner |
 | --- | --- | --- |

@@ -4,6 +4,7 @@
 import contextlib
 import json
 import os
+import signal
 import sys
 
 if sys.argv[1:2] not in (["subconscious"], ["scheduling"], ["prompts"], ["orbit"], ["suggestions"]):  # (these need only their own module)
@@ -44,9 +45,9 @@ elif action == "plan-found":  # (vx plan_found)
 elif action == "setup-connect":
     if sys.argv[3:] not in ([], ["--another"]) or len(sys.argv) < 3:
         sys.exit(1)
-    state = service.setup_connect(sys.argv[2], another=bool(sys.argv[3:]))
+    state = service.setup_connect(sys.argv[2], another=bool(sys.argv[3:]), found=(found := []))
     if sys.argv[2] == "chatgpt_mind":
-        print(json.dumps({"state": state}))
+        print(json.dumps({"state": state, **({"found": True} if found else {})}))
     else:
         print("signed_in" if state == "connected" else state)
         with contextlib.suppress(Exception):  # (signed in, whatever this look says; as for a key above)
@@ -69,13 +70,16 @@ elif action == "keep-models":  # (vx, before a start: 0 when it wrote a line thi
     joined = service.join_workers() if late else service.look_for_workers()
     sys.exit(0 if service.keep_models() or joined else 1)
 elif action == "join-workers":  # (the first setup's window, she being ready: an account connected meanwhile)
-    service.join_workers(up=True)
+    service.join_workers(up=True, wait=True)  # The window does not wait for this check. It can wait for a save.
 elif action == "workers-later":  # (one connected since: behind a look at Settings, and by itself in a quiet hour)
     service.workers_later(sys.argv[2:3] == ["quiet"])
 elif action == "account-off":  # (vx first_choice: 0 when this Mac's own sign-in is switched off in Accounts)
     sys.exit(0 if sys.argv[2] in service.turned_off() else 1)
 elif action == "setup-mind":
-    sys.exit(0 if service.setup_mind(os.environ) else 1)
+    sys.exit(0 if service.choose_chat(os.environ) else 1)
+elif action == "chat-follows":  # (the first setup's window: the accounts are others now, and she runs)
+    signal.alarm(service.FOLLOW_MOST)  # (one that hangs ends here: the window asks again)
+    print(service.chat_follows())
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)
     sys.exit(0 if runtime.own_sign_in_done(sys.argv[2] if len(sys.argv) > 2 else "") else 1)
 elif action == "worker-sign-in":  # a harness's own login whose end is its only answer (the page starts it: runtime.sign_in)

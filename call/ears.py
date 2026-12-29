@@ -91,8 +91,8 @@ def in_one(parts) -> str:
 
 
 def said(text: str) -> str:
-    """The answer as FILLERS are written: lower case, no punctuation, one space between words."""
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", (text or "").lower()).split())
+    """The answer as FILLERS are written: lower case, no punctuation, one space between words; the letters of every language."""
+    return " ".join(re.sub(r"[\W_]+", " ", (text or "").lower()).split())
 
 
 def words(text: str, sure: float | None) -> bool:

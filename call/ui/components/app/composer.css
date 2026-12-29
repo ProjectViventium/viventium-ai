@@ -424,7 +424,7 @@ button.vx-reply:not(:has(canvas[data-activity]))::before {
 
 /* Position and bubble shape identify the speaker. Light marks the played part. */
 .vx-thread [data-slot='bubble']:has(.vx-note) {
-  max-width: min(88%, 38ch);
+  max-width: min(88%, 355px);
 }
 .vx-thread [data-slot='bubble']:has(.vx-caption) {
   max-width: min(88%, 68ch);
@@ -448,34 +448,17 @@ button.vx-reply:not(:has(canvas[data-activity]))::before {
   transform: rotate(180deg);
 }
 .vx-note[data-kind='voice'] {
-  width: min(296px, 74vw);
+  width: min(355px, calc(100vw - 88px));
   max-width: 100%;
 }
+html[data-viv-phone] .vx-note[data-kind='voice'] {
+  width: min(324px, calc(100vw - 88px));
+}
+/* A voice note's action sits beside the glass, outside the caption. */
+.vx-thread [data-slot='bubble-content']:has(.vx-voice) {
+  overflow: visible;
+}
 .vx-thread [data-slot='bubble'][data-align] [data-slot='bubble-content']:has(.vx-note) {
-  padding: 10px 14px;
-  font-size: 16px;
-  background: var(--chat-glass);
-  box-shadow: inset 0 1px var(--chat-shine);
-  border-radius: 24px 24px 24px 6px;
-}
-.vx-thread [data-slot='bubble'][data-align='end'] [data-slot='bubble-content']:has(.vx-note) {
-  background: var(--chat-hover);
-  box-shadow: none;
-  border-radius: 24px 24px 6px 24px;
-}
-/* UIKit supplies the material and rim under these controls. The page keeps its ink. */
-html[data-box-glass]
-  .vx-thread
-  [data-slot='bubble'][data-align]
-  [data-slot='bubble-content'][data-voice-glass] {
-  background: none;
-  box-shadow: none;
-}
-.vx-thread
-  [data-slot='bubble'][data-align]
-  [data-slot='bubble-content']:has(
-    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
-  ) {
   background: none;
   box-shadow: none;
   border-radius: 0;
@@ -484,24 +467,19 @@ html[data-box-glass]
   grid-template-columns: minmax(0, 1fr);
   justify-items: start;
 }
-.vx-thread
-  [data-slot='bubble'][data-align='end']
-  [data-slot='bubble-content']:has(
-    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
-  ) {
+.vx-thread [data-slot='bubble'][data-align='end'] [data-slot='bubble-content']:has(.vx-note) {
   justify-items: end;
 }
 /* The words under it stand in the bubble of any other line they write (conversation.css). */
 .vx-thread
   [data-slot='bubble'][data-align='end']
-  [data-slot='bubble-content']:has(
-    .vx-note:is([data-kind='video'], [data-kind='gif'], [data-kind='photo'])
-  )
+  [data-slot='bubble-content']:has(.vx-note)
   > :is(p, .vx-caption) {
-  padding: 11px 17px;
-  font-size: 17px;
-  background: var(--chat-hover);
-  border-radius: 20px 20px 5px 20px;
+  font-size: 16px;
+  background: var(--chat-sent);
+  border-radius: 19px 19px 6px 19px;
+  padding: 8px 15px;
+  line-height: 1.38;
 }
 .vx-note {
   display: grid;
@@ -635,37 +613,70 @@ html[data-viv-phone] .vx-photo :is(.vx-view svg, button:not(.vx-view)) {
   border-radius: 50%;
 }
 .vx-voice {
-  display: flex;
-  gap: 10px;
-  align-items: center;
-  padding-right: 28px;
+  position: relative;
+  isolation: isolate;
+  container-type: inline-size;
+  width: 100%;
+  aspect-ratio: 4.24;
+  border-radius: 8% / 34%;
+  box-shadow:
+    0 2px 5px -3px var(--chat-hover),
+    inset 0 0 0 0.7px var(--chat-hover);
+}
+.vx-voice .vx-signal {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  z-index: -1;
+  pointer-events: none;
 }
 .vx-voice .vx-play {
-  position: relative;
+  position: absolute;
+  top: 50%;
+  left: 10.5%;
+  translate: -50% -50%;
   display: grid;
   place-items: center;
-  width: 44px;
-  height: 44px;
+  width: max(34px, 12.1cqw);
+  aspect-ratio: 1;
   border-radius: 50%;
-  background: var(--chat-ink);
-  color: var(--chat-ground);
+  background: rgb(255 255 255 / 42%);
+  box-shadow:
+    inset 0 1px 1px white,
+    0 2px 9px rgb(80 75 60 / 9%);
 }
-/* Keep time visible through a rest, inside the same playback control. */
+.dark .vx-voice .vx-play {
+  background: rgb(255 255 255 / 6%);
+  box-shadow: inset 0 1px 1px var(--chat-shine);
+}
 .vx-voice .vx-play::before {
   content: '';
   position: absolute;
-  inset: 3px;
-  pointer-events: none;
-  border-radius: 50%;
-  opacity: 0.67;
-  mask: radial-gradient(closest-side, transparent calc(100% - 1.5px), #000 calc(100% - 1px));
-  background: conic-gradient(currentColor var(--played, 0%), transparent 0);
+  width: 44px;
+  height: 44px;
 }
-.vx-play svg {
+.vx-voice .vx-play svg {
   fill: currentColor;
-  width: 17px;
+  width: 43%;
 }
-.vx-play:active svg {
+.vx-voice .vx-play .vx-play-ring {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  fill: none;
+  stroke-width: 2.23;
+  stroke: currentColor;
+  opacity: 0.66;
+}
+.vx-ring-track {
+  opacity: 0.14;
+}
+.vx-ring-progress {
+  stroke-linecap: round;
+}
+.vx-play:active svg:last-child {
   transform: scale(0.88);
 }
 .vx-stamp {
@@ -674,8 +685,45 @@ html[data-viv-phone] .vx-photo :is(.vx-view svg, button:not(.vx-view)) {
   font-variant-numeric: tabular-nums;
 }
 .vx-voice .vx-stamp {
-  min-width: 4ch;
-  text-align: end;
+  position: absolute;
+  top: 50%;
+  right: 3.6%;
+  translate: 0 -50%;
+  text-align: center;
+  font-size: clamp(11px, 3.8cqw, 14px);
+  line-height: 1;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  color: var(--chat-ink);
+  pointer-events: none;
+}
+.vx-voice .vx-stamp::after {
+  content: attr(data-duration);
+  display: block;
+  margin-top: 4px;
+  color: var(--chat-soft);
+  font-size: 0.87em;
+}
+.vx-voice .vx-rate {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: 17%;
+  height: 100%;
+  padding-bottom: 9%;
+}
+.vx-voice .vx-rate span {
+  font-size: clamp(10px, 3.5cqw, 12px);
+  padding: 2px 4px;
+}
+.vx-voice .vx-rate + .vx-stamp {
+  top: 66%;
+}
+.vx-note[data-kind='voice'] .vx-more {
+  left: 100%;
+}
+[data-align='end'] .vx-note[data-kind='voice'] .vx-more {
+  left: -44px;
 }
 .vx-seek {
   position: relative;
@@ -698,31 +746,37 @@ html[data-viv-phone] .vx-photo :is(.vx-view svg, button:not(.vx-view)) {
 .vx-seek:has(:focus-visible) {
   outline: 2px solid var(--chat-ink);
 }
-.vx-voice .vx-signal {
-  width: 100%;
-  height: 44px;
-  min-width: 0;
-  pointer-events: none;
+.vx-voice .vx-seek,
+.vx-voice > .vx-rail {
+  position: absolute;
+  top: 9%;
+  height: 82%;
+  /* Reserve both 44px controls even at the narrowest supported width. */
+  left: max(19.1%, 10.5% + 22px);
+  right: max(17.2%, 44px);
+  width: auto;
 }
-.vx-voice .vx-seek[data-played] .vx-signal {
-  /* Light travels inside the recorded shape. Keep silence transparent. */
-  mask-image: linear-gradient(to right, #000 var(--played), #0008 calc(var(--played) + 3%));
+.vx-voice .vx-seek input {
+  appearance: none;
 }
-.vx-voice .vx-seek[data-played]:active .vx-signal {
-  mask-image: linear-gradient(to right, #000 var(--played), #0006 calc(var(--played) + 2%));
+.vx-voice[data-wave] .vx-rail {
+  display: none;
+}
+.vx-voice:not([data-wave]) {
+  background: var(--chat-glass);
+}
+html[data-box-glass] .vx-voice[data-voice-glass] {
+  background: none;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .vx-voice .vx-signal {
-    transition: transform 160ms ease-out;
+  .vx-voice .vx-play svg:last-child {
+    transition: transform 120ms ease-out;
   }
-  .vx-voice .vx-seek:active .vx-signal {
-    transform: scaleY(1.1);
-  }
-  /* Respond to the press while the media clock starts. The time axis stays put. */
-  .vx-voice:not([data-playing]) .vx-play:active + .vx-seek .vx-signal {
-    transform: scaleY(0.91);
-    transition-duration: 70ms;
-  }
+}
+.vx-voice .vx-seek input::-webkit-slider-thumb {
+  appearance: none;
+  width: 1px;
+  height: 2px;
 }
 .vx-voice .vx-rail {
   mask: radial-gradient(circle, black 1.4px, transparent 1.7px) center / 7px 4px repeat-x;

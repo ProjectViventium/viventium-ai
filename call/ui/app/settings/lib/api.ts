@@ -1,5 +1,6 @@
 // The page's one adapter to her settings (settings/service.py, through /api/settings).
 // Everything the page shows comes from `show`; every change is one small `save`.
+import type { Palette } from './palette';
 
 export type Where = 'mac' | 'key' | 'plan';
 export type PartId = 'listen' | 'talk' | 'mind' | 'manager' | 'hands';
@@ -215,6 +216,7 @@ export type Settings = {
   call_mode: string;
   call_modes: { id: string; name: string; hint: string }[];
   gif_replies?: boolean;
+  palette: Palette;
   // Both views are built in. Only the enabled face loads its renderer.
   presence: {
     chosen: 'dots' | 'soulface';
@@ -334,6 +336,7 @@ export type Change = Partial<{
   telegram_revoke: boolean;
   telegram_disconnect: boolean;
   gif_replies: boolean;
+  palette: Palette;
   feelings: boolean;
   nature: string;
   band: { id: string; rest?: number; on?: boolean; now?: number; pace?: number };

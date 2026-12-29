@@ -1,5 +1,5 @@
 /* The canvas stays graphite for additive light. Controls follow the app theme:
-   cool neutrals, Inter Tight, no outlines, no warm fill. The only colours are the
+   cool neutrals, system type, no outlines, no warm fill. The only colours are the
    regions' own (cool hues, white for the mind), Feelings' band colours, and two states: a backup taken, a failure.
    Every colour is a token in the first block. */
 

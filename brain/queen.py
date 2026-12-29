@@ -215,8 +215,8 @@ QUEEN_BACKUP_WAIT = 15.0  # seconds one attempt of her online mind may take befo
 RETRY_LEFT = 1.0
 # Her online mind's first word or tool call comes within QUEEN_WORD_WAIT of its ask, or that request is ended
 # (_OnlineMind, _within_word_wait): behind a backup, her backup is asked, with a whole window of its own in the step
-# (_another_mind_asked), so its first word (about 10 s on this Mac, above) lands inside it; with nothing behind her mind,
-# it is asked once more, with a whole window too, and they are told only when that ask gives no word either. The client's own
+# (_another_mind_asked), so its first word (about 10 s on this Mac, above) lands inside it. Alone, a request that
+# progresses after acceptance keeps only the step's wait. Without progress it is asked once more. The client's own
 # timeout waits only on silence: a stream kept busy with bytes and no word (keep-alive comments, in-progress events)
 # passes it, so her step gave up at QUEEN_IDLE_WAIT with nothing said and her backup never asked, and they were told her
 # mind failed. A recorded case (her online mind's attempt cancelled, her backup not attempted) is
@@ -240,6 +240,13 @@ QUEEN_IDLE_WAIT = float(os.environ.get("QUEEN_IDLE_WAIT") or 30)
 # the backup answers at QUEEN_BACKUP_WAIT.
 QUEEN_ALONE_WAIT = float(os.environ.get("QUEEN_ALONE_WAIT") or 30)
 QUEEN_STEP_WAIT = float(os.environ.get("QUEEN_STEP_WAIT") or 120)
+# A mind with nothing behind it that shows a sign of life (any event of its provider: the request taken, in progress, a
+# keep-alive) has this many times QUEEN_IDLE_WAIT until its next one, 45 s, and QUEEN_STEP_WAIT in all (_waited_while_quiet,
+# _lives). Measured: a long story was taken at 2.0 s, one keep-alive came at 31.7 s and its first word at 42.1 s, and
+# QUEEN_IDLE_WAIT threw such an answer away unread. Well over the 30 s between two keep-alives. A keep-alive says that the
+# line lives, not that a word will come: one that never brings any ends at QUEEN_STEP_WAIT, and they are told. Only until
+# her first word: behind it the step waits QUEEN_IDLE_WAIT for the next, and a sign without one moves nothing.
+ALIVE = 1.5
 KEY_OF = {"openai": "OPENAI_API_KEY", "anthropic": "ANTHROPIC_API_KEY", "xai": "XAI_API_KEY",
           "xai_plan": "grok_mind", "chatgpt_plan": "chatgpt_mind", "claude_plan": fastmind.NEEDS}
 
@@ -296,15 +303,25 @@ class _OnlineMind(openai.responses.LLM):
 
 
 def _waited_while_quiet(stream):
-    """`stream`, of a mind with nothing behind it: once its provider has taken the request (response.created), it may think
-    without a sign for as long as a step waits for anything new (QUEEN_IDLE_WAIT). LiveKit's own clock on silence is the
-    ask's time, 10 s: it broke such an answer off and asked for it anew, until the step gave up with nothing said. A request
-    not taken within the ask's time still ends there, and LiveKit's own retry asks again (_GrokPlan keeps its own); one
-    with a megabyte of pictures or more has twice that: on a slow line they take most of it, and asked anew all go again."""
+    """`stream`, of a mind with nothing behind it: once its provider has taken the request (response.created), its first
+    word is waited for as long as it lives: each event of it gives it 45 s until the next (ALIVE, _lives).
+    LiveKit's own clock on silence is the ask's time, 10 s: it broke such an answer off and asked for it anew; here it
+    stands behind the step's, which ends a dead one. A request not taken within the ask's time still ends there, and
+    LiveKit's own retry asks again (_GrokPlan keeps its own); one with a megabyte of pictures or more has twice that: on a
+    slow line they take most of it, and asked anew all go again."""
     ask, budget = stream._run_impl, stream._conn_options.timeout
     pictures = sum(len(part.image) for item in stream._chat_ctx.items for part in getattr(item, "content", None) or ()
                    if isinstance(part, lk_llm.ImageContent) and isinstance(part.image, str))  # (as they are sent: letters)
-    stream._idle_timeout = lambda: max(budget, QUEEN_IDLE_WAIT)
+    stream._idle_timeout = lambda: max(budget, QUEEN_IDLE_WAIT * ALIVE + 5)
+    if (mark := _WAITING.get()) is None or mark["later"]:  # (a check-in asked alone keeps its caller's own wait)
+        heard = stream._process_event  # (LiveKit hands each event here)
+
+        def event_came(event):
+            if stream._response_id and _STEP.get() is not None:  # Progress after acceptance: the step alone waits now.
+                stream._word_until = None
+            _lives()
+            return heard(event)
+        stream._process_event = event_came
 
     async def taken() -> None:
         stream._response_id = ""  # (LiveKit keeps it over a retry: each ask is taken for itself)
@@ -335,14 +352,12 @@ def _within_word_wait(stream, run, *, again: bool = False):
         if again and stream.__dict__.get("_word_ended") == 1 and not stream.__dict__.get("_word_again"):
             stream._word_again = True  # (the one more ask after her word wait: a whole window of the step's from now)
             _another_mind_asked()
+        stream._word_until = time.monotonic() + QUEEN_WORD_WAIT
         task = asyncio.ensure_future(run())
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # (its failure is raised below, or ended with it)
-        until = time.monotonic() + QUEEN_WORD_WAIT
         try:
-            while not task.done():
-                if stream._event_ch.output_sent:  # (a word or a tool call is out: the wait is met)
-                    break
-                left = until - time.monotonic()
+            while stream._word_until is not None and not task.done() and not stream._event_ch.output_sent:
+                left = stream._word_until - time.monotonic()
                 if left <= 0:  # (what is next starts now: the request behind it is ended, never waited for)
                     task.cancel()
                     await asyncio.wait({task}, timeout=0.2)
@@ -634,6 +649,14 @@ def _another_mind_asked() -> None:
     want = min(asyncio.get_running_loop().time() + step["idle"], step["end"])
     if want > wait.when():
         wait.reschedule(want)
+
+
+def _lives() -> None:
+    """A sign of life of a mind with nothing behind it: until its first word the step now running waits ALIVE times as long
+    for each next one (never past its end in all)."""
+    if (step := _STEP.get()) is not None and not step["worded"]:
+        step["idle"] = max(step["idle"], QUEEN_IDLE_WAIT * ALIVE)
+        _another_mind_asked()
 
 
 def configured_mind() -> dict:
@@ -3492,6 +3515,9 @@ Args:
         it is ready.
     job: A job's id, when they change how to hear of a job already started. Empty: the work of this turn.
 """
+# Behind words of hers, while no work of this turn is taken on: whether they asked for any is hers to judge
+NOT_YET = (" Your words were heard: do not say them again. No work of this turn is taken on yet: if they asked for some, call "
+           "hand_off_to now.")
 # Where a result is told, by the typed value schedule's `to` (and how_to_tell's tell_on) gives, to the channel id a job
 # keeps as its destination (core/jobs TAKERS). Any other value, "chat" included (on Telegram it reads as "this chat"),
 # names no channel: the result goes where they are when it is told, as with none (Queen._mine, core/jobs.ahead).
@@ -4343,6 +4369,19 @@ class Workers(Toolset):
         # model filled such fields unasked (a place on 7 of 193 jobs): there what she names alone, and it is told.
         looks = {True: function_tool()(look_into), False: function_tool(name="look_into")(look_into_only)}
 
+        async def noted(ctx: RunContext, kept: str, done: str, job: str = "") -> ToolResult:
+            """how_to_tell's answer to her. Her reply ends behind it only when she has said something and the work is there:
+            ended without a word they hear nothing, and what they asked for beside it, the work itself too, is never called.
+            job: the work of this turn, when it is taken on already (else what her flag saved in this reply, or the flag
+            raised in this same step: a mind may give all its calls at once, or one to a step)."""
+            await _answered(ctx, done)  # (her words of this step are out: every call beside this one is known, its job read now)
+            speech, step = getattr(ctx, "speech_handle", None), ctx.function_call.id.rsplit("/fnc_", 1)[0] + "/fnc_"
+            items = getattr(speech, "chat_items", ())
+            work = job or self._turn_jobs.get(getattr(speech, "id", None) or "") or any(
+                getattr(i, "type", "") == "function_call" and i.name == "hand_off_to" and i.id.startswith(step) for i in items)
+            spoke = any(getattr(i, "type", "") == "message" and i.role == "assistant" for i in items)
+            return ToolResult(kept + (NOT_YET if spoke and not work else ""), reply_required=not (spoke and work))
+
         async def how_to_tell(ctx: RunContext, quiet: bool = False, tell_on: str = "", tell_at: str = "",
                               job: str = "") -> ToolResult:
             # (only on a mind that decides its tools: her words alone decide it, never a model's question after the flag,
@@ -4353,7 +4392,7 @@ class Workers(Toolset):
             if not deciding(queen, speech):  # (a reply her backup on this Mac made keeps none of it: its result is told)
                 record("hands", ignored="how_to_tell of a backup's reply",
                        fields={"quiet": quiet, "tell_on": tell_on, "tell_at": tell_at, "job": job})
-                return ToolResult("Nothing was kept: its result is told where they are.", reply_required=False)
+                return await noted(ctx, "Nothing was kept: its result is told where they are.", "Nothing was kept.")
             kept: dict = {"quiet": True} if quiet else {}
             if on := str(tell_on or "").strip().lower():
                 if on not in TELL_ON:
@@ -4365,7 +4404,7 @@ class Workers(Toolset):
                 except ValueError:
                     raise ToolError("tell_at is a local time in ISO 8601, such as 2026-12-17T09:00. Nothing was kept.") from None
             if not kept:
-                return ToolResult("Nothing to keep: its result is told where they are.", reply_required=False)
+                return await noted(ctx, "Nothing to keep: its result is told where they are.", "Nothing was kept.")
             if job := str(job or "").strip():  # (a job they named, said later)
                 row = next((j for j in jobs.peek().values() if job in (j["job_id"], j.get("conversation_id"))), None)
                 if row is None or not jobs.amend(row["job_id"], **kept):
@@ -4390,9 +4429,9 @@ class Workers(Toolset):
                         held[key] = {**held.get(key, {}), **kept}
                     self._tell_kept = held
                     record("hands", terms=kept, kept_for="this turn")
-                    return ToolResult("Kept for the work of this turn.", reply_required=False)
+                    return await noted(ctx, "Kept for the work of this turn.", f"Kept for this turn's work: {kept}")
             record("hands", job=job, terms=kept)
-            return ToolResult(f"Kept for job {job}.", reply_required=False)
+            return await noted(ctx, f"Kept for job {job}.", f"Job {job} will be told as they asked: {kept}", job)
         how_to_tell.__doc__ = TELL_HOW
         how_to_tell = function_tool()(how_to_tell)
 
@@ -4661,8 +4700,8 @@ class Workers(Toolset):
             return f"No background work started. {connect_worker()}"
         return ""
 
-    async def sign_in_required(self, anew: bool = False) -> bool:
-        """Only an optional Worker with no native or connected sign-in needs setup. A job is refused only on a look of its own
+    async def sign_in_required(self, anew: bool = False, order: list[str] | None = None) -> bool:
+        """A job with no native or connected sign-in can use the manager for this job alone. Refuse only on a look of its own
         (anew): who signed in and asks again at once is not told the same a second time."""
         if os.environ.get("WORKERS") != "signed-in" or os.environ.get("WORKER_SIGN_IN_REQUIRED") != "1" or xperfect.mixed():
             return False
@@ -4691,13 +4730,23 @@ class Workers(Toolset):
             # (out of time a moment after a look that found nobody, and no sign-in written since: that look still stands)
         if signed_in:
             return False
+        # None of the Workers you chose is signed in: the AI you chose to manage them takes the job, on its accounts in your
+        # order. One of them at its limit is not this: the job then waits for it, and never goes to an AI you left out.
+        manager = os.environ.get("MANAGER_PROFILE") or ""
         try:
             accounts = await asyncio.wait_for(self.xp.accounts(require_known=True), 0.4)
+            cover = manager and manager not in harnesses and [t for t in await asyncio.wait_for(self.xp.routes([manager]), 0.4) if xperfect.ready(t)]
         except (xperfect.Unreachable, asyncio.TimeoutError):
             return False  # an unknown account status is not a missing sign-in
         off = xperfect.turned_off()
-        return not any(a.get("provider") == xperfect.PROVIDER.get(h) and xperfect.route(h, str(a["account_id"])) not in off
-                       for a in accounts if a.get("account_id") for h in harnesses)
+        if any(a.get("provider") == xperfect.PROVIDER.get(h) and xperfect.route(h, str(a["account_id"])) not in off
+               for a in accounts if a.get("account_id") for h in harnesses):
+            return False
+        if not cover:
+            return True
+        if order is not None:
+            order.extend(cover)
+        return False
 
     def _track(self, task: asyncio.Task) -> asyncio.Task:
         self.tasks.add(task)
@@ -4757,7 +4806,7 @@ class Workers(Toolset):
                 await self._back(place, job, kept)  # (first: no account can be judged at a closed door)
                 if hasattr(place, "reporting"):  # (a first start writes it behind the open window: read now that they stand)
                     place.reporting = xperfect.reports(place.local)
-                if await self.sign_in_required(anew=True):  # (the closed door could not say it as the job was accepted)
+                if await self.sign_in_required(anew=True, order=order):  # (the closed door could not say it as the job was accepted)
                     raise RuntimeError(f"there is no signed-in Worker. {connect_worker().rstrip('.')}")
                 # Every account of her one coordinator resting, and a Worker left that needs no manager (_unmanaged):
                 # the job goes straight to it, with nothing asked of the resting account first.
@@ -5957,8 +6006,6 @@ class Workers(Toolset):
                 return cancelled
             refused_at_start = False
             to = left.pop(0)
-            if not again:
-                tried.append(to)
             here = to == LOCAL  # the Worker on this Mac, last in line: the job moves to its place and stays there
             at = self._at(here)
             harness_to, account_to = xperfect.parts(to)
@@ -6005,6 +6052,11 @@ class Workers(Toolset):
 
                 try:
                     kept()
+                    if not here and to in xperfect.turned_off():  # switched off while the previous Worker stopped
+                        return None
+                    if not again:
+                        tried.append(to)
+                    self.record("worker", event="fallback", job=job, why=down, to=to)
                     new_conversation, worker, known = await self._admit(at, job, request, filled, profile, account,
                                                                        created, made, kept, again=True)
                     if not made.get("conversation"):  # adapters without a creation callback
@@ -6019,9 +6071,12 @@ class Workers(Toolset):
                     if made.get("conversation"):
                         jobs.end_admission(job)
 
-            self.record("worker", event="fallback", job=job, why=down, to=to)
             try:
-                conversation, known = await asyncio.shield(self._track_admission(job, admit_backup()))
+                admitted = await asyncio.shield(self._track_admission(job, admit_backup()))
+                if admitted is None:
+                    refused_at_start = True  # nothing started, so the next route need not stop it again
+                    continue
+                conversation, known = admitted
             except Cancelled:
                 return cancelled
             except RuntimeError as e:  # (xPerfect refused its backup: ended, as _follow ends a refused admission)
@@ -9186,10 +9241,15 @@ class Queen(Agent):
                     f'{SAY_CARD.format(told=SAID_CARD if knew else "")} "{ask}"\n' + (
                         f'(They asked for this work in these words: "{theirs}")' if theirs else
                         f'(No words of theirs came with this work: you started it yourself, as "{saved.get("request", "")}")'))))
+                def waiting():
+                    return not speech.done() and not (self.session.agent_state == "speaking" and self.session.current_speech is speech)
+
                 pressed = False
-                while not speech.done() and not (  # (no word of it is out yet: another reply may be the one she speaks)
-                        self.session.agent_state == "speaking" and self.session.current_speech is speech):
-                    pressed = request not in Workers.live_approvals(await asyncio.to_thread(jobs.get, job))
+                while waiting():
+                    current = await asyncio.to_thread(jobs.get, job)
+                    if not waiting():  # This sentence may have started during the read.
+                        break
+                    pressed = request not in Workers.live_approvals(current)
                     if pressed or not talk():
                         speech.interrupt()
                         break
@@ -10056,7 +10116,9 @@ class Queen(Agent):
         """Her first line, or her lines on the controls after it (first_segments, each lighting its control as it
         plays), in one interruptible reply."""
         self._first_index, self._first_playing, self._first_plain = 0, False, False
-        self.first_speech = self._reply(plan=greeting.first_admission(), chat_ctx=ChatContext.empty(),
+        # (setup's Done, or their answer to her first line: the person's own, so ChatGPT may say it wherever it may answer them)
+        plan = plan_auth.capture(plan_auth.Purpose.FIRST_GREETING, attended=True) if _plan_channel(getattr(self, "channel", "")) else None
+        self.first_speech = self._reply(plan=plan, chat_ctx=ChatContext.empty(),
                                         instructions=self._first_instructions, allow_interruptions=True, tools=[])
         voice = self._first_voice
         self._first_audio = audio = self.session.output.audio if voice and self.session.output.audio_enabled else None
@@ -12103,11 +12165,11 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
     worded = False  # (a word or a tool call of hers in this step: her mind answered, kept as the step ends)
     answered_by = None
     loop = asyncio.get_running_loop()
-    step = {"idle": idle, "end": loop.time() + total, "wait": None}
+    step = {"idle": idle, "end": loop.time() + total, "wait": None, "worded": False}
     held = _STEP.set(step)  # (another mind asked in this step: a whole idle window of its own, _another_mind_asked)
     try:
         while True:
-            left = min(idle, end - time.monotonic())
+            left = min(step["idle"], end - time.monotonic())
             try:
                 if left <= 0:
                     raise asyncio.TimeoutError
@@ -12121,7 +12183,7 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                 return
             except asyncio.TimeoutError:
                 step["wait"] = None
-                why = f"ran past {total:g} s in all" if time.monotonic() >= end else f"had nothing new for {idle:g} s"
+                why = f"ran past {total:g} s in all" if time.monotonic() >= end else f"had nothing new for {step['idle']:g} s"
                 log.warning("her mind's step %s: given up", why)
                 MIND_FAILED["at"] = time.time()
                 MIND_FAILED["from"] = began
@@ -12158,6 +12220,7 @@ async def bounded(stream, idle: float | None = None, total: float | None = None,
                     delta is not None and (str(delta.content or "").strip() or getattr(delta, "tool_calls", None)))
                 if worded:
                     end, step["end"] = time.monotonic() + total, loop.time() + total
+                    step["worded"], step["idle"] = True, idle  # (_lives: the longer wait was for this word)
             if isinstance(chunk, _MindChunk) and chunk.delta.content.strip():
                 answered_by = chunk._mind
             yield chunk

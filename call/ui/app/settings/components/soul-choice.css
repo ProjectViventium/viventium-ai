@@ -179,9 +179,6 @@
   color: var(--text);
   background-color: var(--inner-2);
 }
-.vs-soul-rehearsal button[aria-pressed='true'] svg {
-  color: var(--accent);
-}
 @media (prefers-reduced-motion: no-preference) {
   .vs-soul-forms label:hover > svg:first-of-type {
     transform: translateY(-2px) scale(1.08);

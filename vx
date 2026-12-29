@@ -473,12 +473,13 @@ sign_in() {  # cloud Workers run on your own sign-ins (your Claude, ChatGPT or G
   unset WORKER_SIGN_IN_REQUIRED
   [ "${WORKERS:-}" = signed-in ] || return 0
   programs_path  # (one that a press on Connect has brought since)
-  local named other ready="" checked="" fallback="${WORKER_FALLBACK:-}" grok=""
+  local named other ready="" checked="" fallback="${WORKER_FALLBACK:-}" grok="" manager=""
   unset WORKER_GROK_SIGN_IN
-  # Fresh setup already checked the complete Worker list. A chat login alone cannot add a removed backup.
+  # A manager can use the sign-in without joining the list of Workers.
   if { [ "${WORKERS_LISTED_ONLY:-}" != 1 ] || [[ ",$WORKER_PROFILE,$fallback,${MANAGER_PROFILE:-}," == *,grok-build,* ]]; } &&
      have_key grok_mind; then grok=grok-build; export WORKER_GROK_SIGN_IN=1; fi
-  named=$(printf '%s\n' "$WORKER_PROFILE" ${fallback//,/ } "$grok" |
+  if [ "${WORKERS_LISTED_ONLY:-}" != 1 ] && [ -n "$grok" ]; then fallback="${fallback:+$fallback,}$grok"; fi
+  named=$(printf '%s\n' "$WORKER_PROFILE" ${fallback//,/ } |
     awk -v grok="$grok" 'NF && ($0 != "grok-build" || grok != "") && !seen[$0]++')
   for other in $named; do
     if [ "$other" = "$grok" ]; then ready=$other; break
@@ -487,10 +488,6 @@ sign_in() {  # cloud Workers run on your own sign-ins (your Claude, ChatGPT or G
       echo "  workers: $(harness_name "$other")'s sign-in check ran out of time; kept as you chose"; ready=$other; break
     fi
   done
-  if [ -z "$ready" ] && [ "${WORKERS_OPTIONAL:-}" = 1 ]; then
-    export WORKER_SIGN_IN_REQUIRED=1
-    return 0
-  fi
   if [ "$ready" = grok-build ] && [ "${WORKERS_OPTIONAL:-}" = 1 ]; then
     # On a Grok-only install, the absent plans are not fallback routes.
     named=$(for other in $named; do
@@ -506,13 +503,18 @@ sign_in() {  # cloud Workers run on your own sign-ins (your Claude, ChatGPT or G
     export WORKER_FALLBACK
   fi
   if [ -n "${MANAGER_PROFILE:-}" ] && [ "$MANAGER_PROFILE" != "$WORKER_PROFILE" ]; then
-    if signed_in_now "$MANAGER_PROFILE"; then :
+    if signed_in_now "$MANAGER_PROFILE"; then manager=$MANAGER_PROFILE
     elif [ "$?" = 124 ]; then
       echo "  manager: $(harness_name "$MANAGER_PROFILE")'s sign-in check ran out of time; kept as you chose"
     else
       echo "  manager: $(harness_name "$MANAGER_PROFILE") is not signed in; $(harness_name "$WORKER_PROFILE") manages until it is"
       export MANAGER_PROFILE=""  # (unset: the first Worker's harness manages)
     fi
+  fi
+  # Check the chosen Workers again at each job. Until one returns a signed-in manager can take it.
+  if [ -z "$ready" ] && { [ "${WORKERS_OPTIONAL:-}" = 1 ] || [ -n "$manager" ]; }; then
+    export WORKER_SIGN_IN_REQUIRED=1
+    return 0
   fi
   # The tool just confirmed this choice. A timeout still gets its second try and a key is checked as before.
   [ -n "$checked" ] || signed_in "$WORKER_PROFILE" first
@@ -554,6 +556,45 @@ blocked() {  # blocked KIND [AMOUNT]: why this start stopped, for the app to sho
   if [ "${preparing_later:-}" = 1 ]; then marker="$marker-later"; fi
   tmp=$(mktemp "$LOGS/.blocked.XXXXXX" 2>/dev/null) || return 0
   { echo "$*" >"$tmp" && mv -f "$tmp" "$marker"; } 2>/dev/null || rm -f "$tmp" || true
+  [ "$marker" = "$LOGS/blocked" ] || return 0
+  { case "${1:-} ${2:-}" in
+    "mind "*) fact stop why=mind "how=${2:-}" "n=${3:-}" ;;  # (a refusal's number: 401 wants a sign-in, 429 is a limit)
+    "download -") fact stop why=download "at=${3:-}" ;;  # (the server that is closed on this network)
+    *" "[0-9]*) fact stop "why=$1" "n=$2" ;;
+    *) fact stop "why=${1:-}" ;;
+  esac; } 2>/dev/null || true
+}
+
+fact() {  # fact KIND NAME=VALUE...: one dated line in logs/facts.log, which "Save a report" reads (tools/menubar/main.swift Known has the
+  # words it takes). Numbers and single words of vx's own, nothing of a person's. It says nothing and stops nothing.
+  [ "${facts_of:-}" = $$ ] || { facts_of=$$; facts_from=$(( $(date +%s) - SECONDS )); }  # (the clock is asked once for a start: bash counts on)
+  ( umask 077  # (its size is looked at once for a start, not at every line)
+    if [ "$1" = start ] && [ "$(stat -f %z "$LOGS/facts.log" 2>/dev/null || echo 0)" -ge 262144 ]; then mv -f "$LOGS/facts.log" "$LOGS/facts.log.1"; fi
+    echo "$(( facts_from + SECONDS )) $*" >>"$LOGS/facts.log" ) >/dev/null 2>&1 || true
+}
+stage_note() {  # stage_note PART: when PART of a start begins, as a fact (time_note's own words)
+  local name="$*"; fact stage "part=${name//[^A-Za-z0-9:-]/_}"
+}
+fetch_note() {  # fetch_note LABEL URL CURL-CODE HTTP: why one try of a download ended, as a fact (core/facts why has the same words)
+  local why=other n="" host=${2#*://} name=$1 by=no
+  case "$3" in
+    60|77|83|90|91) why=certificate_failed ;; 5|97) why=proxy_failed ;; 6) why=dns_failed ;; 7) why=unreachable ;; 28) why=timed_out ;;
+    16|18|52|55|56|92) why=cut ;; 23) why=file ;; 35) why=secure_line ;;
+    22) if [ "${4:-000}" = 000 ]; then why=proxy_failed; else why=http n=$4; fi ;;  # (000: a no before any server was reached)
+    *) n=$3 ;;
+  esac
+  [ -z "${https_proxy:-}${HTTPS_PROXY:-}${all_proxy:-}${ALL_PROXY:-}" ] || by=yes  # (curl does not use the proxy macOS names, only one of these)
+  fact download "part=${name//[^A-Za-z0-9:-]/_}" "why=$why" ${n:+"n=$n"} "at=${host%%/*}" "proxy=$by"
+}
+who_asks() {  # who asked for this start or stop, in one word
+  case "${VX_KEEPING:+keeper}${ASKED_BY:-}" in
+    keeper*) echo keeper ;;
+    "the app: "*) echo "${ASKED_BY#the app: }" ;;
+    settings*) echo settings ;;
+    *"/Contents/MacOS/Viventium"*) echo app ;;
+    *core.updates*) echo update ;;
+    *) echo other ;;
+  esac
 }
 
 signed_in() {  # signed_in HARNESS first|backup: the first choice must be signed in; a missing backup is only said
@@ -740,13 +781,13 @@ closed_host() {  # the first of the servers every setup downloads from that does
   done
 }
 
-unfinished() {  # unfinished WHAT: a setup step or download did not finish. One plain line says what to do, never a
+unfinished() {  # unfinished WHAT [offline]: a setup step or download did not finish. One plain line says what to do, never a
   # traceback or a silent exit; every step goes on from what is already here when ./vx up runs again.
   if [ "$(free_gb)" -lt 2 ]; then  # (how much the rest needs is not known here: 5 GB more free, and it goes on)
     if [ -n "${VX_FROM_APP:-}" ]; then echo "  $1: this Mac's disk is full. Free up some space: it goes on by itself."
     else echo "  $1: this Mac's disk is full. Free up some space and run ./vx up again: it goes on from where it stopped."; fi
     blocked disk $(( $(free_gb) + 5 ))
-  elif ! online; then  # (no connection is a wait, not a failure; the app tries again by itself)
+  elif [ "${2:-}" = offline ] || ! online; then  # (no connection is a wait, not a failure; the app tries again by itself)
     if proxy_only 2>/dev/null; then
       echo "  This Mac goes online through a proxy that Viventium AI cannot use yet. Try another network: $(again)."
       blocked proxy; exit 1
@@ -766,8 +807,18 @@ sha256() {
   [ -f "$1" ] && /usr/bin/openssl dgst -sha256 <"$1" | awk '{print $NF}'
 }
 
-fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attempts and restarts
+not_before() {  # not_before URL [SECONDS]: how long its server is still to be left alone; with SECONDS it has just asked for so many.
+  # One table ($waits) for all files that load at once: the later moment counts, and the time runs while others load.
+  local server=${1#*://} now; server=${server%%/*} now=$(/bin/date +%s)
+  [ -z "${2:-}" ] || echo "$server $((now + $2))" >>"$waits"
+  awk -v s="$server" -v now="$now" '$1 == s && $2 - now > left {left = $2 - now} END {print left + 0}' "$waits"
+}
+
+fetch() {  # fetch FILE URL LABEL SHA256 [HEADER [OTHER]]: keep the partial across attempts and restarts. OTHER: a second server's
+  # address of the same file.
   local file=$1 partial="$1.part" before after rc status wait until misses=0 attempts=0 bad=0 best=0 repeated=0 header=() transport=()
+  local url=$2 other=${6:-} least=1024 was="" began speed
+  [ -z "$other" ] || least=160000  # (under it 30 MB take longer than three minutes)
   [ -z "${5:-}" ] || header=(-H "$5")
   if [ "$(sha256 "$file")" = "$4" ]; then return 0; fi
   progress "$3"
@@ -781,12 +832,17 @@ fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attem
   fi
   # Bound the whole attempt too. A peer that sends one byte per request cannot keep setup here forever.
   while [ "$misses" -lt 4 ] && [ "$attempts" -lt 8 ]; do
+    if [ -n "${waits:-}" ]; then  # (sign_in_first: the other server meanwhile, or setup says how long this file waits)
+      wait=$(not_before "$url")
+      if [ "$wait" != 0 ] && [ -n "$other" ] && [ "$(not_before "$other")" -lt "$wait" ]; then until=$url url=$other other=$until wait=$(not_before "$url"); fi
+      if [ "$wait" != 0 ]; then not_before "+$$" "$wait" >/dev/null; return 75; fi
+    fi
     attempts=$(( attempts + 1 ))
     before=$(stat -f %z "$partial" 2>/dev/null || echo 0)
-    rc=0
+    rc=0; began=$SECONDS
     # A fresh curl invocation recalculates the Range offset. Its built-in retry reuses the original offset.
-    status=$(curl -qfsSL --connect-timeout 15 --speed-limit 1024 --speed-time "${VX_DOWNLOAD_STALL:-30}" \
-      ${transport[@]+"${transport[@]}"} ${header[@]+"${header[@]}"} -C - -o "$partial" -w '%{http_code}:%header{retry-after}' "$2" 2>>"$LOGS/setup.log") || rc=$?
+    status=$(curl -qfsSL --connect-timeout "${VX_DOWNLOAD_REACH:-15}" --speed-limit "$least" --speed-time "${VX_DOWNLOAD_STALL:-30}" \
+      ${transport[@]+"${transport[@]}"} ${header[@]+"${header[@]}"} -C - -o "$partial" -w '%{http_code}:%header{retry-after}' "$url" 2>>"$LOGS/setup.log") || rc=$?
     after=$(stat -f %z "$partial" 2>/dev/null || echo 0)
     # Keep even short transfers visible in setup diagnostics, without the URL, headers or directory.
     if [ "$after" -gt "$before" ]; then
@@ -794,6 +850,18 @@ fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attem
     fi
     wait=""
     if [[ "$status" == *:* ]]; then wait=${status#*:}; status=${status%%:*}; fi
+    if [ "$rc" != 0 ]; then { fetch_note "$3" "$url" "$rc" "$status"; } 2>/dev/null || true; fi
+    # OTHER is asked for the rest at the first failure. Where both are slow, the quicker one goes on, however slow. (One that knows no
+    # part of a file sends all of it: that is taken, further down)
+    if [ -n "$other" ] && [[ ! "$status:$wait" =~ ^(429:|(40[89]|413|42[135]|50[0234]):.) ]] && [[ ! "$rc:$status:$after:" =~ ^(0:|23:|33:|56:200:$before:) ]]; then
+      echo "Download interrupted: $(basename "$file") (curl $rc, HTTP $status, $after bytes kept), and its other server is known" >>"$LOGS/setup.log"
+      speed=$(( (after - before) / (SECONDS - began + 1) ))
+      if [[ "$status" = 4* ]]; then url=$other other="" least=1024; continue; fi  # (it refuses: not asked again)
+      if [ -z "$was" ]; then was=$speed until=$url url=$other other=$until; continue; fi
+      if [ "$least" != 1024 ] && [ "$speed" -lt "$was" ]; then least=1024 until=$url url=$other other=$until; continue; fi
+      if [ "$least" = 1024 ] && [ "$speed" = 0 ]; then url=$other other=""; fi  # (nothing twice: nor is this one)
+      least=1024
+    fi
     # A denied request cannot be fixed by a faster retry. Only a numeric wait reaches the app.
     case "$status" in
       401|403|407|451) download_failed "$(basename "$file")" 77; return 1 ;;
@@ -806,6 +874,7 @@ fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attem
             wait=$(( until - $(/bin/date +%s) ))
           else wait=60; fi
           [ "$wait" -ge 1 ] || wait=1
+          if [ -n "${waits:-}" ]; then not_before "$url" "$wait" >/dev/null; continue; fi
           if [ "$wait" -gt 3600 ]; then download_failed "$(basename "$file")" 76; return 1; fi
           blocked download "$wait"
           download_failed "$(basename "$file")" 75
@@ -852,6 +921,8 @@ fetch() {  # fetch FILE URL LABEL SHA256 [HEADER]: keep the partial across attem
         repeated=$(( repeated + 1 ))
       fi
     fi
+    # (silent, or another file: whoever has another way takes that. A line that breaks for some seconds is asked again)
+    case "$rc" in 0|28) if [ "$after" = 0 ] && [ "$misses" -ge "${VX_DOWNLOAD_NOTHING:-4}" ]; then break; fi ;; esac
     if [ "$misses" -gt 1 ] && [ "$misses" -lt 4 ]; then sleep $(( misses - 1 )); fi
   done
   if [ "$bad" -ge 2 ]; then download_failed "$(basename "$file")" 65; return 1; fi
@@ -1723,9 +1794,10 @@ answered() {  # answered URL MODEL SECONDS: as answer, from what this Mac's serv
 verdict() {  # verdict WHAT [WORDS]: this start's verdict on her mind (logs/mind-answer), whole or not at all: written beside it and
   # moved in, so no look ever finds it empty (the menu bar took an empty one for no failure), with
   # the profile it is of on its second line (her channels and her page ignore another profile's: core/accounts mind_down),
-  # and, for a mind its provider refused, the sentence her page says of it on its third
+  # and, for a mind its provider refused, the sentence her page says of it on its third. Which mind it is of is its fourth: in
+  # setup her chat can move to another while a start still asks the one before (settings chat_follows)
   local into="$LOGS/mind-answer.$$"
-  mine "$into"; printf '%s\n%s\n%s' "$1" "$PROFILE" "${2:+$2$'\n'}" >"$into"; mv -f "$into" "$LOGS/mind-answer"
+  mine "$into"; printf '%s\n%s\n%s\n%s\n' "$1" "$PROFILE" "${2:-}" "${QUEEN:-}" >"$into"; mv -f "$into" "$LOGS/mind-answer"
 }
 
 setup_over() {  # whether first setup is over, as the app calls it over (recordFirstConversation): set up in Terminal, no
@@ -1743,10 +1815,11 @@ greeted() {  # greeted: at the app's first start, whether her chosen online mind
   # first line (first-greeting keeps it: brain/greeting.write_first). Kept by an earlier start, or by another mind, model or
   # address than chosen now, it is no answer. Still being written, it is waited for (VX_MIND_WAIT, else its writer's own time, brain/greeting.WRITE_WAIT) and nothing is asked
   # beside it; past that its writer is stopped, and her mind is asked as at any start.
-  local line now by; line="$(data_path state)/core/first-greeting.json"; now=$SECONDS
+  local line now by left="${VX_MIND_WAIT:-45}"; line="$(data_path state)/core/first-greeting.json"; now=$SECONDS
+  if [ "$QUEEN" = chatgpt_plan ] && [ -n "${VX_FIRST_DEADLINE:-}" ]; then left=$(( VX_FIRST_DEADLINE - $(/bin/date +%s) )); fi
   while [ ! -s "$line" ] || [ "$LOGS/first-greeting.how" -nt "$line" ]; do  # (none from this writer yet)
     running first-greeting && ! grep -q '^first greeting: live' "$LOGS/first-greeting.log" || return 1
-    if [ $((SECONDS - now)) -ge "${VX_MIND_WAIT:-45}" ]; then stop first-greeting; return 1; fi
+    if [ $((SECONDS - now)) -ge "$left" ]; then stop first-greeting; return 1; fi
     sleep 0.25
   done
   by="\\\"$PROFILE\\\", \\\"$QUEEN\\\", \\\"$QUEEN_MODEL\\\", "  # (as greeting.first_key names them, in the file's own quoting)
@@ -2175,12 +2248,12 @@ keep_models() {  # the model each subscription runs, written down once by its ex
   if (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models); then load_profile "$PROFILE"; fi
 }
 
-named_meanwhile() {  # the app's first setup, right before she starts: a program that was slower than setup's moment for it has
+named_meanwhile() {  # [DRAFTING [MOVED]]: the app's first setup, right before she starts: a program that was slower than setup's moment for it has
   # named its model by now, and an account connected since setup chose joins her Workers. Her first line, being written by
   # another model, is written anew.
   app_first_start || return 0
   local model="${QUEEN_MODEL:-}" hears_with="${STT:-}"
-  (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models late) || return 0
+  [ -n "${2:-}" ] || (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings keep-models late) || return 0
   load_profile "$PROFILE"; small_voice; ask_keys; sign_in  # (small_voice: the profile alone names no hearing on 8 GB)
   if [ "${STT:-}" != "$hears_with" ]; then  # (a plan or a key since that pick: the mark says who hears now, as up wrote it)
     if [[ "$STT" = *_local ]]; then : > "$LOGS/.local-hearing"
@@ -2191,6 +2264,17 @@ named_meanwhile() {  # the app's first setup, right before she starts: a program
   if [ "$model" = "${QUEEN_MODEL:-}" ] || [ -z "${1:-}" ]; then return 0; fi
   stop first-greeting
   draft_first_greeting
+}
+
+goes_on_with_next() {  # the app's first setup: the AI chosen refused her, and ChatGPT is connected beside it (settings.probe next only
+  # looks at that one: it is asked for her first line alone, with setup's window there). Her chat goes to it as it does while she
+  # runs, and this same start asks it. 1 where nothing moved (a key to go back to, switched off meanwhile): the window begins once more
+  app_first_start && [[ "$(cat "$LOGS/blocked" 2>/dev/null)" == "mind "*" other" ]] || return 1
+  local was="$QUEEN"
+  (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings chat-follows) >/dev/null || return 1
+  named_meanwhile yes moved
+  [ "$QUEEN" != "$was" ] || return 1
+  rm -f "$LOGS/blocked"
 }
 
 on_that_account() {  # what a start does with the account it chose; a part that already ran on this Mac's own model starts again
@@ -2289,6 +2373,8 @@ draft_first_greeting() {
     # Before, her first line was the last thing of all here: asked for once everything else was up, while they waited.
     [ -z "${VX_KEEPING:-}" ] && [ "${VX_SETUP_WINDOW:-}" = 1 ] && [ -p /dev/fd/0 ] || return 0
     started_from=/dev/fd/0
+    # The original draft, a replacement model and the attended check share one deadline.
+    [ -n "${VX_FIRST_DEADLINE:-}" ] || export VX_FIRST_DEADLINE=$(( $(/bin/date +%s) + ${VX_MIND_WAIT:-45} ))
   fi
   mine "$LOGS/first-greeting.log"
   load_keys; VX_LATER="$(av_later)" start first-greeting - "$ROOT/.venv/bin/python" -m brain.greeting first
@@ -2376,6 +2462,11 @@ hers_first() {  # hers_first MARK: in the app's first setup the line, and macOS'
   local end=$((SECONDS + 90))
   while app_first_start && [ "$SECONDS" -lt "$end" ] && [ ! "$LOGS/$1" -nt "$LOGS/.first-conversation-pending" ] &&
     { running first-parts || running first-load; }; do sleep 0.5; done
+}
+
+hers_came() {  # In the app's first setup a program that her first word needs nothing of comes behind all that it waits for: her Python parts, and
+  # the tools with her page's node. Until these are here, or no start is at work that brings them.
+  while app_first_start && starting && { [ ! "$LOGS/.parts-laid" -nt "$LOGS/.first-conversation-pending" ] || { own_tools_mac && [ ! -e "$TOOLS_HOME/current" ]; }; }; do sleep 0.5; done
 }
 
 her_line_first() {  # Nothing heavy begins beside her first line: a process that stands still for a second tears her first word. Once she
@@ -2559,6 +2650,7 @@ time_note() {  # time_note PART: when PART of the app's first start begins (the 
   # (core/state.py first_start). The time and a part's name, nothing else. It says nothing and stops nothing: where it cannot be
   # written the start goes on. up alone turns it on, for that one start: ${timed:-:} does nothing everywhere else
   ( umask 077; at=$(date '+%s %T'); echo "$at $*" >>"$LOGS/first-start.log" ) >/dev/null 2>&1 || true
+  { stage_note "$@"; } 2>/dev/null || true
 }
 
 progress() {  # progress WHAT: what is downloading (and how far), for the app's window and any start waiting on this one
@@ -2689,6 +2781,7 @@ download_wait() {
 }
 
 up() {
+  { fact start "who=$(who_asks)"; } 2>/dev/null || true
   # Recover with the new coordinator before any normal writer or profile starts.
   if [ -f "$ROOT-update.json" ] && [ "${UPDATE_RECOVERING:-}" != 1 ] && [ "${START_ADMITTED:-}" != 1 ]; then
     VX_UPDATE_RECOVERING=1 update_python -m core.updates recover "$ROOT"
@@ -2697,7 +2790,7 @@ up() {
     update_python -m core.updates schema || return 1
   fi
   take_up_lock  # (one start at a time: a second one waits for the first, saying how far it is, then looks again)
-  local timed="" grok_behind=""; if app_first_start; then timed=time_note; grok_behind=yes; fi
+  local timed="" grok_behind=""; if app_first_start; then timed=time_note; grok_behind=yes; elif declare -F stage_note >/dev/null; then timed=stage_note; fi
   ${timed:-:} "start"
   recover_restore
   [ -z "${RELEASE:-}" ] || export VX_UPDATE_ROOT="$ROOT"
@@ -2985,6 +3078,7 @@ up() {
   # After setup, one its provider refused is there and cannot answer: her window opens all the same, and says why)
   ${timed:-:} "waits for her mind"
   local unanswered=0; mind_answers || unanswered=$?
+  if [ "$unanswered" = 4 ] && goes_on_with_next; then unanswered=0; mind_answers || unanswered=$?; fi  # (once)
   if [ "$unanswered" = 5 ] && [ -n "$beside" ]; then set +e; (set -e; until_anew behind_her); set -e; fi  # (she is there; any other verdict ends this start: the next brings them)
   if [ "$unanswered" != 0 ]; then
     rm -rf "$LOGS/up.lock" "$LOGS/up.progress"
@@ -3456,6 +3550,7 @@ call_on() {  # someone is on a call now: the mark a call's agent and the page to
 asked() {  # asked COMMAND [PROFILE]: one line per restart, stop or start in logs/restarts.log, with what asked for it
   printf '%s %s %s asked by %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" "${2:--}" "${ASKED_BY:-unknown}" >>"$LOGS/restarts.log"
   chmod 600 "$LOGS/restarts.log" 2>/dev/null || true
+  [[ "$1" != down* ]] || { fact down "who=$(who_asks)"; } 2>/dev/null || true
 }
 
 restart() {  # restart [PROFILE]: checked first, once, before anything stops (what keeps it from starting is said, and
@@ -3498,7 +3593,7 @@ print("" if waits.get("asked") == ["workers"] else waits["profile"])' "$LOGS/set
   rm -f "$LOGS/settings-pending.json"
   stop first-page  # (it starts the page)
   [ "${VX_KEEP_UI:-}" = 1 ] || stop ui "$UI_PORT"
-  stop hearing-setup; stop setup-later; stop media-check; stop workers-later; stop first-parts; stop first-load; stop first-programs; stop first-engine; stop first-workers; stop first-grok; stop call-look; stop page-look
+  stop hearing-setup; stop setup-later; stop media-check; stop workers-later; stop first-parts; stop first-load; stop first-programs; stop first-codex; stop first-engine; stop first-workers; stop first-grok; stop call-look; stop page-look
   stop chat; stop clock; stop agent; stop doorbell 8869; stop livekit 7880; stop tts 8940; stop stt 8930
   stop hearing-files; stop first-voice; stop first-hearing; stop whisper-try; stop setup-deep-memory; stop first-look
   stop setup-memory; stop life-index; stop model 11435; stop worker-model 11436; stop embed-model 11437; stop_doors
@@ -4198,6 +4293,10 @@ subscriptions() {  # subscriptions [claude|codex|grok_mind|chatgpt_mind]: the su
     load_profile "${active:-local}" assess
     mine "$LOGS/sign-in.log"
     if [ "$1" = grok_mind ]; then grok_ahead >/dev/null 2>>"$LOGS/setup.log" & fi
+    # (ChatGPT's Workers run on Codex, whose own sign-in opens behind this one's yes)
+    if [ "$1" = chatgpt_mind ] && app_first_start && [ ! -x "$ROOT/tools/harnesses/bin/codex" ] && ! command -v codex >/dev/null 2>&1; then
+      start first-codex - "$ROOT/vx" first-codex "$PROFILE" >/dev/null 2>&1 || true
+    fi
     (cd "$ROOT" && "$ROOT/.venv/bin/python" -m settings setup-connect "$@" 2>>"$LOGS/sign-in.log")
     return
   fi
@@ -4542,7 +4641,14 @@ first_part() {  # the first start of all: what the look for accounts and a sign-
   if [ -e "$LOGS/.first-ready" ] && [ -x "$ROOT/.venv/bin/python" ]; then return 0; fi
   if { app_first_start || ! tool_ready uv; } && [ ! -e "$TOOLS_HOME/current" ]; then
     if own_tools_mac; then
-      local began=$SECONDS; tools_install uv; tools_first
+      local came=0 began
+      if app_first_start; then sign_in_first || came=$?; fi
+      if [ "$came" != 0 ]; then  # (with no connection setup ends there and says so: pixi would find none either)
+        online || unfinished "The system tools" offline
+        # (2: a file was cut off, and the line is back: once more, or what is here of it would come again behind pixi and uv)
+        [ "$came" != 2 ] || sign_in_first || true
+      fi
+      began=$SECONDS; tools_install uv; tools_first
       [ $((SECONDS - began)) -gt 4 ] || node_beside  # (pixi and uv in 4 s: a quick line)
     elif command -v brew >/dev/null; then  # (as brewed asks it)
       progress "the system tools"
@@ -4559,6 +4665,62 @@ first_part() {  # the first start of all: what the look for accounts and a sign-
   running first-parts || fetching "her Python parts" sh -c 'cd "$1" && { [ ! -d .venv ] || [ -s .venv/pyvenv.cfg ] || uv venv --allow-existing --quiet .venv; } &&
     uv sync --locked --inexact --only-group sign-in --compile-bytecode --quiet' sh "$ROOT"
   trusts_macos "$ROOT/.venv"
+}
+
+sign_in_first() {  # ...and in front of that, in the app's first setup, what a sign-in's page alone needs: her Python and the few packages it
+  # loads, each the one file its makers ship, all on the line at once (30 MB). pixi and uv bring the same, 45 MB behind each other
+  # in front of it, and no page needs either of them. They lie as uv lays them: it finds them there and adds what is missing.
+  # Where one of them does not come, uv brings them all as before, and nothing of this lies in its way. What came of a file stays
+  # for the next start, and for one more try here (first_part).
+  local list="$ROOT/tools/system/sign-in.txt" dir="$TOOLS_HOME/sign-in" env="$ROOT/.venv" python version home sum url file second came=0 rc job waits="$TOOLS_HOME/sign-in/waits"
+  local -a jobs=()
+  [ ! -x "$env/bin/python" ] || return 0
+  read -r sum python <"$list"; version=${python##*/cpython-}; version=${version%%%2B*}
+  home="$UV_PYTHON_INSTALL_DIR/cpython-$version-macos-aarch64-none"
+  mkdir -p -m 700 "$TOOLS_HOME"; mkdir -p "$dir" "$UV_PYTHON_INSTALL_DIR" && : >>"$waits" || return 1
+  if [ -s "$waits" ]; then  # (before the parallel downloads append: only live server dates, never a previous run's +pid)
+    local clean
+    clean=$(mktemp "$dir/waits.XXXXXX") && awk -v now="$(/bin/date +%s)" '
+      $1 !~ /^\+/ && $2 > now && $2 > last[$1] {last[$1] = $2}
+      END {for (server in last) print server, last[server]}' "$waits" >"$clean" && mv -f "$clean" "$waits" || download_failed "the system tools" 74
+  fi
+  progress "the system tools"
+  while read -r sum url; do
+    file="$dir/${url##*/}" second=""
+    if [ "$url" = "$python" ]; then
+      [ ! -x "$home/bin/python3" ] || continue
+      second="https://github.com/astral-sh/${url#https://releases.astral.sh/github/}"  # (its makers have two, and a company may close one)
+    fi
+    ( progress() { :; }; download_failed() { [ ! -s "$file.part" ] || exit 2; exit 1; }
+      VX_DOWNLOAD_STALL="${VX_DOWNLOAD_STALL:-15}" VX_DOWNLOAD_REACH=8 VX_DOWNLOAD_NOTHING=1 \
+        fetch "$file" "$url" "the system tools" "$sum" "" "$second" ) >/dev/null 2>&1 </dev/null &
+    jobs+=("$!")
+  done <"$list"
+  for job in ${jobs[@]+"${jobs[@]}"}; do
+    rc=0; wait "$job" || rc=$?
+    case "$rc:$came" in 0:*|*:75|1:2) ;; *) came=$rc ;; esac
+  done
+  if [ "$came" = 75 ]; then  # (a server asked for a wait, and no other has that file: setup goes on by itself behind what is left of it)
+    rc=$(not_before "+$$"); [ "$rc" -gt 0 ] || return 2
+    [ "$rc" -le 3600 ] || download_failed "the system tools" 76
+    blocked download "$rc"; download_failed "the system tools" 75
+  fi
+  [ "$came" = 0 ] || return "$came"
+  rm -rf "$dir/python" "$dir/site"; mkdir "$dir/site" || return 1
+  while read -r sum url; do
+    file="$dir/${url##*/}"
+    if [ "$url" = "$python" ] && [ -x "$home/bin/python3" ]; then continue; fi
+    case "$file" in
+      *.whl) /usr/bin/tar -xf "$file" -C "$dir/site" ;;
+      *) /usr/bin/tar -xzf "$file" -C "$dir" && mv "$dir/python" "$home" ;;
+    esac 2>>"$LOGS/setup.log" || return 1
+  done <"$list"
+  ! compgen -G "$dir/site/*.data" >/dev/null || return 1  # (a package with more to it than its folder: uv knows where that goes)
+  # (her Python stands there last: from that moment on she is asked for the accounts, and everything they need is there)
+  rm -rf "$env"
+  mkdir -p "$env/lib/python${version%.*}" && mv "$dir/site" "$env/lib/python${version%.*}/site-packages" && trusts_macos "$env" &&
+    "$home/bin/python3" -m venv --without-pip "$env" 2>>"$LOGS/setup.log" || { rm -rf "$env"; return 1; }
+  rm -rf "$dir"
 }
 
 trusts_macos() {  # trusts_macos ENVIRONMENT: its connections trust what macOS trusts, from its first line on (core/trust.py)
@@ -4790,7 +4952,7 @@ tools_install() {  # this release's set, installed beside the one she uses, whic
       [ "$action" = install ] || download_failed "The system tools" 78
     done
     : >"$new/.whole"
-    rm -rf "$TOOLS_HOME/cache" "$TOOLS_HOME"/node.tar.xz* "$TOOLS_HOME/first"/node.part*  # (pixi's download cache, and a first node cut off: only a try that stopped part-way needs them)
+    rm -rf "$TOOLS_HOME/cache" "$TOOLS_HOME"/node.tar.xz* "$TOOLS_HOME/first"/node.part* "$TOOLS_HOME/sign-in"  # (pixi's download cache, a first node and a sign-in's files cut off: only a try that stopped part-way needs them)
   fi
   pin=$(livekit_pin)
   if { [ ! -f "$TOOLS_HOME/bin/livekit-server" ] || [ ! -x "$TOOLS_HOME/bin/livekit-server" ] || [ "$(cat "$TOOLS_HOME/bin/.livekit-server.sha256" 2>/dev/null)" != "$pin" ]; } \
@@ -4945,8 +5107,8 @@ setup_later() {  # What her first reply does not wait for, got in the background
   # where it stopped; one that fails keeps the others going and is tried again by itself. A program's download is the
   # Settings page's own (its account row says how it goes, or why not); the server's reason stands in this job's log.
   local wait=30 pause programs="" program missing kind seconds left=180 looks=0 notes="" now=""
-  if claude_later; then programs=claude; fi
-  if codex_later; then programs="$programs codex"; fi
+  if codex_later; then programs=codex; fi
+  if claude_later; then programs="$programs claude"; fi
   # At the app's first start her first line comes before both (three minutes at most): neither a download nor a model it
   # starts then runs beside it. While setup waits for a sign-in (await_sign_in) only what reads their notes is got, and
   # tried again: the rest would change that screen's rows and share the line with it.
@@ -5309,6 +5471,9 @@ setup() {  # idempotent: install what's missing, create private xPerfect states
   # part never compiled is compiled again by every process at every start, and her call process can then use much of
   # LiveKit's 10 s to start; compiled once here, it costs some disk space and a few seconds of setup)
   parts_came || fetching "her Python parts" python_parts
+  # (they lie there now, whoever brought them: a first part whose line was gone at first says only that they are whole, and hers_came,
+  # which waits for this word, held the Workers' programs and with them her start for ever)
+  ! app_first_start || touch "$LOGS/.parts-laid"
   look_at_signin
   # The app's first setup: her start loads these libraries, and macOS checks each one the first time. Done from here on,
   # beside what still downloads: after it all it came with the sign-in, and she loaded for 22 s instead of 9.
@@ -5514,11 +5679,17 @@ case "${1:-}" in
     if ! claude_later && ! codex_later; then  # (side by side: a server that is silent for one holds up no account of the other)
       trap wait EXIT; unmarked python3 "$ROOT/core/downloads.py" codex 2>>"$LOGS/setup.log" &
     fi
+    # (Claude's, on a bigger Mac too, where nobody has used it: last of all, behind the one a pressed Connect asks for)
+    if ! claude_later && (WORKERS=signed-in WORKERS_OPTIONAL=1 WORKERS_LOCAL=""; claude_later); then
+      hers_came; while running first-codex; do sleep 1; done
+    fi
     ${timed:-:} "the Workers' programs"; harnesses; rm -f "$LOGS/.programs-missing"; ${timed:-:} "the Workers' programs whole"
     # (and asked at once which models they offer, each by itself: setup chooses what her chat starts on right behind Done, and
     # waits for no answer that is there. One that gives none is asked again there)
     for kind in claude-code codex-cli; do (cd "$ROOT" && "$ROOT/.venv/bin/python" -m core.offered "$kind") >/dev/null 2>&1 & done
     wait; ${timed:-:} "the Workers' programs asked for their models" ;;
+  first-codex) load_profile "${2:?}" assess; hers_came  # (ChatGPT was pressed in the app's first setup: subscriptions)
+    /usr/bin/env -u VX_FROM_APP "$ROOT/.venv/bin/python" -IB "$ROOT/core/downloads.py" codex 2>>"$LOGS/setup.log" ;;
   first-page) load_profile "${2:?}" assess; if app_first_start; then timed=time_note; fi
     page_node; VX_PROCESS_SESSION= page_first; running ui || exit 1  # (no page: nobody waits for the look at node)
     wait ;;  # (her page outlives this part, so it is none of its session; its first look at the last of the conversation too)

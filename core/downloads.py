@@ -293,6 +293,25 @@ def room(part):
 ASKED = ""  # the server asked last: what a refusal's line in the log names
 
 
+def note(part, error):
+    """Why this part did not come, for "Save a report" (core/facts): one word, a number, and the server asked last."""
+    try:
+        from core import facts
+    except ImportError:  # (it notes only: a download goes on without it)
+        return
+    word, number = facts.why(error)
+    if isinstance(error, DownloadStalled):
+        word = "stalled"
+    elif isinstance(error, DownloadSpace) or getattr(error, "errno", None) == errno.ENOSPC:
+        word = "space"
+    elif isinstance(error, (ToolUnavailable, Unverified)):
+        word = "program" if isinstance(error, ToolUnavailable) else "unverified"
+    elif word == "other" and isinstance(error, OSError) and not isinstance(error, urllib.error.URLError):
+        word, number = "file", error.errno
+    facts.fact("download", part=part, why=word, n=number, at=ASKED or None,
+               proxy=bool(ASKED and urllib.request.getproxies().get("https") and not urllib.request.proxy_bypass(ASKED)))
+
+
 def receive(partial, url, spec, *, resume=True, keep=ROOM):
     global ASKED
     ASKED = urllib.parse.urlsplit(url).hostname
@@ -813,6 +832,9 @@ def main():
     except (OSError, ValueError, KeyError, tarfile.TarError, http.client.HTTPException, subprocess.SubprocessError) as error:
         if args.part == "voice" and args.prepare:
             voice_status("failed")
+        if not args.check:
+            with contextlib.suppress(Exception):  # (what it notes never takes the place of the plain line on why)
+                note(args.part, error)
         server = ASKED or "the download service"
         if isinstance(error, DownloadStalled):
             print(f"  The download kept stopping at the same point ({server}).", file=sys.stderr)

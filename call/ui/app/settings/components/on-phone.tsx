@@ -100,6 +100,11 @@ export function OnPhone({
   }, []);
   useLayoutEffect(() => {
     const left = open.length < deep.current ? at.current[open.length] : undefined;
+    // (measured where it rests: its entrance, drawn a little smaller, would hold a row of a long page 40 px lower)
+    left?.from
+      .closest('main')
+      ?.getAnimations()
+      .forEach((one) => one.finish());
     const back = left?.from.isConnected
       ? window.scrollY + left.from.getBoundingClientRect().top - left.top
       : (left?.scroll ?? 0);

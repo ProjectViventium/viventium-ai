@@ -470,14 +470,15 @@ async def _online_async(kind, model, messages, max_tokens, wait, json_out, think
     if kind == "xai_plan":
         return await _grok(model, messages, max_tokens, wait, json_out, think, effort)
     if kind == "claude":
-        import anthropic
         if account is None:
             resource, wait = await _foundry_without_login(wait)
+            import anthropic
             client = anthropic.AsyncAnthropicFoundry(resource=resource, api_key=os.environ["OPENAI_API_KEY"],
                                                      max_retries=0, timeout=wait)
         elif account == KEY:
             if not os.environ.get("ANTHROPIC_API_KEY"):
                 raise Unavailable("no_key")
+            import anthropic
             client = anthropic.AsyncAnthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=0, timeout=wait)
         else:
             return await _claude_plan(model, messages, max_tokens, wait, json_out, think, effort, account)
@@ -491,7 +492,6 @@ async def _online_async(kind, model, messages, max_tokens, wait, json_out, think
         return _said("".join(block.text for block in reply.content if block.type == "text"), reply.stop_reason == "max_tokens")
     if kind != "openai":
         raise Unavailable("unknown_helper")
-    import openai
     url, key = _openai_access()
     if not key:
         raise Unavailable("no_key", lasting=True)
@@ -501,6 +501,7 @@ async def _online_async(kind, model, messages, max_tokens, wait, json_out, think
         from brain.queen import _off_now
         if await _off_now("OPENAI_API_KEY"):
             raise Unavailable("no_key")
+    import openai
     try:
         async with openai.AsyncOpenAI(base_url=url, api_key=key, max_retries=0, timeout=wait) as client:
             reply = await client.responses.create(**_openai_request(model, messages, max_tokens, json_out, think, effort))
@@ -855,14 +856,15 @@ def _claude(model: str, messages: list[dict], max_tokens: int, wait: float, json
             fast: bool = False, effort: str = "", account: str | None = "") -> str:
     """Claude through one of your Claude Code sign-ins (account "": this Mac's own; an id: one you added), your own key
     (account KEY), or your Microsoft Foundry resource (account None)."""
-    import anthropic
     if account is None:
         resource, wait = asyncio.run(_foundry_without_login(wait))
+        import anthropic
         client = anthropic.AnthropicFoundry(resource=resource, api_key=os.environ["OPENAI_API_KEY"], max_retries=0,
                                             timeout=wait)
     elif account == KEY:
         if not os.environ.get("ANTHROPIC_API_KEY"):
             raise Unavailable("no_key")
+        import anthropic
         client = anthropic.Anthropic(api_key=os.environ["ANTHROPIC_API_KEY"], max_retries=0, timeout=wait)
     else:
         return asyncio.run(_claude_plan(model, messages, max_tokens, wait, json_out, think, effort, account))
@@ -956,7 +958,6 @@ def _openai_request(model, messages, max_tokens, json_out, think, effort) -> dic
 def _openai(model: str, messages: list[dict], max_tokens: int, wait: float, json_out: bool, think: bool,
             fast: bool = False, effort: str = "") -> str:
     """The OpenAI mind's Responses route, with the card's reasoning effort."""
-    import openai
     url, key = _openai_access()
     if not key:
         raise Unavailable("no_key", lasting=True)
@@ -966,6 +967,7 @@ def _openai(model: str, messages: list[dict], max_tokens: int, wait: float, json
         from brain.queen import _turned_off
         if _turned_off("OPENAI_API_KEY"):
             raise Unavailable("no_key")
+    import openai
     try:
         with openai.OpenAI(base_url=url, api_key=key, max_retries=0, timeout=wait) as client:
             reply = client.responses.create(**_openai_request(model, messages, max_tokens, json_out, think, effort))
@@ -980,9 +982,9 @@ def _mac(model: str, messages: list[dict], max_tokens: int, wait: float, json_ou
     How long the model then stays loaded is that server's own rule (vx, ten idle minutes), so the next quick check of a
     call finds it warm, and its memory (about 22 GB) comes back to this Mac afterwards. No request says otherwise: one
     "for good" would outlive its call."""
-    import openai
     if not os.environ.get("MEMORY_URL"):
         raise Unavailable("not_here", lasting=True)
+    import openai
     try:
         with openai.OpenAI(base_url=os.environ["MEMORY_URL"], api_key="local", max_retries=0, timeout=wait) as client:
             thinking = think or (effort or "none") != "none"

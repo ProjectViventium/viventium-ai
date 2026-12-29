@@ -5,6 +5,10 @@
 @custom-variant dark (&:is(.dark *));
 
 :root {
+  /* SF Pro on Apple platforms, including embedded WebKit. Keep the user's
+     system script and emoji fallbacks without loading a face (Inter Tight ships
+     for the installer's picture alone: tools/package/dmg.swift). */
+  --font-ui: -apple-system, BlinkMacSystemFont, system-ui;
   /* xPerfect.ai's locked palette (light; .dark below): cool neutrals, sand and champagne the one warm
      family. As on the site, a button is ink (light) or ivory (dark); the sand accent is for a few words of type. */
   --radius: 0.625rem;
@@ -79,8 +83,8 @@
 
 @theme inline {
   --font-sans:
-    var(--font-ui), ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji',
-    'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
+    var(--font-ui), ui-sans-serif, system-ui, sans-serif, 'Apple Color Emoji', 'Segoe UI Emoji',
+    'Segoe UI Symbol', 'Noto Color Emoji';
   --font-mono:
     var(--font-commit-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
     'Liberation Mono', 'Courier New', monospace;

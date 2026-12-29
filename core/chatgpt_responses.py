@@ -9,7 +9,7 @@ import httpx2 as httpx
 import openai
 from livekit.agents import APIConnectionError, APIStatusError
 
-from core import accounts, chatgpt_authorization as auth, chatgpt_sign_in as sign_in, offered
+from core import accounts, chatgpt_authorization as auth, chatgpt_sign_in as sign_in, facts, offered
 
 _catalogs: dict[tuple[str, str], tuple[float, tuple[str, ...]]] = {}
 NAMESPACE = "viventium"
@@ -351,11 +351,45 @@ class _CodexEvents:
         yield responses.ResponseCompletedEvent(type="response.completed", response=response, sequence_number=seq + 1)
 
 
+class _Ways(httpx.AsyncBaseTransport):
+    """Each request goes by the proxy macOS names as it starts, and without it where it gave no connection at all: nothing was
+    sent by then (sign_in.ways, sign_in.Tunnel). An open answer keeps the way it came by: each stays until this client closes."""
+
+    def __init__(self):
+        self.open = {None: httpx.AsyncHTTPTransport(trust_env=False, proxy=None)}
+
+    async def handle_async_request(self, request):
+        given, tried = request.extensions, []
+        named = await asyncio.to_thread(sign_in.system_proxy, str(request.url))
+        times = given.get("timeout") or {}
+        for proxy, opens in sign_in.ways(named, times.get("connect") or sign_in.WAIT, turn=True):
+            if proxy not in self.open:
+                self.open[proxy] = httpx.AsyncHTTPTransport(trust_env=False, proxy=proxy)
+            tunnel = sign_in.Tunnel(named, proxy, opens)
+
+            async def told(name, info, tunnel=tunnel):
+                tunnel.told(name, info)
+            request.extensions = {**given, "timeout": {**times, "connect": opens}, **({"trace": told} if named else {})}
+            try:
+                return await self.open[proxy].handle_async_request(request)
+            except httpx.TransportError as error:
+                tried.append((bool(proxy), *facts.why(error)))
+                failed = error
+                if not (tunnel.asked or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))):
+                    raise
+        failed.ways = tried
+        raise failed
+
+    async def aclose(self):
+        for way in list(self.open.values()):
+            await way.aclose()
+
+
 def client(*, purpose=None):
     """Reuse LiveKit's Responses streaming and tool engine with a per-request plan credential."""
     from brain.queen import _off_now, _scrubbed
 
-    http = httpx.AsyncClient(follow_redirects=False, trust_env=False)
+    http = httpx.AsyncClient(follow_redirects=False, trust_env=False, transport=_Ways())
     sdk = openai.AsyncOpenAI(api_key="light-auth-supplied-per-request", base_url=sign_in.API,
                             max_retries=0, http_client=http)
     create = sdk.responses.create
@@ -396,10 +430,10 @@ def client(*, purpose=None):
                 await _stopped(admission, grant, error.status_code, error.response.headers, error.code)
                 shaped = _error(error.status_code, error.code, error.request_id, error.body)
                 raise _scrubbed(shaped, grant.token) from None
-            except (httpx.TimeoutException, openai.APITimeoutError):
-                raise _plan_error("timeout", 504) from None
-            except (httpx.HTTPError, openai.APIConnectionError):
-                raise _plan_error("unavailable", 503) from None
+            except (httpx.HTTPError, openai.APIConnectionError) as error:
+                sign_in.both_down(sign_in.API, error)
+                late = isinstance(error, (httpx.TimeoutException, openai.APITimeoutError))
+                raise _plan_error(*(("timeout", 504) if late else ("unavailable", 503))) from None
             else:
                 functions = {tool["name"] for space in request["tools"] for tool in space["tools"]}
                 return _Stream(result, grant, functions, admission, helper=purpose == auth.Purpose.HELPERS)

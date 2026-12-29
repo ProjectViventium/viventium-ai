@@ -31,6 +31,7 @@ import urllib.request
 from pathlib import Path
 from xml.parsers.expat import ExpatError
 
+from core import facts
 from core.paths import data
 
 from core.harness_status import Connection, connection
@@ -602,10 +603,13 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
         if chat and ok and eligible is not None:
             known[name].update({"chat": True} if eligible else {"chat": False, "key": key})
         private_write(_sign_ins(), json.dumps(known))
-        if ok and waiting:  # (signed in: nothing is under way any more)
-            stamps = _kept(_signing())
-            stamps.pop(name, None)
+        stamps = _kept(_signing())  # (as it is now: one pressed while this look ran is under way, and this look says nothing of it)
+        begun = float(stamps.get(name) or 0)
+        if name in stamps and (ok and waiting or not unavailable and time.time() - begun >= SIGNING_FOR):  # (signed in, or its time is over)
+            del stamps[name]
             private_write(_signing(), json.dumps(stamps))
+            if not unavailable:
+                facts.fact("signin", who=name, by="settings", how="connected" if ok else "not_connected", s=round(time.time() - begun, 1))
     return ok and (not chat or eligible is not False)
 
 
@@ -1060,14 +1064,12 @@ def connect_chatgpt(account: str | None) -> str:
 
 def finish_chatgpt(account: str) -> bool:
     from core import accounts, chatgpt_sign_in as sign_in
+    from settings import service
 
-    try:
-        sign_in.browser_login(account or None,
-                              consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") if BENCH else None)
-    except (OSError, ValueError, sign_in.SignInError):
+    if service.settings_connect(sign_in.NEEDS, lambda: sign_in.browser_login(
+            account or None, consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") if BENCH else None)) != "connected":
         return False
-    if sign_in.connection.status().get("state") == "connected":
-        accounts.up(sign_in.NEEDS)
+    accounts.up(sign_in.NEEDS)
     return True
 
 
@@ -1111,11 +1113,11 @@ def own_sign_in_done(name: str) -> bool:
     whose backup stood in for it comes back online at her next calm moment (as when a key is added), once the program begun
     at the press (sign_in) is here or has failed: a restart before that is away for as long as it still loads."""
     from core import accounts, grok_sign_in
-    if grok_sign_in.login() != "signed_in":
+    from settings import service, store
+    if service.settings_connect(name, grok_sign_in.login) != "connected":
         return False
     own_known(name)  # (a running call or Telegram drops its old token at its next request: grok_sign_in's stamp)
     accounts.up(name)
-    from settings import service, store
     for _ in range(PROGRAM_WAIT):  # (with no save held up meanwhile)
         if (install.status("grok") or {}).get("state") != "running":
             break
@@ -1186,6 +1188,7 @@ def sign_in(name: str) -> str:
         with _cache_lock:  # (under way: asked again at every look until it is signed in, SIGNING_FOR at most)
             private_write(_signing(), json.dumps({**_kept(_signing()), name: time.time()}))
         recheck(name)
+        facts.fact("signin", who=name, by="settings", how="begun")
     return ""
 
 
@@ -1204,6 +1207,7 @@ def worker_sign_in_done(name: str) -> bool:
         ok = subprocess.run([install.tool_path(name), *catalog.SIGN_INS[name]["login"][1:]], cwd=ROOT, env=clean_env(),
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             timeout=LOGIN_FOR).returncode == 0
+    facts.fact("signin", who=name, by="settings", how="connected" if ok else "not_connected")
     if ok:
         accounts.up(_untold()[name], alone=True)
     with _cache_lock:  # (nothing is under way any more)

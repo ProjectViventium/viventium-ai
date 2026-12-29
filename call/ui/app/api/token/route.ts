@@ -90,8 +90,56 @@ async function back(req: Request, who: 'mac' | 'phone', pass: unknown) {
 // moment ago is not used yet waits until it is, and is then answered as any other, or until it no longer counts (that
 // window went again), and is that page.
 const JOINS = 'x-viv-joins';
+const WINDOW = 'x-viv-window';
+const START = 45; // seconds allowed for a call to start (claimed below)
 const COMES = 4_000; // (from its pass until a window is in the room, on a slow Mac)
-let given = { identity: '', at: 0 }; // (that page's name, and when it was given out)
+type Page = { identity: string; room: string };
+// Between issuing a pass and appearing in LiveKit, neither side can see the other yet.
+// Pair the two real starts here, without an await between looking and choosing.
+let opening: (Page & { voice: boolean; at: number; tab: string | null }) | undefined;
+function meet(
+  voice: boolean,
+  found: Page | null,
+  previous: Page | null,
+  tab: string | null
+): Page | null {
+  if (found && !voice) return found;
+  if (!found && opening && opening.voice !== voice && Date.now() - opening.at < START * 1000) {
+    // Even if the page arrives and reloads first, the pending voice still names that page.
+    if (!voice && tab && opening.tab && tab !== opening.tab) return previous;
+    opening.voice = true;
+    opening.tab ??= tab;
+    reserve(opening, opening.tab);
+    return opening;
+  }
+  const page = found ??
+    previous ?? {
+      identity: `${MAC_PAGE}${crypto.randomUUID()}`,
+      room: `conversation_${crypto.randomUUID()}`,
+    };
+  if (voice && opening?.identity === page.identity) tab = opening.tab;
+  opening = { ...page, voice, tab, at: Date.now() };
+  void seen(opening);
+  return opening;
+}
+// Once it is in its room it is found there, for as long as it stays: a talk that has ended is never joined.
+async function seen(mine: NonNullable<typeof opening>) {
+  while (opening === mine && Date.now() - mine.at < START * 1000) {
+    await new Promise((later) => setTimeout(later, 200));
+    const people = await rooms()
+      .listParticipants(mine.room)
+      .catch(() => []);
+    if (
+      people.some((one) => (mine.voice ? one.attributes?.[LEG_OF] : one.identity) === mine.identity)
+    )
+      mine.at = 0;
+  }
+}
+let given = { identity: '', at: 0, tab: null as string | null }; // (that page's name, and when it was given out)
+function reserve({ identity, room }: Page, tab: string | null) {
+  given = { identity, tab, at: Date.now() };
+  void arrives(given, room);
+}
 const onItsWay = (identity: string) => given.identity === identity && Date.now() - given.at < COMES;
 // (once it is in the room it is found there: its pass is used, and a page loaded again a second later is held up by nothing)
 async function arrives(mine: typeof given, room: string) {
@@ -103,7 +151,10 @@ async function arrives(mine: typeof given, room: string) {
     if (people.some((one) => one.identity === mine.identity)) mine.at = 0;
   }
 }
-async function inMenuBar(taking = false): Promise<{ identity: string; room: string } | null> {
+async function inMenuBar(
+  req: Request,
+  taking = false
+): Promise<{ identity: string; room: string } | null> {
   const talks = (await everybody()).flatMap(({ room, people }) => {
     const voice = people.find((one) => one.identity.startsWith(MAC_VOICE));
     const identity = voice?.attributes?.[LEG_OF];
@@ -113,15 +164,16 @@ async function inMenuBar(taking = false): Promise<{ identity: string; room: stri
   });
   talks.sort((a, b) => b.since - a.since); // (one that was cut off can stand beside the new one for a few seconds)
   for (const { identity, room } of talks) {
-    if (!(await hers(room).catch(() => false))) continue;
-    if (onItsWay(identity)) {
+    // A participant can already be there while the agent is still joining the room we just made.
+    if (opening?.room === room)
+      opening.at = 0; // if it disappears before the POST, it ended
+    else if (!(await hers(room).catch(() => false))) continue;
+    const tab = req.headers.get(WINDOW);
+    if (onItsWay(identity) && (!tab || tab !== given.tab)) {
       await new Promise((later) => setTimeout(later, 200));
-      return await inMenuBar(taking);
+      return await inMenuBar(req, taking);
     }
-    if (taking) {
-      given = { identity, at: Date.now() };
-      void arrives(given, room);
-    }
+    if (taking) reserve({ identity, room }, tab);
     return { identity, room };
   }
   return null;
@@ -135,7 +187,8 @@ async function behindWindow(): Promise<{ identity: string; room: string } | null
       (one) => one.identity.startsWith(MAC_PAGE) && one.attributes?.[LEG_OF] === undefined
     );
     if (!page || people.some((one) => one.identity.startsWith(MAC_VOICE))) continue;
-    if (await hers(room).catch(() => false)) return { identity: page.identity, room };
+    if (opening?.room === room || (await hers(room).catch(() => false)))
+      return { identity: page.identity, room };
   }
   return null;
 }
@@ -174,7 +227,7 @@ export async function GET(req: Request) {
   }
   const fresh = who === 'phone' ? renewed(req) : null;
   const up = await ready();
-  const waits = up && who === 'mac' && !!req.headers.get(JOINS) && !!(await inMenuBar());
+  const waits = up && who === 'mac' && !!req.headers.get(JOINS) && !!(await inMenuBar(req));
   const kept = waits || (up && !!(await back(req, who, req.headers.get(PASS))));
   // (in the app's first setup the app's own window says why she does not start, and of which account)
   const setup = await settingUp();
@@ -206,7 +259,7 @@ export async function PUT(req: Request) {
 
 // Why no conversation can open now, or null once one can.
 async function claimed(): Promise<NextResponse | null> {
-  const place = await claim(45);
+  const place = await claim(START);
   if (place === 'full')
     return new NextResponse('Viventium AI has every conversation she takes at once open.', {
       status: 429,
@@ -251,14 +304,6 @@ export async function POST(req: Request) {
     // Only from this Mac: a phone's voice is its own page and its app's leg.
     const voice = body?.voice === true;
     if (voice && who !== 'mac') return refused();
-    const kept = voice ? await behindWindow() : null;
-    if (kept)
-      return await legToken(
-        kept.room,
-        kept.identity,
-        `${MAC_VOICE}${crypto.randomUUID()}`,
-        serverUrl
-      );
     const roomConfig = body?.room_config
       ? RoomConfiguration.fromJson(body.room_config, { ignoreUnknownFields: true })
       : new RoomConfiguration();
@@ -275,17 +320,25 @@ export async function POST(req: Request) {
     // Back from an absence, it is the same page in the same room, if she still waits there (back, KEPT).
     // Talking from this Mac's menu bar, their window opens on that conversation (inMenuBar).
     const joins = who === 'mac' && !voice && !!req.headers.get(JOINS);
-    const same = voice
-      ? null
-      : ((joins ? await inMenuBar(true) : null) ?? (await back(req, who, req.headers.get(PASS))));
-    if (joins && !same) {
+    const here = voice ? await behindWindow() : joins ? await inMenuBar(req, true) : null;
+    const previous = voice || here ? null : await back(req, who, req.headers.get(PASS));
+    if (joins && !here && !previous && req.headers.get(JOINS) !== 'claimed') {
       // (told that a conversation waits for it, this page claimed no place; that one ended meanwhile: claimed here)
       const refusal = await claimed();
       if (refusal) return refusal;
     }
-    const participantIdentity =
-      same?.identity ?? `voice_assistant_user_${voice ? 'voice' : who}_${crypto.randomUUID()}`;
-    const roomName = same?.room ?? `conversation_${crypto.randomUUID()}`;
+    const page = voice || joins ? meet(voice, here, previous, req.headers.get(WINDOW)) : previous;
+    if (voice && here)
+      return await legToken(
+        here.room,
+        here.identity,
+        `${MAC_VOICE}${crypto.randomUUID()}`,
+        serverUrl
+      );
+    const participantIdentity = voice
+      ? `${MAC_VOICE}${crypto.randomUUID()}`
+      : (page?.identity ?? `voice_assistant_user_${who}_${crypto.randomUUID()}`);
+    const roomName = page?.room ?? `conversation_${crypto.randomUUID()}`;
     if (!voice) roomConfig.departureTimeout = KEPT;
 
     const owner = who === 'phone' ? phoneTag(req, 'page', participantIdentity) : null;
@@ -295,7 +348,7 @@ export async function POST(req: Request) {
         identity: participantIdentity,
         ...(owner ? { attributes: { 'viv.phone_page': owner, 'viv.round': roundMark() } } : {}),
         // (her voice in the menu bar is the leg of a page from its first moment: of the one that opens on it, if any)
-        ...(voice ? { attributes: { [LEG_OF]: `${MAC_PAGE}${crypto.randomUUID()}` } } : {}),
+        ...(voice ? { attributes: { [LEG_OF]: page!.identity } } : {}),
         name: participantName,
       },
       roomName,
@@ -389,6 +442,7 @@ async function macLeg(room: string, identity: unknown, serverUrl: string) {
   );
   if (!page)
     return new NextResponse('No page of this Mac is in that conversation.', { status: 404 });
+  meet(true, { identity: page.identity, room }, null, null);
   return await legToken(room, page.identity, `${MAC_VOICE}${crypto.randomUUID()}`, serverUrl);
 }
 

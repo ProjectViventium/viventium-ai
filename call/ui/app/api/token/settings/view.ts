@@ -82,6 +82,8 @@ export function permitted(change: unknown): boolean {
       );
     case 'call_mode':
       return x === 'talk' || x === 'wing' || x === 'listen';
+    case 'palette':
+      return x === 'sand' || x === 'mono' || x === 'ginger';
     case 'presence':
       return x === 'dots' || x === 'soulface';
     case 'face':
@@ -237,7 +239,14 @@ const account = (a: Account) => ({
 });
 
 // What a phone's conversation follows (settings/service.py presence).
-export const soul = (saved: { presence?: unknown; face?: unknown; art?: unknown }) => ({
+const palette = (x: unknown) => (x === 'mono' || x === 'ginger' ? x : 'sand');
+export const soul = (saved: {
+  presence?: unknown;
+  face?: unknown;
+  art?: unknown;
+  palette?: unknown;
+}) => ({
+  palette: palette(saved.palette),
   shown: saved.presence === 'dots' ? 'dots' : 'soulface',
   face: typeof saved.face === 'string' ? saved.face : '',
   art: typeof saved.art === 'string' ? saved.art : '',
@@ -319,6 +328,7 @@ export function companion(s: Settings) {
       })),
     },
     gif_replies: s.gif_replies === true,
+    palette: palette(s.palette),
     presence: {
       ...pick(s.presence, 'shown', 'chosen', 'face', 'art'),
       soulface: pick(s.presence.soulface, 'can', 'here'),

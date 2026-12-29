@@ -9,37 +9,20 @@ import {
   useRef,
   useState,
 } from 'react';
-import { useTheme } from 'next-themes';
 import { Pause, Play } from 'lucide-react';
 import { nativePair } from '@/lib/native-call';
 import { changeSpeed, playbackSpeed, ringTime, sizeFilm } from '@/lib/note-playback';
-import { noteFrame, noteSeconds } from '@/lib/note-recorder';
-import { playbackWave, voiceWave } from '@/lib/note-wave';
+import { noteSeconds } from '@/lib/note-recorder';
+import { noteSignal } from '@/lib/note-wave-audio';
+import { noteCard } from '@/lib/note-wave-card';
+import type { WaveSignal } from '@/lib/note-wave-signal';
 import { useStill } from './light-canvas';
 import { LiveAudio } from './note-actions';
 
 // WebKit can wrap the final frame duration. The receiver repairs that timeline on receipt.
 export const validVideoTime = (seconds: number) => seconds > 0 && seconds <= noteSeconds.video + 1;
 
-// Sample only visible short clips. A longer or unsupported recording still has the native seek surface.
-async function peaks(blob: Blob) {
-  const bytes = await blob.arrayBuffer();
-  const ctx = new OfflineAudioContext(1, 1, 8000);
-  const track = (await ctx.decodeAudioData(bytes)).getChannelData(0);
-  // About 50 ms per peak, up to two samples per canvas column.
-  const bars = new Float32Array(Math.min(792, Math.max(64, Math.ceil(track.length / 400))));
-  const spectrum = new Float32Array(bars.length);
-  const step = track.length / bars.length;
-  for (let i = 0; i < bars.length; i++) {
-    const frame = noteFrame(track.subarray(i * step, (i + 1) * step), ctx.sampleRate);
-    bars[i] = frame.peak;
-    spectrum[i] = frame.brightness;
-  }
-  const scale = Math.max(0.03, ...bars);
-  return { bars: bars.map((v) => v / scale), spectrum };
-}
-
-type Paint = React.RefObject<ReturnType<typeof playbackWave> | null>;
+type Paint = React.RefObject<NonNullable<ReturnType<typeof noteCard>>['paint'] | null>;
 const shortNote = 4_000_000;
 
 function Signal({
@@ -52,51 +35,47 @@ function Signal({
   range: React.RefObject<HTMLInputElement | null>;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [levels, setLevels] = useState<Awaited<ReturnType<typeof peaks>>>();
-  const { resolvedTheme } = useTheme();
+  const [signal, setSignal] = useState<WaveSignal>();
   const still = useStill();
   useEffect(() => {
-    let visible = true;
-    if (blob.size <= shortNote)
-      void peaks(blob)
-        .then((p) => {
-          if (visible) setLevels(p);
-        })
-        .catch(() => {});
-    return () => {
-      visible = false;
-    };
-  }, [blob]);
-  useLayoutEffect(() => {
-    const surface = canvas.current;
+    if (blob.size > shortNote) return;
+    const request = new AbortController();
     const bar = range.current;
-    if (!surface || !levels || !bar) return;
-    const frame = voiceWave(surface, levels.bars, false, resolvedTheme, levels.spectrum);
-    if (!frame) {
-      setLevels(undefined);
-      return;
-    }
-    const restore = () => {
-      if (document.hidden) return;
-      if (still) frame();
-      else {
-        paint.current = playbackWave(frame);
-        paint.current(bar.valueAsNumber, Number(bar.max));
-      }
-    };
-    restore();
-    surface.addEventListener('contextrestored', restore);
-    document.addEventListener('visibilitychange', restore);
+    if (!bar) return;
+    const visible = new IntersectionObserver(
+      (entries) => {
+        if (!entries.some((entry) => entry.isIntersecting)) return;
+        visible.disconnect();
+        void noteSignal(blob, request.signal)
+          .then((result) => {
+            if (!request.signal.aborted) setSignal(result);
+          })
+          .catch(() => {}); // The native range remains available if analysis fails.
+      },
+      { rootMargin: '160px' }
+    );
+    visible.observe(bar);
     return () => {
-      document.removeEventListener('visibilitychange', restore);
-      surface.removeEventListener('contextrestored', restore);
+      visible.disconnect();
+      request.abort();
+    };
+  }, [blob, range]);
+  useLayoutEffect(() => {
+    if (!canvas.current || !signal || !range.current) return;
+    const card = noteCard(canvas.current, signal, range.current, !!still);
+    if (!card) return;
+    paint.current = card.paint;
+    return () => {
+      card.dispose();
       paint.current = null;
     };
-  }, [paint, range, levels, still, resolvedTheme]);
-  return levels ? (
-    <canvas ref={canvas} className="vx-signal" width={396} height={96} aria-hidden />
-  ) : (
-    <span className="vx-rail" />
+  }, [paint, range, signal, still]);
+  return (
+    <>
+      {/* It stands until the glass is drawn, and stays where a machine cannot draw it. */}
+      <span className="vx-rail" />
+      {signal && <canvas ref={canvas} className="vx-signal" aria-hidden />}
+    </>
   );
 }
 
@@ -107,11 +86,33 @@ function clock(t: number) {
 // A few milliseconds of encoder padding should not double a one-second reply.
 const seconds = (duration: number) => Math.max(1, Math.round(duration));
 
-export function progress(stamp: HTMLSpanElement, duration: number, at: number) {
+export function progress(
+  stamp: HTMLSpanElement,
+  duration: number,
+  at: number,
+  arc?: SVGPathElement | null
+) {
   if (!Number.isFinite(duration) || !duration) return;
-  const percent = Math.min(100, (100 * at) / duration).toFixed(2) + '%';
-  stamp.parentElement!.style.setProperty('--played', percent);
-  const text = clock(Math.min(seconds(duration), Math.ceil(Math.max(0, duration - at))));
+  const t = Math.max(0, Math.min(1, at / duration));
+  const card = stamp.parentElement!;
+  if (!('wave' in card.dataset)) card.style.setProperty('--played', (100 * t).toFixed(2) + '%');
+  const total = seconds(duration);
+  if (arc) {
+    // A continuous path keeps the ring thin and smooth at phone scale.
+    const angle = 2 * Math.PI * Math.min(t, 0.99999);
+    const path = t
+      ? `M50 2 A48 48 0 ${t > 0.5 ? 1 : 0} 1 ${50 + 48 * Math.sin(angle)} ${50 - 48 * Math.cos(angle)}`
+      : '';
+    if (arc.getAttribute('d') !== path) arc.setAttribute('d', path);
+    if (stamp.dataset.duration !== clock(total)) stamp.dataset.duration = clock(total);
+  }
+  const text = clock(
+    arc
+      ? t === 1
+        ? total
+        : Math.floor(Math.max(0, at))
+      : Math.min(total, Math.ceil(Math.max(0, duration - at)))
+  );
   if (stamp.textContent !== text) stamp.textContent = text;
 }
 
@@ -165,6 +166,7 @@ export function NotePlayer({
   const media = useRef<HTMLMediaElement | null>(null);
   const seek = useRef<HTMLInputElement>(null);
   const stamp = useRef<HTMLSpanElement>(null);
+  const arc = useRef<SVGPathElement>(null);
   const paint: Paint = useRef(null);
   const displayed = useRef('0');
   const touchPlay = useRef(false);
@@ -210,12 +212,9 @@ export function NotePlayer({
       const bar = seek.current;
       const time = stamp.current;
       if (!bar || !time) return;
-      progress(time, duration, at);
-      if (!video) {
-        bar.parentElement!.toggleAttribute('data-played', at > 0);
-        if (!document.hidden)
-          paint.current?.(at, duration, moving ? performance.now() / 1000 : undefined);
-      }
+      progress(time, duration, at, arc.current);
+      if (!video && !document.hidden)
+        paint.current?.(at, duration, moving ? performance.now() / 1000 : undefined);
       displayed.current = String(at);
       bar.value = displayed.current;
       const spoken = clock(Math.floor(at)) + ' of ' + clock(seconds(duration));
@@ -396,13 +395,15 @@ export function NotePlayer({
           src={src + '#t=' + (resumeAt || 0.01)}
         />
       ) : (
-        // The row only mounts near the viewport, with the bytes already here. Let WebKit
-        // prepare short replies with their wave instead of decoding on the first tap.
-        <audio
-          {...events}
-          src={resumeAt ? src + '#t=' + resumeAt : src}
-          preload={blob.size <= shortNote ? 'auto' : 'metadata'}
-        />
+        <>
+          {/* Prepare short replies as they near the viewport, before the first tap. */}
+          <audio
+            {...events}
+            src={resumeAt ? src + '#t=' + resumeAt : src}
+            preload={blob.size <= shortNote ? 'auto' : 'metadata'}
+          />
+          <Signal blob={blob} paint={paint} range={seek} />
+        </>
       )}
       <button
         type="button"
@@ -421,10 +422,31 @@ export function NotePlayer({
           if (!touchPlay.current || e.detail === 0) toggle();
         }}
       >
-        {playing ? <Pause /> : <Play />}
+        {video ? (
+          playing ? (
+            <Pause />
+          ) : (
+            <Play />
+          )
+        ) : (
+          <>
+            <svg className="vx-play-ring" aria-hidden viewBox="0 0 100 100">
+              <circle className="vx-ring-track" cx="50" cy="50" r="48" />
+              <path className="vx-ring-progress" ref={arc} />
+            </svg>
+            <svg aria-hidden viewBox="0 0 24 24">
+              <path
+                d={
+                  playing
+                    ? 'M5 5a1.8 1.8 0 0 1 1.8-1.8H8A1.8 1.8 0 0 1 9.8 5v14A1.8 1.8 0 0 1 8 20.8H6.8A1.8 1.8 0 0 1 5 19zm9.2 0A1.8 1.8 0 0 1 16 3.2h1.2A1.8 1.8 0 0 1 19 5v14a1.8 1.8 0 0 1-1.8 1.8H16a1.8 1.8 0 0 1-1.8-1.8z'
+                    : 'M6 5.3Q6 2.45 8.45 3.9L20 10.6Q22.1 12 20 13.4L8.45 20.1Q6 21.55 6 18.7Z'
+                }
+              />
+            </svg>
+          </>
+        )}
       </button>
       <div className="vx-seek">
-        {!video && <Signal blob={blob} paint={paint} range={seek} />}
         {video && begun && (
           <svg aria-hidden viewBox="0 0 100 100">
             <circle

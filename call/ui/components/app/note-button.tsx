@@ -16,6 +16,7 @@ import {
 } from '@/lib/note-recorder';
 import { voiceWave } from '@/lib/note-wave';
 import type { NoteKind } from '@/lib/outbox';
+import { closeGraph, openGraph, whenQuiet } from '@/lib/sound-graph';
 import { macWindow } from '@/lib/start-call';
 import { MAX_FILE_BYTES } from './attached-files';
 import { useConversationDraft } from './conversation-draft';
@@ -125,6 +126,7 @@ function Clock({
   const trace = useRef<HTMLCanvasElement>(null);
   const reduced = useStill();
   const [seconds, setSeconds] = useState(0);
+  const [quiet, setQuiet] = useState(0);
   const video = stream.getVideoTracks().length > 0;
   const remaining = noteSeconds[video ? 'video' : 'voice'] - seconds;
   useLayoutEffect(() => {
@@ -139,7 +141,8 @@ function Clock({
     try {
       let analyser = source;
       if (!analyser) {
-        context = new AudioContext();
+        context = openGraph();
+        if (!context) return whenQuiet(() => setQuiet((n) => n + 1)); // (her last word still sounds)
         analyser = context.createAnalyser();
         context.createMediaStreamSource(stream).connect(analyser);
       }
@@ -147,7 +150,7 @@ function Clock({
       const read = noteLevel(analyser, spectrum);
       const dot = meter.current!;
       const samples = new Float32Array(spectrum.length);
-      const wave = trace.current && voiceWave(trace.current, samples, true, undefined, spectrum);
+      const wave = trace.current && voiceWave(trace.current, samples, spectrum);
       let last = 0,
         light = 0;
       const tick = (now: number) => {
@@ -159,7 +162,7 @@ function Clock({
         dot.style.setProperty('--level', String(level));
         samples.copyWithin(0, 1);
         samples[samples.length - 1] = level;
-        wave?.(light, 0.94);
+        wave?.(light);
       };
       frame = requestAnimationFrame(tick);
     } catch {
@@ -167,9 +170,9 @@ function Clock({
     }
     return () => {
       if (frame !== undefined) cancelAnimationFrame(frame);
-      void context?.close().catch(() => {});
+      closeGraph(context);
     };
-  }, [stream, still, source, reduced]);
+  }, [stream, still, source, reduced, quiet]);
   useEffect(() => {
     const start = performance.now();
     const timer = window.setInterval(

@@ -1,22 +1,38 @@
 /* The toolbar is in flow. Everything below it is one live room, including notices,
    mode changes and the composer. The thread always owns its own scroll viewport. */
+:root {
+  --chat-tone: 176 151 114;
+  --chat-cool: 132 151 166;
+}
+:root[data-palette='ginger'] {
+  --chat-tone: 207 78 50;
+  --chat-cool: 174 142 132;
+}
+:root[data-palette='mono'] {
+  --chat-tone: 128 128 128;
+  --chat-cool: 139 139 139;
+}
 .vx-chat,
 .vx-actions,
 .vx-expressions,
-.vx-toolbar .vx-call-controls {
-  --chat-ink: #202228;
-  --chat-soft: #525762;
+.vx-toolbar[data-chat] {
+  --chat-ink: #1a1c1f;
+  --chat-soft: #656970;
   --chat-line: rgb(34 40 56 / 13%);
-  --chat-glass: rgb(255 255 255 / 69%);
+  --chat-glass: rgb(255 255 255 / 86%);
   --chat-shadow: rgb(3 11 30 / 16%);
   --chat-shine: rgb(255 255 255 / 98%);
   --chat-hover: rgb(32 36 48 / 6%);
-  --chat-haze: rgb(95 105 129 / 10.5%);
-  --chat-ground: #eef0f3;
-  --chat-edge: rgb(20 24 34 / 11%);
+  --chat-haze: rgb(var(--chat-cool) / 8.5%);
+  --chat-sky: radial-gradient(ellipse 56% 43% at 51% 26%, var(--chat-haze), transparent);
+  --chat-ground: #f3f5f7;
+  --chat-edge: rgb(20 24 34 / 8%);
   --chat-edge-focus: rgb(20 24 34 / 30%);
   --chat-good: #2c7a57;
-  --chat-width: 780px;
+  --chat-width: 665px;
+  --chat-sent:
+    linear-gradient(121deg, rgb(var(--chat-cool) / 10%), rgb(var(--chat-tone) / 14%)),
+    rgb(255 255 255 / 38%);
 }
 .vx-chat {
   position: relative;
@@ -25,27 +41,54 @@
   flex-direction: column;
   min-height: 0;
   height: calc(100dvh - var(--vx-bar, 0px));
-  background:
-    radial-gradient(ellipse 92% 70% at 25% 19%, var(--chat-haze), transparent 85%),
-    var(--chat-ground);
+  background: var(--chat-sky) center bottom / 100% 100dvh no-repeat var(--chat-ground);
   color: var(--chat-ink);
 }
 .dark .vx-chat,
 .dark .vx-actions,
 .dark .vx-expressions,
-.dark .vx-toolbar .vx-call-controls {
-  --chat-ink: #f0f1f4;
-  --chat-soft: #c2c6cf;
+.dark .vx-toolbar[data-chat] {
+  --chat-ink: #f6f6f8;
+  --chat-soft: #c0c0c6;
   --chat-line: rgb(232 240 255 / 16%);
-  --chat-glass: rgb(26 27 30 / 77%);
+  --chat-glass: rgb(37 38 43 / 86%);
   --chat-shadow: rgb(0 0 0 / 58%);
   --chat-shine: rgb(255 255 255 / 19%);
   --chat-hover: rgb(229 236 255 / 8%);
-  --chat-haze: rgb(78 85 106 / 29%);
+  --chat-haze: #222831a1;
+  --chat-sky: radial-gradient(ellipse 65% 41% at 48% 30%, var(--chat-haze), transparent);
   --chat-ground: #0e0f12;
   --chat-edge: rgb(255 255 255 / 10%);
   --chat-edge-focus: rgb(255 255 255 / 26%);
   --chat-good: #9fd4b4;
+  --chat-sent:
+    linear-gradient(121deg, rgb(var(--chat-cool) / 9%), rgb(var(--chat-tone) / 11%)),
+    rgb(37 38 43 / 86%);
+}
+/* The workspace is one surface. Settings keeps its navigation bar. */
+.vx-toolbar[data-chat] {
+  background: var(--chat-sky) center top / 100% 100dvh no-repeat var(--chat-ground);
+  box-shadow: none;
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+.vx-toolbar[data-chat] :is(.startcap, .endcap) .vx-action {
+  justify-content: center;
+  min-height: 44px;
+  width: 44px;
+  color: var(--chat-ink);
+}
+.vx-toolbar[data-chat] :is(.vx-action, .vx-input-devices button) svg {
+  width: 19px;
+  height: 19px;
+}
+@media (min-width: 601px) {
+  .vx-toolbar[data-chat] .vx-mode-choices button {
+    padding-inline: 15px;
+  }
+  .vx-toolbar[data-chat] .vx-input-devices button:not([role='combobox']) {
+    min-width: 40px;
+  }
 }
 .vx-call-controls a:focus-visible,
 .vx-chat :is(button, a):focus-visible {
@@ -84,17 +127,6 @@
   display: grid;
   place-items: center;
   container-type: size;
-}
-.vx-chat .flux {
-  position: absolute;
-  transform: none;
-  pointer-events: none;
-  z-index: -1;
-  width: 100%;
-  height: 100%;
-  inset: 0;
-  opacity: 0.48;
-  mask-image: linear-gradient(90deg, #000, transparent 45%, transparent 55%, #000);
 }
 .vx-locus {
   --face-side: min(clamp(260px, min(51vh, 54vw), 520px), 100cqh, 100cqw);
@@ -155,6 +187,23 @@
 }
 .vx-orbit button {
   position: absolute;
+}
+/* In an empty talk the shortcuts are in sight. Beside its lines, hovering the face, tabbing to it or opening one shows
+   them, and the Settings button leads to the same places. Live work stays in sight. */
+@media (hover: hover) {
+  .vx-conversation:not([data-empty])
+    .vx-locus:not(:hover, :focus-within, :has(.vx-topics))
+    .vx-orbit
+    [data-topic]:not(:has(.vx-worker-count)) {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-orbit [data-topic] {
+    transition:
+      opacity 160ms ease,
+      background 160ms ease;
+  }
 }
 .vx-orbit button[data-topic='Viventium'] {
   left: 6%;
@@ -268,8 +317,8 @@
   pointer-events: none;
 }
 .vx-thread [data-slot='message-scroller-content'] {
-  padding: 12px 2px 26px;
-  gap: 18px;
+  padding: 12px 7px 26px;
+  gap: 12px;
   /* (the room below a request: components/agents-ui/agent-chat-transcript.tsx) */
   min-height: max(100%, min(var(--room, 0px), calc(var(--room-from, 0px) + 100%)));
 }
@@ -277,22 +326,25 @@
   color: var(--chat-ink);
 }
 .vx-thread [data-slot='bubble-content'] {
-  font-size: 17px;
-  line-height: 1.52;
+  font-size: 16px;
+  font-weight: 410;
+  line-height: 1.44;
   color: var(--chat-ink);
 }
 /* One line of hers, with its border: 'Thinking...' is as high, and her line is before its first word is drawn. */
 .vx-thread .vx-thinking,
 .vx-thread [data-slot='bubble'][data-align='start'] [data-slot='bubble-content'] {
-  min-height: calc(17px * 1.52 + 2px);
+  min-height: calc(16px * 1.44 + 2px);
 }
 .vx-thread [data-slot='bubble'][data-align='end'] {
-  max-width: 84%;
+  max-width: 88%;
 }
 .vx-thread [data-slot='bubble'][data-align='end'] [data-slot='bubble-content'] {
-  background: var(--chat-hover);
-  border-radius: 20px 20px 5px 20px;
-  padding: 11px 17px;
+  background: var(--chat-sent);
+  box-shadow: inset 0 0 0 0.7px var(--chat-hover);
+  border-radius: 19px 19px 6px 19px;
+  padding: 8px 15px;
+  line-height: 1.38;
 }
 /* A request that waits for them is pushed up by newer lines to the talk's upper edge, clear of its fade, and no further: it can
    be pressed whatever comes behind it. Of several it is the oldest. Open Details are read in their own place, and where the
@@ -426,7 +478,7 @@
     width: 100%;
   }
   html:not([data-viv-phone]) .vx-thread [data-slot='message-scroller-content'] {
-    padding-inline: max(18px, calc((100% - var(--chat-width)) / 2 + 2px));
+    padding-inline: max(18px, calc((100% - var(--chat-width)) / 2 + 7px));
   }
 }
 /* (its lines glide to a new place: components/agents-ui/agent-chat-transcript.tsx) */
@@ -437,32 +489,24 @@
   align-self: end;
   width: min(var(--chat-width), calc(100% - 32px));
   margin-inline: auto;
-  padding-bottom: max(24px, env(safe-area-inset-bottom));
+  padding-bottom: max(18px, env(safe-area-inset-bottom));
 }
 .vx-chat .vx-composer {
   position: relative;
   color: var(--chat-ink);
   background: var(--chat-glass);
   border: 0;
-  border-radius: 29px;
-  box-shadow:
-    inset 0 1px 1px var(--chat-shine),
-    0 20px 60px -29px var(--chat-shadow),
-    inset 0 0 0 1px var(--chat-edge);
-  padding: 9px 12px;
+  border-radius: 26px;
+  box-shadow: inset 0 0 0 1px var(--chat-edge);
+  padding: 3px 5px;
+  min-height: 50px;
   backdrop-filter: blur(23px);
   filter: none;
-}
-.vx-chat .vx-composer:focus-within {
-  box-shadow:
-    inset 0 1px 1px var(--chat-shine),
-    0 16px 65px -35px var(--chat-shadow),
-    inset 0 0 0 1px var(--chat-edge-focus);
 }
 .vx-composer textarea {
   min-width: 0;
   font: inherit;
-  font-size: 17px;
+  font-size: 16px;
   line-height: 22px;
   max-height: min(7lh, 22dvh);
 }
@@ -474,7 +518,7 @@
   overflow-y: auto;
 }
 .vx-call-controls {
-  color: var(--chat-soft);
+  color: var(--chat-ink);
   min-width: 0;
   font-size: 13px;
   justify-content: end;
@@ -490,7 +534,7 @@
   gap: 8px;
   width: fit-content;
   max-width: 100%;
-  margin: 0 auto 3px;
+  margin: 0 auto 6px;
   padding: 4px 8px;
   border-radius: 14px;
   color: var(--chat-soft);
@@ -506,6 +550,12 @@
   height: 7px;
   background: var(--chat-good);
   box-shadow: 0 0 11px color-mix(in srgb, var(--chat-good) 30%, transparent);
+}
+.vx-mind:has(svg)::before {
+  display: none;
+}
+:root:has([data-mind-down]) .vx-mind svg {
+  color: var(--destructive);
 }
 .vx-mind[data-state='paused']::before,
 .vx-mind[data-state='setup']::before {
@@ -532,21 +582,22 @@
   flex-shrink: 0;
 }
 .vx-mode > span {
-  padding-inline: 2px 6px;
-  font-size: 12px;
-  opacity: 0.72;
+  display: none;
 }
 .vx-mode-choices {
   display: flex;
-  padding: 2px;
-  border-radius: 16px;
-  background: var(--chat-hover);
+  padding: 3px;
+  border-radius: 24px;
+  background: rgb(255 255 255 / 68%);
+  box-shadow:
+    0 1px 3px #04040809,
+    inset 0 0 0 0.7px var(--chat-hover);
 }
-.vx-mode-choices button {
-  border-radius: 14px;
-  color: var(--chat-soft);
+.dark .vx-mode-choices {
+  background: rgb(37 38 43 / 68%);
 }
-.vx-mode-choices button:hover:not(:disabled) {
+.vx-toolbar[data-chat] .vx-mode-choices button {
+  border-radius: 20px;
   color: var(--chat-ink);
 }
 /* (that she is still on her way is shown only once it has taken two seconds) */
@@ -560,14 +611,16 @@
     animation: vx-wait-in 180ms ease-out 2s backwards;
   }
 }
-.vx-mode-choices button[aria-pressed='true'] {
-  color: var(--chat-ink);
+/* A mode that is on is raised, lighter than the tray it lies in: lit, never framed or blacked out. */
+.vx-toolbar[data-chat] .vx-mode-choices:has(button[aria-pressed='true']) {
+  background: var(--chat-hover);
+}
+.vx-toolbar[data-chat] .vx-mode-choices button[aria-pressed='true'] {
   background: var(--chat-glass);
   box-shadow: 0 1px 3px rgb(0 0 0 / 12%);
   font-weight: 600;
 }
-/* (as the look's own switch in this bar: on dark, glass was darker than the tray, so the lit mode read as a hole) */
-.dark .vx-mode-choices button[aria-pressed='true'] {
+.dark .vx-toolbar[data-chat] .vx-mode-choices button[aria-pressed='true'] {
   background: #43454b;
 }
 /* Talk and the microphone on their way by themselves, behind her first hello: they breathe, and are not lit as one that is on. */
@@ -694,7 +747,8 @@
     padding-bottom: max(9px, env(safe-area-inset-bottom));
   }
   .vx-chat .vx-composer {
-    padding: 7px 6px;
+    padding: 2px 3px;
+    min-height: 48px;
     border-radius: 24px;
   }
   .vx-call-controls {
@@ -703,15 +757,11 @@
   .vx-call-controls a {
     padding-inline: 5px;
   }
-  .vx-composer textarea {
-    font-size: 16px;
-  }
   .vx-thread {
     width: min(var(--chat-width), 100%);
   }
   .vx-thread [data-slot='message-scroller-content'] {
     padding-inline: 16px;
-    gap: 16px;
   }
   .vx-chat .vx-composer button {
     min-height: 40px;
@@ -770,30 +820,46 @@
   min-height: 44px;
   margin-bottom: 7px;
 }
-/* The line that says what is going on has its room from the start: as it comes and goes, her face keeps its size and the talk
-   its place. (On the phone the page is too short for an empty line.) */
+/* A notice stands in the room the talk keeps under its last line: one line moves neither her face nor the talk, and a
+   longer one takes only what it needs more, never the words above it. (On the phone it has a line of its own.) */
 html:not([data-viv-phone]) .vx-told {
-  display: flex;
-  flex-direction: column;
-  justify-content: flex-end;
-  min-height: 32px;
+  position: relative;
+  display: grid;
+  align-content: end;
+  min-height: 30px;
+  margin-top: -30px;
+  padding-block: 4px 2px;
+  pointer-events: none;
+}
+/* Lift the arrow and the edge of the words together by the 30px the notice takes. */
+html:not([data-viv-phone])
+  .vx-thread:has(~ .vx-compose-wrap .vx-told > :is(p, .vx-connect:is([data-problem], [data-late])))
+  [data-slot='message-scroller-button'] {
+  bottom: 34px;
+}
+/* (and in a short window a talk with a film keeps its words above it too: composer.css) */
+html:not([data-viv-phone])
+  .vx-thread:has(~ .vx-compose-wrap .vx-told > :is(p, .vx-connect:is([data-problem], [data-late])))
+  [data-slot='message-scroller-viewport'][data-scrollable~='end']:not([data-autoscrolling]) {
+  --fade-under: 32px;
+  --clear-under: 66px;
+  transition-duration: 0s;
 }
 /* (both kinds of news stand alike there) */
 html:not([data-viv-phone]) .vx-told > :is(p, .vx-connect:is([data-problem], [data-late])) {
-  min-height: 32px;
-  margin: 0;
+  width: fit-content;
+  min-height: 0;
+  margin: 0 auto;
   padding-block: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
   font-size: 15px;
   line-height: 20px;
 }
 html:not([data-viv-phone]) .vx-connect button {
-  padding-block: 5px;
+  padding-block: 2px;
+  pointer-events: auto;
 }
 html:not([data-viv-phone]) .vx-thread [data-slot='message-scroller-content'] {
-  padding-bottom: 12px;
+  padding-bottom: 30px;
 }
 html[data-viv-phone] .vx-connect p::before {
   content: '';
@@ -966,7 +1032,8 @@ html[data-viv-phone] .vx-phone-tools .vx-thread-size {
   }
 }
 html[data-viv-phone] .vx-chat .vx-composer {
-  padding: 7px 10px;
+  padding: 2px 5px;
+  min-height: 48px;
 }
 html[data-viv-phone] .vx-locus {
   --face-side: min(94cqh, 86cqw);
@@ -1085,8 +1152,8 @@ html[data-box-glass] .vx-chat .vx-composer {
   border-radius: 24px;
   background: var(--chat-glass);
   box-shadow:
-    inset 0 0 0 1px var(--chat-edge),
-    0 3px 10px -6px var(--chat-shadow);
+    0 1px 3px #04040809,
+    inset 0 0 0 0.7px var(--chat-hover);
 }
 .vx-phone-tools .vx-phone-modes button {
   position: relative;
@@ -1095,15 +1162,7 @@ html[data-box-glass] .vx-chat .vx-composer {
   gap: 4px;
   border-radius: 22px;
   font-size: 14px;
-  font-weight: 590;
-}
-.vx-phone-modes button[aria-busy='false'] + button[aria-busy='false']::before {
-  content: '';
-  position: absolute;
-  left: 0;
-  width: 1px;
-  height: 16px;
-  background: var(--chat-line);
+  font-weight: 500;
 }
 .vx-phone-modes button:disabled {
   opacity: 0.55;

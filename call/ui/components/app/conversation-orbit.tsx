@@ -18,7 +18,6 @@ import { usePathname } from 'next/navigation';
 import { ChevronDown, ChevronLeft, ChevronRight, Orbit, Scaling } from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
-import { Filaments } from '@/components/app/filaments';
 import { watchWork } from '@/hooks/use-soul-work';
 import { nativePair } from '@/lib/native-call';
 import { SOUL_BODIES, type SoulBody, useSoulBody } from '@/lib/soul-choice';
@@ -130,10 +129,11 @@ function Status({ activity }: { activity?: string }) {
     const timer = window.setTimeout(() => setWord(''), 1800);
     return () => window.clearTimeout(timer);
   }, [activity]);
+  if (!word) return null;
   return (
     <span className="vx-soul-label">
-      <span key={word} data-brief={!!word}>
-        {word || 'Viventium AI'}
+      <span key={word} data-brief>
+        {word}
       </span>
     </span>
   );
@@ -446,7 +446,6 @@ export function ConversationOrbit({
   );
   return (
     <div className="vx-stage">
-      <Filaments compact />
       <div className="vx-locus">
         <OrbitReport.Provider value={setReport}>{children}</OrbitReport.Provider>
         {inline && report && (

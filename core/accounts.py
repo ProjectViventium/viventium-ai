@@ -398,8 +398,12 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
     program, never against an account of it. alone: found by a run nobody asked for (ALONE). whose: the person and
     workspace it was found for, where the program named them (a hash, codex_plan)."""
     if failure_class in PROGRAM:
+        key = "program:" + name.partition("@")[0]
         with _locked() as known:
-            known["program:" + name.partition("@")[0]] = {"state": "down", "seen": time.time()}
+            same = key in known
+            known[key] = {"state": "down", "seen": time.time()}
+        if not same:
+            _note(key, name, "down")
         return
     key = ALONE.get(name, "") if alone and kind(failure_class) == "sign_in" else ""
     key = key or route(name)
@@ -428,6 +432,8 @@ def down(name: str, failure_class: str = "", seen: float | None = None, by: str 
                       **({"whose": whose or last["whose"]} if whose or same and last.get("whose") else {}),
                       **({"told": last["told"]} if same and last.get("told") else {}),
                       **({"probed": last["probed"]} if same and last.get("probed") else {})}
+    if not same:
+        _note(key, name, state)
 
 
 def up(name: str, seen: float | None = None, alone: bool = False) -> None:
@@ -439,7 +445,7 @@ def up(name: str, seen: float | None = None, alone: bool = False) -> None:
     if sign_in:
         seen = time.time() if seen is None else seen
     with _locked() as known:
-        known.pop("program:" + name.partition("@")[0], None)
+        runs = known.pop("program:" + name.partition("@")[0], None)
         if alone and name in ALONE:
             known[ALONE[name]] = {"answered": time.time()}
         last = known.get(key, {})
@@ -456,6 +462,19 @@ def up(name: str, seen: float | None = None, alone: bool = False) -> None:
                     known.pop(key, None)
             else:
                 known[key] = {"answered": seen}
+        back = last.get("state") and not known.get(key, {}).get("state")
+    if runs:
+        _note("program:" + name, name, "up")
+    if back:
+        _note(key, last.get("of") or name, "up")
+
+
+def _note(key: str, name: str, state: str) -> None:
+    """For "Save a report" (core/facts): an account's change, never each look. Its company and how it signs in, never which one."""
+    from core.facts import fact
+    kind_of, _, of = key.partition(":")
+    who = PLANS.get(name.partition("@")[0]) if kind_of in ("account", "program") else of
+    fact("account", who=who, **{"as": kind_of, "is": state})
 
 
 # An account you added that a run marked to sign in again is asked its own status check (xPerfect's, as after a sign-in)

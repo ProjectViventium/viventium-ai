@@ -34,7 +34,7 @@ IPHONE_PROJECT = {
     "ios/Light.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved",
     "ios/Light.xcodeproj/xcshareddata/xcschemes/Light.xcscheme", "ios/LightCore/Package.swift",
     "ios/Light/PrivacyInfo.xcprivacy",
-    "ios/Light/Info.plist", "ios/Light/Sources/Settings.bundle/Root.plist", "ios/Light/Sources/Fonts/InterTight-OFL.txt",
+    "ios/Light/Info.plist", "ios/Light/Sources/Settings.bundle/Root.plist",
 }
 # (the phone's build tools, each read whole: build-device.sh keeps its execute bit, recovery_stats.py is what the build
 # runs, test_recovery_stats.py is the offline check ios/README.md tells the builder to run)
@@ -74,8 +74,8 @@ BINARY = re.compile(
     r"InterTight-Variable\.woff2|PublicSans-Variable\.ttf)|public/(?:"
     rf"marks/(?:viventium-logo\.png|v-glass\.webp)|samples/(?:alloy|chatterbox|eve|phonon|phonon-(?:{SPEAKERS}))\.wav))|"
     r"speech/sounds/(?:chatterbox-turbo-8bit-default|xai-eve)/(?:chuckle|gasp|laugh|sigh)-[1-6]\.wav|"
-    r"ios/Light/Sources/(?:Fonts/InterTight-Variable\.woff2|Assets\.xcassets/(?:"
-    r"AppIcon\.appiconset/AppIcon-1024|Glass\.imageset/Glass|Mark\.imageset/Mark)\.png)|"
+    r"ios/Light/Sources/Assets\.xcassets/(?:"
+    r"AppIcon\.appiconset/AppIcon-1024|Glass\.imageset/Glass|Mark\.imageset/Mark)\.png|"
     r"docs/images/[a-z0-9-]+\.(?:jpg|png)|tools/(?:menubar/icon|package/drag-window)\.webp"
 )
 RUNTIME_DIRS = {".git", ".github", ".next", ".venv", ".build", "__pycache__", "backups", "exports",

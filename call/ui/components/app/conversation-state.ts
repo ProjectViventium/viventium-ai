@@ -4,6 +4,7 @@ export type ConversationMind = {
   label: string;
   detail: string;
   state: 'selected' | 'paused' | 'backup' | 'setup' | 'pending' | 'connection';
+  local?: true;
   accounts?: true; // (what helps stands in Accounts, not in Brain)
   again?: true; // (its sign-in, on as last known, has not answered yet: looked at again soon)
 };
@@ -131,6 +132,7 @@ export function conversationMind(
       .join(' · '),
     detail: configured,
     state: mind.needs ? 'setup' : 'selected',
+    ...(mind.where === 'mac' && !mind.needs ? { local: true as const } : {}),
     ...again,
   };
 }

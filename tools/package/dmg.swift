@@ -17,7 +17,7 @@ func paint(_ layout: URL, over picture: URL) throws {
         NSColor(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
                 blue: CGFloat(rgb & 255) / 255, alpha: 1)
     }
-    // Use the same Inter Tight as the app, without installing a font on the build Mac.
+    // Inter Tight ships in the app for this picture alone: the app itself is set in the system's face.
     let font = layout.appendingPathComponent(
         "\(title).app/Contents/Resources/Light/call/ui/fonts/InterTight-Variable.woff2")
     // (no other face: art in a stand-in font is a different design, so a layout without the app's font stops here)

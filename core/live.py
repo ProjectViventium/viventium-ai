@@ -394,13 +394,15 @@ def asks(saved: dict) -> dict:
     """What every open room follows of her settings: the call mode, and how she is shown."""
     return {"call_mode": saved.get("call_mode", "talk"), "mode_at": saved.get("call_mode_at", 0),
             "presence": "dots" if saved.get("presence") == "dots" else "soulface", "face": str(saved.get("face") or ""),
-            "art": str(saved.get("art") or "")}
+            "art": str(saved.get("art") or ""), "palette": saved.get("palette", "sand")}
 
 
 def changes(before: dict, now: dict) -> dict:
-    """What to tell the page when her settings move ({"mode", "presence", "face", "art"}, only what changed): a room opens the way the
+    """What to tell the page when her settings move (only what changed): a room opens the way the
     page and Settings already say, so nothing is told at its first look."""
     told: dict = {}
+    if now["palette"] != before["palette"]:
+        told["palette"] = True  # (read the current choice through the same door as the face)
     if now["call_mode"] != before["call_mode"] or now["mode_at"] != before["mode_at"]:  # (chosen again counts: a call
         told["mode"] = now["call_mode"]                                                 # may have switched on its page)
         told["mode_at"] = now["mode_at"]  # (when it was chosen: a page never shows one older than its own last choice)

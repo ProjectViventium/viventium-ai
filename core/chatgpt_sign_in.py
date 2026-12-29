@@ -11,6 +11,7 @@ import fcntl
 import hashlib
 import hmac
 import json
+import logging
 import os
 import re
 import secrets
@@ -57,6 +58,7 @@ CALLBACK = "/auth/callback"
 TERMINAL_REFRESH = frozenset(("invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
                                "refresh_token_invalidated", "refresh_token_reused"))
 WAIT = 8.0
+PROXY_WAIT = 4.0  # s: how long the proxy macOS names may take, in all, to give a connection before the request goes without it (ways)
 CUT = 30.0  # s: how long the steps behind the approval are asked again while OpenAI cannot be reached (_Attempt._through)
 PAUSE_FIRST, PAUSE_MOST = 60, 1800  # (seconds the plan rests after its limit, with no retry time of its own: Connection.pause)
 USAGE_CODE = "subscription_sharing_usage_limit_exceeded"  # (the provider's documented usage-limit code)
@@ -140,10 +142,12 @@ def _who(email, account_id) -> str:
 
 
 class SignInError(Exception):
-    """A safe, local description. Provider-supplied text stays out of this exception."""
+    """A safe, local description. Provider-supplied text stays out of this exception.
+    `reason`: one fixed word of ours, for the log (settings/service.py setup_connect)."""
+    reason = "other"
 
-    def __init__(self, message="", *, status=None):
-        self.status = status
+    def __init__(self, message="", *, status=None, reason=None):
+        self.status, self.reason = status, reason or self.reason
         super().__init__(message)
 
 
@@ -165,6 +169,7 @@ class NotSignedIn(SignInError):
 
 class Unavailable(SignInError):
     """The provider or Keychain is temporarily unavailable."""
+    reason = "unreachable"
 
 
 class KeychainShut(Unavailable):
@@ -207,14 +212,132 @@ def _redact(*values):
     grok_sign_in.redacting(*(value for value in values if isinstance(value, str) and value))
 
 
+def _why(error):
+    """The word for a request that got no answer. Waiting does not cure a refused certificate, and it has its own sentence."""
+    import ssl
+    while error is not None and not isinstance(error, ssl.SSLCertVerificationError):
+        error = error.__cause__ or error.__context__
+    return "unreachable" if error is None else "certificate_failed"
+
+
+def system_proxy(url):
+    """The proxy macOS names for this address now, None without one: its exceptions count, and nothing is taken from the shell.
+    An automatic configuration (PAC) and SOCKS are not read: those people go without one."""
+    try:
+        from urllib.request import getproxies_macosx_sysconf, proxy_bypass_macosx_sysconf
+    except ImportError:  # Not macOS
+        return None
+    proxy = getproxies_macosx_sysconf().get("https")
+    if not proxy or proxy_bypass_macosx_sysconf(urlsplit(url).hostname):
+        return None
+    import httpx
+    try:
+        httpx.URL(proxy)
+    except httpx.InvalidURL:
+        return None
+    return proxy
+
+
+def _mark(named):
+    """A proxy as it is kept: a fingerprint of its host and port. Its name is a company's, and a user name may stand before it."""
+    return hashlib.sha256(urlsplit(named).netloc.rpartition("@")[2].encode()).hexdigest()
+
+
+def _around(named):
+    """Remember a failed proxy for one day from the failure, even while direct requests keep working."""
+    with suppress(OSError, ValueError), (connection.folder / "around").open() as kept:
+        return 0 <= time.time() - os.fstat(kept.fileno()).st_mtime < 86400 and kept.read() == _mark(named)
+    return False
+
+
+def went(named, around):
+    """Which way gave a connection, for the next request: one file for the sign-in and her chat, which are two processes. It is there
+    only while the way around the named proxy is the one, and counts for that proxy alone."""
+    with suppress(OSError):
+        if not around:
+            (connection.folder / "around").unlink(missing_ok=True)
+        elif not _around(named):
+            with closed_file(connection.folder / "around") as out:
+                out.write(_mark(named))
+
+
+def both_down(url, error):
+    """Neither way gave her chat a connection: the log and "Save a report" say why each did not (a sign-in's own: settings/service.py)."""
+    from core import facts
+    if causes := facts.causes(error):
+        logging.getLogger("chatgpt").warning("no connection to ChatGPT, %s", causes)
+        facts.missed(url, error)
+
+
+def ways(named, wait, turn=False):
+    """The ways out for one request, in turn, each with the seconds it has to give a connection: by the proxy macOS names, PROXY_WAIT
+    at most, and without it, its own whole time. The one that gave none last time comes second (went), and a second is only for a
+    request that got no connection. A turn ends by itself after `wait` (10, 15 or 30 s): both ways are through before that, so the second
+    is asked and both causes are known, and in 12 s at most, for they wait for her first word."""
+    if not named:  # (nothing is read, written or deleted)
+        yield None, wait
+        return
+    began, short, around = time.monotonic(), min(PROXY_WAIT, wait / 2), _around(named)
+    if not around:
+        yield named, short
+    yield None, min(WAIT, wait * 0.9 - (short if around else time.monotonic() - began)) if turn else wait
+    if around:
+        yield named, short
+    went(named, False)
+
+
+class Tunnel:
+    """One way's try for a connection, by HTTP Core's own words (its `trace`). Reaching the proxy, its answer to CONNECT and the
+    certificate have one limit together: each gets what is left. While the proxy owes that answer (`asked`) nothing of the request
+    has left; once the request itself starts, this way gave a connection."""
+    asked = False
+
+    def __init__(self, named, way, opens):
+        self.named, self.way, self.until = named, way, time.monotonic() + opens
+
+    def told(self, name, info):
+        left, starts = max(0.01, self.until - time.monotonic()), name == "http11.send_request_headers.started"
+        if name.endswith((".connect_tcp.started", ".start_tls.started")):
+            info["timeout"] = left
+        elif starts and info["request"].method == b"CONNECT":
+            self.asked, self.times = True, info["request"].extensions["timeout"]
+            self.reads, self.times["read"] = self.times.get("read"), left
+        elif self.asked and name == "http11.receive_response_headers.complete":
+            self.asked, self.times["read"] = False, self.reads
+        elif starts:
+            went(self.named, not self.way)
+
+
+def _ask(url, send, turn=False):
+    """What `send` gets from OpenAI with a client of its own, over the first way that gives a connection. An error that ends it says of
+    each way it tried whether that was by the proxy, and why it gave nothing, in core/facts' words (`ways`: for "Save a report")."""
+    import httpx
+
+    from core import facts
+    named, tried = system_proxy(url), []
+    for proxy, opens in ways(named, WAIT, turn):
+        tunnel = Tunnel(named, proxy, opens)
+        hooks = {"request": [lambda request: request.extensions.update(trace=tunnel.told)]} if named else None
+        try:
+            with httpx.Client(timeout=httpx.Timeout(WAIT, connect=opens), follow_redirects=False, trust_env=False, proxy=proxy,
+                              event_hooks=hooks) as client:
+                return send(client)
+        except httpx.TransportError as error:
+            tried.append((bool(proxy), *facts.why(error)))
+            if not (tunnel.asked or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))):
+                error.ways = tried
+                raise
+    unopened = Unopened("OpenAI sign-in could not be reached",
+                        reason="certificate_failed" if any(why == "certificate_failed" for _, why, _ in tried) else "unreachable")
+    unopened.ways = tried
+    raise unopened
+
+
 def _post(url, form):
     import httpx
     try:
-        with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
-            reply = client.post(url, data=form)
+        reply = _ask(url, lambda client: client.post(url, data=form), turn="code" not in form)  # (a renewal is part of a turn)
         return reply.status_code, _body(reply)
-    except (httpx.ConnectError, httpx.ConnectTimeout):
-        raise Unopened("OpenAI sign-in could not be reached") from None
     except httpx.HTTPError:
         raise Unavailable("OpenAI sign-in could not be reached") from None
 
@@ -234,13 +357,12 @@ def _identity(token, audience, nonce):
     import jwt
     try:
         try:
-            with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
-                reply = client.get(JWKS)
-                reply.raise_for_status()
+            reply = _ask(JWKS, lambda client: client.get(JWKS))
+            reply.raise_for_status()
         except httpx.HTTPStatusError as error:
             raise Unavailable("OpenAI did not return its sign-in keys", status=error.response.status_code) from None
-        except httpx.HTTPError:  # (nothing is wrong with the identity: its keys are asked for again)
-            raise Unavailable("OpenAI sign-in could not be reached") from None
+        except httpx.HTTPError as error:  # (nothing is wrong with the identity: its keys are asked for again)
+            raise Unavailable("OpenAI sign-in could not be reached", reason=_why(error)) from None
         keys = jwt.PyJWKSet.from_dict(reply.json())
         header = jwt.get_unverified_header(token)
         key = keys[header["kid"]]
@@ -253,7 +375,7 @@ def _identity(token, audience, nonce):
             return identity
     except (KeyError, ValueError, TypeError, jwt.PyJWTError):
         pass
-    raise SignInError("OpenAI signed identity could not be verified")
+    raise SignInError("OpenAI signed identity could not be verified", reason="identity_unverified")
 
 
 class Keychain:
@@ -327,7 +449,7 @@ def _credentials(reply, before=None):
     before = before or {}
     scope = reply.get("scope", " ".join(before.get("scope", ())))
     if not isinstance(scope, str):
-        raise SignInError("OpenAI returned an invalid scope")
+        raise SignInError("OpenAI returned an invalid scope", reason="scope_invalid")
     scopes = scope.split()
     if not PLAN.issubset(scopes):
         renewable = reply.get("refresh_token", before.get("refresh"))
@@ -339,7 +461,7 @@ def _credentials(reply, before=None):
     if not (isinstance(access, str) and access and isinstance(refresh, str) and refresh
             and type(expires) in (int, float) and 0 < expires < 86400 * 365
             and str(reply.get("token_type", "")).lower() == "bearer"):
-        raise SignInError("OpenAI did not return usable plan credentials")
+        raise SignInError("OpenAI did not return usable plan credentials", reason="credentials_incomplete")
     return {"state": "connected", "scope": scopes, "access": access, "refresh": refresh,
             "expires": time.time() + expires}
 
@@ -418,15 +540,18 @@ class Connection:
         state = secrets.token_urlsafe(32)
         nonce = secrets.token_urlsafe(32)
         verifier = secrets.token_urlsafe(48)
-        with (_QuietHTTPServer(("127.0.0.1", 0), _Callback) as server,
-              closed_file(self.folder / "browser.lock", "a") as owner):
+        try:
+            server = _QuietHTTPServer(("127.0.0.1", 0), _Callback)
+        except OSError:
+            raise BrowserError("callback_failed", "Could not open the local sign-in listener") from None
+        with server, closed_file(self.folder / "browser.lock", "a") as owner:
             server.timeout = 0.25
             redirect = f"http://127.0.0.1:{server.server_port}{CALLBACK}"
             with self._locked() as data:
                 if exclusive and self.pending(data):
                     raise BrowserError("busy", "ChatGPT sign-in is already open")
                 if account is not None and account not in data.get("accounts", []):
-                    raise SignInError("This ChatGPT registration is unknown")
+                    raise SignInError("This ChatGPT registration is unknown", reason="registration_unknown")
                 known = self._get(account)
                 account = account if known else None  # (its entry is gone, or another Python's: a new registration)
                 host = data.setdefault("host", f"urn:uuid:{uuid.uuid4()}")
@@ -719,11 +844,10 @@ class Connection:
         import httpx
         grant = self.authorization()
         try:
-            with httpx.Client(timeout=WAIT, follow_redirects=False, trust_env=False) as client:
-                reply = client.get(API + "/models", headers={"Authorization": f"Bearer {grant.token}"})
-                if not reply.is_success:
-                    return
-                self.save_catalog(grant, model_slugs(_body(reply)), model_slugs(_body(reply), hidden=True))
+            reply = _ask(API, lambda client: client.get(API + "/models", headers={"Authorization": f"Bearer {grant.token}"}))
+            if not reply.is_success:
+                return
+            self.save_catalog(grant, model_slugs(_body(reply)), model_slugs(_body(reply), hidden=True))
         except httpx.HTTPError:
             raise Unavailable("ChatGPT model catalog could not be reached") from None
 
@@ -823,7 +947,8 @@ class Connection:
         try:
             status, body = _post(TOKEN, {"grant_type": "refresh_token", "client_id": kept["client"],
                                          "refresh_token": kept["refresh"], "resource": API})
-        except Unavailable:
+        except Unavailable as error:
+            both_down(TOKEN, error)
             status, body = 503, {}
         if status == 200:
             updated = _credentials(body, kept)
@@ -1025,14 +1150,17 @@ class _Attempt:
 
     def _through(self, ask, until, cut=Unavailable):
         """A step behind the approval, asked again while the line is cut, until then: the approval is spent by now, and a cut of
-        a second threw it away (Grok's sign-in asks again, core/grok_sign_in.py). Never past a Cancel or the end."""
+        a second threw it away (Grok's sign-in asks again, core/grok_sign_in.py). Never past a Cancel or the end. A refused
+        certificate is asked for three times more: a VPN that comes up is over by then, and what stays has its own sentence."""
+        refused = 0
         while True:
             try:
                 return ask()
-            except cut:
+            except cut as error:
                 if self.connection._read().get("pending") != self.state:
                     raise BrowserError("cancelled", "ChatGPT sign-in was cancelled") from None
-                if time.monotonic() >= min(until, self.until):
+                refused = refused + 1 if error.reason == "certificate_failed" else 0
+                if refused > 3 or time.monotonic() >= min(until, self.until):
                     raise
             time.sleep(1)
 
@@ -1051,13 +1179,13 @@ class _Attempt:
         if params.get("error"):
             if params["error"] == "access_denied":
                 raise BrowserError("denied", "ChatGPT consent was denied")
-            raise SignInError("ChatGPT sign-in failed")
+            raise SignInError("ChatGPT sign-in failed", reason="approval_error")
         client = params.get("client_id", self.known.get("client", ""))
         code = params.get("code")
         if not code or client == DYNAMIC or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,256}", client) or (
             self.account and client != self.known["client"]
         ):
-            raise SignInError("ChatGPT did not return the expected registration")
+            raise SignInError("ChatGPT did not return the expected registration", reason="other_registration")
         _redact(code)
         until = time.monotonic() + CUT
         status, reply = self._through(lambda: _post(TOKEN, {
@@ -1067,14 +1195,14 @@ class _Attempt:
         if status != 200:
             raise SignInError(f"ChatGPT code exchange returned HTTP {status}", status=status)
         if not isinstance(reply.get("id_token"), str):
-            raise SignInError("ChatGPT code exchange did not return an ID token")
+            raise SignInError("ChatGPT code exchange did not return an ID token", reason="identity_missing")
         identity = self._through(lambda: _identity(reply["id_token"], client, self.query["nonce"]), until)
         subject = identity["sub"]
         if self.account and subject != self.known["subject"]:
-            raise SignInError("ChatGPT returned a different account")
+            raise SignInError("ChatGPT returned a different account", reason="other_account")
         kept = _credentials(reply)
         if not kept["scope"] or "openid" not in kept["scope"]:
-            raise SignInError("ChatGPT did not grant identity scope")
+            raise SignInError("ChatGPT did not grant identity scope", reason="identity_scope_missing")
         host = self.query["ext_agent_host_id"]
         account = hashlib.sha256(f"{host}\0{client}\0{subject}".encode()).hexdigest()
         with self.connection._locked() as data:
@@ -1111,6 +1239,8 @@ def _told(error=None):
         return "ChatGPT has a problem right now. Wait a few minutes, then try again in Viventium AI."
     if status:
         return "ChatGPT did not accept this sign-in. Go back to Viventium AI and try again."
+    if getattr(error, "reason", "") == "certificate_failed":
+        return "No secure connection to ChatGPT. Check your antivirus, VPN and Mac’s date."
     if isinstance(error, Unavailable):
         return "ChatGPT did not answer. Check your internet connection, then try again in Viventium AI."
     if getattr(error, "reason", "") == "denied":
@@ -1139,7 +1269,7 @@ class _Callback(BaseHTTPRequestHandler):
                     message = _told(error)
             except (ValueError, OSError):
                 if attempt.done:
-                    attempt.error = SignInError("ChatGPT sign-in could not be saved")
+                    attempt.error = SignInError("ChatGPT sign-in could not be saved", reason="not_saved")
                     message = _told(attempt.error)
         self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=utf-8")

@@ -1,6 +1,5 @@
 import AVFoundation
 import AVKit
-import CoreText
 import LightCore
 import SwiftUI
 import UIKit
@@ -19,12 +18,12 @@ enum Look {
     static let surface = Color.white.opacity(0.07)
 
     // The conversation's own colours, light and dark, as its style sheet has them (call/ui conversation.css, --chat-*).
-    static let chatGround = pair((0xee, 0xf0, 0xf3, 1), (0x0e, 0x0f, 0x12, 1))
-    static let chatInk = pair((0x20, 0x22, 0x28, 1), (0xf0, 0xf1, 0xf4, 1))
-    static let chatSoft = pair((0x52, 0x57, 0x62, 1), (0xc2, 0xc6, 0xcf, 1))
+    static let chatGround = pair((0xf3, 0xf5, 0xf7, 1), (0x0e, 0x0f, 0x12, 1))
+    static let chatInk = pair((0x1a, 0x1c, 0x1f, 1), (0xf6, 0xf6, 0xf8, 1))
+    static let chatSoft = pair((0x65, 0x69, 0x70, 1), (0xc0, 0xc0, 0xc6, 1))
     static let chatLine = pair((34, 40, 56, 0.13), (232, 240, 255, 0.16))
-    static let chatGlass = pair((255, 255, 255, 0.69), (26, 27, 30, 0.77))
-    static let chatEdge = pair((20, 24, 34, 0.11), (255, 255, 255, 0.10))
+    static let chatGlass = pair((255, 255, 255, 0.86), (37, 38, 43, 0.86))
+    static let chatEdge = pair((20, 24, 34, 0.08), (255, 255, 255, 0.10))
     static let chatShadow = pair((3, 11, 30, 0.16), (0, 0, 0, 0.58))
 
     private typealias Shade = (CGFloat, CGFloat, CGFloat, CGFloat)
@@ -38,24 +37,12 @@ enum Look {
     /// The settle curve, cubic-bezier(.16, 1, .3, 1): how a screen and its words arrive.
     static let settle = Animation.timingCurve(0.16, 1, 0.3, 1, duration: 0.7)
 
-    /// Inter Tight, xPerfect.ai's own face (the page's too), at a weight on its variable axis: 450 for words, 560 for
-    /// a control, 620 for a title. It follows the person's text size.
+    /// Use the same system type as the conversation. Respect Dynamic Type unless a
+    /// fixed-size control explicitly opts out.
     static func type(_ size: CGFloat, _ weight: CGFloat = 450, grows: Bool = true) -> Font {
-        let face = UIFontDescriptor(fontAttributes: [
-            .name: "InterTight-Regular",
-            UIFontDescriptor.AttributeName(rawValue: kCTFontVariationAttribute as String): [0x7767_6874: weight],  // (wght)
-        ])
-        let font = UIFont(descriptor: face, size: size)
-        return Font((grows ? UIFontMetrics.default.scaledFont(for: font) : font) as CTFont)
-    }
-
-    /// Loaded once at launch from the app's own copy (SIL OFL, Fonts/InterTight-OFL.txt).
-    static func loadType() {
-        guard let file = Bundle.main.url(forResource: "InterTight-Variable", withExtension: "woff2") else {
-            return assertionFailure("Inter Tight is not in the app")
-        }
-        CTFontManagerRegisterFontsForURL(file as CFURL, .process, nil)
-        if UIFont(name: "InterTight-Regular", size: 12) == nil { assertionFailure("Inter Tight did not load") }
+        let emphasis: UIFont.Weight = weight >= 600 ? .semibold : (weight >= 500 ? .medium : .regular)
+        let font = UIFont.systemFont(ofSize: size, weight: emphasis)
+        return Font(grows ? UIFontMetrics.default.scaledFont(for: font) : font)
     }
 }
 
@@ -226,6 +213,7 @@ struct PhoneSettings: View {
                     .frame(maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(active ? inverse : ink)
                     .background(active ? ink : .clear, in: RoundedRectangle(cornerRadius: 15))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier(idPrefix + label)
@@ -318,22 +306,17 @@ struct ModeCapsule: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            ForEach(Array(CallSession.modes.enumerated()), id: \.element.id) { place, item in
+            ForEach(CallSession.modes, id: \.id) { item in
                 let current = item.id == selection
                 Button { tap(item.id) } label: {
                     HStack(spacing: 4) {
                         if current && !ready { Waiting() }
-                        if seen { Text(item.name).font(Look.type(14, 590)).lineLimit(1).minimumScaleFactor(0.5) } else { Color.clear }
+                        if seen { Text(item.name).font(Look.type(14, 500)).lineLimit(1).minimumScaleFactor(0.5) } else { Color.clear }
                     }
                     .frame(minWidth: 44, maxWidth: .infinity, minHeight: 44)
                     .foregroundStyle(current ? Look.chatGround : Look.chatInk)
                     .background {
                         if current { Capsule(style: .circular).fill(Look.chatInk).matchedGeometryEffect(id: "mode", in: highlight) }
-                    }
-                    .overlay(alignment: .leading) {
-                        if seen && place > 0 && !current && CallSession.modes[place - 1].id != selection {
-                            Look.chatLine.frame(width: 1, height: 16)
-                        }
                     }
                     .contentShape(Rectangle())
                 }
@@ -384,25 +367,24 @@ struct FirstLook: View {
             .padding(.horizontal, 10)
             .frame(height: 58)
             Spacer(minLength: 0)
-            HStack(spacing: 0) {
+            HStack(spacing: 2) {
                 Button(action: paired.tapClip) {
-                    PageIcon.clip.drawn(16).frame(width: 44, height: 44).opacity(seen ? 1 : 0)
+                    PageIcon.clip.shown.opacity(seen ? 1 : 0)
                 }
                 .accessibilityLabel("Attach files")
                 Button(action: paired.tapBox) {
                     Text("What’s on your mind?").font(Look.type(16, grows: false)).foregroundStyle(Look.chatSoft)
-                        .lineLimit(1).padding(.leading, 8).opacity(seen ? 1 : 0)
+                        .lineLimit(1).padding(.leading, 6).opacity(seen ? 1 : 0)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
                 // A press on a picture must never start a recording or raise the keyboard.
                 Group {
-                    Image(systemName: "face.smiling").frame(width: 44, height: 44)
-                    PageIcon.microphone.drawn(16).foregroundStyle(Look.chatGround).frame(width: 44, height: 44)
-                        .background(Look.chatInk, in: Circle())
+                    PageIcon.smile.shown
+                    PageIcon.microphone.shown
                 }
-                .opacity(seen ? 0.53 : 0).accessibilityHidden(true)
+                .opacity(seen ? 1 : 0).accessibilityHidden(true)
             }
-            .padding(.horizontal, 10).frame(height: 58)
+            .padding(.horizontal, 5).frame(height: 48)
             .modifier(BarGlass(round: 24, seen: seen))
             .padding(.horizontal, 9).padding(.bottom, 9)
         }

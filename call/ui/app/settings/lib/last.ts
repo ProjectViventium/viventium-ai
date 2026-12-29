@@ -112,6 +112,7 @@ export function keepHere(value: unknown) {
     if (value) window.localStorage.setItem(HERE, JSON.stringify(value));
     else {
       window.localStorage.removeItem(HERE);
+      window.localStorage.removeItem('viventium.palette');
       window.sessionStorage.clear();
     }
   } catch {

@@ -4,10 +4,14 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
 import { type Change, type Settings, look, save as post, show } from './api';
 import { chosenSince, keepHere, recall, recallHere, remember, sending } from './last';
+import { applyPalette, previewPalette } from './palette';
 
 const BUSY = 2000; // ms between looks while something is under way (a change applied, an install, a sign-in)
 const CALM = 8000; // ms between the server's cheap answers otherwise, only while this tab is seen
 const OLD = 2000; // ms: an answer older than this, on opening, is replaced by a fresh look at once
+
+// This window keeps the order of presses even when Settings closes and opens again.
+let queue: Promise<unknown> = Promise.resolve();
 
 // The settings, live. They show at once (the server's last look), and a fresh look replaces them silently. A change
 // shows at once (what you chose), is saved by itself, and is put back with a plain reason if this Mac cannot run it.
@@ -23,8 +27,10 @@ export function useSettings(phone = false, offline = false, covered = false) {
   const [saving, setSaving] = useState(0);
   const [saved, setSaved] = useState(0); // counts the changes that were kept, so the page can say so
   const [current, setCurrent] = useState(!phone);
+  useLayoutEffect(() => {
+    if (current && settings?.palette) applyPalette(settings.palette);
+  }, [current, settings?.palette]);
   const [seen, setSeen] = useState(true); // (a tab opened in the background: corrected on mount, below)
-  const queue = useRef<Promise<unknown>>(Promise.resolve());
   const pending = useRef(0);
   const asked = useRef(0); // (each look in order: an answer to an older one never paints over a newer one's)
   const painted = useRef(0);
@@ -184,9 +190,12 @@ export function useSettings(phone = false, offline = false, covered = false) {
           before = had;
           return had ? now(had) : had;
         });
+      const finish = change.palette && previewPalette(change.palette);
       const sent = sending();
-      const run = queue.current.then(async () => {
-        const saved = await post(change, phone).finally(sent);
+      const write = queue.then(() => post(change, phone)).finally(sent);
+      queue = write.catch(() => undefined);
+      return write.then(async (saved) => {
+        finish?.(saved.ok ? saved.state?.palette : undefined);
         pending.current -= 1;
         setSaving((n) => n - 1);
         painted.current = asked.current; // (a look asked before this answer is older than it)
@@ -198,15 +207,24 @@ export function useSettings(phone = false, offline = false, covered = false) {
             setSettings(saved.state);
             setCurrent(true);
             if (!phone) remember('settings', saved.state); // (this page may have been left meanwhile)
+          } else if (change.palette) {
+            // The next press can fail while offline. Retain this confirmed choice underneath it.
+            const palette = saved.state.palette;
+            setSettings((had) => had && { ...had, palette });
           }
           setSaved((n) => n + 1);
           return true;
         }
+        if (!here.current) return false;
         say(saved.why || 'That could not be saved.');
         if (!pending.current) {
           if (before) setSettings(before); // (put back as it was at once; the fresh look follows)
           try {
-            setSettings(await show(true, phone));
+            const mine = ++asked.current;
+            const answer = await show(true, phone);
+            if (!here.current || pending.current || mine <= painted.current) return false;
+            painted.current = mine;
+            setSettings(answer);
             setCurrent(true);
           } catch {
             /* the next look will bring it */
@@ -214,8 +232,6 @@ export function useSettings(phone = false, offline = false, covered = false) {
         }
         return false;
       });
-      queue.current = run.catch(() => undefined);
-      return run;
     },
     [phone, say]
   );

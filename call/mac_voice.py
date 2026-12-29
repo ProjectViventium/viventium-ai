@@ -432,7 +432,7 @@ async def join_after_hearing(back: bool, over: set[str] | None, saved: asyncio.E
 
 
 async def where_to_join(ask=route, back: bool = False, over: set[str] | None = None,
-                        saved: asyncio.Event | None = None) -> tuple[dict, bool]:
+                        saved: asyncio.Event | None = None, *, claim: bool = True) -> tuple[dict, bool]:
     """The connection details to join with ({serverUrl, roomName, participantToken}), and whether as a page's leg. back:
     coming back by itself, never over a call (any call, or a microphone of this Mac on: it stays off); its own voice
     before, not let go yet, is no call (later), at a tap as at a come-back. over: at his tap, the rooms of his page's
@@ -470,9 +470,12 @@ async def where_to_join(ask=route, back: bool = False, over: set[str] | None = N
         # (404: no page of this Mac in it; 409: a voice of the menu bar in it already: the next one, or a room of its own)
     if talking_elsewhere(await asyncio.to_thread(live.conversations), None):
         raise Refused(TALKING)
+    if not claim:
+        raise Refused(FULL)
     code, answer = await asked_aside(ask, "PUT")  # (she can answer now: the page's own claim, app/api/token)
     if code == 429:
-        raise Refused(FULL)
+        # The page may have taken the last place while we asked. Recheck it and the latest choices once.
+        return await where_to_join(ask, back, over, saved, claim=False)
     if code == 503:
         raise Refused(STARTING, back=True)
     if code not in (200, 204):

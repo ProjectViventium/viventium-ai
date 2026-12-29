@@ -11,6 +11,7 @@ import { continueVideo } from '@/lib/note-playback';
 import { noteLevel } from '@/lib/note-recorder';
 import { isGif } from '@/lib/outbox';
 import { useSoulBody } from '@/lib/soul-choice';
+import { closeGraph, openGraph, whenQuiet } from '@/lib/sound-graph';
 import { AttachedFiles, GifButton, type SentFile, gifTitles, useGifMotion } from './attached-files';
 import { fetchNote, useChatReady } from './file-link';
 import { type Clip, LiveAudio, NoteActions } from './note-actions';
@@ -54,7 +55,7 @@ function VideoReply({
 }) {
   const src = clip.url;
   const [selected] = useSoulBody();
-  const body = selected === 'art' ? 'field' : selected;
+  const body = selected === 'art' ? 'brain' : selected;
   const stage = useRef<HTMLDivElement>(null);
   const stamp = useRef<HTMLSpanElement>(null);
   const [state, setState] = useState<'idle' | 'loading' | 'playing' | 'paused'>('idle');
@@ -126,8 +127,14 @@ function VideoReply({
     window.addEventListener('vivCallActive', away, { signal });
     listen(control);
     try {
-      const ctx = new AudioContext();
-      signal.addEventListener('abort', () => void ctx.close().catch(() => {}), { once: true });
+      let ctx = openGraph();
+      if (!ctx) {
+        clearTimeout(deadline); // (she is to be heard: it plays as soon as she is through)
+        await new Promise<void>((done) => signal.addEventListener('abort', whenQuiet(done)));
+        deadline = setTimeout(fallback, 3000);
+        ctx = openGraph()!;
+      }
+      signal.addEventListener('abort', () => closeGraph(ctx), { once: true });
       // One clock for sound, face and export. WebKit drops the start of speech when an
       // audio element is routed back through createMediaElementSource.
       const [buffer, { mount }] = await Promise.all([

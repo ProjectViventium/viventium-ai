@@ -74,6 +74,17 @@ def capture(purpose, *, attended=False):
         return Admission(purpose, denied="unavailable")
 
 
+def same_sign_in(account, session, revision) -> bool:
+    """Whether the sign-in kept now is this one, on or off: for words it wrote before, which ask nothing more of it."""
+    try:
+        if plan := sign_in.connection.codex(off_too=True):
+            return (plan["identity"], plan["session"]) == (account, session)
+        now, kept = sign_in.connection._selected(sign_in.connection._read(), off_too=True)
+        return (now, kept["session"], kept.get("revision", "")) == (account, session, revision)
+    except (sign_in.SignInError, OSError, ValueError, KeyError):
+        return False
+
+
 def standing(error) -> bool:
     """Whether a mind refused for good what nobody sits at (require: no attended turn), not just this time: a later request goes
     no better. One that a stand-in was asked after may."""

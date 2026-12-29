@@ -9,7 +9,7 @@ import { lightCanvas, useStill } from './light-canvas';
 const FLOW = `#version 300 es
 precision highp float;
 precision highp int;
-uniform float time, density, compact;
+uniform float time, density;
 uniform vec2 size;
 uniform vec3 hand;
 out vec4 light;
@@ -84,7 +84,7 @@ void main() {
   float y=(center+twist+eddy+drift*(1.+sin(6.28*seed+t*.62)))*(1.+.14*z);
   y*=1.-.40*smoothstep(.58,1.,x);
   float level=mix(85.,110.,smoothstep(200.,510.,width));
-  float centerline=mix(min(level,size.y*.45)-.14*x*height, size.y*.5,compact);
+  float centerline=min(level,size.y*.45)-.14*x*height;
   float Y=(centerline+y*height)/size.y;
   vec2 pos=vec2(X,Y);
   vec2 delta=(pos-hand.xy)*size/vec2(139.,96.);
@@ -104,7 +104,7 @@ void main() {
   float lightness=(.31+.58*focus+.76*fold+1.25*flash+.24*glint+touch*.84);
   float margin=abs(.5-pos.x)*size.x;
   float clear=smoothstep(min(61.,width*.50),min(185.,width*.78),margin);
-  clear*=1.-(1.-compact)*smoothstep(.6,.80,Y)*(1.-smoothstep(130.,245.,margin));
+  clear*=1.-smoothstep(.6,.80,Y)*(1.-smoothstep(130.,245.,margin));
   float envelope=clear*(.27+.73*smoothstep(-.05,.32,x));
   float radius=1.24+.66*tilt+.35*focus+1.55*diffuse+hot*(1.1+1.85*glint);
   float alpha=(.151+.12*core+.54*hot)*lightness/(1.+diffuse*1.86);
@@ -148,15 +148,7 @@ void main(){
 }
 `;
 
-export function Filaments({
-  dark: override,
-  compact = false,
-  phase = 0,
-}: {
-  dark?: boolean;
-  compact?: boolean;
-  phase?: number;
-}) {
+export function Filaments({ dark: override, phase = 0 }: { dark?: boolean; phase?: number }) {
   const { resolvedTheme } = useTheme();
   const dark = override ?? resolvedTheme === 'dark';
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -177,16 +169,15 @@ export function Filaments({
         gl.enable(gl.BLEND);
         gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         gl.uniform1f(at('dark'), Number(dark));
-        gl.uniform1f(at('compact'), Number(compact));
         let count = 0;
         return {
           resize(w, h) {
-            count = Math.min(52000, w * (compact ? 11 : 21));
+            count = Math.min(52000, w * 21);
             gl.uniform2f(size, w, h);
             gl.uniform1f(density, c.width / w);
           },
           draw(dt, x, y, near) {
-            elapsed.current += dt * (compact ? 0.67 : 1);
+            elapsed.current += dt;
             gl.clear(gl.COLOR_BUFFER_BIT);
             gl.uniform3f(hand, x, y, near);
             gl.uniform1f(time, (still ? 1.8 : elapsed.current) + phase);
@@ -194,8 +185,8 @@ export function Filaments({
           },
         };
       },
-      { still, compact }
+      { still }
     );
-  }, [dark, phase, compact, still]);
+  }, [dark, phase, still]);
   return <canvas className="flux" ref={canvas} aria-hidden="true" />;
 }
