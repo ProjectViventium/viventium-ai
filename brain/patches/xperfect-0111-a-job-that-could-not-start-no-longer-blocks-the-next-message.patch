@@ -1,0 +1,352 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+index 4b26cc1..663b19a 100644
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -34,6 +34,10 @@ class CoordinatorConflict(ValueError):
+         self.code = code
+ 
+ 
++class CoordinatorRunEnded(CoordinatorConflict):
++    """Its goal was stopped, or a newer run has it. This attempt never began and has no result of its own."""
++
++
+ class CoordinatorScopeError(PermissionError):
+     pass
+ 
+@@ -1724,7 +1728,8 @@ class CoordinatorService:
+                 raise CoordinatorConflict("Control targets a stale or unrelated run")
+             words = control.message.strip()
+             context = build_workspace_continuation_context(previous_run=source, continuation_goal=words)
+-            instruction = words if control.action == "queue" else continuation_instruction(
++            # A run that never began left nothing to follow, so its replacement needs its instruction too.
++            instruction = words if control.action == "queue" and source.get("started_at") else continuation_instruction(
+                 previous_run=source, continuation_context=context)
+             try:
+                 run = self.service.assign_run(
+@@ -3219,13 +3224,14 @@ def guard_coordinator_run(conn: Any, run_id: str) -> None:
+     """
+     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='coordinator_goals'").fetchone():
+         return
+-    stopped = conn.execute("""SELECT 1 FROM coordinator_goals g JOIN delegations d
++    stopped = conn.execute("""SELECT g.intent_state FROM coordinator_goals g JOIN delegations d
+         ON d.idempotency_key=g.conversation_id || ':' || g.goal_id
+         JOIN coordinator_conversations c ON c.conversation_id=g.conversation_id
+         AND c.tenant_id=d.tenant_id AND c.owner_id=d.owner_id
+         WHERE d.initial_run_id=? AND (g.intent_state='cancelled' OR g.restore_hold=1 OR c.restore_hold=1) LIMIT 1""", (run_id,)).fetchone()
+     if stopped:
+-        raise CoordinatorConflict("Coordinator goal is held or stopped before execution")
++        kind = CoordinatorRunEnded if stopped[0] == "cancelled" else CoordinatorConflict
++        raise kind("Coordinator goal is held or stopped before execution")
+ 
+     # Ordinary assignment has no delegation row. Its existing dispatch receipt and
+     # assignment ID fence the gap before attachment, without another durable ledger.
+@@ -3243,7 +3249,9 @@ def guard_coordinator_run(conn: Any, run_id: str) -> None:
+         reserved = _worker_assignment_run_id(goal["assigned_worker"], goal["conversation_id"], goal["goal_id"]) == run_id
+         if (bound or reserved) and (not bound or goal["intent_state"] == "cancelled"
+                 or goal["restore_hold"] or goal["conversation_restore_hold"]):
+-            raise CoordinatorConflict("Coordinator goal is unattached, held or stopped before execution")
++            ended = goal["intent_state"] == "cancelled" or not bound and goal["run_id"]
++            kind = CoordinatorRunEnded if ended else CoordinatorConflict
++            raise kind("Coordinator goal is unattached, held or stopped before execution")
+ 
+ 
+ def coordinator_dispatch_origin(conn: Any, tenant: str, owner: str, origin_ref: str) -> dict | None:
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index 871aa80..7c3df48 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -20,6 +20,7 @@ import stat
+ import time
+ import uuid
+ from .spend_admission import AdmissionPolicyHold
++from .coordinator import CoordinatorConflict, CoordinatorRunEnded
+ from dataclasses import dataclass
+ from concurrent.futures import ThreadPoolExecutor
+ from contextlib import contextmanager, nullcontext
+@@ -6444,7 +6445,9 @@ class WorkersProjectsService:
+         consume_retry_budget = failure_class not in indefinite_wait_classes
+         if consume_retry_budget and attempts > max_attempts:
+             message = (
+-                "This work could not finish. You can retry it."
++                "This job could not start. You can try again."
++                if failure_class == "service_startup_fenced" and run.get("state") == "admitted"
++                else "This work could not finish. You can retry it."
+             )
+             exhausted_fields = {
+                 **failure_fields,
+@@ -16025,11 +16028,20 @@ class WorkersProjectsService:
+                                 "The runtime cannot publish an exact startup identity.",
+                                 termination_confirmed=True,
+                             )
+-                        invocation = self.store.mark_run_runtime_invoked(
+-                            str(run["run_id"]),
+-                            lease_id=str(lease.get("lease_id") or ""),
+-                            executor_id=self._executor_id,
+-                        )
++                        try:
++                            invocation = self.store.mark_run_runtime_invoked(
++                                str(run["run_id"]),
++                                lease_id=str(lease.get("lease_id") or ""),
++                                executor_id=self._executor_id,
++                            )
++                        except (AdmissionPolicyHold, CoordinatorConflict, RunStartupRejectedError):
++                            raise
++                        except Exception as exc:
++                            # No program has been dispatched. Use the same bounded retry
++                            # as a lost reservation, including its check for Stop.
++                            raise RunStartupRejectedError(
++                                "This job could not start.", termination_confirmed=True
++                            ) from exc
+                         if invocation is None:
+                             raise RunStartupRejectedError(
+                                 "The run lost its exact live lease before runtime dispatch.",
+@@ -16192,9 +16204,13 @@ class WorkersProjectsService:
+                         "GlassHive safely stopped a startup attempt that lost durable ownership."
+                     )
+                     with self._start_taken_up_again(worker_id, str(run["run_id"])):
++                        current = self.store.get_run(str(run["run_id"]))
++                        if (not current or current["state"] not in {"admitted", "running"}
++                                or current["active_attempt_id"] != terminal_generation.get("expected_attempt_id")):
++                            return
+                         self._requeue_retryable_run(
+                             self.store.get_worker(worker_id) or worker,
+-                            self.store.get_run(str(run["run_id"])) or run,
++                            current,
+                             retry_error,
+                             failure_fields={
+                                 "failure_class": "service_startup_fenced",
+@@ -16486,36 +16502,43 @@ class WorkersProjectsService:
+                 except Exception as exc:
+                     if not self._processor_is_current(worker_id, generation):
+                         return
+-                    failure_fields = classify_runtime_error(
+-                        exc,
+-                        runtime_name=str(worker.get("profile") or worker.get("runtime") or "worker"),
+-                    ).as_store_fields()
+-                    self._record_provider_route_failure(
+-                        worker, run, failure_fields, exc
+-                    )
++                    # A follow-up or Stop can take the goal between admission and invocation. That attempt
++                    # is replaced or stopped like a queued one, and the next message runs.
++                    final_state = "cancelled" if isinstance(exc, CoordinatorRunEnded) else "failed"
++                    failure_fields = {}
++                    if final_state == "failed":
++                        failure_fields = classify_runtime_error(
++                            exc,
++                            runtime_name=str(worker.get("profile") or worker.get("runtime") or "worker"),
++                        ).as_store_fields()
++                        self._record_provider_route_failure(
++                            worker, run, failure_fields, exc
++                        )
++                        if run["state"] == "admitted":
++                            failure_fields["failure_user_message"] = "This job could not start."
+                     finalized_run = self._finalize_run_if_state(
+                         run["run_id"],
+-                        "running",
+-                        "failed",
++                        "admitted" if run["state"] == "admitted" else "running",
++                        final_state,
+                         error_text=str(exc),
+                         **terminal_generation,
+                         **failure_fields,
+                     )
+                     if not finalized_run:
+-                        self._record_late_processor_terminal_ignored(worker, run, "failed")
++                        self._record_late_processor_terminal_ignored(worker, run, final_state)
+                         continue
+-                    self.store.finalize_schedule_for_run(run["run_id"], state="failed", last_error=str(exc))
+-                    self.store.update_worker_state(worker_id, "ready", last_error=str(exc))
+-                    self.store.add_event(worker["project_id"], worker_id, run["run_id"], "run.failed", str(exc))
++                    self.store.finalize_schedule_for_run(run["run_id"], state=final_state, last_error=str(exc))
++                    self.store.update_worker_state(worker_id, "ready", last_error=str(exc) if failure_fields else "")
++                    self.store.add_event(worker["project_id"], worker_id, run["run_id"], f"run.{final_state}", str(exc))
+                     failed_run = {
+                         **run,
+                         **finalized_run,
+-                        "state": "failed",
++                        "state": final_state,
+                         "error_text": str(exc),
+                         **failure_fields,
+                     }
+                     failure_message = runtime_failure_callback_message(failure_fields, str(exc))
+-                    self._emit_callback(worker, "run.failed", run=failed_run, message=failure_message)
++                    self._emit_callback(worker, f"run.{final_state}", run=failed_run, message=failure_message)
+                     self._wake_host_capacity_waiters(
+                         self.store.get_worker(worker_id) or worker
+                     )
+diff --git a/runtime_phase1/tests/test_admitted_run.py b/runtime_phase1/tests/test_admitted_run.py
+new file mode 100644
+index 0000000..fa1d92c
+--- /dev/null
++++ b/runtime_phase1/tests/test_admitted_run.py
+@@ -0,0 +1,170 @@
++"""A failure at the last check before launch must not leave the Worker busy forever."""
++import pytest
++
++from test_coordinator import Provider
++from test_unconfirmed_run_start import started, TAKEN_UP_AGAIN
++from workers_projects_runtime.coordinator import (
++    Control, CoordinatorConfig, CoordinatorConflict, CoordinatorScope, CoordinatorService, Dispatch, Goal,
++)
++from workers_projects_runtime.openclaw_runtime import RuntimeErrorBase
++
++
++@pytest.mark.parametrize("started", ["mission"], indirect=True)
++@pytest.mark.parametrize("action", ["message", "queue"])
++def test_followup_during_admission_carries_both_instructions_once(started, monkeypatch, tmp_path, action):
++    service, store, worker = started.service, started.store, started.worker
++    core = CoordinatorService(store, service, Provider())
++    service.coordinator = core
++    received = tmp_path / "received"
++    program = tmp_path / "program.py"
++    with program.open("a") as script:
++        script.write(f"import sys\nopen({str(received)!r}, 'w').write(sys.stdin.read())\n")
++    monkeypatch.setattr(started.runtime, "_command_stdin_text", lambda worker, text, info: text)
++    scope = CoordinatorScope(project_id=worker["project_id"])
++    config = CoordinatorConfig(model="exact-native-model", effort="high", scope=scope)
++    cid = core.create("local", "owner-a", config)["conversation_id"]
++    owner = ("local", "owner-a", cid)
++    core.accept_turn(*owner, "turn", "Make a list", [Goal(id="list", text="Make a list")])
++    admit = store.admit_claimed_run
++    invoke = store.mark_run_runtime_invoked
++    followups, conflicts = [], []
++
++    def message(run_id, **lease):
++        admitted = admit(run_id, **lease)
++        if not followups:
++            control = Control(action=action, run_id=run_id, idempotency_key="more", message="Sort by size")
++            followups.append(core.control(*owner, "list", control)["run_id"])
++        return admitted
++
++    def observe(run_id, **lease):
++        try:
++            return invoke(run_id, **lease)
++        except CoordinatorConflict as error:
++            conflicts.append((run_id, str(error)))
++            raise
++
++    monkeypatch.setattr(store, "admit_claimed_run", message)
++    monkeypatch.setattr(store, "mark_run_runtime_invoked", observe)
++    command = Dispatch(goal_id="list", worker_id=worker["worker_id"], instruction="Make a list")
++    original = core.dispatch(*owner, command)["run_id"]
++    started.run_id = original
++    first = started.until("cancelled", seconds=4)
++    assert conflicts == [(original, "Coordinator goal is unattached, held or stopped before execution")]
++    assert (first["state"], first["acted"]) == ("cancelled", 0), first
++    assert not store.get_run(original)["runtime_invoked_at"]
++    (started.run_id,) = followups
++    second = started.until("completed")
++    assert (second["state"], second["acted"]) == ("completed", 1), second
++    assert core.goal_snapshot(*owner, "list")["state"] == "completed"
++    instruction = received.read_text()
++    assert "Make a list" in instruction and "Sort by size" in instruction
++    events = [event["event_type"] for event in store.list_events(worker["worker_id"])]
++    assert "run.failed" not in events and "run.late_completion_ignored" not in events
++    with store._connect() as conn:  # The coordinator hears of the run that did the work, never of the one it replaced.
++        told = [row[0] for row in conn.execute(
++            "SELECT identity FROM coordinator_events WHERE conversation_id=? AND kind='result_available'", (cid,))]
++    assert told == followups
++
++
++@pytest.mark.parametrize("started", ["mission"], indirect=True)
++def test_stop_during_admission_ends_as_stopped(started, monkeypatch):
++    service, store, worker = started.service, started.store, started.worker
++    core = CoordinatorService(store, service, Provider())
++    service.coordinator = core
++    config = CoordinatorConfig(model="exact-native-model", effort="high", scope=CoordinatorScope(project_id=worker["project_id"]))
++    cid = core.create("local", "owner-a", config)["conversation_id"]
++    owner = ("local", "owner-a", cid)
++    core.accept_turn(*owner, "turn", "Make a list", [Goal(id="list", text="Make a list")])
++    admit = store.admit_claimed_run
++
++    def stop(run_id, **lease):
++        admitted = admit(run_id, **lease)
++        with store._connect() as conn:  # What Stop writes first, before it reaches the run.
++            conn.execute("UPDATE coordinator_goals SET intent_state='cancelled' WHERE conversation_id=?", (cid,))
++        return admitted
++
++    monkeypatch.setattr(store, "admit_claimed_run", stop)
++    started.run_id = core.dispatch(*owner, Dispatch(goal_id="list", worker_id=worker["worker_id"], instruction="Make a list"))["run_id"]
++    now = started.until("cancelled", seconds=4)
++    assert (now["state"], now["acted"], now["starts"]) == ("cancelled", 0, ["cancelled"]), now
++    assert store.get_worker(worker["worker_id"])["state"] == "ready"
++    assert not any(event["event_type"] == "run.failed" for event in store.list_events(worker["worker_id"]))
++
++
++def test_a_conflict_without_a_followup_reports_that_the_job_never_started(started, monkeypatch):
++    def refuse(*args, **kwargs):
++        raise CoordinatorConflict("synthetic conflict")
++
++    monkeypatch.setattr(started.store, "mark_run_runtime_invoked", refuse)
++    run = started.run()
++    now = started.until("failed")
++    assert (now["state"], now["acted"], now["starts"]) == ("failed", 0, ["failed"])
++    assert "could not start" in started.store.get_run(run)["failure_user_message"]
++
++
++@pytest.mark.parametrize("error", [ValueError, RuntimeErrorBase])
++def test_a_failure_before_invocation_retries_only_the_unstarted_attempt(started, monkeypatch, error):
++    invoke = started.store.mark_run_runtime_invoked
++    attempts = []
++
++    def interrupt(run_id, **lease):
++        attempts.append(run_id)
++        if len(attempts) == 1:
++            raise error("synthetic interruption")
++        return invoke(run_id, **lease)
++
++    monkeypatch.setattr(started.store, "mark_run_runtime_invoked", interrupt)
++    run = started.run()
++    assert started.until("completed", seconds=5) == TAKEN_UP_AGAIN
++    assert attempts == [run, run]
++
++
++def test_a_persistent_failure_before_invocation_reports_failure_once(started, monkeypatch):
++    def interrupt(*args, **kwargs):
++        raise ValueError("synthetic interruption")
++
++    monkeypatch.setattr(started.store, "mark_run_runtime_invoked", interrupt)
++    run = started.run()
++    now = started.until("failed", seconds=8)
++    assert (now["state"], now["held"], now["acted"], len(now["starts"])) == ("failed", None, 0, 4), now
++    assert "could not start" in started.store.get_run(run)["failure_user_message"]
++    events = [event["event_type"] for event in started.store.list_events(started.worker["worker_id"])]
++    assert events.count("run.failed") == 1 and "run.late_completion_ignored" not in events
++
++
++def test_stop_during_cleanup_wins_over_a_failed_start(started, monkeypatch):
++    service = started.service
++    release = service._revoke_run_local_capability_grant
++    stopped = []
++
++    def interrupt(*args, **kwargs):
++        raise ValueError("synthetic interruption")
++
++    def stop(worker, *, run_id):
++        release(worker, run_id=run_id)
++        service.cancel_run(worker["worker_id"], run_id)
++        stopped.append(run_id)
++
++    monkeypatch.setattr(started.store, "mark_run_runtime_invoked", interrupt)
++    monkeypatch.setattr(service, "_revoke_run_local_capability_grant", stop)
++    run = started.run()
++    assert started.until("cancelled", seconds=5)["state"] == "cancelled"
++    service.shutdown()
++    assert stopped == [run]
++    assert started.now()["acted"] == 0 and started.now()["starts"] == ["cancelled"]
++    assert not any(event["event_type"] in {"run.failed", "run.requeued"}
++                   for event in started.store.list_events(started.worker["worker_id"]))
++
++
++def test_an_error_after_the_program_acted_is_never_retried(started, monkeypatch):
++    run_task = started.runtime.run_task
++
++    def after(*args, **kwargs):
++        run_task(*args, **kwargs)
++        raise ValueError("synthetic interruption")
++
++    monkeypatch.setattr(started.runtime, "run_task", after)
++    run = started.run()
++    now = started.until("failed")
++    assert (now["state"], now["acted"], now["starts"]) == ("failed", 1, ["failed"])
++    assert started.store.get_run(run)["runtime_invoked_at"]

@@ -317,8 +317,12 @@ def receive(partial, url, spec, *, resume=True, keep=ROOM):
     ASKED = urllib.parse.urlsplit(url).hostname
     offset = partial.stat().st_size if resume and partial.exists() else 0
     request = urllib.request.Request(url, headers={"Range": f"bytes={offset}-"} if offset else {})
+    started = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
+            with contextlib.suppress(ImportError):
+                from core import facts
+                facts.reached(url, started, headers=getattr(response, "headers", None))
             if response.status == 206:
                 if not response.headers.get("Content-Range", "").startswith(f"bytes {offset}-"):
                     raise Unverified("The server returned the wrong download range")
@@ -357,11 +361,19 @@ def receive(partial, url, spec, *, resume=True, keep=ROOM):
             if getattr(response, "length", None):  # An early EOF can look like success on a sized read.
                 raise TransferCut("Download interrupted")
     except urllib.error.HTTPError as error:
+        with contextlib.suppress(ImportError):
+            from core import facts
+            facts.reached(url, started, headers=error.headers, error=error)
         if offset and error.code in (400, 412, 416):
             partial.unlink(missing_ok=True)
         elif error.code not in RETRY_HTTP or (error.headers and error.headers.get("Retry-After")):
             raise
         raise RetryDownload(f"Download interrupted (HTTP {error.code})") from error
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        with contextlib.suppress(ImportError):
+            from core import facts
+            facts.reached(url, started, error=error)
+        raise
     finally:
         # urllib records the next request before connecting, even when that connection never answers.
         if redirects := getattr(request, "redirect_dict", None):

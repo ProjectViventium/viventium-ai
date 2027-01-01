@@ -532,8 +532,10 @@ def _tool_says(tool: str, args: list, env: dict, *, timeout: int = 20) -> subpro
 
 
 def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool:
-    spec, waiting = catalog.SIGN_INS[name], signing_in(name)
+    spec = catalog.SIGN_INS[name]
     with _cache_lock:
+        pressed = _kept(_signing()).get(name)
+        waiting = not (OFFLINE or BENCH) and time.time() - float(pressed or 0) < SIGNING_FOR
         known = _kept(_sign_ins())
     # The setup window looks every two seconds: a sign-in made in another app must not wait a minute, and a slow tool
     # must not hold up finding another account (its rows are asked side by side: service.setup_accounts). Nor must a
@@ -593,7 +595,7 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
                 found.program_again(next((h for h, plan in found.PLANS.items() if plan == name), ""))
     if unavailable and name in known:  # (no answer this time: the last one stands, only not fresh; readers that trust a
         ok, plan = known[name]["ok"], known[name].get("plan", "")  # minute never read a slow tool as signed out)
-    with _cache_lock:
+    with _cache_lock, locked("settings-signing-in"):
         known = _kept(_sign_ins())
         known[name] = {"ok": ok, "t": time.time(), **({"plan": plan} if plan else {})}
         if unavailable:
@@ -605,9 +607,16 @@ def _signed_in(name: str, *, setup: bool = False, patient: bool = False) -> bool
         private_write(_sign_ins(), json.dumps(known))
         stamps = _kept(_signing())  # (as it is now: one pressed while this look ran is under way, and this look says nothing of it)
         begun = float(stamps.get(name) or 0)
-        if name in stamps and (ok and waiting or not unavailable and time.time() - begun >= SIGNING_FOR):  # (signed in, or its time is over)
-            del stamps[name]
+        if begun > 0 and stamps[name] == pressed and (ok and waiting or not unavailable and time.time() - begun >= SIGNING_FOR):  # (signed in, or its time is over)
+            if name == "claude":  # (its login may still be open in the browser: signed in already, or approved late. Only
+                stamps[name] = -begun  # Cancel, a newer press or its own time ends it: claude_sign_in)
+            else:
+                del stamps[name]
             private_write(_signing(), json.dumps(stamps))
+            if ok and waiting and not unavailable and os.environ.get("VX_RUNTIME") == "live":
+                from core import doctor
+                with contextlib.suppress(OSError):
+                    doctor.retry_check({"claude": "claude-code", "codex": "codex-cli", "grok": "grok_mind"}.get(name, ""), new=True)
             if not unavailable:
                 facts.fact("signin", who=name, by="settings", how="connected" if ok else "not_connected", s=round(time.time() - begun, 1))
     return ok and (not chat or eligible is not False)
@@ -729,6 +738,14 @@ def _emails_said() -> Path:  # (tests: the address each sign-in's own tool would
 def _identity(name: str, account_id: str, key: str) -> dict:
     cache = _identities()
     known = _kept(cache)
+    # The window reads the opening sign-in before the active setup check.
+    if not account_id and key in known:
+        opened = float(os.environ.get("VX_SETUP_OPENED") or 0)
+        for marker in ("mind-answer", ".first-conversation-pending"):
+            with contextlib.suppress(FileNotFoundError):
+                if known[key]["t"] <= max(opened, (LOGS / marker).stat().st_mtime):
+                    del known[key]
+                    break
     if key in known and time.time() - known[key]["t"] < 60 and (known[key].get("who") or key != "codex:own"):
         # (Codex's own is a file read at no cost: one signed in this minute is named at once)
         return {"who": str(known[key].get("who") or ""), "email": str(known[key].get("email") or "")}
@@ -739,6 +756,20 @@ def _identity(name: str, account_id: str, key: str) -> dict:
         known[key] = {"who": who, "email": email, "t": time.time()}
         private_write(cache, json.dumps(known))
     return {"who": who, "email": email}
+
+
+def keep_brought(name: str, account_id: str, found: set, complete: bool) -> None:
+    """What an account itself brings to jobs (its connections, by name), as its program just told a job, and whose it is."""
+    who, names = signed_in_as(name, account_id), found if complete else found | set(brought(name, account_id))
+    file = store.state_file().with_name("settings-brought.json")
+    with _cache_lock:
+        private_write(file, json.dumps({**_kept(file), f"{name}:{account_id}": {"who": who, "names": sorted(names, key=str.casefold)}}))
+
+
+def brought(name: str, account_id: str) -> list[str]:
+    """Those names, for the page: none until a job has asked, nor once another person is signed in there."""
+    row = _kept(store.state_file().with_name("settings-brought.json")).get(f"{name}:{account_id}")
+    return row["names"] if row and row["who"] and row["who"] == signed_in_as(name, account_id) else []
 
 
 def account_home(account_id: str) -> Path | None:
@@ -994,7 +1025,7 @@ def _chatgpt_status() -> dict:
         status, registrations = {"state": "unavailable"}, []
     health = status["state"]
     if health == "connected":
-        found = _plan_state(sign_in.NEEDS)
+        found = _plan_state(f"signin:{sign_in.NEEDS}@{account}" if (account := status.get("account")) else sign_in.NEEDS)
         status["state"] = {"down": "unavailable", "sign_in": "sign_in", "refused": "refused"}.get(found, health)
     # Reconnect starts from the registration in use, or from a new one ("Use another account") once that one was revoked
     # or its sign-in refused: its old registration can be refused for good (sent again after a revocation,
@@ -1032,7 +1063,7 @@ def chatgpt_check(turning_on: bool = False) -> str:
     return ""
 
 
-def connect_chatgpt(account: str | None) -> str:
+def connect_chatgpt(account: str | None, *, jobs: bool = False) -> str:
     from core import chatgpt_sign_in
 
     if OFFLINE:
@@ -1045,7 +1076,10 @@ def connect_chatgpt(account: str | None) -> str:
         env["VX_SIWC_CONSENT_FILE"] = path
     failed = "ChatGPT sign-in could not start."
     try:
-        helper = subprocess.Popen([sys.executable, "-m", "settings", "chatgpt-connect", account or ""],
+        with contextlib.suppress(OSError):
+            (LOGS / ".jobs-ready").unlink(missing_ok=True)
+        command = [sys.executable, "-m", "settings", "chatgpt-connect", account or ""]
+        helper = subprocess.Popen(command + (["jobs"] if jobs else []),
                                   cwd=CODE, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL)
         for _ in range(30):
@@ -1062,14 +1096,25 @@ def connect_chatgpt(account: str | None) -> str:
     return failed
 
 
-def finish_chatgpt(account: str) -> bool:
+def finish_chatgpt(account: str, *, jobs: bool = False) -> bool:
     from core import accounts, chatgpt_sign_in as sign_in
     from settings import service
 
-    if service.settings_connect(sign_in.NEEDS, lambda: sign_in.browser_login(
-            account or None, consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") if BENCH else None)) != "connected":
+    ready = LOGS / ".jobs-ready"
+    def approved():  # (at the approval itself: the page may be back, and ask for the next one, before the models are read)
+        with contextlib.suppress(OSError):
+            private_write(ready, json.dumps({"wall": time.time(), "up": time.monotonic()}))
+    made = []
+    if service.settings_connect(sign_in.NEEDS, lambda: made.append(sign_in.browser_login(
+            account or None, consent_file=os.environ.get("VX_SIWC_CONSENT_FILE") if BENCH else None,
+            **({"then": approved} if jobs else {})))) != "connected":
+        if jobs:
+            with contextlib.suppress(OSError):
+                ready.unlink(missing_ok=True)
         return False
     accounts.up(sign_in.NEEDS)
+    with contextlib.suppress(OSError, sign_in.SignInError):  # (it cannot be told whose it is: out, as it was)
+        service.signed_in_again("codex", lambda: sign_in.connection.is_the_macs(made[0]))
     return True
 
 
@@ -1089,6 +1134,13 @@ def sign_out(name: str) -> None:
 
 def cancel_sign_in(name: str) -> None:
     """End a sign-in of Light's own that waits for you: nothing is kept from it."""
+    if name == "claude":
+        with _cache_lock, locked("settings-signing-in"):
+            stamps = _kept(_signing())
+            if stamps.pop(name, None) is not None:
+                private_write(_signing(), json.dumps(stamps))
+        recheck(name)
+        return
     if name not in catalog.OWN_SIGN_INS:
         return
     if name == "chatgpt_mind":
@@ -1179,17 +1231,52 @@ def sign_in(name: str) -> str:
     if not install.tool_ready(name):
         return f"Install {install.name(name)} first."
     if not OFFLINE:
-        # (a program that cannot say later whether it is signed in: a quiet helper waits for how its login ends)
-        login = ([sys.executable, "-m", "settings", "worker-sign-in", name] if name in _untold()
-                 else [install.tool_path(name), *spec["login"][1:]])
-        subprocess.Popen(login, cwd=CODE if name in _untold() else ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         env={**clean_env(), **{k: os.environ[k] for k in ("VX_STATE",) if os.environ.get(k)}},
-                         stderr=subprocess.DEVNULL)
-        with _cache_lock:  # (under way: asked again at every look until it is signed in, SIGNING_FOR at most)
-            private_write(_signing(), json.dumps({**_kept(_signing()), name: time.time()}))
+        # Its own login lives beyond this request. Only its parent can stop it, and only for this press.
+        began = time.time()
+        with _cache_lock, locked("settings-signing-in"):
+            private_write(_signing(), json.dumps({**_kept(_signing()), name: began}))
+        if name == "claude":
+            login = [sys.executable, "-m", "settings", "claude-sign-in", str(began)]
+        elif name in _untold():
+            login = [sys.executable, "-m", "settings", "worker-sign-in", name]
+        else:
+            login = [install.tool_path(name), *spec["login"][1:]]
+        try:
+            subprocess.Popen(login, cwd=CODE if login[0] == sys.executable else ROOT, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, env=clean_env(), stderr=subprocess.DEVNULL)
+        except OSError:
+            with _cache_lock, locked("settings-signing-in"):
+                stamps = _kept(_signing())
+                if stamps.get(name) == began:
+                    del stamps[name]
+                    private_write(_signing(), json.dumps(stamps))
+            raise
         recheck(name)
         facts.fact("signin", who=name, by="settings", how="begun")
     return ""
+
+
+def claude_sign_in(began: float) -> bool:
+    """Cancel or a new press withdraws this stamp; a look that has its answer only turns it (_signed_in). Never signal a
+    process by a number saved on disk."""
+    def current():
+        return _kept(_signing()).get("claude") in (began, -began) and time.time() - began < LOGIN_FOR
+
+    if not current():
+        return False
+    with subprocess.Popen([install.tool_path("claude"), *catalog.SIGN_INS["claude"]["login"][1:]], cwd=ROOT,
+                          env=clean_env(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as login:
+        while current():
+            try:
+                return login.wait(timeout=0.25) == 0
+            except subprocess.TimeoutExpired:
+                pass
+        login.terminate()
+        try:
+            login.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            login.kill()
+        return False
 
 
 def _untold() -> dict[str, str]:
@@ -1210,7 +1297,7 @@ def worker_sign_in_done(name: str) -> bool:
     facts.fact("signin", who=name, by="settings", how="connected" if ok else "not_connected")
     if ok:
         accounts.up(_untold()[name], alone=True)
-    with _cache_lock:  # (nothing is under way any more)
+    with _cache_lock, locked("settings-signing-in"):  # (nothing is under way any more)
         private_write(_signing(), json.dumps({k: v for k, v in _kept(_signing()).items() if k != name}))
     return ok
 
@@ -1330,6 +1417,35 @@ def set_system(name: str, on: bool) -> str:
 
 # -- Channels --
 
+def telegram_on(env) -> bool:
+    return env.get("TELEGRAM") != "off"
+
+
+def phone_on(env) -> bool:
+    return bool(env.get("VX_LAN_ORIGIN")) and env.get("VX_PHONE") != "off"
+
+
+def channel_states() -> dict[str, dict]:
+    """The local facts behind Settings > Channels. No network, sign-in check or address lookup on a turn."""
+    from core import telegram_approvals
+
+    # Settings removes a switch's line when it returns to its default. Until the restart, read that
+    # switch from the saved block in place of the running process's old value.
+    asked = _kept(LOGS / "settings-pending.json").get("asked")
+    changed = {name for change in (asked if isinstance(asked, list) else [])
+               if isinstance(change, str) for name in change.split(", ")}
+    chat_changed, phone_changed = "telegram" in changed, bool(changed & {"phone", "phone off"})
+    saved = store.machine_block() if chat_changed or phone_changed else {}
+    on = telegram_on(saved if chat_changed else os.environ)
+    phone = phone_on(saved if phone_changed else os.environ)
+    bot = _kept(LOGS / "telegram-bot.json").get("id")
+    if not bot and on:  # a chat paired before Settings learned the bot's name
+        bot = telegram_approvals.read().get("approval_bot")
+    return {"Telegram": {"on": on, "connected": bool(bot), "paired": bool(bot) and telegram_approvals.paired(bot)},
+            "Web": {"on": web()["on"]},
+            "Phone (iPhone)": {"on": phone, "paired": phone and phone_paired()}}
+
+
 def connect_telegram(value: str, env: dict) -> str:
     """Validate the bot before keeping its token in Keychain. No token in argv or returned errors."""
     if not isinstance(value, str) or not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]{16,300}", value):
@@ -1388,7 +1504,7 @@ def disconnect_telegram(env: dict) -> str:
 def telegram(env: dict) -> dict:
     """Whether a bot is connected, and which. The token stays in the Keychain; only its name and id come back. Off, nothing
     is asked of Telegram (offline stays offline): the name it last had, if any."""
-    info = {"on": env.get("TELEGRAM", "") != "off", "connected": False, "bot": "", "id": ""}
+    info = {"on": telegram_on(env), "connected": False, "bot": "", "id": ""}
     if OFFLINE:
         return info
     item = env.get("TELEGRAM_TOKEN_ITEM") or "viventium-light/telegram_bot_token"

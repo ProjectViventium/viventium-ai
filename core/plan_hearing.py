@@ -27,7 +27,6 @@ from livekit.agents import APIError, APIStatusError
 from livekit.agents import stt as lk
 from livekit.agents.types import DEFAULT_API_CONNECT_OPTIONS, NOT_GIVEN, APIConnectOptions
 from livekit.agents.utils import aio
-from livekit.plugins import openai
 
 from core import accounts, plans
 
@@ -35,9 +34,9 @@ RECORDING = 30.0  # s for the words of a recording at most (a long voice note),
 ANSWER = 6.0  # and s beyond its own length for any one: a sentence in a talk is not waited for half a minute
 LASTED = 30.0  # s a line must have held for a cut to be only a cut: a new one is opened at once
 OFF = 2.0  # s without a frame: their microphone is off, and a line that is closed then was closed for its quiet
-FAINT = 500  # of 32,768: sound below this holds no words
-KEPT = 30.0  # s of sound kept while it waits for its words,
-EARLY = 360.0  # and before her first words: what was said while she was still on her way comes at once, with all the quiet
+FAINT = 500  # of 32,768: when to wait for the microphone to return, never a reason to discard audio
+KEPT = 30.0  # s of quiet kept between sentences
+EARLY = 360.0  # s for a sentence still waiting for words. What was said while she was still on her way comes at once, with all the quiet
 # behind it, and is kept as long as the page keeps it (call/ui/lib/native-call.ts EARS_MS, and START_MS behind a first start)
 
 
@@ -65,11 +64,11 @@ class Hearing(lk.STT):
         super().__init__(capabilities=lk.STTCapabilities(streaming=line, interim_results=line,
                                                          aligned_transcript="word" if line else False))
         self.route, self.plan, self.engine, self.words = route, plans.of(route), engine, words
-        self.language = os.environ.get("STT_LANGUAGE") or "en"
+        self.language = os.environ.get("STT_LANGUAGE", "")
         self.here = None  # this Mac's own hearing, where one is set up
         if os.environ.get("STT_URL"):
-            self.here = openai.STT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1", language=self.language,
-                                   **({"prompt": "Names and words that may come up: " + ", ".join(words) + "."} if words else {}))
+            from speech.factory import local_hearing
+            self.here = local_hearing(words)
         self.vad = None  # a conversation's voice filter, and
         self.tell = lambda words, aloud: None  # how the person is told something in it (listens)
         self.refused = None  # the plan's refusal in this conversation
@@ -100,6 +99,13 @@ class Hearing(lk.STT):
     def failed(self, e: APIError, last_try: bool = True) -> None:
         """The plan does not hear them. Told once: at once where this Mac hears instead or the plan refused, else when
         LiveKit has asked again as often as it does."""
+        if self.route not in ("xai_plan", "xai") and not getattr(e, "not_connected", False):
+            # The streaming adapter for Grok already records its response before translation.
+            from core import facts
+            native = facts.native_error(e)
+            status = facts.amount(getattr(e, "status_code", None), 599)
+            facts.fact("refusal", step="hearing", who=self.route, account="key" if self.route in plans.KEYS else "own",
+                       app=status if status != native.get("http") else None, **native)
         if not e.retryable:
             self.refused = e
             if not getattr(e, "not_connected", False):
@@ -197,7 +203,13 @@ class _Stream(lk.RecognizeStream):
         self._kept.append(frame)
         self._held += frame.duration
         while self._held > self._keeps:
+            if self._held <= EARLY and any(self._kept[0].data):
+                break  # A cut may still require this sentence from its first word.
             self._drop()
+
+    @staticmethod
+    def _quiet(frame) -> bool:
+        return max(frame.data, default=0) < FAINT and min(frame.data, default=0) > -FAINT
 
     def _drop(self) -> None:
         seconds = self._kept.popleft().duration
@@ -206,7 +218,7 @@ class _Stream(lk.RecognizeStream):
     def _nothing_lost(self) -> bool:
         """The line ended while their microphone was off, with no sentence begun, and no words can be in what it was given."""
         return (time.monotonic() - self._came > OFF and not self._input_ch.closed and not self._speaking and
-                all(max(f.data, default=0) < FAINT and min(f.data, default=0) > -FAINT for f in self._kept))
+                all(self._quiet(f) for f in self._kept))
 
     async def _run(self) -> None:
         ears: Hearing = self._stt
@@ -238,9 +250,9 @@ class _Stream(lk.RecognizeStream):
     async def _line(self, grant) -> None:
         ears: Hearing = self._stt
         await self._hear(ears.engine.line(grant, ears.language, ears.words,
-                                          dataclasses.replace(self._conn_options, max_retry=0, timeout=plans.OPEN)), ears.heard)
+                                          dataclasses.replace(self._conn_options, max_retry=0, timeout=plans.OPEN)), ears.heard, ears.plan)
 
-    async def _hear(self, hearer: lk.RecognizeStream, heard=lambda event: None) -> None:
+    async def _hear(self, hearer: lk.RecognizeStream, heard=lambda event: None, plan=None) -> None:
         """One hearer, first for the sound without words yet and then for what comes, until it ends or fails."""
         if self._speaking:  # (words of theirs are out already: what the last hearer began ends here)
             self._pass(lk.SpeechEvent(type=lk.SpeechEventType.END_OF_SPEECH))
@@ -254,30 +266,44 @@ class _Stream(lk.RecognizeStream):
 
         async def give() -> None:
             with contextlib.suppress(RuntimeError):  # (a hearer that failed takes no more sound: said by its events)
+                if plan and first:
+                    await asyncio.to_thread(plans._check_on, plan)
                 for frame in first:
                     hearer.push_frame(frame)
+                checked = 0
                 async for sound in self._input_ch:
+                    if plan:
+                        if not checked:
+                            # Only the sound already here is covered by this check.
+                            checked = 1 + self._input_ch.qsize()
+                            await asyncio.to_thread(plans._check_on, plan)
+                        checked -= 1
                     if isinstance(sound, rtc.AudioFrame):
                         hearer.push_frame(sound)
                     else:
                         hearer.flush()
                 hearer.end_input()
 
+        async def receive() -> None:
+            async for event in hearer:
+                if event.type == lk.SpeechEventType.FINAL_TRANSCRIPT:
+                    heard(event)
+                    end = event.alternatives[0].end_time if event.alternatives else 0
+                    while self._kept and (not end or self._gone + self._kept[0].duration / 2 < end - hearer.start_time_offset):
+                        self._drop()
+                    self._keeps = KEPT
+                self._pass(event)
+
         async with hearer:
-            giving = asyncio.create_task(give())
+            giving, taking = asyncio.create_task(give()), asyncio.create_task(receive())
             try:
-                async for event in hearer:
-                    if event.type == lk.SpeechEventType.FINAL_TRANSCRIPT:
-                        heard(event)
-                        end = event.alternatives[0].end_time if event.alternatives else 0
-                        while self._kept and (not end or self._gone + self._kept[0].duration / 2 < end - hearer.start_time_offset):
-                            self._drop()
-                        if self._held <= KEPT:  # (the early sound is heard: from here on a new line is never sent more)
-                            self._keeps = KEPT
-                    self._pass(event)
+                await asyncio.wait((giving, taking), return_when=asyncio.FIRST_COMPLETED)
+                if giving.done():
+                    giving.result()  # A switch-off closes the remote stream and replays unconfirmed audio here.
+                await taking
             finally:
                 self._input_ch.input_started_at = hearer._input_ch.input_started_at  # (the next hearer's words on one clock)
-                await aio.cancel_and_wait(giving)
+                await aio.cancel_and_wait(giving, taking)
 
     def _pass(self, event: lk.SpeechEvent) -> None:
         if event.type in (lk.SpeechEventType.START_OF_SPEECH, lk.SpeechEventType.END_OF_SPEECH):

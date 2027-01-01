@@ -33,11 +33,12 @@ BEFORE_SIGN_IN = frozenset({'chip', 'memory'})
 # not answer (its sign-in may be what was refused). A new release stopping at the sign-in after one of those is an
 # ordinary failure, tried again.
 PAST_SIGN_IN = frozenset({None, 'held'})
-# Her provider's own word that the account waits (a payment, a limit; vx's mark by its HTTP status). vx asks her mind last,
+# Her provider refused the request, sign-in, payment or allowance (vx's mark by its HTTP status). vx asks her mind last,
 # with every part and her page up: it says nothing of the release, and the one put back would stop there too. A mark that
 # goes on ("backup load": her backup on this Mac failed as well) is no such word: that model runs from the release's parts.
 # (" other" at its end, in a first setup, only says that another account is ready.)
-AT_ITS_LIMIT = frozenset({'mind refused 402', 'mind refused 429'})
+PLAN_REFUSALS = frozenset(f'mind refused {code}' for code in (401, 402, 403, 429))
+REFUSED_REQUEST = ['mind', 'refused', '400']  # (a request its provider will not take: the release's fault, or the account's)
 REBUILD = {'.venv', '__pycache__', '.next', '.next-test', 'node_modules', '.build'}
 # What a release's own build writes into it at these paths: its Workers' programs (the Claude and Codex harnesses), the
 # Grok build, xPerfect's source from its pinned archive, the picture tools' source; Next.js and TypeScript write the
@@ -195,9 +196,16 @@ def notice_path(root: Path) -> Path:
     return root.with_name(root.name + '-update-status.json')
 
 
+MICROPHONE = 'Update waits · Goes in once the microphone is off.'
+
+
 def status(root: Path) -> dict:
-    info = read(notice_path(root), {})
-    return {'version': shown(root), 'reason': info.get('reason', '')}
+    reason = read(notice_path(root), {}).get('reason', '')
+    if reason == MICROPHONE:  # (off by now: the next try, up to two minutes away, need not come before the line goes)
+        from core import live
+        if not any(c.get('ears') for c in live.conversations()):
+            reason = ''
+    return {'version': shown(root), 'reason': reason}
 
 
 def size(root: Path) -> int:
@@ -739,12 +747,14 @@ class Runtime:
                 raise
         self.run(self.root, 'up')
 
-    def start(self, same_as=None, judge=True):
+    def start(self, same_as=None, judge=True, mark_before=None):
         """Release-owned waits and mind_answers are the health gate. A start that stops at the step the old release
         stood at before the switch (`same_as`), or at the person's own step when the old release stood there or before
         it, is no worse than before: a new release is then judged by its parts and page (`judge`). A stop at the
-        person's own step after the old release had passed it (signed in) is SignInLost. One whose mind's account is at
-        its limit has started (AT_ITS_LIMIT), whichever release it is. An old release a rollback put
+        person's own step after the old release had passed it (signed in) is SignInLost. One whose plan refused the
+        request has started (PLAN_REFUSALS), whichever release it is. A new release whose request is refused as such
+        (REFUSED_REQUEST) is put back, unless the old one's was already (`mark_before`, its whole mark): then it is
+        their account's, and every update would be undone, the one that helps too. An old release a rollback put
         back (`judge` false) that stops at the person's own step waits for them there, whatever it stood at before, and
         one whose mind did not answer is up with every part: the rollback ends. Stopped at any other step it did not
         stand at before (0.5.1's "offline" is a download it could not finish), it raises, and the rollback stays
@@ -755,9 +765,11 @@ class Runtime:
             self.up()
         except subprocess.CalledProcessError as error:
             kind, mark = self.blocked(), (self.mark() or '').split()
+            if judge and mark[:3] == REFUSED_REQUEST and (mark_before or '').split()[:3] != REFUSED_REQUEST:
+                raise
             if kind is not None and kind == same_as:
                 pass
-            elif ' '.join(mark).removesuffix(' other') in AT_ITS_LIMIT:
+            elif ' '.join(mark).removesuffix(' other') in PLAN_REFUSALS:
                 pass
             elif not judge and kind == 'mind':
                 pass  # The restored release is up, its page with it: only its mind did not answer, asked last (vx).
@@ -1026,7 +1038,7 @@ class Update:
             self.held('work', 'Update waits · It could not see whether Viventium AI is at work. It tries again by itself.')
             raise
         self.held('work', '' if not busy else
-                  'Update waits · Goes in once the microphone is off.' if 'call' in busy else
+                  MICROPHONE if 'call' in busy else
                   'Update waits · Goes in once this Mac is online.' if 'offline' in busy else
                   'Update waits · Goes in once Viventium AI has finished its work.')
         return busy
@@ -1073,10 +1085,28 @@ class Update:
 
     def log(self, line):
         logs = self.home / 'logs'
-        logs.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with open(logs / 'updates.jsonl', 'a', opener=lambda p, f: os.open(p, f, 0o600)) as out:
-            out.write(json.dumps(line) + '\n')
-            out.flush(); os.fsync(out.fileno())
+        try:
+            logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+            path = logs / 'updates.jsonl'
+            previous = logs / 'updates.jsonl.1'
+            if previous.exists() and time.time() - previous.stat().st_mtime > 14 * 86400:
+                previous.unlink()
+            if path.exists():
+                with path.open('rb') as old:
+                    first = old.readline(65536)
+                try:
+                    row = json.loads(first)
+                    age = time.time() - float(row.get('at') or row.get('started') or 0)
+                except (ValueError, TypeError, AttributeError, RecursionError):
+                    age = 0
+                if age > 7 * 86400 or path.stat().st_size > 262144:
+                    path.replace(previous)
+            with open(path, 'a', opener=lambda p, f: os.open(p, f, 0o600)) as out:
+                out.write(json.dumps(line) + '\n')
+                out.flush()
+                os.fsync(out.fileno())
+        except OSError:
+            pass  # The durable update receipt is separate. A full log must never undo it.
 
     def unanswered(self, home):
         """What this release's start answered about who hears (HEARS) goes with a switch that is taken back, where nothing was
@@ -1395,7 +1425,7 @@ class Update:
                 self.step('exchanged')
                 # (the older install waits in the stage until this one has started: as in apply, the way back is
                 # named only once the switch has ended, so an undo never leaves the build that failed as previous)
-                new.start(same_as=self.record['blocked_before'])
+                new.start(same_as=self.record['blocked_before'], mark_before=self.record['adopt']['mark'])
                 self.step('start')
                 schema(home / 'state', write=True)
                 self.step('health')
@@ -1521,7 +1551,8 @@ class Update:
             self.record = {'from': version(self.root), 'to': target, 'to_release': release, 'staged': str(self.staged),
                            'from_stamp': (self.root / '.vx-release').read_text(),
                            'previous_schema': supported_schema(self.root), 'failures': failures,
-                           'blocked_before': self.runtime.stood_at(), 'started': time.time(),
+                           'blocked_before': self.runtime.stood_at(), 'mark_before': self.runtime.mark(),
+                           'started': time.time(),
                            'plan_hears': (self.home / HEARS).exists()}
             self.runtime.deadline = time.monotonic() + SWITCH_SECONDS
             # One intent protects both directions of the exchange. Data paths are never journalled.
@@ -1539,7 +1570,7 @@ class Update:
                 self.runtime.assert_stopped(self.staged)
                 mutate('exchange', self.root, self.staged)
                 self.step('exchanged')
-                self.runtime.start(same_as=self.record['blocked_before'])
+                self.runtime.start(same_as=self.record['blocked_before'], mark_before=self.record['mark_before'])
                 self.step('start')
                 schema(self.home / 'state', write=True)
                 self.step('health')

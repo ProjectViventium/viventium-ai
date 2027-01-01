@@ -33,6 +33,8 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
+import weakref
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from itertools import islice
@@ -167,6 +169,7 @@ def ledger() -> list[dict]:
     is not a change, raises Unreadable. In a pass (one_pass) it is read once while the file is unchanged: a change
     written meanwhile changes the file and is read."""
     path = ledger_file()
+    _retry_copies(path)
     if _PASS.get() is None:
         return _read_ledger(path)
     try:
@@ -179,9 +182,14 @@ def ledger() -> list[dict]:
     return _once(key, lambda: _read_ledger(path))
 
 
-def _read_ledger(path: Path) -> list[dict]:
+def _read_ledger(path: Path, start: int = 0) -> list[dict]:
     try:
-        raw = path.read_bytes().decode("utf-8")
+        if start:
+            with path.open("rb") as f:
+                f.seek(start)
+                raw = f.read().decode("utf-8")
+        else:
+            raw = path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         return []
     except (OSError, UnicodeDecodeError) as e:
@@ -351,7 +359,7 @@ def record_change(entry: dict, turn: Turn | None = None) -> None:
         raise ValueError("not a whole change")
     line = (json.dumps(entry, ensure_ascii=False) + "\n").encode()
     with change_lock(), state.private_file(ledger_file(), "ab", buffering=0) as f:
-        _read_ledger(ledger_file())  # (read whole first, never from a pass: a broken list stays as it is)
+        before = _read_ledger(ledger_file())  # (read whole first, never from a pass: a broken list stays as it is)
         if turn is not None and not turn.begin():
             raise TooLate("its moment passed before it was written")
         start = os.fstat(f.fileno()).st_size
@@ -370,6 +378,63 @@ def record_change(entry: dict, turn: Turn | None = None) -> None:
             os.fsync(f.fileno())
         except OSError as e:
             raise Unconfirmed(f"the disk did not confirm it ({e.strerror or e})") from e
+        if entry["kind"] == "forget" and not _retire_copies(entry, before):
+            from core.facts import fact
+            fact("forget", outcome="copy_kept")
+            entry["warning"] = "Viventium AI stopped using this, but could not remove every working copy."
+            with contextlib.suppress(OSError):
+                with state.private_file(ledger_file().with_name("forget-pending"), "a") as pending:
+                    pending.write(entry["id"] + "\n")
+
+
+def _retire_copies(entry, before) -> bool:
+    """Retire each reproducible view, including paths given to a job before this change."""
+    from core import memory, state
+    folder = ledger_file().parent
+    done = memory.retire_messages(entry.get("messages", []) + entry.get("rows", []) + entry.get("carry", []))
+
+    def remove(path):
+        nonlocal done
+        try:
+            if path.parent.exists():
+                state.private_dir(path.parent)
+                path.unlink(missing_ok=True)
+        except OSError:
+            done = False
+
+    for name in ("conversation-now.jsonl", "conversation-now-sleep.jsonl", "conversation-now-dreaming.jsonl",
+                 "night/sleep/day.txt", "night/dreaming/day.txt"):
+        remove(folder / name)
+    try:
+        if (folder / "whole").is_dir():
+            from core import relationship
+            previous = in_force(before)
+            for ref in entry.get("messages", []) + entry.get("rows", []):
+                if previous.matches(ref):
+                    path = relationship.whole_path(row_now(ref["row"], changes=previous))
+                    if path.parent == folder / "whole":
+                        remove(path)
+    except OSError:
+        done = False
+    return done
+
+
+@functools.cache
+def _retry_copies(path):
+    """First read after a restart. Only ledger IDs are kept, never text or arbitrary paths."""
+    from core import state
+    pending = path.with_name("forget-pending")
+    with contextlib.suppress(OSError):
+        if pending.exists():
+            with change_lock():
+                with state.private_file(pending, "r") as saved:
+                    ids = set(saved.read().splitlines())
+                rows = _read_ledger(path)
+                for i, entry in enumerate(rows):
+                    if entry["kind"] == "forget" and entry["id"] in ids and _retire_copies(entry, rows[:i]):
+                        ids.remove(entry["id"])
+                if not ids:
+                    pending.unlink(missing_ok=True)
 
 
 def in_force(changes: list[dict] | None = None) -> list[dict]:
@@ -386,6 +451,32 @@ def in_force(changes: list[dict] | None = None) -> list[dict]:
 
 
 _CHANGES: dict = {}
+# The reply making a change still needs the person's exact request for its other steps.
+# Once it ends (or on reopening), the same saved change covers the request and the answer.
+answering = weakref.WeakValueDictionary()
+
+
+def _without_quote(row, text, change, said, hers=True):
+    speech = answering.get(change["request"].get("speech"))
+    if hers and speech is not None and not speech.done():  # (her own reply alone still needs it: never a Worker's copy)
+        return text
+    phrase = words_pattern(change["words"])
+    # A fact stated and immediately taken back can be a whole first sentence of its own.
+    if row == change["request"]["row"]:
+        if (hit := phrase.match(text)) and (end := END_SENTENCE.match(text, hit.end())):
+            text = text[end.end():].lstrip()
+    quote = change["request"].get("quote")
+    # Three characters or less ("7") are also a part of other facts and times: outside the request they stay.
+    if quote and (row == change["request"]["row"] or len(quote) > 3):
+        first = words_pattern(quote)
+        # Said twice in the request, the same words can also tell a new fact ("My locker code is now ..."): then they stay.
+        # Counted in all they said (their edit included): another forget of the same request may already have changed the text.
+        if row != change["request"]["row"] or sum(1 for _ in first.finditer(said)) == 1:
+            # A quote can include the original words or the other way round. Remove the longer match first.
+            if first.search(change["words"]):
+                first, phrase = phrase, first
+            text = first.sub("(forgotten)", text)
+    return phrase.sub("(forgotten)", text)
 
 
 class RowChanges(list):
@@ -393,7 +484,7 @@ class RowChanges(list):
     def __init__(self, changes, record, every=None):
         # A chat edit is a correction to one row only. It must never become standing instructions
         # for unrelated memories. Keep the same record lock, revision, digest and forget handling.
-        super().__init__(c for c in changes if not c.get("edit"))
+        super().__init__(c for c in changes if not c.get("edit") and not c.get("withdrawn"))
         self.record, self.by_row, self.named, self.edits = record, {}, set(), {}
         active = {id(change) for change in changes}
         for change in changes if every is None else every:
@@ -403,8 +494,161 @@ class RowChanges(list):
                 for row in named:
                     if change.get("edit"):
                         self.edits[row] = change
-                    else:
+                    elif not (change.get("words") and self.matches(change.get("request")) and change["request"]["row"] == row
+                              and (change["request"].get("quote") or holds(record[row - 1].get("text") or "", change["words"]))):
                         self.by_row.setdefault(row, []).append(change)
+
+        # The request and its answer can quote a detail beside an unrelated question.
+        # An answer may arrive after other messages. Its turn id survives a restart.
+        for change in changes if every is None else every:
+            ref = change.get("request")
+            if change.get("kind") != "forget" or not self.matches(ref) or not change.get("words"):
+                continue
+            for n in (ref["row"], *self._answers(ref)):
+                text = record[n - 1].get("text") or ""
+                if holds(text, change["words"]) or holds(text, ref.get("quote")):
+                    self.named.add(n)  # (an undone one too: a reopened talk fills its answer in again)
+                    if id(change) in active:
+                        self.by_row.setdefault(n, []).append({**change, "quote": True})
+
+        # An answer can quote the sentence verbatim. Keep its row in the same index so the
+        # conversation, recall, old thoughts and an already open page all see the same change.
+        for n in sorted(self.by_row):
+            source = record[n - 1]
+            if source["role"] != "user" or n >= len(record):
+                continue
+            reply = record[n]
+            if (not reply or reply.get("role") != "assistant"
+                    or reply.get("call_id", "") != source.get("call_id", "")):
+                continue
+            for words, change in self.copies(reply.get("text") or "", reply.get("t"), rows=(n,)):
+                if change not in self.by_row.get(n + 1, []):
+                    self.by_row.setdefault(n + 1, []).append({"kind": "forget", "at": change["at"],
+                                                             "id": change["id"], "copy": words})
+                    self.named.add(n + 1)
+
+    @functools.cached_property
+    def replies(self):
+        by_speech = {}
+        for n, row in enumerate(self.record, 1):
+            if row and row.get("role") == "assistant":
+                # A streamed line's key is the speech id and step, optionally followed by its parent.
+                speech = row.get("answer_to") or (row.get("reply") or "").partition(":")[0].rpartition("_")[0]
+                if speech:
+                    by_speech.setdefault(speech, []).append(n)
+        return by_speech
+
+    def _answers(self, ref):
+        n = ref["row"]
+        call = self.record[n - 1].get("call_id")
+        if speech := ref.get("speech"):
+            for i in self.replies.get(speech, ()):
+                if i > n and self.record[i - 1].get("call_id") == call:
+                    yield i
+            return
+        # Without a reply id, only the group of answers to these messages in this conversation.
+        answered = False
+        for i in range(n, len(self.record)):
+            row = self.record[i]
+            if not row or row.get("call_id") != call:
+                continue
+            if row.get("role") == "user" and answered:
+                break
+            if row.get("role") == "assistant":
+                answered = True
+                yield i + 1
+
+    @functools.cached_property
+    def tool_words(self):
+        """What was taken out, including a correction's old words, and when its copies stopped standing."""
+        out = []
+        for i, change in enumerate(self):
+            if change["kind"] != "forget":
+                continue
+            when = change["at"]
+            if len(quote := (ref := change.get("request") or {}).get("quote") or "") > 3 and self.matches(ref):
+                out.append((when, quote, self.record[ref["row"] - 1]["t"]))  # (this request's own steps, never an earlier look)
+            if words := change.get("words"):
+                out.append((when, words))
+            else:
+                out.extend((when, sentence) for sentence, sources in self.withdrawn.items()
+                           if any(c is change for _, c in sources))
+            for old in self[:i]:
+                if old["kind"] == "correct" and (old.get("passages") or old.get("messages")) and _takes_whole(change, old):
+                    out.extend((when, w) for w in (old.get("words"), old["said"]) if w)
+        return out
+
+    @functools.cached_property
+    def echoes(self):
+        """A quote may appear in another summary of the same conversation. Its summaries must follow the same change and Undo."""
+        refs = {}
+        for n, changes in self.by_row.items():
+            for key in {c["id"] for c in changes if c.get("copy") or c.get("quote")}:
+                refs.setdefault(key, []).append({"row": n, "digest": self.record[n - 1]["digest"]})
+        return refs
+
+    def messages(self, change):
+        named = change.get("messages", [])
+        rows = {m["row"] for m in named}
+        return named + [m for m in self.echoes.get(change["id"], []) if m["row"] not in rows]
+
+    @functools.cached_property
+    def withdrawn(self):
+        """Exact sentences removed from a person's message, keyed by the words, with their source and change.
+        Never expand a word such as a name to every sentence containing that word."""
+        out = {}
+        for n, changes in self.by_row.items():
+            source = self.record[n - 1]
+            if source.get("role") != "user":
+                continue
+            text = self.edits.get(n, {}).get("said", source.get("text") or "")
+            for change in changes:
+                if change["kind"] == "forget" and not change.get("quote"):
+                    left = _drop(text, change.get("words", "")) or ""
+                    for sentence in set(_sentences(text)) - set(_sentences(left)):
+                        out.setdefault(sentence, []).append((n, change))
+        return out
+
+    @functools.cached_property
+    def repeated(self):
+        """An unnumbered copy could belong to another message that still stands."""
+        return {sentence for n, row in enumerate(self.record, 1) if row
+                for sentence in _sentences(row_now(n, changes=self)) if sentence in self.withdrawn}
+
+    def copies(self, text, at, items=(), *, rows=None):
+        sentences = set(_sentences(text))
+        sentences.update(_quoted(text))
+        for sentence in sentences:
+            for n, change in self.withdrawn.get(sentence, ()):
+                if rows is not None and n not in rows:
+                    continue
+                source = self.record[n - 1]
+                numbered = items and source.get("item")
+                if rows is None and items is not None and not numbered and sentence in self.repeated:
+                    continue
+                if numbered:  # Older messages without an id use the copy's date, also for a numbered job.
+                    if source.get("item") not in items:
+                        continue
+                elif at and not (source.get("t") or 0) <= at <= change["at"]:
+                    continue
+                yield sentence, change
+                break
+
+    def copied(self, text, at, items=None):
+        """Read an older copy without a removed sentence. A later repeat and independent numbered requests stand."""
+        if text and any(phrase in text for phrase in self.withdrawn):
+            for sentence, _ in self.copies(text, at, items):
+                text = _without_copy(text, sentence)
+        return text
+
+    @functools.cached_property
+    def forgotten(self) -> set[int]:
+        """Whole or partial, after checking identity and Undo."""
+        return {n for n, edits in self.by_row.items() if any(c["kind"] == "forget" for c in edits)}
+
+    def recording(self, ref: dict, row: int) -> bool:
+        """Even a sentence left out of a transcript remains audible in the original."""
+        return row not in self.forgotten or not str(ref.get("type", "")).startswith(("audio/", "video/"))
 
     @functools.cached_property
     def telegram_files(self):
@@ -423,17 +667,27 @@ def _day(at: float) -> str:
     return dt.datetime.fromtimestamp(at).strftime("%-d %b %Y")
 
 
-@functools.lru_cache(maxsize=256)
+_MARKS = {c: "[" + marks + "]" for marks in ("'‘’", '"“”', "-‐‑‒–—") for c in marks}
+
+
+def _letter(c: str) -> str:
+    # Match both spellings in the original text so without() can still use the offsets.
+    apart = unicodedata.normalize("NFD", c)
+    return _MARKS.get(c, re.escape(c)) if apart == c else f"(?:{c}|{apart})"
+
+
+@functools.lru_cache(maxsize=512)  # A forget can have two patterns, the original and the request.
 def words_pattern(words: str, any_case: bool = True) -> re.Pattern:
     """These exact words, never inside a longer word ("cat" is not in "category"), whatever space stands between them (two
     behind a full stop, a tab, a line's end, the narrow one in "2:00 PM")."""
-    words = words.split()
+    words = unicodedata.normalize("NFC", words).split()
     if not words:
         return re.compile(r"(?!)")  # (nothing said is nowhere)
-    body = r"\s+".join(map(re.escape, words))
-    if re.match(r"\w", words[0][:1]):
+    body = r"\s+".join("".join(map(_letter, word)) for word in words)
+    # Wide letters can touch the next word or a particle without a space.
+    if re.match(r"\w", words[0][:1]) and unicodedata.east_asian_width(words[0][0]) != "W":
         body = r"(?<!\w)" + body
-    if re.match(r"\w", words[-1][-1:]):
+    if re.match(r"\w", words[-1][-1:]) and unicodedata.east_asian_width(words[-1][-1]) != "W":
         body += r"(?!\w)"
     return re.compile(body, re.IGNORECASE if any_case else 0)
 
@@ -445,7 +699,32 @@ def holds(text: str, words: str) -> bool:
 LEAD = re.compile(r"\s*(?:[-*+]\s+(?:\[[ xX]\]\s+)?|\d+[.)]\s+|>\s*|#{1,6}\s+)?")  # (a list mark, a quote, a heading)
 
 
-def without(line: str, words: str) -> str | None:
+END_SENTENCE = re.compile(r"[.!?…]+[\"'”’»)\]]*(?=\s|$)")
+QUOTED = re.compile(r'“([^”]+)”|"([^"]+)"|«([^»]+)»')
+
+
+def _quoted(sentence):
+    return (match[1] or match[2] or match[3] for match in QUOTED.finditer(sentence))
+
+
+
+def _sentences(text: str):
+    for line in text.splitlines():
+        body = LEAD.sub("", line, count=1)
+        start = 0
+        for end in [m.end() for m in END_SENTENCE.finditer(body)] + [len(body)]:
+            if words := " ".join(body[start:end].split()):
+                yield words
+            start = end
+
+
+def _without_copy(text: str, sentence: str) -> str:
+    # An overlapping change may have removed it already. Leave a longer sentence that merely contains it.
+    return "\n".join(line for line in (without(line, sentence, exact=True) for line in text.split("\n"))
+                     if line is not None)
+
+
+def without(line: str, words: str, *, exact: bool = False) -> str | None:
     """The line without the sentences that hold `words` (any case); None when nothing of it is left but its mark."""
     lead = LEAD.match(line).group(0)
     body = line[len(lead):]
@@ -453,11 +732,14 @@ def without(line: str, words: str) -> str | None:
     if not hits:
         return line
     sentences, start = [], 0
-    for end in [m.end() for m in re.finditer(r"[.!?…]+[\"')\]]*(?=\s|$)", body)] + [len(body)]:
+    for end in [m.end() for m in END_SENTENCE.finditer(body)] + [len(body)]:
         if end > start:
             sentences.append((start, end))
             start = end
-    kept = [body[a:b].strip() for a, b in sentences if body[a:b].strip() and not any(h0 < b and h1 > a for h0, h1 in hits)]
+    if exact:
+        kept = [body[a:b].strip() for a, b in sentences if not _same(body[a:b], words) and words not in _quoted(body[a:b])]
+    else:
+        kept = [body[a:b].strip() for a, b in sentences if body[a:b].strip() and not any(h0 < b and h1 > a for h0, h1 in hits)]
     rest = " ".join(kept)
     return lead + rest if rest else None
 
@@ -570,6 +852,20 @@ def line_changes(path: str, lines: list[str], changes: list[dict], first: int | 
             numbers.update(n for n, line in enumerate(lines, 1 if first is None else first) if any(holds(line, w) for w in words))
         for n in numbers:
             by_line.setdefault(n, []).append(change)
+    # Generated views can repeat a sentence verbatim. Never change the source file.
+    if isinstance(changes, RowChanges) and changes.withdrawn and (
+            path == f"Views/{CORE_NAME}" or kind_of(path) == "summary"):
+        rows = _stood(path)[1] if kind_of(path) == "summary" else None
+        if rows:
+            try:
+                if _summary_meta(life() / path).get("edited"):
+                    return by_line  # Their own edit changes only when they name the line.
+            except Unreadable:
+                pass  # A retired summary may still have a known set of source rows.
+        for n, line in enumerate(lines, 1 if first is None else first):
+            for sentence, change in changes.copies(line, None, rows=rows):
+                if change not in by_line.get(n, []):
+                    by_line.setdefault(n, []).append({"kind": "forget", "copy": sentence})
     return by_line
 
 
@@ -639,12 +935,26 @@ def _record_rows(path: Path) -> list[dict | None]:
         return []
     except OSError as e:
         raise Unreadable(f"the conversation record cannot be read ({e.strerror or type(e).__name__})") from e
-    key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
-    if _RECORD.get("path") == str(path) and _RECORD.get("key") == key:
+    from core.relationship import _record_key
+    key = _record_key(st)
+    old = _RECORD.get("key") if _RECORD.get("path") == str(path) else None
+    if old == key:
         return _RECORD["rows"]
-    rows, items = [], {}
+    start, rows, items = 0, [], {}
     try:
-        data = path.read_bytes()
+        with path.open("rb") as f:
+            key = _record_key(os.fstat(f.fileno()))
+            size = key[-1]
+            # Only a growing log with the same ends can extend this snapshot.
+            if old and old[:2] == key[:2] and old[-1] < size:
+                head, tail = _RECORD["head"], _RECORD["tail"]
+                if f.read(len(head)) == head and os.pread(f.fileno(), len(tail), old[-1] - len(tail)) == tail:
+                    start = _RECORD["whole"]
+                    rows, items = _RECORD["rows"].copy(), _RECORD["items"].copy()
+            f.seek(start)
+            data = f.read(size - start)
+            head = _RECORD["head"] if start >= 64 else os.pread(f.fileno(), min(size, 64), 0)
+            tail = os.pread(f.fileno(), min(size, 64), max(0, size - 64))
     except OSError as e:
         raise Unreadable(f"the conversation record cannot be read ({e.strerror or type(e).__name__})") from e
     if data:
@@ -661,7 +971,7 @@ def _record_rows(path: Path) -> list[dict | None]:
                 items[str(rows[-1]["item"])] = len(rows)
                 if rows[-1].get("beside"):
                     items[str(rows[-1]["beside"])] = len(rows)
-    _RECORD.update(path=str(path), key=key, rows=rows, items=items)
+    _RECORD.update(path=str(path), key=key, rows=rows, items=items, whole=start + len(data), head=head, tail=tail)
     return rows
 
 
@@ -710,7 +1020,7 @@ def _drop(text: str, words: str) -> str | None:
     return without(" ".join(line.strip() for line in lines if line.strip()), flat_words)
 
 
-def row_now(row: int, text: str | None = None, changes: list[dict] | None = None) -> str:
+def row_now(row: int, text: str | None = None, changes: list[dict] | None = None, hers: bool = True) -> str:
     """A message as it stands now, by its row and original-line digest: "" when a change left it out (named whole, or its
     conversation forgotten whole); without the sentences a forget naming it took; its latest correction first. Never
     by its words or its time. text: its words, when the caller has them (else the record's). A Worker's
@@ -723,7 +1033,7 @@ def row_now(row: int, text: str | None = None, changes: list[dict] | None = None
     if text is None:
         return ""
     edit = changes.edits.get(row)
-    out = edit["said"] if edit else text
+    out = said = edit["said"] if edit else text
     for change in changes.by_row.get(row, []):
         if change["kind"] != "forget":
             continue
@@ -731,6 +1041,12 @@ def row_now(row: int, text: str | None = None, changes: list[dict] | None = None
             return ""  # (a conversation forgotten whole)
         if source and source.get("role") == "worker":
             return ""  # (a Worker's result, named: the whole report)
+        if change.get("quote"):
+            out = _without_quote(row, out, change, said, hers)
+            continue
+        if sentence := change.get("copy"):
+            out = _without_copy(out, sentence)
+            continue
         out = _drop(out, change.get("words", ""))
         if out is None:
             return ""
@@ -747,7 +1063,11 @@ def own_now(row: int, changes: list[dict] | None = None) -> str:
     if not now.strip() or not source or "own" not in source:
         return now
     own, whole = "\n".join(source["own"]), str(source.get("text") or "")
+    said = whole
     for change in changes.by_row.get(row, []):
+        if change.get("quote"):
+            whole, own = _without_quote(row, whole, change, said), _without_quote(row, own, change, said)
+            continue
         if change["kind"] == "forget":
             whole, words = _drop(whole, change.get("words", "")) or "", change.get("words", "")
             if holds(" ".join(own.split()), " ".join(words.split())):
@@ -890,7 +1210,10 @@ def changed_line(line: str, named: list[dict]) -> tuple[str | None, dict | None]
             fix = change
         elif change["kind"] == "forget":
             words = change.get("words", "")
-            line = without(line, words) if words and holds(line, words) else None
+            if sentence := change.get("copy"):
+                line = without(line, sentence, exact=True)
+            else:
+                line = without(line, words) if words and holds(line, words) else None
             if line is None:
                 return None, None
     return line, fix
@@ -1019,7 +1342,7 @@ def _from_telegram(row: dict) -> bool:
     return row.get("channel") == "telegram" and row.get("role") == "user"
 
 
-def visible_files(row: dict, changes: list[dict] | None = None, *, text: str | None = None) -> dict:
+def visible_files(row: dict, changes: list[dict] | None = None, *, text: str | None = None, number: int = 0) -> dict:
     """Hide recordings with withdrawn words and files whose source messages no longer stand."""
     if row.get("note") and text is not None and text != row.get("text"):
         if "items" not in row["note"]:
@@ -1029,11 +1352,12 @@ def visible_files(row: dict, changes: list[dict] | None = None, *, text: str | N
     if not incoming and not row.get("meant"):
         return row
     from core import attachments
+    now = in_force() if changes is None else row_changes(changes)
     if incoming:
-        row = {**row, "files": [ref for ref in incoming if attachments.still_kept(ref)]}
+        n = number or row.get("row") or row_of_item(row.get("item", ""))
+        row = {**row, "files": [ref for ref in incoming if now.recording(ref, n) and attachments.still_kept(ref)]}
     if row.get("meant"):
-        now = in_force() if changes is None else row_changes(changes)
-        row = {**row, "meant": [ref for ref in row["meant"] if now.matches(ref)
+        row = {**row, "meant": [ref for ref in row["meant"] if now.matches(ref) and now.recording(ref, ref["row"])
                                 and row_now(ref["row"], changes=now).strip() and attachments.still_kept(ref)]}
     return row
 
@@ -1064,7 +1388,7 @@ LEFT_OUT = "(left out here: the user asked not to bring this back)"
 PART_LEFT_OUT = "(part of this line is left out: the user asked not to bring it back)"
 
 
-RECORD_FORM = "6"  # (the form of record_now's lines: a copy written in an earlier form is written again)
+RECORD_FORM = "7"  # (the form of record_now's lines: a copy written in an earlier form is written again)
 
 
 def record_now(whose: str = "") -> Path:
@@ -1081,7 +1405,8 @@ def record_now(whose: str = "") -> Path:
         stamp = f"{st.st_dev}:{st.st_ino}:{st.st_ctime_ns}:{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         stamp = "none"
-    stamp += ":%d:%d" % revision() + f":{RECORD_FORM}"
+    seen = revision()
+    stamp += ":%d:%d" % seen + f":{RECORD_FORM}"
     mark = out.with_suffix(".stamp")
     changes = in_force()  # (Unreadable: no copy is offered at all, not even the one made before)
     if changes.telegram_files:
@@ -1097,19 +1422,23 @@ def record_now(whose: str = "") -> Path:
         if row is None:
             out_lines.append(json.dumps({"text": ""}))  # (a line that cannot be read is not passed on)
             continue
-        text = row_now(n, str(row.get("text") or ""), changes)
+        text = row_now(n, str(row.get("text") or ""), changes, hers=False)
         # (never "own", their own pieces as first said: what was forgotten would stand there still. The text has its marks)
-        out_lines.append(json.dumps({**{k: v for k, v in visible_files(row, changes, text=text).items() if k != "own"}, "text": text} if text.strip() else {
+        out_lines.append(json.dumps({**{k: v for k, v in visible_files(row, changes, text=text, number=n).items() if k != "own"}, "text": text} if text.strip() else {
             **{k: row[k] for k in ("t", "role", "channel", "call_id") if k in row}, "text": ""}))
     from core import state
-    temp = out.with_suffix(f".{os.getpid()}.tmp")
+    temp = out.with_suffix(f".{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         with state.private_file(temp, "w") as f:
             f.writelines(line + "\n" for line in out_lines)
-        temp.replace(out)
-        with state.private_file(mark, "w") as f:
-            f.write(stamp)
+        with change_lock():
+            if revision() != seen:
+                raise Unreadable("the conversation changed while it was read")
+            temp.replace(out)
+            with state.private_file(mark, "w") as f:
+                f.write(stamp)
     except OSError:
+        temp.unlink(missing_ok=True)
         state.optional_write_failed("history_view")
         raise
     return out
@@ -1209,7 +1538,10 @@ def changes_note(changes: list[dict] | None = None, forgets: bool = True) -> str
         day = _day(c["at"])
         if c["kind"] == "correct":
             if not _superseded(c, live[i + 1:]):
-                was = f' (it was: "{c["words"]}")' if c.get("words") else ""
+                # Part of a corrected message can still stand after they forget the old words.
+                old = c.get("words", "")
+                was = f' (it was: "{old}")' if old and (forgets or not any(
+                    d["kind"] == "forget" and holds(old, d.get("words", "")) for d in live[i + 1:])) else ""
                 fixes.append((i, f'- Corrected on {day}: "{c.get("said", "")}"{was}.'))
         elif not forgets:
             continue
@@ -3546,10 +3878,11 @@ def _changed_since(identity: dict, head: dict) -> bool:
         published = float(head.get("published") or 0)
     except (KeyError, TypeError, ValueError):
         return False
+    live = in_force()
     used = set(identity.get("changes") or [])
     return any(c["id"] not in used and float(c.get("at") or 0) > published
-               and any(isinstance(ref, dict) and ref.get("row") in rows for ref in c.get("messages", []))
-               for c in in_force())
+               and any(isinstance(ref, dict) and ref.get("row") in rows for ref in live.messages(c))
+               for c in live)
 
 
 def _undone(identity: dict) -> bool:
@@ -3806,6 +4139,7 @@ def _touches() -> list[dict]:
     changes, record = ledger(), record_rows()
 
     def made() -> list[dict]:
+        live = in_force(changes)
         out = []
         for change in changes:
             if change["kind"] not in ("forget", "correct"):
@@ -3813,7 +4147,7 @@ def _touches() -> list[dict]:
             saved = {(s["row"], s["digest"]): s for s in change.get("sources", [])}
             times: dict[str, list[float]] = {}
             unknown: set[str] = set()
-            for ref in change.get("messages", []) + change.get("rows", []):
+            for ref in live.messages(change) + change.get("rows", []):
                 kept = saved.get((ref["row"], ref["digest"])) or {}
                 held = (record[ref["row"] - 1] if 0 < ref["row"] <= len(record) and record[ref["row"] - 1]
                         and record[ref["row"] - 1]["digest"] == ref["digest"] else None) or {}
@@ -4802,7 +5136,8 @@ def write_call_summary(call_id: str, turns: list[dict], replace: Path | None = N
     for _ in range(TRIES):
         seen = revision()
         try:
-            now, note, used = summary_input(turns), changes_note() + _carried_note(turns), _changes_on(turns)
+            now = summary_input(turns)
+            note, used = changes_note() + _carried_note(now), _changes_on(turns)
         except Unreadable:
             return None  # (never written from a list that cannot be read)
         if not now:
@@ -4856,9 +5191,10 @@ def _changes_on(turns: list[dict]) -> list[str]:
     """The changes in force that bear on these messages (naming them, or carried onto them): what a summary of them is
     written with, kept with its identity, so an undo of one makes it due again (_undone)."""
     rows = {t["row"] for t in turns if t.get("row")}
-    return [c["id"] for c in in_force()
+    live = in_force()
+    return [c["id"] for c in live
             if any(isinstance(ref, dict) and ref.get("row") in rows
-                   for ref in c.get("messages", []) + c.get("rows", []) + (c.get("carry") or []))]
+                   for ref in live.messages(c) + c.get("rows", []) + (c.get("carry") or []))]
 
 
 def _publish(path: Path, text: str, key: str, replace: Path | None = None, used: list[str] = ()) -> Path | None:

@@ -3,6 +3,7 @@
 Cloud providers talk over an HTTP session that LiveKit gives only inside a call; outside one (Telegram
 voice notes) the caller passes its own."""
 import asyncio
+import functools
 import os
 import tempfile
 import wave
@@ -32,15 +33,10 @@ def vocabulary() -> list[str]:
 def stt(http_session=None):
     provider = os.environ.get("STT", "whisper_local")
     words = vocabulary()
-    if provider == "whisper_local":  # whisper.cpp server, OpenAI-compatible endpoint
-        return openai.STT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1",
-                          language=os.environ.get("STT_LANGUAGE", "en"),
-                          **({"prompt": "Names and words that may come up: " + ", ".join(words) + "."} if words else {}))
-    if provider == "mac_local":  # this Mac's own server at the same address (core/hearing.py); it takes no words of his
-        return openai.STT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1",
-                          language=os.environ.get("STT_LANGUAGE", "en"))
+    if provider in ("whisper_local", "mac_local"):
+        return local_hearing(words if provider == "whisper_local" else [])
     if provider == "assemblyai":  # streaming only; ASSEMBLYAI_API_KEY
-        return assemblyai.STT(http_session=http_session,
+        return assemblyai.STT(http_session=http_session, language_detection=True,
                               **({"model": os.environ["STT_MODEL"]} if os.environ.get("STT_MODEL") else {}),
                               **({"keyterms_prompt": words} if words else {}))
     # a connected plan's own sign-in, or a key where nobody picked a hearing, with this Mac's own behind it (STT_URL)
@@ -48,10 +44,33 @@ def stt(http_session=None):
         from core.plan_hearing import hearing
         return hearing(provider, words)
     if provider == "xai":
-        return xai.STT(http_session=http_session)
+        from core.grok_hearing import Direct
+        return Direct(http_session=http_session, language=os.environ.get("STT_LANGUAGE", ""))
     if provider == "openai":
-        return _KeySTT(model=key_models.now("gpt-transcribe"), language=os.environ.get("STT_LANGUAGE", "en"))
+        return _KeySTT(model=key_models.now("gpt-transcribe"), language=os.environ.get("STT_LANGUAGE", ""))
     raise ValueError(f"Unknown STT provider: {provider}")
+
+
+def local_hearing(words):
+    # whisper-server defaults to English if the field is absent, even when it is the backup.
+    return _LocalSTT(base_url=os.environ["STT_URL"], api_key="local", model="whisper-1",
+                     language=os.environ.get("STT_LANGUAGE") or "auto",
+                     **({"prompt": "Names and words that may come up: " + ", ".join(words) + "."} if words else {}))
+
+
+class _LocalSTT(openai.STT):
+    """A local server may echo the automatic setting instead of reporting a language."""
+
+    async def _recognize_impl(self, buffer, **asked):
+        from livekit.agents import LanguageCode
+        event = await super()._recognize_impl(buffer, **asked)
+        if event.alternatives and (line := event.alternatives[0]).text:
+            if not line.language or line.language == "auto":
+                from core.speaking import language_of
+                line.language = LanguageCode(language_of(line.text))
+                if line.language:
+                    self.last_language = line.language
+        return event
 
 
 class _KeySTT(openai.STT):
@@ -177,6 +196,7 @@ class _LightSpeechChunk(lk_tts.ChunkedStream):
                 raise APIConnectionError("The voice on this Mac is unavailable", retryable=stopped.again) from None
             return
         from core import grok_sign_in
+        from core.speaking import language_of
         from speech.live import read
         from settings.runtime import own_is_off
         try:
@@ -187,10 +207,12 @@ class _LightSpeechChunk(lk_tts.ChunkedStream):
             if own_is_off(grok_sign_in.NEEDS):
                 raise grok_sign_in.NotSignedIn()
             session = self._tts.http_session or utils.http_context.http_session()
+            language = language_of(self.input_text)
             async with session.post(
                 grok_sign_in.api_url() + "/tts",
                 headers={"Authorization": f"Bearer {token}", "User-Agent": grok_sign_in.UA},
-                json={"text": self.input_text, "voice_id": self._tts.voice or "eve", "language": "en",
+                json={"text": self.input_text, "voice_id": self._tts.voice or "eve",
+                      "language": "auto" if language and language != "en" else "en",
                       "output_format": {"codec": "pcm", "sample_rate": 24000}},
                 allow_redirects=False, timeout=aiohttp.ClientTimeout(total=self._conn_options.timeout),
             ) as response:
@@ -202,14 +224,30 @@ class _LightSpeechChunk(lk_tts.ChunkedStream):
             raise APIConnectionError("Grok speech is unavailable") from None
 
 
+@functools.cache
+def _mac_voices():
+    """Installed voices only. Prefer the standard voice over character voices for each language."""
+    import subprocess
+    voices = {}
+    for row in subprocess.check_output(["/usr/bin/say", "-v", "?"], text=True, timeout=3).splitlines():
+        name, _, locale = row.partition("#")[0].strip().rpartition(" ")
+        name = name.strip()
+        if name and "_" in locale and "(" not in name:
+            voices.setdefault(locale.partition("_")[0], name)
+    return voices
+
+
 def _say(text):
     import subprocess
+    from core.speaking import language_of
     from speech.mac_commands import clean
     text = clean(text, allow=os.environ.get("TTS") == "mac_say")
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "speech.wav"
         try:
-            subprocess.run(["/usr/bin/say", "-o", str(path), "--data-format=LEI16@24000", "-f", "-"],
+            language = language_of(clean(text, allow=False))
+            voice = _mac_voices().get(language) if language and language != "en" else None
+            subprocess.run(["/usr/bin/say", *(["-v", voice] if voice else []), "-o", str(path), "--data-format=LEI16@24000", "-f", "-"],
                            input=text, text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=12, check=True)
             with wave.open(str(path), "rb") as audio:
                 if (audio.getnchannels(), audio.getsampwidth(), audio.getframerate()) == (1, 2, 24000):

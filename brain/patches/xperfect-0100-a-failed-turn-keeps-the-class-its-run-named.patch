@@ -1,0 +1,12 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -1428,6 +1428,8 @@
+             return ""
+         record = self.store.get_provider_request(turn["request_id"])
+         run = self.store.get_run(record["run_id"]) if record and record.get("run_id") else None
++        if run and turn["blocker"] == "failed" and run.get("failure_structured") == 1:
++            turn["failure_class"] = run.get("failure_class") or ""
+         return failure_reason(run) if run else ""
+ 
+     def control(self, tenant: str, owner: str, conversation_id: str, goal_id: str, control: Control,

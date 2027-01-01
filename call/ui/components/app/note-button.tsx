@@ -1,11 +1,13 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ArrowUp, LockKeyhole, Mic, SwitchCamera, Trash2, Video } from 'lucide-react';
+import { ArrowLeft, ArrowUp, LockKeyhole, Mic, SwitchCamera, Trash2, Video } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { helloOver } from '@/lib/first-hello';
-import { nativeCall } from '@/lib/native-call';
-import { type NoteCamera, noteCamera } from '@/lib/note-camera';
+import { nativeCall, nativePair } from '@/lib/native-call';
+import { type NoteCamera, macLens, noteCamera } from '@/lib/note-camera';
+import { noteFact } from '@/lib/note-fact';
+import { type NoteMeter, appInput, noteEncoder, notePort } from '@/lib/note-input';
 import {
   HOLD_MS,
   type NoteReview,
@@ -27,11 +29,13 @@ const CHOICE = 'viv.note-kind';
 const OPEN =
   'dialog[open],[role="dialog"],[role="menu"],[role="listbox"],[data-state="open"][role="combobox"]';
 type Press = {
+  at: number;
   id: number;
   x: number;
   y: number;
   timer: number;
   early?: (hold: boolean) => void;
+  tapped?: boolean;
 };
 
 // Reuse the input meter for the browser's Opus encoder. Never connect to a speaker.
@@ -94,7 +98,13 @@ function CameraSwitch({ camera }: { camera: NoteCamera }) {
     <button
       type="button"
       className="vx-camera-switch"
-      aria-label={front ? 'Switch to back camera' : 'Switch to front camera'}
+      aria-label={
+        camera.desktop
+          ? 'Switch camera'
+          : front
+            ? 'Switch to back camera'
+            : 'Switch to front camera'
+      }
       aria-busy={busy}
       aria-disabled={busy}
       data-back={!front}
@@ -111,15 +121,21 @@ function CameraSwitch({ camera }: { camera: NoteCamera }) {
 }
 
 function Clock({
+  kind,
+  live,
+  start,
   stream,
   camera,
   still,
   source,
 }: {
-  stream: MediaStream;
+  kind: NoteKind;
+  live: boolean;
+  start: number;
+  stream?: MediaStream;
   camera?: NoteCamera;
   still: boolean;
-  source?: AnalyserNode;
+  source?: NoteMeter;
 }) {
   const preview = useRef<HTMLVideoElement>(null);
   const meter = useRef<HTMLSpanElement>(null);
@@ -127,15 +143,14 @@ function Clock({
   const reduced = useStill();
   const [seconds, setSeconds] = useState(0);
   const [quiet, setQuiet] = useState(0);
-  const video = stream.getVideoTracks().length > 0;
+  const video = !!stream?.getVideoTracks().length;
   const remaining = noteSeconds[video ? 'video' : 'voice'] - seconds;
   useLayoutEffect(() => {
-    if (preview.current) preview.current.srcObject = stream;
+    if (preview.current) preview.current.srcObject = stream ?? null;
   }, [stream]);
   useLayoutEffect(() => {
     // A reply can still be draining after a silent turn. Rest the meter, not the recording.
-    if (still) return;
-    if (reduced) return;
+    if (still || reduced || !stream) return;
     let context: AudioContext | undefined;
     let frame: number | undefined;
     try {
@@ -143,8 +158,9 @@ function Clock({
       if (!analyser) {
         context = openGraph();
         if (!context) return whenQuiet(() => setQuiet((n) => n + 1)); // (her last word still sounds)
-        analyser = context.createAnalyser();
-        context.createMediaStreamSource(stream).connect(analyser);
+        const live = context.createAnalyser();
+        context.createMediaStreamSource(stream).connect(live);
+        analyser = live;
       }
       const spectrum = new Float32Array(32);
       const read = noteLevel(analyser, spectrum);
@@ -173,14 +189,16 @@ function Clock({
       closeGraph(context);
     };
   }, [stream, still, source, reduced, quiet]);
-  useEffect(() => {
-    const start = performance.now();
-    const timer = window.setInterval(
-      () => setSeconds(Math.floor((performance.now() - start) / 1000)),
-      1000
-    );
-    return () => window.clearInterval(timer);
-  }, []);
+  useLayoutEffect(() => {
+    let timer: number;
+    const refresh = () => {
+      const elapsed = Math.max(0, performance.now() - start);
+      setSeconds(Math.floor(elapsed / 1000));
+      timer = window.setTimeout(refresh, 1000 - (elapsed % 1000));
+    };
+    refresh();
+    return () => window.clearTimeout(timer);
+  }, [start]);
   return (
     <>
       {camera && <CameraSwitch camera={camera} />}
@@ -196,13 +214,18 @@ function Clock({
           onPlaying={(e) => coverVideo(e.currentTarget)}
         />
       )}
-      <span className="vx-rec-dot" ref={meter} />
+      {stream && <span className="vx-rec-dot" ref={meter} />}
       <span className="tabular-nums">
-        {remaining <= 30
-          ? Math.max(0, remaining) + 's left'
-          : Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')}
+        {/* Only what is recorded counts. A device that takes longer than a second is waited for in words. */}
+        {!live && seconds
+          ? 'Starting ' + kind + '…'
+          : remaining <= 30
+            ? Math.max(0, remaining) + 's left'
+            : Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0')}
       </span>
-      {!still && <canvas ref={trace} className="vx-trace" width={256} height={82} aria-hidden />}
+      {!still && stream && (
+        <canvas ref={trace} className="vx-trace" width={512} height={82} aria-hidden />
+      )}
     </>
   );
 }
@@ -222,13 +245,24 @@ export function NoteButton({
   const { outbox, recording, setRecording, inputRef } = useConversationDraft();
   const [kind, setKind] = useState<NoteKind>('voice');
   const [stream, setStream] = useState<MediaStream>();
+  useLayoutEffect(() => {
+    if (!stream) return;
+    const phone = nativePair();
+    phone?.postMessage('noteRecording');
+    return () => {
+      phone?.postMessage('noteEnded');
+    };
+  }, [stream]);
   const camera = useRef<NoteCamera | undefined>(undefined);
-  const analyser = useRef<AnalyserNode | undefined>(undefined);
+  const analyser = useRef<NoteMeter | undefined>(undefined);
   const resting = useRef(still);
   useLayoutEffect(() => {
     resting.current = still;
   }, [still]);
   const [locked, setLocked] = useState(false);
+  const [began, setBegan] = useState(0);
+  const [live, setLive] = useState(false);
+  const take = useRef(0);
   const action = useRef<HTMLButtonElement>(null);
   const returnToField = useRef(false);
   useLayoutEffect(() => {
@@ -245,7 +279,10 @@ export function NoteButton({
     clearTimeout(press.current?.timer);
     press.current?.early?.(false);
     press.current = null;
-    if (action.current) delete action.current.dataset.send;
+    if (action.current) {
+      delete action.current.dataset.press;
+      delete action.current.dataset.send;
+    }
   }, []);
   const interrupt = useCallback(() => {
     releasePress();
@@ -263,6 +300,9 @@ export function NoteButton({
     }
     return pause;
   }, [pause]);
+  useEffect(() => {
+    if (notePort?.() && 'AudioEncoder' in window) noteEncoder().catch(() => {}); // (asked again at the press)
+  }, []);
   useLayoutEffect(() => {
     if (blocked || disabled) pause();
   }, [disabled, blocked, pause]);
@@ -287,7 +327,7 @@ export function NoteButton({
       });
     };
     const away = () => {
-      if (window.vivCallActive || document.hidden) pause();
+      if (window.vivCallActive || (document.hidden && !end.current?.covered?.())) pause();
     };
     window.addEventListener('keydown', key);
     // A browser can stay fully visible behind another window. The two app shells
@@ -333,36 +373,54 @@ export function NoteButton({
     helloOver();
     setNotice('');
     setLocked(handsFree);
+    setBegan(press.current?.at ?? performance.now());
     setRecording(true);
     if (keyboard) action.current?.focus({ preventScroll: true });
     if (press.current?.early) return press.current.early(true);
-    capture(keyboard);
+    capture(keyboard, undefined, handsFree);
   }
 
+  const fastFilm = () =>
+    !!notePort?.() &&
+    'AudioEncoder' in window &&
+    'VideoEncoder' in window &&
+    !!HTMLVideoElement.prototype.requestVideoFrameCallback &&
+    !!HTMLCanvasElement.prototype.captureStream;
   // A tap still switches modes. Only a hold can show, keep or send even a single frame.
-  async function firstSound(finger: Press) {
-    if (
-      !voice ||
-      blocked ||
-      disabled ||
-      !window.MediaRecorder ||
-      !navigator.mediaDevices?.getUserMedia
-    )
+  async function firstInput(finger: Press) {
+    if (blocked || disabled || !window.MediaRecorder || !navigator.mediaDevices?.getUserMedia)
       return;
+    const port = notePort?.();
+    let cameraAllowed = false;
     try {
-      const permission = await navigator.permissions?.query({
-        name: 'microphone' as PermissionName,
-      });
-      if (permission?.state !== 'granted') return;
+      const state = port
+        ? await port.postMessage(['', voice ? 'permission' : 'videoPermission'])
+        : (await navigator.permissions?.query({ name: 'microphone' as PermissionName }))?.state;
+      if (state === 'denied' && press.current === finger) {
+        setNotice('Allow the microphone to record a note.');
+      }
+      if (!voice) {
+        cameraAllowed = port
+          ? state === 'camera'
+          : state === 'granted' &&
+            (await navigator.permissions?.query({ name: 'camera' as PermissionName }))?.state ===
+              'granted';
+        if (!cameraAllowed && !fastFilm()) return;
+      }
+      if (!cameraAllowed && state !== 'granted') return;
     } catch {
       return; // Unknown permission: only a hold may ask.
     }
-    if (resting.current || document.querySelector('.vx-note [data-playing]')) return;
+    if (!port && (resting.current || document.querySelector('.vx-note [data-playing]'))) return;
     if (press.current === finger && !end.current && !window.vivCallActive && !document.hidden)
-      capture(false, finger);
+      capture(false, finger, false, cameraAllowed);
   }
 
-  function capture(keyboard: boolean, finger?: Press) {
+  function capture(keyboard: boolean, finger?: Press, handsFree = false, cameraAllowed = false) {
+    const gesture = finger ?? press.current;
+    const at = gesture?.at ?? performance.now();
+    const mine = ++take.current;
+    setLive(false);
     let held = !finger;
     let ready: (() => void) | undefined;
     const finish = (file?: File, why?: string, review?: NoteReview) => {
@@ -381,13 +439,38 @@ export function NoteButton({
       setLocked(false);
       if (why || review === 'limit') setNotice(why ?? 'That was the longest a note can be.');
       // (one that was interrupted waits in the conversation, kept as any other, for Retry or Discard)
-      if (file) outbox.add('', [file], undefined, false, kind, !!review);
+      if (file) {
+        const recorded = file.type?.startsWith('audio/') ? 'voice' : kind;
+        outbox.add('', [file], undefined, false, recorded, !!review);
+      }
+      if (gesture?.tapped) return;
+      const timing = stop.timing(at);
+      if (!file || review) noteFact({ ...timing, end: file ? 'kept' : 'discarded' });
+      else
+        outbox.noteOutcome?.((outcome) =>
+          noteFact(
+            outcome === 'sent'
+              ? { ...timing, end: 'sent' }
+              : { ...timing, end: 'kept', why: outcome }
+          )
+        );
     };
+    const film = !voice && fastFilm();
+    let confirm: ((held: boolean) => void) | undefined;
+    const decision = film
+      ? new Promise<boolean>((resolve) => {
+          confirm = resolve;
+        })
+      : undefined;
     const stop = recordNote(
       kind,
       MAX_FILE_BYTES,
-      (stream, meter, lens) => {
+      (stream, meter, lens, encode) => {
+        const came = performance.now();
         ready = () => {
+          encode?.();
+          if (!encode) setBegan(came); // (the browser's own recorder has nothing from before)
+          setLive(true);
           analyser.current = meter;
           camera.current = lens;
           setStream(stream);
@@ -397,12 +480,28 @@ export function NoteButton({
       finish,
       !!nativeCall() || macWindow(),
       (stream) => forOpus(stream, resting.current),
-      macWindow() || (nativeCall() && !window.vivNoteCamera) ? undefined : noteCamera
+      !film && (macWindow() || (nativeCall() && !window.vivNoteCamera)) ? undefined : noteCamera,
+      (id, interrupted) => {
+        const port = notePort?.();
+        if (!port || !('AudioEncoder' in window)) return;
+        const input = appInput(port, id, interrupted, undefined, film);
+        input?.ready.then(
+          (heard) => heard && take.current === mine && setLive(true),
+          () => {}
+        );
+        return input;
+      },
+      decision,
+      film && macWindow() ? macLens : undefined
     );
-    if (!finger) end.current = stop;
-    else
+    if (!finger || cameraAllowed) confirm?.(true);
+    if (!finger) {
+      end.current = stop;
+      if (handsFree) stop.lock?.();
+    } else
       finger.early = (hold) => {
         finger.early = undefined;
+        confirm?.(hold);
         if (!hold) return stop(false);
         held = true;
         end.current = stop;
@@ -423,12 +522,19 @@ export function NoteButton({
       releasePress();
       // Only lock a hold. A scroll across the button must never open an input.
       if (end.current) {
+        end.current.lock?.();
         setLocked(true);
         window.vivFeedback?.('snap');
       }
     } else if (e.type === 'pointerup') {
-      releasePress();
-      if (end.current) return end.current('release', e.timeStamp);
+      // Input startup can deliver a short tap's lift after the hold timer.
+      const elapsed = e.timeStamp - p.at;
+      if (end.current && !(elapsed >= 0 && elapsed < HOLD_MS)) {
+        releasePress();
+        return end.current('release', e.timeStamp);
+      }
+      p.tapped = true;
+      interrupt();
       if (Math.hypot(e.clientX - p.x, e.clientY - p.y) <= 18) swap(false);
     }
   }
@@ -448,7 +554,7 @@ export function NoteButton({
     }
   }
   const canSend = () =>
-    locked && stream && !blocked && !disabled && !document.hidden && !window.vivCallActive;
+    locked && !blocked && !disabled && !document.hidden && !window.vivCallActive;
   const label = locked ? 'Send note' : 'Hold to record ' + kind + '. Tap for ' + next + '.';
   return (
     <>
@@ -463,19 +569,32 @@ export function NoteButton({
           >
             <Trash2 />
           </Button>
-          {stream && !blocked ? (
+          {!blocked && (
             <Clock
+              start={began}
               stream={stream}
               camera={camera.current}
               still={still}
               source={analyser.current}
+              kind={kind}
+              live={live}
             />
-          ) : (
+          )}
+          {(!stream || blocked) && (
             <span role="status" className="sr-only">
               Starting {kind}…
             </span>
           )}
-          {!locked && <span className="vx-slide">← Cancel · Lock ↑</span>}
+          {!locked && (
+            <span className="vx-slide">
+              <span>
+                <ArrowLeft size={15} aria-hidden /> Cancel
+              </span>
+              <span>
+                Lock <ArrowUp size={15} aria-hidden />
+              </span>
+            </span>
+          )}
           {locked && <LockKeyhole aria-label="Hands-free" size={16} />}
         </div>
       )}
@@ -497,13 +616,15 @@ export function NoteButton({
           if (e.button !== 0 || !e.isPrimary || press.current || end.current) return;
           e.preventDefault();
           e.currentTarget.setPointerCapture(e.pointerId);
+          e.currentTarget.dataset.press = '1';
           press.current = {
+            at: e.timeStamp,
             id: e.pointerId,
             x: e.clientX,
             y: e.clientY,
             timer: window.setTimeout(() => begin(false), HOLD_MS),
           };
-          void firstSound(press.current);
+          void firstInput(press.current);
         }}
         onPointerMove={slide}
         onPointerUp={slide}
@@ -523,6 +644,11 @@ export function NoteButton({
         }}
       >
         {locked ? <ArrowUp /> : voice ? <Mic /> : <Video />}
+        {!recording && !blocked && (
+          <span className="vx-press-time tabular-nums" aria-hidden>
+            0:00
+          </span>
+        )}
       </Button>
       {tip && !recording && (
         <button

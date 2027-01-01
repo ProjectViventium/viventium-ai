@@ -48,9 +48,29 @@ const hers = (line: Line) =>
   !line.note &&
   !line.noteError &&
   !line.preparing;
+// PageLines sends the same turn number live and in history. A tool can finish after a
+// later question. Keep the answer with its question even then, without changing history.
+const replyTo = (line: Line) =>
+  /:([0-9a-f]{32})$/.exec(line.attributes?.['viv.turn'] ?? line.id)?.[1];
+
+export function underQuestions<T extends Line>(lines: T[]): T[] {
+  // every row stays in the part of the talk it came in; only an answer that stands under another question moves to its own
+  const parts: T[][] = [[]];
+  const of = new Map<string, T[]>();
+  for (const line of lines) {
+    if (line.from?.isLocal) {
+      const part = [line];
+      parts.push(part);
+      of.set(line.id, part);
+    } else (of.get(replyTo(line) ?? '') ?? parts[parts.length - 1]).push(line);
+  }
+  return parts.flat();
+}
+
 const goesOn = (before: Line, line: Line, until: number) =>
   hers(before) &&
   hers(line) &&
+  replyTo(before) === replyTo(line) &&
   (line.timestamp ?? NaN) - until < PARTS &&
   !before.attributes?.['viv.speech.interrupted'] &&
   /[\p{L}\p{N},;]\s*$/u.test(before.message) &&

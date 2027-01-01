@@ -163,7 +163,8 @@ def _receipt(answer: dict) -> dict:
     back when that conversation was summarized again): one more click each."""
     if not answer.get("ok"):
         return {}
-    return {"id": answer.get("id", ""), "places": len(answer.get("passages", [])) + len(answer.get("messages", [])),
+    return {"id": answer.get("id", ""),
+            "places": len(answer.get("passages", [])) + len(answer.get("messages", [])),
             "still": _for_page(answer.get("still", answer.get("also", []) if answer.get("kind") == "correct" else [])),
             "from": _for_page(answer.get("from", []))}
 
@@ -199,7 +200,7 @@ def _said_how(item: dict) -> str:
     if row.get("channel") not in ("call", "typed") or row.get("notice") or row.get("heard"):
         return item["source"]
     recorded = {"voice": " in a voice note", "video": " in a video note"}.get((row.get("note") or {}).get("kind"))
-    who, how = "a result of background work", ""
+    who, how = "a result of background work", " in the chat" if row["channel"] == "typed" else ""
     if row["role"] == "assistant":  # (nothing says of a line of hers without `reply` whether it was heard or read)
         who, how = "Viventium AI said", recorded or (" in the chat" if row.get("reply") or row["channel"] == "typed" else "")
     elif row["role"] == "user":
@@ -239,13 +240,28 @@ def _changes() -> list[dict]:
 def _still(what: str, passages: tuple, issues: set[str]) -> list[dict]:
     """What still holds it in other words, the messages a new conversation picks up included: one click each."""
     try:
-        return memory.still_kept(what, passages, issues=issues)
+        return memory.reminders(what) + memory.still_kept(what, passages, issues=issues)
     except life.Unreadable as e:
         issues.add(str(e))
         return []
 
 
 def apply(want: dict) -> dict:
+    if "cancelReminder" in want:
+        from core import schedules
+        from settings import runtime
+        if runtime.tests_running():
+            return no("Viventium AI is being tested right now. Try again when it ends.")
+        item = want["cancelReminder"]
+        if not isinstance(item, dict):
+            return no("That reminder changed.")
+        for alarm in schedules.upcoming():
+            if (item.get("id") == "reminder:" + alarm["id"]
+                    and item.get("mark") == life.line_mark(alarm.get("set", "") + alarm["what"])):
+                if schedules.cancel(alarm["id"]):
+                    return {"ok": True, "state": show()}
+                break
+        return no("That reminder changed.")
     if "look" in want:
         about = str(want["look"] or "").strip()[:300]
         issues: set[str] = set()
@@ -279,10 +295,15 @@ def apply(want: dict) -> dict:
         change = dict(want["forget"] or {})
         what, passages = str(change.get("what", "")), tuple(change.get("passages") or ())
         answer = memory.forget(what, passages, by="page", shown=_shown(change))
-        # ("still": false, as the page asks: the forget is answered at once, what still holds it is a look of its own)
+        # ("still": false, as the page asks: the forget is answered at once, what still holds it is a look of its own;
+        # "reminders": a line of a look, whose other places stand in that look: only these are named, and at once)
+        if answer.get("ok") and answer.get("file"):
+            answer["still"] = memory.reminders("\n".join(
+                str(life.record_rows()[r["row"] - 1].get("text") or "") for r in answer["rows"] if life.matches(r)))
         if answer.get("ok") and not answer.get("file") and change.get("still", True) is not False:
             issues: set[str] = set()
-            answer["still"] = _still(what, passages, issues)
+            answer["still"] = (memory.reminders(what) if change.get("still") == "reminders" else
+                               _still(what, passages, issues))
             if warning := life.search_notice(issues, bool(answer["still"])):
                 answer["warning"] = warning
     elif "undo" in want:

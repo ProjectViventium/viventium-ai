@@ -368,9 +368,9 @@ if __name__ == "__main__" and sys.argv[1:2] == ["start"]:
 from livekit.plugins import silero  # noqa: E402
 from brain import fastmind, feelings, greeting, memory_tools, xperfect  # noqa: E402
 from brain import prompts as ledger  # noqa: E402
-from brain.queen import MIND_FAILED, TOOL_STEPS, Queen, Workers, _speech_now, _spoke, broke_off, code_pieces, drafts, history_room, mind_silent_words, put_in_chat, queen_llm, speakable, unbroken, voice_only, written_call  # noqa: E402
+from brain.queen import MIND_FAILED, TOOL_STEPS, Queen, Workers, _speech_now, _spoke, broke_off, code_pieces, drafts, go_on, history_room, mind_silent_words, put_in_chat, queen_llm, speakable, unbroken, voice_only, written_call  # noqa: E402
 from core import attachments, brain_trace, chat_notes, clock, jobs, last_lines, life, relationship, schedules  # noqa: E402
-from core import page_sound, tooltrace  # noqa: E402
+from core import chatgpt_responses, page_sound, tooltrace  # noqa: E402
 from core.downloads import voice_notice  # noqa: E402
 from core.offloop import OrderedIO  # noqa: E402
 from core.plan_hearing import listens, of_a_key  # noqa: E402
@@ -383,7 +383,8 @@ from speech import live as live_voice  # noqa: E402
 from brain import live_mind  # noqa: E402
 from speech import delivery, sounds  # noqa: E402
 from speech.factory import stt, tts  # noqa: E402
-from call.ears import FirstWords, ears as without_fillers, last_words, open_line, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
+from call.ears import FirstWords, Turns, ears as without_fillers, last_words, open_line, wake as wake_hearing  # noqa: E402  (no made-up "thank you" from a sound: call/ears.py)
+from call.ears import listen_for_turns, warm_listener  # noqa: E402
 
 disk = OrderedIO()
 FIRST_START = {"page_ready": "her page ready", "greeting": "her hello begins", "greeting_segment_start": "her hello sounds"}
@@ -417,10 +418,10 @@ def _record(line: str) -> None:
 # LiveKit's own timing knobs, at their values here unless a profile line or a measurement run sets them (tests/call_test.py's
 # speed, pauses, clauses and barge scenarios on the bench): the quiet after his voice before his words go to Whisper
 # (VAD_SILENCE), the end-of-turn waits (TURN_MIN_DELAY, LiveKit's 0.5 s; TURN_MAX_DELAY, 1.5 s here, when the turn model is
-# unsure) and how long his voice over hers must last to stop her (BARGE_IN_MIN, 0.25 s here, LiveKit's 0.5 s; what counts
+# unsure) and how long his voice over hers must last to stop her (BARGE_IN_MIN, 0.15 s here, LiveKit's 0.5 s; what counts
 # as his voice: call/ears.py _voice_over_hers). Each is chosen by the bench's numbers and his own microphone, never by guess.
 TIMING = {name: float(os.environ.get(name, default)) for name, default in
-          (("VAD_SILENCE", "0.55"), ("TURN_MIN_DELAY", "0.5"), ("TURN_MAX_DELAY", "1.5"), ("BARGE_IN_MIN", "0.25"))}
+          (("VAD_SILENCE", "0.55"), ("TURN_MIN_DELAY", "0.5"), ("TURN_MAX_DELAY", "1.5"), ("BARGE_IN_MIN", "0.15"))}
 # His words' timing for a turn whose reply will be drafted (Queen.drafting: her mind is asked at his words' transcript):
 # they go to Whisper after 0.35 s of quiet, so her mind is asked about 0.2 s sooner, while his turn ends no sooner than
 # 1.0 s after his last word, later than before, so she cuts in less (bench: "pauses" kept as 2 turns where the old
@@ -464,8 +465,8 @@ async def update_voice_instructions(queen: Queen, on: bool) -> None:
     # Updating instructions warms the call's process with the session's current tools.
     # Give it the right set now so the first request can reuse that process.
     instructions = await asyncio.to_thread(queen._compose_instructions)
-    await queen.update_tools(([put_in_chat] if on else [])
-                             + [t for t in queen.tools if getattr(t, "id", None) != "put_in_chat"])
+    await queen.update_tools(([put_in_chat, go_on] if on else [])
+                             + [t for t in queen.tools if getattr(t, "id", None) not in ("put_in_chat", "go_on")])
     await queen.update_instructions(instructions)
 
 
@@ -506,27 +507,26 @@ def turn_model():
         return inference.TurnDetector(version="v1-mini")
     if EnglishModel is None or MultilingualModel is None:
         return inference.TurnDetector(version="v1-mini")
-    english = os.environ.get("STT_LANGUAGE", "en").startswith("en")
-    try:  # its files come with ./vx setup (download-files); a Mac set up before this keeps the former model until then
+    language = os.environ.get("STT_LANGUAGE", "")
+    multiple = os.environ.get("TURN_MODEL") == "multilingual" or (language and not language.startswith("en"))
+    try:
         from huggingface_hub import hf_hub_download
         from livekit.plugins.turn_detector.models import HG_MODEL, MODEL_REVISIONS, ONNX_FILENAME
-        wanted = "en" if english and os.environ.get("TURN_MODEL", "english") != "multilingual" else "multilingual"
+        if not language:
+            hf_hub_download(HG_MODEL, "languages.json", revision=MODEL_REVISIONS["multilingual"], local_files_only=True)
+        wanted = "multilingual" if multiple else "en"
         hf_hub_download(HG_MODEL, ONNX_FILENAME, subfolder="onnx", revision=MODEL_REVISIONS[wanted], local_files_only=True)
     except Exception:
         return inference.TurnDetector(version="v1-mini")
-    # Which of LiveKit's two text turn models reads his words (TURN_MODEL, a measured A/B: english today). What commits a
-    # turn at his thinking pause is this verdict: a half-sentence it calls finished waits only TURN_MIN_DELAY, so a longer
-    # TURN_MAX_DELAY changed nothing (the bench's eot rows: "So I was thinking about." 0.10 to
-    # 0.24 against 0.08). Offline on the bench's own calls the multilingual model held all 41 half-sentences and made
-    # none of 39 whole ones wait (English: 40 of 41 answered); on recorded calls about even; on a typed set
-    # worse. TURN_THRESHOLD overrides either threshold.
-    if os.environ.get("TURN_MODEL", "english") == "multilingual" or not english:
-        return MultilingualModel(**({"unlikely_threshold": float(os.environ["TURN_THRESHOLD"])} if os.environ.get("TURN_THRESHOLD")
-                                    else {"unlikely_threshold": 0.03} if english else {}))
-    # How sure it must be that you have finished. LiveKit's own 0.029 answered 6.5% of unfinished sentences here
-    # ("So I was thinking about" scored 0.037 on a call); at 0.08 none, and 3.6% of finished ones wait the full
-    # max_delay instead (measured on 250 finished and 230 unfinished sentences). TURN_THRESHOLD overrides.
-    return EnglishModel(unlikely_threshold=float(os.environ.get("TURN_THRESHOLD", "0.08")))
+    threshold = os.environ.get("TURN_THRESHOLD")
+    if multiple:
+        return MultilingualModel(unlikely_threshold=float(threshold) if threshold else
+                                 0.03 if not language or language.startswith("en") else None)
+    # Keep the measured English threshold. Both runners already stand in LiveKit's inference process.
+    english = EnglishModel(unlikely_threshold=float(threshold or "0.08"))
+    if language:
+        return english
+    return Turns(english, lambda: MultilingualModel(unlikely_threshold=float(threshold) if threshold else None))
 
 
 def reads_pictures(payload: str) -> bool:
@@ -704,15 +704,132 @@ class PageLines(soul.Played):
         super().__init__(show, next_in_chain=next_in_chain)
         self.queen, self.stamped = queen, False
 
+    class Written(soul.io.TextOutput):
+        """A reply shown while the preceding answer finishes still goes into
+        LiveKit history on its turn. Do not publish the same step twice."""
+
+        async def capture_text(self, text):
+            speech = _speech_now()
+            if speech is None or getattr(speech, "_shown_step", None) != speech.num_steps:
+                await (getattr(speech, "_page_stream", None) or self.next_in_chain).capture_text(text)
+
+        def flush(self):
+            if output := getattr(speech := _speech_now(), "_page_stream", None):
+                speech._page_stream = None
+                output.flush()
+                asyncio.create_task(output.next_in_chain.aclose())
+            else:
+                self.next_in_chain.flush()
+
+    def connect(self, output, room):
+        self.room = room
+        output.transcription = self.Written(label="page", next_in_chain=output.transcription)
+        if audio := output.audio:
+            @audio.on("playback_started")
+            def started(event):
+                if speech := self.queen.session.current_speech:
+                    speech._played = event.created_at
+
+            forward = audio.capture_frame
+
+            async def capture(frame):
+                if not getattr(_speech_now(), "_text_only", False):
+                    await forward(frame)
+            audio.capture_frame = capture
+
+    @staticmethod
+    def key(speech):
+        key = f"{speech.id}_{speech.num_steps}"
+        if parent := attachments.line_key(getattr(speech, "_typed_line", "")):
+            key += ":" + parent
+        return key
+
+    def keep(self, speech, text, *, channel="typed", at=None):
+        # Listen can cancel the sound after the words reached the page.
+        # Give it a stable item now, before LiveKit commits the same step.
+        if text.strip() and not speech.interrupted and not written_call(text, self.queen._tool_ids(), self.queen.his_words()):
+            key = self.key(speech) if at is None else getattr(speech, "_page_line", "")
+            item = "item_" + speech._generation_id
+            row = relationship.append("assistant", unbroken(text), channel, call_id=self.queen.call_id,
+                                      item=item, reply=key, once=True, at=at)
+            if row:
+                speech._saved_page = (speech.num_steps, item, row)
+                return item
+
+    def publisher(self, speech):
+        from livekit.agents.voice.room_io._output import _ParticipantStreamTranscriptionOutput
+        return _ParticipantStreamTranscriptionOutput(room=self.room, participant=self.room.local_participant.identity,
+                                                      attributes={"viv.turn": self.key(speech)})
+
+    async def ahead(self, speech, text):
+        # One publisher for the entire step even if its sound starts halfway.
+        output = self.publisher(speech)
+        pieces = self.queen._writing.get(speech, {}).setdefault("shown", [])
+        start = len(pieces)
+        try:
+            async for piece in text:
+                if piece and not speech.interrupted:
+                    pieces.append(piece)
+                    await output.capture_text(piece)
+            if len(pieces) > start:
+                self.keep(speech, "".join(pieces[start:]))
+        finally:
+            output.flush()
+            await output.aclose()
+
+    def synchronizer(self):
+        output = self.queen.session.output.transcription
+        if isinstance(output, self.Written):
+            output = output.next_in_chain
+        return getattr(output, "_synchronizer", None)
+
+    def finish_in_text(self, speech):
+        """End only the sound. Interrupting the reply would also cancel its writing and tools."""
+        speech._text_only = True
+        if sound := getattr(speech, "_making_sound", None):
+            sound.cancel()
+        session = self.queen.session
+        if session.current_speech is not speech or not session.output.audio_enabled or not (audio := session.output.audio):
+            return
+        if not getattr(speech, "_typed_line", None) and (sync := self.synchronizer()) and sync.enabled:
+            segment = sync._impl
+            if not segment.text_input_ended:
+                segment.end_text_input()
+            if not segment.audio_input_ended:
+                segment.end_audio_input()
+            segment.mark_playback_finished(playback_position=0, interrupted=False)
+            sync.set_enabled(False)
+        audio.clear_buffer()
+
     def line(self):
         speech = _speech_now(self.queen)
-        on_page = self.queen.mode == "chat" or getattr(speech, "_page_only", False) is True
+        # A spoken turn or a due reminder can take the synchronizer while this answer is still being written.
+        if getattr(speech, "_typed_line", None) and not getattr(speech, "_page_only", False) and hasattr(self, "room"):
+            if self.queen.session.current_speech is speech and (sync := self.synchronizer()):
+                sync.set_enabled(False)
+            speech._page_line = self.key(speech)
+            if getattr(speech, "_shown_step", None) != speech.num_steps:
+                speech._page_stream = soul.Played(self._show, next_in_chain=self.publisher(speech))
+                return speech._page_stream.line()
+            return super().line()
+        typed = getattr(speech, "_typed_line", None) or getattr(speech, "_text_only", False)
+        on_page = typed or self.queen.mode == "chat" or getattr(speech, "_page_only", False) is True
+        # A typed answer is read at writing speed. Pacing it to the sound would
+        # also drop its ending when the next line clears the audio buffer.
+        sinks = self.queen.session.output
+        if sync := self.synchronizer():
+            # A result in Quiet can keep speaking across the next typed question.
+            # Show it at its start so its captions cannot follow a later answer.
+            telling = getattr(self.queen, "telling", None)
+            result = telling and telling[0] is speech and self.queen.call_mode == "wing"
+            sync.set_enabled(sinks.audio_enabled and not typed and not result)
         if on_page or self.stamped:
-            key = f"{speech.id}_{speech.num_steps}" if speech and on_page else ""
-            output = self.queen.session.output.transcription
+            key = self.key(speech) if speech and on_page else ""
+            output = sinks.transcription
             while output and not hasattr(output, "set_attributes"):  # through LiveKit's synchronizer
                 output = output.next_in_chain
             if output:
+                # The same number reaches the live page and its saved history (one-bubble.ts).
                 output.set_attributes({"viv.turn": key} if key else {})
                 self.stamped = bool(key)
                 if speech:
@@ -784,6 +901,13 @@ class His:
 
     def ears(self) -> str | None:  # (whom her ears follow: a leg of his page while it publishes a microphone, else the page)
         return next((p.identity for p in self.sources() if self.leg(p) and _microphone(p)), self.page())
+
+    def phone_audio(self) -> bool:
+        if self.room.metadata == "viv.native-audio.v1":
+            return True
+        # The Mac menu bar is also a leg. Only the paired phone has the signed reply binding.
+        person = self.room.remote_participants.get(self.ears())
+        return person is not None and self.leg(person) and PhoneOutput.binding(person) is not None
 
     def follow(self) -> str | None:
         """Her ears (her speech-to-text, and his spoken lines' identity) to whom they follow now: LiveKit's own switch
@@ -1026,7 +1150,7 @@ class RoomActivity:
             # Admission can precede an active worker. Refresh an open panel without
             # changing the running count or claiming that the work finished.
             self.cue("work_changed")
-        elif (kind == "told" and fields.get("jobs")) or (
+        elif (kind == "worker" and event == "access") or (kind == "told" and fields.get("jobs")) or (
             kind in ("held", "released", "worker_file_pending", "unverified", "not_said") and fields.get("job")
         ):
             # Delivery and a decision to hold a result can follow completion.
@@ -1107,6 +1231,8 @@ async def call(ctx: JobContext) -> None:
     def note(kind: str, **fields) -> None:
         record(kind, room=ctx.room.name, **fields)
         activity.note(kind, fields)
+        if kind == "heard" and not fields["kept"]:  # No final transcript reaches the listener.
+            record("listener", room=ctx.room.name, why="empty", resume=False, ms=0)
     activity.record = note
     stands_still(note)
 
@@ -1357,6 +1483,13 @@ async def call(ctx: JobContext) -> None:
                               on_message=lambda words, sender: typed(session, words, sender),
                               recorded=lambda item: bool(life.row_of_item(item)),
                               aside=lambda fact, at: queen.lets_pass(fact, at), quiet=lambda: queen.pause())
+
+    async def left_behind() -> list[ChatMessage]:  # (typed as the app ended, still without an answer: once the page is up)
+        while not voice["opened"]:
+            await asyncio.sleep(0.1)
+        return await queen.left_unanswered()
+    if await asyncio.to_thread(jobs.left_waiting):
+        inbox.late(left_behind)
     # Her ears and voice for when his microphone is on. A Mac whose voice parts are not set up still types with her: they
     # are made here, and if one cannot be, typing goes on and talking says plainly why it cannot start (set_voice).
     await asyncio.to_thread(live_voice.now)  # (the voice set now: this process may have started, prewarmed, before it was chosen)
@@ -1380,15 +1513,23 @@ async def call(ctx: JobContext) -> None:
                 return  # (nothing new said since she told them so: what waited behind that one ends the same way)
             voice.update({"late_told": True} if said == "late" else {"lost_told": time.time()})
             tell_unheard(HEARING_LINES[said])
+
+    def microphone():
+        return "page" if his.ears() == his.page() else "leg"
+
+    def preview():
+        # A signed phone leg can supply the microphone while its page still shows the words.
+        return "page" if screen() and not voice["hidden"] else "leg"
+
     if os.environ.get("STT") != "off":
         try:
-            ears, mouth = without_fillers(stt(), note, lambda: "page" if his.ears() == his.page() else "leg", hearing_late), tts()
+            ears, mouth = without_fillers(stt(), note, microphone, hearing_late, preview=preview), tts()
         except Exception as e:  # noqa: BLE001 (a missing address or key in the profile: typing must not depend on it)
             record("error", room=ctx.room.name, source="voice parts", error=f"{type(e).__name__}: {str(e)[:160]}")
     voice_key = VoiceKey(disk.submit)  # (her voice's own word on its key: call/voice_key.py)
     voice_key.watch(mouth)
     getting_ready: set[asyncio.Task] = set()
-    woken = {"at": 0.0}
+    woken = {"at": -HEARING_COLD}
 
     def hearing_ready(stays: float = HEARING_STAYS) -> None:
         """Her hearing on this Mac awake before his first words, asked for when he may be about to talk: her page opens, comes
@@ -1414,8 +1555,7 @@ async def call(ctx: JobContext) -> None:
                 fastmind.stand_ready(queen)
     session = AgentSession(
         stt=ears, llm=queen_llm(record=note), tts=mouth, vad=ctx.proc.userdata.get("vad"),
-        # The app uses native voice processing. A second warmup replaces the first words
-        # spoken over the greeting with silence at STT. Keep LiveKit's default elsewhere.
+        # Native voice processing already cancels echo. Keep the browser's usual guard.
         aec_warmup_duration=None if ctx.job.room.metadata == "viv.native-audio.v1" else NOT_GIVEN,
         tools=[workers], max_tool_steps=TOOL_STEPS, transcription_timeout=WORDS_DUE,
         tts_text_transforms=[sounds.unstaged, attachments.link_labels, voice_only, said, "filter_markdown", speakable, "filter_emoji"],
@@ -1446,13 +1586,26 @@ async def call(ctx: JobContext) -> None:
             if item.role == "user" and any(isinstance(part, ImageContent) for part in item.content):
                 activity.cue("observing")  # image parts in this actual turn, never camera permission or a file name
             speech = session.current_speech if item.role == "assistant" else None
+            if item.role == "assistant" and getattr(queen, "_writing", None):
+                speech = _speech_now(queen)
             # (of his messages, his words and the file references only: what was read from a file is never logged)
             # A reply already on its way to the phone finishes on that call
             # even if the listener muted their own microphone in the meantime.
-            media = (getattr(item, "extra", None) or {}).get("note") if item.role == "user" else None
-            on_page = bool(media) or getattr(speech, "_page_only", False) is True
+            # Inbox marks a typed line by its stream even when the microphone
+            # is on. A spoken turn with an attachment has no such mark.
+            extra = (getattr(item, "extra", None) or {}) if item.role == "user" else {}
+            media = extra.get("note")
+            on_page = bool(media or extra.get("stream")) or getattr(speech, "_page_only", False) is True
             on_phone = not on_page and phone_output is not None and phone_output.carries(speech)
             channel = "typed" if on_page else "call" if on_phone else channel_now()
+            saved = getattr(speech, "_saved_page", None)
+            if saved and saved[0] == speech.num_steps:
+                # Tool calls refer to the native message ID. The saved row
+                # already identifies this turn and step independently of it.
+                if not getattr(speech, "_has_calls", False):
+                    item.id = saved[1]
+            else:
+                saved = None
             note("turn", id=item.id, role=item.role, channel=channel, text=attachments.record_text(item) if item.role == "user" else item.text_content,
                  interrupted=item.interrupted, metrics=dict(item.metrics or {}), speech=speech.id if speech is not None else None,
                  **({"files": item.extra["files"]} if item.role == "user" and (getattr(item, "extra", None) or {}).get("files") else {}))
@@ -1467,18 +1620,28 @@ async def call(ctx: JobContext) -> None:
             if getattr(speech, "_note_kind", None):
                 media = chat_notes.reply(speech, item, queen, session.tts)
             beside = inbox.beside_lines.get(item.id) if item.role == "user" else None
+            if item.role == "assistant" and (parent := getattr(speech, "_typed_line", None)):
+                item.extra["typed_reply_to"] = parent
+            # A result already on the page precedes a question typed during its playback.
+            telling = getattr(queen, "telling", None)
+            began = (item.metrics or {}).get("started_speaking_at") if speech and telling and telling[0] is speech else None
             row = 0
             try:
-                row = relationship.append(item.role, text, channel=channel, call_id=ctx.room.name, note=media,
+                row = saved[2] if saved else relationship.append(item.role, text, channel=channel, call_id=ctx.room.name, note=media,
+                                          at=int(began * 1000) / 1000 if began is not None else None,  # same precision as sent_ms
+                                          sent_ms=(getattr(item, "extra", None) or {}).get("sent_ms") if item.role == "user" and channel == "typed" else None,
                                           reply=getattr(speech, "_page_line", ""),
-                                          once=bool(media and item.role == "user"),
+                                          once=bool(media and item.role == "user" or extra.get("again")),
                                           files=(getattr(item, "extra", None) or {}).get("files") if item.role == "user" else None,
+                                          since=(getattr(item, "extra", None) or {}).get("since", "") if item.role == "user" else "",
                                           item=item.id, **({"beside": beside} if beside else {}), **({"opener": True} if opener else {}))
             finally:
                 if beside and not row:
                     inbox.release(item.id)
             if row and item.role == "user":
                 inbox.saved(item.id)
+            elif row and not item.interrupted and not getattr(speech, "_steps_on", True):
+                queen._not_again(speech)  # (all of it is kept: not asked again, also where the app ends right here)
             if on_phone:
                 phone_output.committed(speech, item, row)
             if item.role == "assistant" and row and voice.pop("behind", False):
@@ -1521,18 +1684,38 @@ async def call(ctx: JobContext) -> None:
             speech.add_done_callback(lambda s: turn_notice(s, begun, channel))
 
     def not_by_the_room(speech) -> None:
-        """In Listen what the room says is not said to her, so it does not end what she writes there. (With no sound to pause,
-        LiveKit ends a reply at half a second of any voice, and at each sentence, also while she looks something up.) LiveKit
-        waits for a reply it has ended before it hands a sentence on: here there is nothing to wait for, so the sentence is
-        kept at once, as heard, and no mode picked later makes it words to her. What they type ends a reply as before."""
+        """Room speech never cuts writing in Listen, or a typed answer that has not sounded yet."""
         ends = speech.interrupt
 
         def interrupt(**why):
-            if (queen.call_mode if queen.mode == "call" else queen.said_in) != "listen" or session.output.audio_enabled:
-                return ends(**why)  # (their microphone off: the mode it was on in, for what is heard late)
             task = asyncio.current_task()
-            if (why.get("source") not in ("audio_activity", "user_turn")
+            if why.get("force") or (why.get("source") not in ("audio_activity", "user_turn")
                     and (task is None or task.get_name() != "AgentActivity._user_turn_completed_task")):
+                return ends(**why)
+            if (getattr(speech, "_typed_line", None) and not getattr(speech, "_played", False)
+                    and (page := getattr(queen, "played", None))):
+                page.finish_in_text(speech)
+                if speech in queen._writing:
+                    queen._writing[speech]["overlap"] = True  # Keep the spoken turn out of this reply's tool follow-up.
+                # The step already owns playout. End that wait and keep the same
+                # handle in LiveKit's background set, as in Queen._background_step.
+                if queen.call_mode != "listen" and session.current_speech is speech and speech._generations:
+                    owner = queen._activity
+                    background = owner._background_speeches
+
+                    def finished(done):
+                        background.discard(done)
+                        # On Stop the pipeline checked for pending work before this handle was removed.
+                        if done.interrupted and not background and owner._no_pending_speech and session.agent_state == "thinking":
+                            session._update_agent_state("listening")
+
+                    background.add(speech)
+                    speech.add_done_callback(finished)
+                    speech._mark_generation_done()
+                    if voice["on"]:
+                        session.output.set_audio_enabled(True)
+                    session._update_agent_state("thinking")
+            elif (queen.call_mode if queen.mode == "call" else queen.said_in) != "listen" or session.output.audio_enabled:
                 return ends(**why)
             nothing = asyncio.get_running_loop().create_future()
             nothing.set_result(speech)
@@ -1555,7 +1738,7 @@ async def call(ctx: JobContext) -> None:
         plain words on this channel, and keep it in the record. Decided by structure only: a mind error LiveKit marks
         unrecoverable during this reply, and no words of hers in it, or words that this error broke off (a reply she chose
         not to give, in Quiet or Listen only, has no such error, so it stays silent)."""
-        if handle.interrupted or not broke_off(handle) and any(
+        if handle.interrupted or getattr(handle, "_answered_silently", False) is True or not broke_off(handle) and any(
                 getattr(item, "type", "") == "message" and getattr(item, "role", "") == "assistant"
                 and (item.text_content or "").strip() for item in handle.chat_items):
             failed_mind["streak"] = 0  # (she answered: a later failure is a first one again)
@@ -1643,8 +1826,7 @@ async def call(ctx: JobContext) -> None:
             hearing_ready(HEARING_COLD)
             answers_ready()
             first = queen.first_speech
-            # (her lines on the controls, once they sound, stop at a voice as any reply of hers and go on behind a noise. Never so
-            # her hello: LiveKit lets nobody stop its first 3 s and hears nothing then, this line alone does)
+            # (the tour resumes behind a noise like any reply. Cancel a pending hello even before it sounds)
             if first is not None and not first.done() and not (
                     queen.first_tour and queen.first_segments is queen.first_tour and (queen._first_playing or queen._first_index)):
                 first.interrupt()  # also while the mind is still writing the first words
@@ -1669,7 +1851,17 @@ async def call(ctx: JobContext) -> None:
             note("error", source="timing", error=str(e)[:200])
 
     @session.on("agent_state_changed")
-    def _on_agent_state(ev) -> None:
+    def _on_agent_state(ev, *, usual={}) -> None:  # noqa: B006 (one per call: the detector's own threshold, read once)
+        # For hearing in whole pieces, let the voice detector guard against echo without muting the first word.
+        if (ev.new_state == "speaking" and (warmup := getattr(session, "_aec_warmup_timer", None)) is not None
+                and session.stt is not None and session.turn_detection != "stt" and (detector := session.vad) is not None
+                and getattr(session, "_aec_warmup_remaining", 0)
+                and callable(expire := getattr(session, "_on_aec_warmup_expired", None))):
+            previous = usual.setdefault("threshold", getattr(getattr(detector, "_opts", None), "activation_threshold", 0.5))
+            detector.update_options(activation_threshold=max(0.8, previous))
+            # A short greeting and the next reply share LiveKit's deadline from the first sound.
+            asyncio.get_running_loop().call_at(warmup.when(), lambda: detector.update_options(activation_threshold=previous))
+            expire()
         if "speaking" in (ev.old_state, ev.new_state):
             told_menu()  # (she begins, or has ended: an update of ours waits for that, tools/menubar/main.swift talkedJustNow)
         if queen.first_speech is not None and session.current_speech is queen.first_speech and ev.new_state == "speaking":
@@ -1698,6 +1890,9 @@ async def call(ctx: JobContext) -> None:
             if speaker != voice.get("speaker"):  # (which voice it was: the first one of a talk, and at each change)
                 voice["speaker"] = speaker
                 note("spoken_by", provider=speaker, speech=m.speech_id, ttfb=round(m.ttfb, 3))
+            if speaker == "mac_say" and os.environ.get("TTS") == "phonon" and not voice.get("language_told"):
+                voice["language_told"] = True
+                asyncio.create_task(show("Your chosen voice speaks English. This Mac will read the other language."))
             if queen.first_speech is not None and m.speech_id == queen.first_speech.id:
                 note("greeting_tts", speech=m.speech_id, provider=getattr(m.metadata, "model_provider", None),
                      audio=round(m.audio_duration, 3), ttfb=round(m.ttfb, 3), cancelled=m.cancelled)
@@ -1763,6 +1958,8 @@ async def call(ctx: JobContext) -> None:
         voice.pop("deaf", None)
         voice.pop("deaf_told", None)
         voice.pop("wordless_told", None)
+        if ev.is_final and ev.language and open_line(ears):
+            ears.last_language = ev.language
         ears.wordless = 0.0
 
     @session.on("user_transcription_timeout")
@@ -1798,7 +1995,7 @@ async def call(ctx: JobContext) -> None:
                                  stdout=log, stderr=log, stdin=subprocess.DEVNULL)
 
     ctx.add_shutdown_callback(remember_call)
-    note("call_start", one_path=True, timing={**TIMING, "turn_model": os.environ.get("TURN_MODEL", "english"),
+    note("call_start", one_path=True, timing={**TIMING, "turn_model": os.environ.get("TURN_MODEL", "automatic"),
                                               "turn_threshold": os.environ.get("TURN_THRESHOLD") or None,
                                               "drafts": DRAFTING, "drafted_timing": DRAFTED_TIMING})
 
@@ -1857,10 +2054,8 @@ async def call(ctx: JobContext) -> None:
     earlier = await asyncio.to_thread(relationship.recent, history_room(call=True))  # (its reader's room)
 
     async def notice(words: str) -> None:
-        """Light's notice of who answers for her mind (Queen._mind_answering), once in this room: said in her voice
-        while he talks, its words shown as she says them (a notice only shown is never heard on a call); shown while
-        he types. Her history keeps it once, as Light's (the Queen's own row)."""
-        if voice["on"]:
+        """Keep the account notice off the reply's audio queue in Quiet and Listen."""
+        if voice["on"] and queen.call_mode == "talk":
             session.say(words, add_to_chat_ctx=False)
         else:
             await show(words)
@@ -1877,6 +2072,7 @@ async def call(ctx: JobContext) -> None:
                   channel="typed", mode="chat")  # (until his microphone is on: set_voice)
 
     queen.voice_failed, queen.silent = voice_failed, silent
+    listen_for_turns(queen, his.phone_audio)
 
     async def approval_settled(code: str, text: str) -> None:  # (said on that request's own card: the transcript)
         # (with what was asked, for a page that was opened again since: it has no card of it)
@@ -1992,7 +2188,8 @@ async def call(ctx: JobContext) -> None:
         """Once her page has said how it is seen (told: seen, below): in view, or in use again, in a room that was open already,
         they are back. Turning to another window is no return."""
         used = voice.get("used")
-        await told
+        if await told == "used" and used:  # Typing in the open conversation is not a return to greet.
+            return
         if not voice["opened"] or voice.get("hidden") or used and not voice.get("used"):
             return
         rows = await after_a_pause()
@@ -2009,7 +2206,7 @@ async def call(ctx: JobContext) -> None:
 
         def save_note(note: dict) -> None:
             row = relationship.append("user", attachments.record_text(words), channel_now(), call_id=ctx.room.name,
-                                      item=words.id, files=words.extra.get("files"), note=note,
+                                      item=words.id, files=words.extra.get("files"), note=note, since=words.extra.get("since", ""),
                                       own=[] if note.get("error") else None, once=True)
             if not row:
                 raise OSError("Recording was not saved")
@@ -2042,14 +2239,27 @@ async def call(ctx: JobContext) -> None:
             first = queen.first_speech
             if first is not None and not first.done():
                 first.interrupt()  # the install greeting yields immediately, including its pending tour calls
-            # Her reply in progress finishes deciding first (its hand-offs run), then the rest is cut: typed A
-            # then B lost A's work when B cut her promise before its tool call came.
+            # LiveKit can think beside another typed reply. Between tool steps
+            # there may be no current speech, but interrupt would cut queued replies too.
             speech = sess.current_speech
-            if speech is not None and speech is not first and not speech.done():
+            writing = [s for s in getattr(queen, "_writing", {}) if getattr(s, "_typed_line", None)]
+            sinks = getattr(sess, "output", None)
+            voiced = sinks and sinks.audio_enabled and sinks.audio is not None
+            quiet = voiced and queen.call_mode == "wing"
+            page_lines = getattr(queen, "played", None)
+            muted = voiced and page_lines is not None and not speaks_now()
+            if voiced and speech is not first and speech not in writing and (
+                    getattr(speech, "_person_words", False) or quiet and getattr(speech, "_audible", False)):
+                writing.append(speech)
+            beside = bool(writing) and (speech is None or speech in writing)
+            if beside and voiced and page_lines is not None:
+                for earlier in writing:
+                    if not (quiet and getattr(earlier, "_audible", False)):
+                        page_lines.finish_in_text(earlier)
+            if not beside and speech is not None and speech is not first and not speech.done():
                 # (with her voice: her mind's mark, brain/queen.py llm_node, never her voice's end; none before it began.
                 # With none (her output's audio off or absent, as LiveKit reads it for a reply): LiveKit's own end of its
                 # generation, when her words stand on the page; cut before it, a whole written answer lost its last words)
-                voiced = sess.output.audio_enabled and sess.output.audio is not None
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(speech._written.wait() if voiced else speech._wait_for_generation(), 10)
             if recorded and on_a_call():
@@ -2064,10 +2274,26 @@ async def call(ctx: JobContext) -> None:
             # A call may have started during either wait. Keep the note without interrupting it.
             if recorded and on_a_call():
                 return await keep_only({**media, "error": during_call})
-            await sess.interrupt()
+            result_item = None
+            if not beside:
+                # A result already playing has a live caption. End its sound, letting LiveKit
+                # finish that line before the new turn. Cutting it would also queue a repeat.
+                telling = getattr(queen, "telling", None)
+                if voiced and page_lines and telling and telling[0] is speech and getattr(speech, "_played", False):
+                    page_lines.finish_in_text(speech)
+                    if not speech.done() and (whole := getattr(speech, "_whole", "")):
+                        result_item = page_lines.keep(speech, whole, channel=channel_now(), at=int(speech._played * 1000) / 1000)
+                    else:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(speech._wait_for_generation(), 2)
+                else:
+                    await sess.interrupt()
             if recorded and on_a_call():
                 return await keep_only({**media, "error": during_call})
             turn_ctx = queen.chat_ctx.copy()
+            # The next answer needs the line already on the page. LiveKit still has its sound to clear.
+            if result_item and not turn_ctx.get_by_id(result_item):
+                turn_ctx.add_message(role="assistant", content=whole, id=result_item, created_at=words.created_at - 1e-3)
             await queen.prepare(turn_ctx, text, words.created_at, attended=True, turn_id=words.id, message=words,
                                 voice_note=recorded and bool(text.strip()),
                                 page=ctx.room.name if mac_participant(sender) else "")  # (as a press on a card is told apart)
@@ -2083,6 +2309,13 @@ async def call(ctx: JobContext) -> None:
                         feelings._end_turn(queen.call_id, queen.turn)
                         queen._answering = None
             reply = Queen.reply_to_turn(queen, sess, user_input=words, chat_ctx=turn_ctx)
+            reply._typed_line = words.id
+            if page_lines and not recorded:
+                if voiced:
+                    reply._speaks_now = speaks_now
+                    reply._text_only = muted
+                if beside:
+                    reply._write_ahead = page_lines.ahead
             if recorded:
                 reply._telegram_voice = True  # (Queen's existing voice-note delivery and transcription)
                 reply._page_only = True
@@ -2215,6 +2448,15 @@ async def call(ctx: JobContext) -> None:
             voice["deciding"] = True
             try:
                 await decide_voice(opening)
+                # The microphone can move between page and phone without going off.
+                phone = voice["on"] and his.phone_audio()
+                if phone != voice.get("phone_audio", False):
+                    voice["phone_audio"] = phone
+                    if phone:
+                        asyncio.create_task(warm_listener(queen, his.phone_audio))
+                    elif child := getattr(queen, "_listener", None):
+                        queen._listener = None
+                        child.stdin.close()
             finally:
                 voice["deciding"] = False
 
@@ -2465,12 +2707,17 @@ async def call(ctx: JobContext) -> None:
         task.add_done_callback(switching.discard)
     ctx.room.register_text_stream_handler("viv.mode", on_mode)
 
-    async def seen(reader, identity: str) -> None:  # the page in view or not ("visible", "hidden", "away": call-mode.tsx useSeen)
+    async def seen(reader, identity: str) -> str | None:  # call-mode.tsx useSeen
         said = (await reader.read_all()).strip()
         if said in ("used", "unused"):  # (the window in use, or in view beside the app he works in: for his moments, looks)
-            if identity == linked() or linked() is None:
+            page = linked()
+            if identity == page or page is None:
                 voice["used"] = said == "used"
-            return
+                if page and voice["used"] and not voice.get("hidden") and not voice.get("deciding"):
+                    with contextlib.suppress(Exception):  # Typed messages get an answer even in Quiet. No voice needed.
+                        fastmind.stand_ready(queen)
+                        chatgpt_responses.warm(queen, used=True)
+            return said
         hidden = said != "visible"
         if identity == linked() or linked() is None:
             voice["hidden"] = hidden
@@ -2526,6 +2773,7 @@ async def call(ctx: JobContext) -> None:
             destination_identity=linked(), method="viv.box", payload=f"{turn}:{box[0]}", response_timeout=3, max_round_trip_latency=1.0))
     queen.in_the_box = in_the_box
     queen.release_box = inbox.release
+    queen.resume_typed = inbox.late
 
     async def voice_changed(values: dict) -> None:  # chosen on the settings page meanwhile: her next spoken words
         try:
@@ -2663,8 +2911,19 @@ async def call(ctx: JobContext) -> None:
         if page:  # (a page that makes its line again says goodbye too, and starts with nothing of hers on it)
             voice["missed"], voice["came"] = True, 0.0
             voice["dropped"] = person.disconnect_reason not in room_io.types.DEFAULT_CLOSE_ON_DISCONNECT_REASONS
+        elif session.current_speech and phone_output and person.disconnect_reason == rtc.DisconnectReason.CLIENT_INITIATED:
+            # End unpublishes the microphone first. Release only this phone's reply even if its page stays.
+            phone_output.moved()
+            if phone_output.held and phone_output.held.sid == person.sid:
+                phone_output.release()
         if others(person.identity):
             return
+        # A dropped page can reconnect here while its microphone joins a new room.
+        if voice.get("dropped") and (reply := session.current_speech):
+            if phone_output and not page:
+                phone_output.moved()  # Let the last leg reserve this reply for rejoin first.
+            if not (phone_output and phone_output.held):
+                queen.played.finish_in_text(reply)
         if closes:
             voice["apart"] = True
             rung.set()
@@ -2757,6 +3016,7 @@ async def call(ctx: JobContext) -> None:
     ctx.add_shutdown_callback(stop_staying)
     greeting_ready()  # (her page is here: beside her start, never waited for)
     await session.start(room=ctx.room, agent=queen, room_options=options)
+    queen.played.connect(session.output, ctx.room)
     first_words.keep(session, ctx.room, late=his.microphone(), lost=hearing_late,
                      tells=lambda: whose(his.ears()) != "page" or queen.call_mode != "talk")  # (his page hears for itself, in Talk, whether there was a voice in them)
     hearing_ready()
@@ -2946,7 +3206,9 @@ async def call(ctx: JobContext) -> None:
         followed in its place (life.ledger_file()): asked anywhere, on the Memory page of the iPhone too, it goes from this
         page as it is asked, and is back with an Undo."""
         def new(row: dict) -> bool:  # (a request that stands here by now: another window's line of it goes from the page)
-            return row.get("role") in ("user", "assistant") and (row.get("call_id") != ctx.room.name or row["text"] in asked_here.values())
+            # A notice shown directly has no conversation item to refresh the phone's saved lines.
+            return row.get("role") in ("user", "assistant") and (
+                row.get("call_id") != ctx.room.name or row.get("notice") or row["text"] in asked_here.values())
         try:
             async with contextlib.aclosing(relationship.follow(known, changes)) as lines:
                 async for rows in lines:

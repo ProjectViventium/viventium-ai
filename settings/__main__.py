@@ -30,6 +30,8 @@ elif action == "first-run-key":  # the native window, before the page is running
         if service.speaks_with(name, os.environ):
             print("voice")  # (the window starts her again behind it: her agent took its keys when it started)
 elif action == "setup-accounts":
+    from core import later
+    later.stands_back()  # (its check asks their AI through LiveKit, which loads it at its top, and no sound is unpacked: settings/probe.py)
     rows = service.setup_accounts(os.environ, switches=True)  # (the setup window's own look: its switches)
     if sys.argv[2:3] != ["voice"]:
         print(json.dumps(rows))
@@ -76,12 +78,17 @@ elif action == "workers-later":  # (one connected since: behind a look at Settin
 elif action == "account-off":  # (vx first_choice: 0 when this Mac's own sign-in is switched off in Accounts)
     sys.exit(0 if sys.argv[2] in service.turned_off() else 1)
 elif action == "setup-mind":
+    if len(sys.argv) > 2:  # Done, while she already runs
+        signal.alarm(5)
+        sys.exit(0 if service.chat_follows(sys.argv[2]) == sys.argv[2] else 1)
     sys.exit(0 if service.choose_chat(os.environ) else 1)
 elif action == "chat-follows":  # (the first setup's window: the accounts are others now, and she runs)
     signal.alarm(service.FOLLOW_MOST)  # (one that hangs ends here: the window asks again)
     print(service.chat_follows())
 elif action == "own-sign-in":  # a sign-in Light makes itself, from start to end (the page starts it: runtime.sign_in)
     sys.exit(0 if runtime.own_sign_in_done(sys.argv[2] if len(sys.argv) > 2 else "") else 1)
+elif action == "claude-sign-in":
+    sys.exit(0 if runtime.claude_sign_in(float(sys.argv[2])) else 1)
 elif action == "worker-sign-in":  # a harness's own login whose end is its only answer (the page starts it: runtime.sign_in)
     sys.exit(0 if runtime.worker_sign_in_done(sys.argv[2]) else 1)
 elif action == "end-sign-in":  # an added account's sign-in, ended if still unfinished after its time (runtime)
@@ -89,7 +96,7 @@ elif action == "end-sign-in":  # an added account's sign-in, ended if still unfi
 elif action == "check-chat-plan":
     service.check_chat_plan()
 elif action == "chatgpt-connect":
-    sys.exit(0 if runtime.finish_chatgpt(sys.argv[2]) else 1)
+    sys.exit(0 if runtime.finish_chatgpt(sys.argv[2], jobs=sys.argv[3:] == ["jobs"]) else 1)
 elif action == "install":  # one thing this Mac lacks, from start to end (settings/install.py)
     from settings import install
     sys.exit(install.run(sys.argv[2] if len(sys.argv) > 2 else ""))

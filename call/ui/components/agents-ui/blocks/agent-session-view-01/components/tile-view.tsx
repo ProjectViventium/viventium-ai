@@ -130,10 +130,11 @@ export function TileLayout({
     if (soulfaceFailed) return soulBodyPreference.subscribe(() => setSoulfaceFailed(false));
   }, [soulfaceFailed]);
   // One that stood and lost its drawing surface (macOS takes it back now and then) is drawn again a moment later, three tries
-  // at most until it has stood for a minute. One that never stood here is not tried again.
+  // at most until it has stood for a minute. One that never stood here is tried once more: its file may have broken off.
   const tries = useRef<number>(undefined);
   const lostFace = (stood: number) => {
     if (stood > 60_000 || (stood && tries.current === undefined)) tries.current = 3;
+    tries.current ??= 1;
     setSoulfaceFailed(true);
   };
   useEffect(() => {

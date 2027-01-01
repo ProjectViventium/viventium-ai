@@ -84,7 +84,10 @@ export function useCallMode() {
           delay = 1000;
           const choice = s ? conversationMind(s, choosing) : undefined;
           pending = choosing || choice?.state === 'pending' || !!choice?.again;
-          amiss = choice?.state === 'setup' || choice?.state === 'connection';
+          amiss =
+            choice?.state === 'setup' ||
+            choice?.state === 'connection' ||
+            choice?.state === 'backup';
           setHasSettings(!!s?.parts?.mind);
           setMind((was) => (JSON.stringify(was) === JSON.stringify(choice) ? was : choice));
           if (s)
@@ -115,6 +118,8 @@ export function useCallMode() {
       window.clearTimeout(retry); // (never two looks within 4 s: the later one waits)
       retry = window.setTimeout(() => look(true), Math.max(0, started + 4000 - Date.now()));
     };
+    // A change of responder supersedes the refusal we may have just shown.
+    const moved = (event: Event) => ((event as CustomEvent).detail === true ? look(true) : soon());
     const again = () => {
       if (amiss) soon();
     };
@@ -126,7 +131,7 @@ export function useCallMode() {
     room?.on(RoomEvent.ParticipantAttributesChanged, answered);
     window.addEventListener('focus', again);
     window.addEventListener(LOOK_AGAIN, refresh);
-    window.addEventListener(ACCOUNTS_MOVED, soon);
+    window.addEventListener(ACCOUNTS_MOVED, moved);
     document.addEventListener('visibilitychange', refresh);
     return () => {
       left = true;
@@ -136,7 +141,7 @@ export function useCallMode() {
       window.removeEventListener('focus', again);
       document.removeEventListener('visibilitychange', refresh);
       window.removeEventListener(LOOK_AGAIN, refresh);
-      window.removeEventListener(ACCOUNTS_MOVED, soon);
+      window.removeEventListener(ACCOUNTS_MOVED, moved);
     };
   }, [here, room]);
   return { mode, setMode, modes, mind, hasSettings };
@@ -246,7 +251,7 @@ export function ModeToast({ mode }: { mode: string }) {
 // conversation, told at each change of view too. One in view beside the app the person works in is not, nor one with
 // Settings open over the conversation (call-chrome.tsx keeps it, hidden), and a reminder then comes as this Mac's
 // notification.
-export function useSeen() {
+export function useSeen(inputRef: React.RefObject<HTMLTextAreaElement | null>) {
   const { room, isConnected } = useSessionContext();
   const away = useAway();
   const chat = usePathname() === '/';
@@ -271,22 +276,32 @@ export function useSeen() {
   // (apart: a change of view says this word alone, never "visible" again, which her agent takes for a return)
   useEffect(() => {
     if (!isConnected || !room) return;
-    const use = () => {
-      const now = chat && document.hasFocus() ? 'used' : 'unused';
+    let lastUsed = -Infinity;
+    const inUse = () => chat && document.hasFocus();
+    const tell = () => {
+      const now = inUse() ? 'used' : 'unused';
+      if (now === 'used') lastUsed = Date.now();
       room.localParticipant.sendText(now, { topic: 'viv.seen' }).catch(() => undefined);
     };
-    use();
-    window.addEventListener('focus', use);
-    window.addEventListener('blur', use);
-    document.addEventListener('visibilitychange', use);
-    room.on(RoomEvent.ParticipantConnected, use);
-    return () => {
-      window.removeEventListener('focus', use);
-      window.removeEventListener('blur', use);
-      document.removeEventListener('visibilitychange', use);
-      room.off(RoomEvent.ParticipantConnected, use);
+    // Give the answering program time to start before Enter. Only the same word as on focus.
+    const typing = (event: Event) => {
+      if (event.target !== inputRef.current || Date.now() - lastUsed < 60_000) return;
+      if (!away && inUse()) tell();
     };
-  }, [room, isConnected, away, chat]);
+    tell();
+    document.addEventListener('input', typing);
+    window.addEventListener('focus', tell);
+    window.addEventListener('blur', tell);
+    document.addEventListener('visibilitychange', tell);
+    room.on(RoomEvent.ParticipantConnected, tell);
+    return () => {
+      document.removeEventListener('input', typing);
+      window.removeEventListener('focus', tell);
+      window.removeEventListener('blur', tell);
+      document.removeEventListener('visibilitychange', tell);
+      room.off(RoomEvent.ParticipantConnected, tell);
+    };
+  }, [room, isConnected, away, chat, inputRef]);
 }
 
 // A choice made on the top bar's Mode is saved as how the next call starts too, the way the menu bar's and the settings page's

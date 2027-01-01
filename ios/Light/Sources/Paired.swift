@@ -198,8 +198,8 @@ final class Paired {
     // Two verified addresses for one Mac have separate WebKit local storage.
     // Carry only the appearance choices between them. A replacement Mac
     // must join successfully before it can replace the previous preference.
-    /// The name of a face her page offers. The page owns the list, and a picture of the person's own (soul-choice.ts).
-    struct Face: RawRepresentable, Equatable {
+    /// The page owns the names of faces and palettes. A custom picture stays on its own page.
+    struct Choice: RawRepresentable, Equatable {
         let rawValue: String
         init?(rawValue: String) {
             guard rawValue != "art", rawValue.wholeMatch(of: #/[a-z][a-z0-9-]{0,31}/#) != nil else { return nil }
@@ -207,7 +207,8 @@ final class Paired {
         }
     }
     enum Scale: String, CaseIterable { case auto, small, medium, large }
-    var face: Face? { samePair ? kept.string(forKey: "soulBody").flatMap(Face.init) : nil }
+    var palette: Choice? { samePair ? kept.string(forKey: "chatPalette").flatMap(Choice.init) : nil }
+    var face: Choice? { samePair ? kept.string(forKey: "soulBody").flatMap(Choice.init) : nil }
     var scale: Scale? {
         access(keyPath: \.scale)
         return samePair ? kept.string(forKey: "soulScale").flatMap(Scale.init) : nil
@@ -224,23 +225,23 @@ final class Paired {
         page?.applySoulScale(choice)
     }
 
-    func remember(face: Face?, scale: Scale?) -> Bool {
-        guard !pendingScan, samePair else { return false }
+    func remember(face: Choice?, scale: Scale?, palette: Choice?) {
+        guard !pendingScan, samePair else { return }
         // An untouched route has no preference. It must not erase a choice on the
         // other route during an upgrade, even when only one menu has been used.
-        var changed = false
+        if let palette, palette != self.palette {
+            kept.set(palette.rawValue, forKey: "chatPalette")
+            LastLook.forget()
+        }
         if let face, face != self.face {
             kept.set(face.rawValue, forKey: "soulBody")
             LastLook.forget()
-            changed = true
         }
         // Import a pre-upgrade choice once. A late pagehide or face change
         // from another route must not undo a size selected on the phone.
         if let scale, self.scale == nil {
             saveScale(scale)
-            changed = true
         }
-        return changed
     }
 
     var canReturn: Bool { pendingScan && kept.url(forKey: "address") != nil }
@@ -333,7 +334,8 @@ final class Paired {
             return writing ?? Task { true }
         }
         // (more lines than a screen shows, counted from the newest: how many the Mac sends is not always the same)
-        if LastLook.mayExist, now.html != last?.html || now.unsent != last?.unsent ||
+        if LastLook.mayExist, now.html != last?.html ||
+            now.unsent != last?.unsent && !(pictureHasEmptyBox && (now.unsent == "[]" || now.draft != nil)) ||
             now.said != last?.said && KeptPage.end(now.said) != KeptPage.end(last?.said ?? "[]") {
             LastLook.forget()
         }
@@ -348,15 +350,32 @@ final class Paired {
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var protection = UIBackgroundTaskIdentifier.invalid
 
-    /// Keep the current page available immediately. Disk writes and withdrawals run in order.
-    /// Each caller gets its own disk result, even if newer words have arrived in the meantime.
+    private final class Pending {
+        var page: KeptPage?
+        init(_ page: KeptPage?) { self.page = page }
+    }
+    @ObservationIgnored private var pending: Pending?
+
+    /// Replace only a draft still waiting for disk. Its callers share the final result.
+    /// Sending, removing and switching Macs each retain their own place in the queue.
     @discardableResult
     private func save(_ page: KeptPage?, clearing: Bool = false) -> Task<Bool, Never> {
+        if clearing == clearingHistory, let pending, let waiting = pending.page, let page, let writing,
+           page.replacesDraft(in: waiting) {
+            pending.page = page
+            return writing
+        }
         revision += 1
         unwritten = false
         clearingHistory = clearing
+        let next = Pending(page)
+        pending = next
         let disk = Task.detached(priority: .userInitiated) { [writing] in
             _ = await writing?.value
+            let page = await MainActor.run {
+                if self.pending === next { self.pending = nil }
+                return next.page
+            }
             guard let page else {
                 if !KeptPage.locked { KeptPage.remove() }
                 return (saved: true, trimmed: false)
@@ -371,6 +390,7 @@ final class Paired {
         let result = Task { [weak self, revision] in
             let result = await disk.value
             if let self, self.revision == revision {
+                let page = next.page
                 if result.trimmed { self.last = page?.withoutHistory }
                 self.clearingHistory = false
                 self.unwritten = !result.saved
@@ -397,6 +417,7 @@ final class Paired {
 
     /// Forget the conversation, never words still waiting for their own Mac.
     func dropPage() {
+        kept.removeObject(forKey: "chatPalette")
         let draft = ofThisMac?.withoutHistory
         last = draft
         // On a switch the previous file is already isolated by its pin.
@@ -407,6 +428,9 @@ final class Paired {
 
     func shownFromKept(_ now: Bool) { fromKept = now }
 
+    // Only an empty composer can safely be covered with a newer draft on launch.
+    @ObservationIgnored var pictureHasEmptyBox = false
+
     init() {
         last = KeptPage.read()
         address = kept.url(forKey: "address")
@@ -416,6 +440,7 @@ final class Paired {
         reaching = address != nil
         viaAway = firstAway
         fromKept = lastPage?.html.isEmpty == false
+        pictureHasEmptyBox = lastPage?.unsent == "[]"
         path.pathUpdateHandler = { [weak self] now in Task { @MainActor in self?.moved(now) } }
         path.start(queue: .main)
     }
@@ -830,6 +855,24 @@ struct KeptPage: Codable, Equatable {
 
     private static func lines(_ text: String) -> [[String: Any]] {
         (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [[String: Any]] ?? []
+    }
+
+    func replacesDraft(in previous: Self) -> Bool {
+        var copy = previous
+        copy.unsent = unsent
+        guard copy == self, previous.unsent != unsent else { return false }
+        let old = Self.lines(previous.unsent), new = Self.lines(unsent)
+        guard old.first?["key"] as? String == "box", new.first?["key"] as? String == "box" else { return false }
+        return (Array(old.dropFirst()) as NSArray).isEqual(to: Array(new.dropFirst()))
+    }
+
+    /// Never put an edit, attachment or queued send in the opening message box.
+    var draft: String? {
+        let pending = Self.lines(unsent)
+        guard pending.count == 1, let box = pending.first, box["key"] as? String == "box",
+              box["edit"] == nil, (box["names"] as? [String])?.isEmpty == true,
+              let text = box["text"] as? String, !text.isEmpty else { return nil }
+        return text
     }
 
     /// A changed message can sit beside a separate draft. Neither is a sent reply.

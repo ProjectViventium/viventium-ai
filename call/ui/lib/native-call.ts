@@ -16,6 +16,7 @@ declare global {
     vivTapped?: { mode: string; left?: number };
     vivDraft?: boolean;
     vivHolds?: boolean; // of that draft, what a page made anew would not have
+    vivSavesInput?: boolean; // this page keeps its own draft as they type
     vivWake?: () => void;
     vivChatMuted?: boolean;
     vivSetChatMuted?: (muted: boolean) => void;
@@ -38,6 +39,7 @@ declare global {
 // (files: what the record keeps of a file the user sent, never its path or what was read from it)
 export type Said = {
   t: number;
+  sentAt?: number; // Display only. The record and edit window still use t.
   role: 'user' | 'assistant';
   turn?: string;
   text: string;
@@ -46,6 +48,7 @@ export type Said = {
   note?: {
     id: string;
     kind: 'voice' | 'video' | 'gif';
+    at?: number; // Time of the person's original note, before a retry.
     type: string;
     retime?: true;
     credit?: string;
@@ -74,6 +77,8 @@ type PairBridge = Bridge<
   | 'unpaired'
   | 'joined'
   | 'apart'
+  | 'noteRecording'
+  | 'noteEnded'
   | 'muteChat'
   | 'unmuteChat'
   | `tap:${string}`
@@ -104,9 +109,25 @@ export function nativePair(where: unknown = globalThis): PairBridge | null {
 // line with one its words are kept and what it was called, and they go back into the box (left), never to her alone.
 const UNSENT = 'viventium.unsent';
 // (the bridge both windows of the Mac's app carry, as in lib/start-call.ts; said here again, for this file runs as it is in Node too)
-export const macWindow = () => {
+function appearance() {
   const host = globalThis as { webkit?: { messageHandlers?: { appearance?: Partial<Bridge> } } };
-  return typeof host.webkit?.messageHandlers?.appearance?.postMessage === 'function';
+  return host.webkit?.messageHandlers?.appearance;
+}
+export const macWindow = () => typeof appearance()?.postMessage === 'function';
+export const noteStorage = (state: 'writing' | 'refused' | 'secure') => {
+  if (!macWindow()) return false;
+  appearance()?.postMessage?.('note ' + state);
+  // A confirmed refusal can survive a restart as one bit. A slow write is
+  // inconclusive, so never infer loss from elapsed time or an empty list.
+  const key = 'viv.note-refused';
+  try {
+    const lost = window.localStorage.getItem(key) === '1';
+    if (state === 'refused') window.localStorage.setItem(key, '1');
+    if (state === 'secure' && lost) window.localStorage.removeItem(key);
+    return lost;
+  } catch {
+    return false;
+  }
 };
 const inWindow = () => {
   try {

@@ -1,0 +1,42 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -5138,12 +5138,14 @@
+                 continue
+             # Where a file selected on the host itself lies: told beside its copy, never read here again.
+-            source = {"source_path": str(Path("/") / relative)} if item.get("source_root") == "selected_host" else {}
+-            if item.get("source_root", "workspace") != "workspace":
+-                # A file its answer selected from this Worker's $TMPDIR or the host was admitted and copied when the
+-                # run ended. That verified copy, never the original, is listed from the workspace under its own name.
++            origin = item.get("source_root", "workspace")
++            source = {"source_path": str(Path("/") / relative)} if origin == "selected_host" else {}
++            # A later run can overwrite the same workspace file and fail. List the earlier run's verified copy.
++            if origin != "workspace" or (worker.get("last_run_id") or run_id) != run_id:
+                 run_root = self._run_root(str(worker["worker_id"]), run_id)
+-                kept, relative = Path(str(item.get("snapshot_path") or "")), SELECTED_OUTPUT_PREFIX / run_id / digest / relative.name
++                kept, target = Path(str(item.get("snapshot_path") or "")), SELECTED_OUTPUT_PREFIX / run_id / digest / relative.name
+                 size = item.get("bytes")
+-                if (not workspace.is_dir() or item["source_root"] not in {"managed_tmp", "selected_host"} or kept.parent != Path("output-files")
++                if (not workspace.is_dir() or origin not in {"managed_tmp", "selected_host", "workspace"}
++                        or kept.parent != Path("output-files")
+                         or kept.stem != digest or type(size) is not int or size > SELECTED_OUTPUT_MAX_BYTES):
++                    if origin == "workspace": files.append({"path": relative.as_posix(), "sha256": digest})
+                     continue
+@@ -5151,11 +5153,14 @@
+                     with SELECTED_OUTPUT_LOCK:  # a copy a caller may be reading is never replaced by an equal one
+                         try:
+-                            verified_native_file(workspace, relative, digest, size)
++                            verified_native_file(workspace, target, digest, size)
+                         except (OSError, ValueError):
+-                            copy_native_file(run_root, kept, workspace, target=relative,
++                            copy_native_file(run_root, kept, workspace, target=target,
+                                              expected=NativeFileSnapshot(run_root, kept, digest, size))
+                 except (OSError, ValueError) as error:
+                     logger.warning("a selected output file of run %s could not be listed (%s)", run_id, type(error).__name__)
+-                    continue
++                    if origin != "workspace":
++                        continue
++                else:
++                    relative = target
+             files.append({"path": relative.as_posix(), "sha256": digest, **source})
+         return files

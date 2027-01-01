@@ -64,6 +64,7 @@ MAC_THINKING = {"temperature": 0.6, "top_p": 0.95}
 KEY = ":key"
 KEY_RESERVE = 3.0
 _down: dict[str, float] = {}
+_refused: dict[str, float] = {}
 UNSET = ("no_key", "not_here", "not_chosen")  # nothing to ask there yet: never passed over, only skipped
 # A sign-in check (its program's own status) that ran out of time: it says nothing about the sign-in. Never read as no
 # key or a sign-out: the account is not passed over or rested, keeps its place in the user's order, and is asked again next.
@@ -72,8 +73,8 @@ CHECK_TIMED_OUT = "sign_in_check_timed_out"
 CHECK_NOT_STARTED = "sign_in_program_did_not_start"
 # It started and answered, but with no readable sign-in status: nothing is known of the sign-in.
 CHECK_UNREADABLE = "sign_in_status_unreadable"
-# This request's own setting or content refused (a 400, or the model's refusal): about the request, never the helper's health
-REQUEST_REFUSED = ("status_400", "status_422", "refused")
+# A single rejected request is no reason to pass over the helper.
+REQUEST_REFUSED = ("status_422", "refused")
 NOT_ITS_FAULT = (*REQUEST_REFUSED, CHECK_TIMED_OUT, CHECK_NOT_STARTED, CHECK_UNREADABLE)  # (never passed over for these)
 _said_fast = False  # (HELPERS_FAST set somewhere: said once in the log that it is not read)
 # A helper is passed over only for a real failure: unreachable, a 5xx, a limit, a sign-in or deployment missing, or a
@@ -159,7 +160,7 @@ def listed(env=None) -> list[tuple[str, str]]:
     return named if chat == "anthropic" else [(lead, ""), *named]
 
 
-def routes(fast: bool = False) -> list[tuple[str, str]]:
+def routes(fast: bool = False, *, answering: tuple[str, str] | None = None) -> list[tuple[str, str]]:
     """The helpers to ask, in his order (HELPERS): [(kind, model)]. The same for a quick check (fast)."""
     global _said_fast
     if os.environ.get("HELPERS_FAST") and os.environ.get("HELPERS_FAST") != os.environ.get("HELPERS") and not _said_fast:
@@ -180,6 +181,13 @@ def routes(fast: bool = False) -> list[tuple[str, str]]:
         out.append((kind, model or default))
     if attended and os.environ.get("QUEEN") == "chatgpt_plan" and all(kind != "chatgpt_plan" for kind, _ in out):
         out.insert(0, ("chatgpt_plan", plan))
+    if attended and answering and (helper := HER_CHATS.get(answering[0])):
+        # The answering subscription leads a shipped list, but follows a hand-written one.
+        if os.environ.get("HELPERS", "").strip() in _profile_lists():
+            chosen = HER_CHATS.get(os.environ.get("QUEEN"))
+            out = [(helper, answering[1]), *(route for route in out if route[0] not in (helper, chosen))]
+        elif all(kind != helper for kind, _ in out):
+            out.append((helper, answering[1]))
     return out
 
 
@@ -254,7 +262,7 @@ def _sign_ins() -> list[str]:
     turned off or removed. With none on, this Mac's own step stays, and says no_key, as before."""
     from core import accounts
     off = _turned_off()
-    routes = [t for t in accounts.ordered([PLAN, *(f"{PLAN}@{a['id']}" for a in accounts.added("claude"))]) if t not in off]
+    routes = [t for t in accounts.sign_ins(PLAN) if t not in off]
     return [t.partition("@")[2] for t in routes] or [""]
 
 
@@ -328,8 +336,24 @@ def account_label(account: str) -> str:
     return next((a.get("label") or "" for a in accounts.added("claude") if a["id"] == account), "") or "an added account"
 
 
+def _failure(name, kind, error, given):
+    short = error.why == "timeout" and given < FULL
+    now = time.monotonic()
+    previous = _refused.pop(name, 0)
+    if not error.shared_rest and kind != "chatgpt_plan" and error.why not in UNSET and not short:
+        if error.why == "status_400":
+            if previous > now:
+                _down[name] = now + SLOW
+            else:
+                _refused[name] = now + SLOW
+        elif error.why not in NOT_ITS_FAULT:
+            _down[name] = now + (DOWN if error.lasting else SLOW)
+    return "timeout_short_budget" if short else error.why
+
+
 def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = False, fast: bool = False,
-        think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None) -> Answer:
+        think: bool = False, effort: str = "", only: list[tuple[str, str]] | None = None,
+        answering: tuple[str, str] | None = None) -> Answer:
     """One answer from the first helper that gives one, asked in his order. messages: OpenAI-style [{role, content}],
     system first. think: it thinks before it answers (a summary of your Life must be true; a one-word check must be
     quick). fast: a quick check during a call.
@@ -342,7 +366,9 @@ def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = 
     answer = Answer(budget=wait)
     deadline = time.monotonic() + wait
     from core import accounts
-    chain = routes(fast) if only is None else [route for route in routes(fast) if route in only]
+    chain = routes(fast, answering=answering) if answering else routes(fast)
+    if only is not None:
+        chain = [route for route in chain if route in only]
     if fast and not think and not effort and os.environ.get("QUEEN") == "xai_plan" and (hers := os.environ.get("QUEEN_MODEL")):
         chain = [(kind, hers if kind == "xai_plan" else model) for kind, model in chain]
     sign_ins = accounts.during_question(_sign_ins, default=[""]) if any(_uses_sign_ins(k) for k, _ in chain) else [""]
@@ -375,18 +401,12 @@ def ask(messages: list[dict], *, max_tokens: int, wait: float, json_out: bool = 
             answer.tried.append((said, "unknown_helper"))
             continue
         except Unavailable as e:
-            # Passed over for a while only for what is the helper's: never a setting not there yet (a key added is
-            # used at once), a caller's time too short to answer in, or a refusal of the request's own setting (400).
-            short = e.why == "timeout" and given < FULL
-            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in NOT_ITS_FAULT:
-                _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
             if e.why not in UNSET:
                 answer.took.append((said, round(time.monotonic() - began, 3)))
-            if short:
-                e.why = "timeout_short_budget"
-            answer.tried.append((said, e.why))
+            answer.tried.append((said, _failure(name, kind, e, given)))
             log.debug("helper %s passed over: %s", name, e.why)
             continue
+        _refused.pop(name, None)
         answer.took.append((said, round(time.monotonic() - began, 3)))
         if text.strip():
             answer.text, answer.route, answer.model, answer.account = text.strip(), kind, model, (account if account != KEY else "") or ""
@@ -449,13 +469,11 @@ async def ask_async(messages: list[dict], *, max_tokens: int, wait: float, json_
                 text = await _online_async(kind, model, messages, max_tokens, given, json_out, think, found_effort,
                                            **({"account": account} if account != "" else {}))
         except Unavailable as e:
-            short = e.why == "timeout" and given < FULL
-            if not e.shared_rest and kind != "chatgpt_plan" and e.why not in UNSET and not short and e.why not in NOT_ITS_FAULT:
-                _down[name] = time.monotonic() + (DOWN if e.lasting else SLOW)
             if e.why not in UNSET:
                 answer.took.append((said, round(time.monotonic() - began, 3)))
-            answer.tried.append((said, "timeout_short_budget" if short else e.why))
+            answer.tried.append((said, _failure(name, kind, e, given)))
             continue
+        _refused.pop(name, None)
         answer.took.append((said, round(time.monotonic() - began, 3)))
         if text.strip():
             answer.text, answer.route, answer.model, answer.account = text.strip(), kind, model, (account if account != KEY else "") or ""
@@ -715,7 +733,7 @@ async def _claude_process(args: list[str], env: dict, folder: str, prompt: str =
     try:
         result = json.loads(raw)
     except ValueError:
-        result = None
+        result = {}
     return proc.returncode, result if isinstance(result, dict) else {}
 
 
@@ -744,7 +762,8 @@ async def _claude_signed_in(tool: str, env: dict, folder: str, account: str = ""
     if account and (code or (auth["loggedIn"] and auth.get("authMethod") != "claude.ai")):
         raise Unavailable("no_key")
     ok = bool(auth.get("loggedIn")) and auth.get("authMethod") == "claude.ai"
-    known.update(tool=tool, ok=ok, at=now, alone=alone)
+    from core import facts
+    known.update(tool=tool, ok=ok, at=now, alone=alone, plan=facts.plan_of(auth))
     return ok
 
 
@@ -784,28 +803,35 @@ async def _claude_plan(model, messages, max_tokens, wait, json_out, think, effor
     return text
 
 
-async def _claude_signed(model, messages, max_tokens, wait, json_out, think, effort, account) -> str:
-    from settings.install import tool_path
-    from settings.store import clean_env
-    from core import accounts
-
-    if not (tool := tool_path("claude")):
-        raise Unavailable("no_key")
-    end = asyncio.get_running_loop().time() + wait
+async def _claude_check(model, effort, account, home, prompt, allowed, end):
+    """Use chat's own process and handshake. Its single turn cannot fall back to another sign-in."""
+    from brain import fastmind
+    mind = fastmind.ClaudePlan(model=model, effort=effort)
+    chat = mind._alone("", retry=(account, home))
+    result = {"_windows": []}
     try:
-        off = await asyncio.wait_for(asyncio.to_thread(_turned_off), wait)
-    except TimeoutError:
-        raise Unavailable("timeout") from None
-    if (f"{PLAN}@{account}" if account else PLAN) in off:  # (each sign-in its own: this Mac's own off or removed,
-        raise Unavailable("no_key")  # an added account is still checked, as on the Worker routes)
-    if account:
-        added = await accounts.during_question_async(accounts.added, "claude", default=[])
-        home = next((a["home"] for a in added if a["id"] == account), "")
-        if not home:
-            raise Unavailable("no_key")
-        env = account_env(home)
-    else:
-        env = clean_env()
+        async with asyncio.timeout_at(end):
+            await chat.ready(end)
+            if not allowed():
+                raise Unavailable("no_key")
+            await chat.send(fastmind._frame([{"type": "text", "text": prompt}]))
+            while (event := await chat.events.get()) is not None:
+                kind = event.get("type")
+                if kind == "system" and event.get("subtype") == "init":
+                    result["_init"] = event
+                elif kind == "rate_limit_event":
+                    result["_windows"].append(event.get("rate_limit_info"))
+                elif kind == "assistant" and (event.get("error") or event.get("api_error_status")):
+                    result["_assistant"] = event
+                elif kind == "result":
+                    return 0, {**result, **event}
+            return 1, result
+    finally:
+        chat.stop()
+        await mind.aclose()
+
+
+async def _claude_print(tool, env, end, model, messages, max_tokens, json_out, think, effort, account):
     env.update(DISABLE_NONESSENTIAL_MODEL_CALLS="1", CLAUDE_CODE_DISABLE_TERMINAL_TITLE="1",
                CLAUDE_CODE_MAX_OUTPUT_TOKENS=str(_claude_budget(model, max_tokens, think)))
     if not think and not offered.always_thinks(model):
@@ -822,33 +848,94 @@ async def _claude_signed(model, messages, max_tokens, wait, json_out, think, eff
                 checking_status = False
                 args = [tool, *(PLAN_ALONE if not account and _signed_in.get("alone") else []),
                         "--print", "--model", model, "--effort", claude_effort(think, effort),
-                        "--output-format", "json", "--max-turns", "1", "--no-session-persistence", "--safe-mode",
+                        "--output-format", "json",
+                        "--max-turns", "1", "--no-session-persistence", "--safe-mode",
                         "--tools", "", "--strict-mcp-config", "--no-chrome", "--permission-mode", "dontAsk"]
                 if system:
                     path = Path(folder) / "system.txt"
                     path.write_text(system)
                     args.extend(["--system-prompt-file", str(path)])
-                code, result = await _claude_process(args, env, folder, prompt)
+                return await _claude_process(args, env, folder, prompt)
     except TimeoutError:
         raise Unavailable(CHECK_TIMED_OUT if checking_status else "timeout") from None
     except OSError:
         raise Unavailable(CHECK_NOT_STARTED if checking_status else "unreachable") from None
-    if code or result.get("is_error"):
-        status = result.get("api_error_status")
+
+
+async def _claude_signed(model, messages, max_tokens, wait, json_out, think, effort, account, *, allowed=None) -> str:
+    from settings.install import tool_path
+    from settings.store import clean_env
+    from core import accounts, facts
+
+    setup = allowed is not None
+    if not (tool := tool_path("claude")):
+        raise Unavailable("no_key")
+    if setup:  # Load these before the time starts: on a slow new Mac the first load alone can take longer.
+        from brain import fastmind  # noqa: F401
+    end = asyncio.get_running_loop().time() + wait
+    try:
+        off = await asyncio.wait_for(asyncio.to_thread(_turned_off), wait)
+    except TimeoutError:
+        raise Unavailable("timeout") from None
+    if (f"{PLAN}@{account}" if account else PLAN) in off:  # (each sign-in its own: this Mac's own off or removed,
+        raise Unavailable("no_key")  # an added account is still checked, as on the Worker routes)
+    home = ""
+    if account:
+        added = await accounts.during_question_async(accounts.added, "claude", default=[])
+        home = next((a["home"] for a in added if a["id"] == account), "")
+        if not home:
+            raise Unavailable("no_key")
+    if setup:
+        if not allowed():
+            return ""
+        code, result = await _claude_check(model, effort, account, home, messages[0]["content"], allowed, end)
+    else:
+        env = account_env(home) if home else clean_env()
+        code, result = await _claude_print(tool, env, end, model, messages, max_tokens, json_out, think, effort, account)
+    owner = "added" if account else "own"
+    windows = result.get("_windows") or ()
+    failed = code or result.get("is_error") or result.get("_assistant")
+    # A late refusal is still history. Only a sign-in still in use can update its current limits.
+    position = facts.position(PLAN, account) if windows or failed else None
+    current = position is not None and (allowed is None or allowed())
+    if current:
+        for window in windows:
+            facts.window("claude_plan", window, owner, position=position)
+    if failed:
+        assistant = result.get("_assistant") or {}
+        init = result.get("_init") or {}
+        body, native = facts.response(assistant, result)
+        auth = _signed_in_added.get(account, {}) if account else _signed_in
+        version = init.get("claude_code_version") or result.get("claude_code_version")
+        elapsed = round((asyncio.get_running_loop().time() - end + wait) * 1000)
+        if setup and not version and current:
+            from core import native_models
+            with suppress(OSError, ValueError):
+                version = await asyncio.to_thread(native_models.version, tool, 1)
+        plan = facts.plan_of(init) or auth.get("plan")
+        detail = accounts.refusal(body, code=assistant.get("error") or result.get("error"), version=version, plan=plan)
+        facts.fact("refusal", _sent=messages, who="claude_plan", account=owner, position=position,
+                   step="setup" if setup else "job", actual=facts.model(init.get("model")), thinking=facts.choice(init.get("effort"), facts.EFFORT),
+                   model=facts.model(model), effort=facts.choice(effort if setup else claude_effort(think, effort), facts.EFFORT),
+                   source=facts.program(tool), ms=elapsed, **detail, **native)
+        status = native["http"]
         if status in (401, 403):  # (refused for its sign-in: checked again at the next question)
             (_signed_in_added.get(account, {}) if account else _signed_in)["at"] = -1e9
         if status == 401:
-            raise Unavailable("unauthorized", lasting=True)
-        if status == 403:  # (its provider refused this account, typed: marked refused as a Worker's 403 is)
-            raise Unavailable("forbidden", lasting=True)
-        if status is not None:
-            raise _unavailable(status_code=status)
-        raise Unavailable("unreachable")
+            error = Unavailable("unauthorized", lasting=True)
+        elif status == 403:
+            error = Unavailable("forbidden", lasting=True)
+        else:
+            error = _unavailable(status_code=status) if status is not None else Unavailable("unreachable")
+        error.report_reason = accounts.advice_reason(detail, native)
+        raise error
     if result.get("stop_reason") == "refusal":
         raise Unavailable("refused")
+    text = result.get("result")
+    if setup and "modelUsage" not in result and isinstance(text, str) and text.strip():
+        raise Unavailable("unconfirmed")  # The program answered but did not identify the model.
     if set(result.get("modelUsage") or {}) != {model}:
         raise Unavailable("not_deployed", lasting=True)
-    text = result.get("result")
     return _said(text if isinstance(text, str) else "", result.get("stop_reason") == "max_tokens")
 
 

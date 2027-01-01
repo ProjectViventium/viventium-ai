@@ -6,6 +6,13 @@ import type { Room, TokenSourceConfigurable } from 'livekit-client';
 // told that a conversation waits for it, it asks for its pass anew.
 export const JOINS = 'X-Viv-Joins';
 
+declare global {
+  interface Window {
+    vivResume?: () => void;
+    vivLeave?: () => Promise<void> | undefined;
+  }
+}
+
 type Pass = Awaited<ReturnType<TokenSourceConfigurable['fetch']>>;
 
 // One lifetime per page, including a possible return from the back-forward cache.
@@ -18,8 +25,9 @@ export function pageJoins() {
   let ready: ((pass: Pass) => void) | undefined;
 
   function follow(room: Pick<Room, 'disconnect'>, goodbye: () => void, back: () => void) {
+    let leaving: Promise<void> | undefined;
     const close = () => {
-      if (visit.signal.aborted) return;
+      if (visit.signal.aborted) return leaving;
       // useSession prefetches on disconnect. Share the next authorized join instead of
       // issuing a POST from a closing page or fetching on a potentially revoked return.
       next ??= new Promise<Pass>((resolve) => {
@@ -27,7 +35,8 @@ export function pageJoins() {
       });
       visit.abort();
       goodbye();
-      void room.disconnect();
+      leaving = room.disconnect();
+      return leaving;
     };
     const restore = () => {
       if (!visit.signal.aborted) return;
@@ -35,9 +44,14 @@ export function pageJoins() {
       back();
     };
     // A cancelled beforeunload keeps the room. LiveKit still handles freeze itself.
+    // The Mac can end WebKit without pagehide. Let the retiring window await the same Leave.
+    window.vivLeave = close;
+    window.vivResume = restore;
     window.addEventListener('pagehide', close);
     window.addEventListener('pageshow', restore);
     return () => {
+      if (window.vivResume === restore) delete window.vivResume;
+      if (window.vivLeave === close) delete window.vivLeave;
       window.removeEventListener('pagehide', close);
       window.removeEventListener('pageshow', restore);
     };

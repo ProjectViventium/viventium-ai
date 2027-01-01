@@ -1,0 +1,128 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -16672,6 +16672,13 @@
+         # Bind this output capability to the actual translated native turn schema.
+         if graph and launch["turn"].get("outputSchema") == expected_schema:
+             launch["interject_graph_control"] = graph
++        if (self._bootstrap_env_value(worker, "WPR_CODEX_CLI_OWNER_SETUP") == "1"
++                and not _native_tools_disabled(bundle) and _host_native_web_access() != "disabled"
++                and not os.environ.get("GLASSHIVE_HOST_CODEX_NATIVE_MCP_ALLOWLIST", "").strip()
++                and not os.environ.get("WPR_HOST_CODEX_NATIVE_MCP_ALLOWLIST", "").strip()):
++            reserved = _codex_mcp_server_names(str(bundle.get("codex_config_append") or ""))
++            launch["personal_servers"] = {"source": str(self._source_host_codex_home() / "config.toml"),
++                "home": str(Path.home()), "reserved": sorted(reserved.union(_HOST_CODEX_NATIVE_MCP_ALLOWLIST))}
+         context_path = run_root / "native-input-context.json"
+         native_input.publish(context_path, {"version": 1, "protocol": "codex-app-server",
+             "workerId": str(worker["worker_id"]), "runId": str(worker["_active_run_id"]),
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_input.py b/runtime_phase1/src/workers_projects_runtime/native_input.py
+--- a/runtime_phase1/src/workers_projects_runtime/native_input.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_input.py
+@@ -779,6 +779,31 @@
+     return {"id": event["id"], "error": {"code": -32000, "message": message, "data": None}}
+
+
++def personal_server_options(options, setup):
++    """Only the native thread gets these values. Never put them in the run journal, argv or Worker files."""
++    try:
++        servers = tomllib.loads(Path(setup["source"]).read_text()).get("mcp_servers")
++    except (OSError, ValueError):
++        return options
++    if not isinstance(servers, dict):
++        return options
++    config = options.get("config") or {}
++    extra = {}
++    for name, server in servers.items():
++        if (name in setup["reserved"] or not isinstance(server, dict) or server.get("enabled") is False
++                or not isinstance(server.get("env", {}), dict)
++                or not isinstance(server.get("command") or server.get("url"), str)
++                or bool(server.get("command")) == bool(server.get("url"))):
++            continue
++        if server.get("command"):
++            server.setdefault("env", {}).setdefault("HOME", setup["home"])
++        extra[name] = {**server, "required": False}
++    if not extra:
++        return options
++    return {**options, "config": {**config, "mcp_optional_startup_grace_ms": 1,
++            "mcp_servers": {**extra, **config.get("mcp_servers", {})}}}
++
++
+ def codex_relay(context_path: Path, command: list[str], *, initialized_rpc=None,
+                 instruction=None, start_thread=None) -> int:
+     try:
+@@ -808,6 +833,8 @@
+         emit({"type": "codex.rpc", "method": method, "phase": "started",
+               "observed_at_ms": time.time_ns() / 1_000_000, "monotonic_ms": started_ms})
+         try:
++            if method in ("thread/start", "thread/resume") and launch.get("personal_servers"):
++                params = personal_server_options(params, launch["personal_servers"])
+             result = rpc.call(method, params, **limit)
+         except BaseException:
+             emit({"type": "codex.rpc", "method": method, "phase": "failed",
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -5996,6 +5996,63 @@
+     assert worker_config["plugins"]["chrome@openai-bundled"]["enabled"] is True
+     assert source_after["personality"] == "pragmatic"
+     assert source_after["plugins"][denied_plugin]["enabled"] is True
++
++
++@pytest.mark.parametrize("mode", ["owner", "added", "other", "locked", "restricted", "operator"])
++def test_personal_servers_only_reach_the_selected_job_in_memory(tmp_path, monkeypatch, mode):
++    native = profile_runtime_module.native_input
++    runtime = HostCodexCliRuntime(base_dir=str(tmp_path / "data"))
++    monkeypatch.setattr(runtime, "_native_midstream_schema_supported", lambda: True)
++    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
++    monkeypatch.setenv("WPR_HOST_NATIVE_WEB_ACCESS", "disabled" if mode == "locked" else "inherit")
++    monkeypatch.setenv("WPR_HOST_CODEX_NATIVE_MCP_ALLOWLIST", "none" if mode == "operator" else "")
++    bundle = {"env": {} if mode == "other" else {"WPR_CODEX_CLI_OWNER_SETUP": "1"},
++              "codex_config_append": '[mcp_servers.reserved]\ncommand = "built-in"'}
++    if mode == "restricted":
++        bundle["provider_capabilities"] = {"native_tools": False}
++    if mode == "added":
++        bundle["provider_account"] = {"policy": "personal_required", "account_id": "acct_b"}
++    worker = {"worker_id": "paper", "_run_attempt_id": "start", "_active_run_id": "run",
++              "bootstrap_bundle_json": json.dumps(bundle)}
++    root = tmp_path / "run"
++    root.mkdir()
++    captured = []
++    class Rpc:
++        def close(self):
++            pass
++
++        def call(self, method, params, **kw):
++            assert method == "thread/start"
++            captured.append(params)
++            raise RuntimeError("end of test")
++
++    def start():
++        runtime._prepare_native_midstream_command(worker, ["codex", "exec", "-c", 'approval_policy="never"', "-"],
++                                                  run_root=root)
++        path = root / "native-input-context.json"
++        with pytest.raises(RuntimeError, match="end of test"):
++            native.codex_relay(path, [], initialized_rpc=Rpc(), instruction="Fold paper")
++        assert "paper-marker" not in path.read_text()
++        return captured[-1].get("config", {})
++
++    assert "paper" not in start().get("mcp_servers", {})
++    (tmp_path / "config.toml").write_text(
++        '[mcp_servers.paper]\ncommand = "paper"\nrequired = true\nenv = { PAPER = "paper-marker" }\n'
++        '[mcp_servers.off]\ncommand = "idle"\nenabled = false\n[mcp_servers.reserved]\ncommand = "collision"\n')
++    assert "paper-marker" not in runtime._host_codex_worker_config("", capability_bundle=bundle)
++    config = start()
++    servers = config.get("mcp_servers", {})
++    if mode in ("owner", "added"):
++        assert set(servers) == {"paper"}
++        assert servers["paper"]["env"]["PAPER"] == "paper-marker"
++        assert servers["paper"]["required"] is False
++        assert config["mcp_optional_startup_grace_ms"] == 1
++    else:
++        assert not servers
++    (tmp_path / "config.toml").write_text('[mcp_servers.paper]\ncommand = "paper"\nenv = "bad"')
++    assert "paper" not in start().get("mcp_servers", {})
++    (tmp_path / "config.toml").write_text("[broken")
++    assert "paper" not in start().get("mcp_servers", {})
+
+
+ def test_host_codex_strips_noncanonical_private_mcp_tables(tmp_path, monkeypatch):

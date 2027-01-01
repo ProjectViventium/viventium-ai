@@ -1,0 +1,37 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -287,7 +287,9 @@
+     """Keep a rejected request distinct from an account denial. Both can move an unplaced goal."""
+     if (run and run.get("failure_structured") == 1 and run.get("failure_class") == "provider_request_rejected"
+             and type(run.get("failure_status_code")) is int):
+-        return {400: "provider_request_rejected", 403: "provider_forbidden"}.get(run["failure_status_code"], "")
++        status = run["failure_status_code"]
++        if 400 <= status < 500:
++            return "provider_forbidden" if status == 403 else "provider_request_rejected"
+     return ""
+
+
+@@ -1302,6 +1304,10 @@
+                     actions = actions & {"stop"}
+                 result["control_run_id"] = goal["run_id"]
+                 result["actions"] = sorted(actions)
++        # The job owner moves a refused run with its receipts. Queueing it again would race that move.
++        if goal["run_id"] and result["state"] == "failed" and _rejection(run):
++            result["actions"] = [a for a in result.get("actions", []) if a not in ("queue", "message", "retry")]
++            result["retryable"] = False
+         return result
+
+     def _pending_followups(self, conn, tenant: str, owner: str, conversation_id: str) -> set[str]:
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -130,6 +130,8 @@
+
+     reason: str | None = None
+     operation: str | None = None
++    if failure_class == "provider_request_rejected" and status == 400 and "out of extra usage" in failure_text:
++        reason = "spent"
+     if failure_class == "provider_auth_missing" and records:
+         if (
+             status == 403

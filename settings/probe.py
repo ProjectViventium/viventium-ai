@@ -32,6 +32,7 @@ import time
 from core import accounts
 from core.accounts import codes
 
+WORD = "Say OK."
 NAMES = {"ollama": "Ollama", "openai": "OpenAI", "anthropic": "Anthropic", "xai": "SpaceXSI", "xai_plan": "Grok", "chatgpt_plan": "ChatGPT",
          "claude_plan": "Claude"}
 # What a provider's refusal is, in plain words, by its own HTTP status (never its wording); another 4xx is "refused it".
@@ -62,7 +63,7 @@ async def ask(llm=None, wait: float | None = None) -> None:
     from livekit.agents import APIConnectOptions
     from livekit.agents.llm import ChatContext
     chat = ChatContext.empty()
-    chat.add_message(role="user", content="Say OK.")
+    chat.add_message(role="user", content=WORD)
     # (one attempt, in the time it is given: its own retries would only stretch a refusal past it)
     stream = (llm or queen_llm()).chat(chat_ctx=chat, **({"conn_options": APIConnectOptions(max_retry=0, timeout=wait)} if wait else {}))
     try:
@@ -129,25 +130,42 @@ def tell(provider: str, happened: str, words: str, *, off=False) -> None:
     print(happened)
     print(words.removesuffix("."))  # vx finishes the sentence after any news of the backup
     if off and provider in accounts.PLAN_NAMES:
-        print(f"Your {accounts.PLAN_NAMES[provider]} is turned off: turn it on or {accounts.CONNECT}")
+        print(accounts.plan_off(provider))
     elif why := refused_as(provider, happened):
         end = 0
         if why == "limited":
             from brain.queen import reset_end
             end = reset_end(provider)
         print(accounts.plans_out({provider: why}, end, dated=True))  # (kept in logs/mind-answer until she answers)
+    elif provider in SIGNED_IN and os.environ.get("SMALL_MAC_TIER") and happened.startswith(("refused", "failed")):
+        print(f"{NAMES[provider]} did not answer. Try again in Settings, Accounts.")
     elif off or happened in ("refused 401", "refused 402", "refused 403"):  # (a key's own: another one helps. No such model
         print(f"{words.rstrip('.')}: {accounts.CONNECT}")  # there, or a key asked too fast: no other account helps)
 
 
+async def first_word(wait: float) -> bool:
+    """One word of their ChatGPT plan while they sit at setup's window, as every other plan is asked there."""
+    from brain import greeting
+    from core import chatgpt_authorization as auth
+    approval = greeting.first_admission()
+    auth.require(approval, (auth.Purpose.FIRST_GREETING,))
+    with auth.use(approval):
+        await asyncio.wait_for(ask(greeting._online_mind(), wait), wait + 2)
+    return True
+
+
 def answer(*, attended=False) -> int:
-    from core import chatgpt_sign_in, grok_sign_in
+    from core import chatgpt_sign_in, grok_sign_in, relationship
+    from settings import minds
     grok_sign_in.checking()  # (a check: it never forces a refresh for a refusal, and never signs her out)
     provider, wait = os.environ.get("QUEEN", "ollama"), float(os.environ.get("VX_MIND_WAIT") or 25)
     if provider == "chatgpt_plan":
-        status = chatgpt_sign_in.connection.status()
+        status = chatgpt_sign_in.connection.status() if minds.on(chatgpt_sign_in.NEEDS, os.environ) else {"state": "off"}
         state = status["state"]
         if state == "connected":
+            # A talk that has already begun has no first line to write: one word, in its own time, shows that it answers.
+            talk = relationship.LOG.exists() and relationship.LOG.stat().st_size
+            end = "" if talk else os.environ.get("VX_FIRST_DEADLINE")
             models = status.get("models")
             model = os.environ.get("QUEEN_MODEL")
             if models is not None and model not in models and not chatgpt_sign_in.connection.instead_of(model):
@@ -155,13 +173,13 @@ def answer(*, attended=False) -> int:
             elif not attended or not live_setup():
                 print("connected")
                 return 2
-            elif (end := os.environ.get("VX_FIRST_DEADLINE")) and time.time() >= float(end):
+            elif end and time.time() >= float(end):
                 state = "timeout"
             else:
                 from brain import greeting
                 try:
                     with contextlib.redirect_stdout(sys.stderr):  # (its own lines are for the log: vx reads what happened first)
-                        written = asyncio.run(greeting.write_first(attended=live_setup))
+                        written = asyncio.run(first_word(wait) if talk else greeting.write_first(attended=live_setup))
                     if written:
                         return 0
                     if not live_setup():
@@ -175,10 +193,17 @@ def answer(*, attended=False) -> int:
         tell(provider, f"{'failed' if status_code >= 500 else 'refused'} {status_code}",
              chatgpt_sign_in.STOP_WORDS.get(state, chatgpt_sign_in.STOP_WORDS["unavailable"]), off=state == "off")
         return 1  # (a subscription that does not offer the model is its backup's to answer, as any refusal of a plan)
-    from brain.queen import _mind
+    from brain import fastmind, greeting
     try:
-        mind = _mind(provider, os.environ["QUEEN_MODEL"], os.environ.get("QUEEN_EFFORT"), os.environ.get("QUEEN_URL"))
-        asyncio.run(asyncio.wait_for(ask(mind, wait), wait + 2))
+        mind = greeting._online_mind()
+        handoff = fastmind.handoff_wait(wait) if provider == fastmind.PROVIDER else 0
+        from core import facts
+        token = facts.step.set("setup")
+        try:
+            with contextlib.nullcontext() if attended else accounts.background_write():
+                asyncio.run(asyncio.wait_for(ask(mind, wait), wait + handoff + 2))
+        finally:
+            facts.step.reset(token)
     except Exception as e:  # noqa: BLE001 (any failure is the answer: decided by its type and status, never its words)
         there = not_there(e)
         print(f"her mind did not answer: {type(e).__name__} {getattr(e, 'status_code', '')}{' (no such model there)' if there else ''}"
@@ -205,12 +230,15 @@ def next_answers() -> int:
     for name, model, effort in _next_subscriptions(chosen):
         os.environ.update(QUEEN=name, QUEEN_MODEL=model, QUEEN_EFFORT=effort or "", QUEEN_URL="")
         with contextlib.redirect_stdout(io.StringIO()) as said:
-            code = answer()
+            # Only an open setup window can ask for the first reply, even on the next plan.
+            greeting = (name == "chatgpt_plan" and live_setup() and (logs() / ".first-conversation-pending").is_file()
+                        and not (logs() / ".first-ready").exists())
+            code = answer(attended=True) if greeting else answer()
         if code == 0:
             return 0
         connected, happened = connected or code == 2, said.getvalue().partition("\n")[0]
         why = refused_as(name, happened)
-        if name == fastmind.PROVIDER and (fastmind.signed_out() or why in ("", "sign_in") and fastmind.nobodys()):
+        if name == fastmind.PROVIDER and why in ("", "sign_in") and fastmind.nobodys():
             continue  # (nobody signed in to it: none of theirs)
         # (one that only failed just now may answer at the next try: the limit's end beside it is no time to wait for)
         found[name] = why or ("down" if happened.startswith(("silent", "failed")) else "")

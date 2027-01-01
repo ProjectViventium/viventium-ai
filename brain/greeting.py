@@ -492,12 +492,14 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     later: the background writer (vx up's first-greeting process), which also starts her chat's first
     look beside setup. The attended probe returns with the opening even if the tour is still coming.
     attended: whether the person is at the setup window, without which a ChatGPT plan is asked nothing."""
-    from core import chatgpt_authorization as auth, chatgpt_sign_in, grok_sign_in, relationship
+    from core import accounts, chatgpt_authorization as auth, chatgpt_sign_in, grok_sign_in, relationship
+    from settings import minds
     from settings.service import setup_accounts
 
     pending = logs() / ".first-conversation-pending"
     ready = logs() / ".first-ready"
-    if ready.exists() or relationship.LOG.exists() and relationship.LOG.stat().st_size:
+    plan = {"chatgpt_plan": chatgpt_sign_in.NEEDS, "xai_plan": grok_sign_in.NEEDS}.get(os.environ.get("QUEEN"))
+    if ready.exists() or relationship.LOG.exists() and relationship.LOG.stat().st_size or plan and not minds.on(plan, os.environ):
         return False
     setup = json.loads(pending.read_text())
     from brain import first_look
@@ -507,7 +509,8 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
         setup["profile_name"] = await asyncio.to_thread(grok_sign_in.profile_name)
     if os.environ.get("QUEEN") == "chatgpt_plan":
         setup["profile_name"] = (await asyncio.to_thread(chatgpt_sign_in.connection.status)).get("name")
-    setup["connected"] = [f"{row['product']} {kind}" for row in setup_accounts(os.environ)
+    rows = setup_accounts(os.environ)
+    setup["connected"] = [f"{row['product']} {kind}" for row in rows
                           for kind, field in (("subscription", "signedIn"), ("API key", "keySaved")) if row[field]]
     setup["voice_controls"] = all(os.environ.get(part, "off") != "off" for part in ("STT", "TTS"))
     voice = setup["voice_controls"] and setting("call_mode", "talk") == "talk"
@@ -536,9 +539,14 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
     mind = _online_mind()
     segments: tuple[Segment, ...] = ()
     tour_task = None
+    opened = asyncio.Event()
 
     async def quietly():  # (her lines on the controls are optional: without them, she writes them as she opens)
         try:
+            # Reuse setup's account check. Keep the optional tour off a failing plan during a handoff.
+            plans = sum(1 for row in rows if row["signedIn"] and row.get("carriesMind", True) and not row.get("disabled"))
+            if os.environ.get("QUEEN") in accounts.PLAN_NAMES and (plans > 1 or os.environ.get("VX_LOCAL_READY") == "1"):
+                await opened.wait()
             draft = plan_tour(mind, tour_instructions(setup, voice=voice, controls=controls), controls, APIConnectOptions(timeout=WRITE_WAIT))
             return await timed(draft, "her lines on the controls written")
         except Exception:  # noqa: BLE001
@@ -553,7 +561,7 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
         # Only the ChatGPT plan shares one wait across both attempts and the setup check.
         for _ in range(2):
             deadline = shared_deadline if chatgpt else loop.time() + WRITE_WAIT
-            if loop.time() >= deadline or ready.exists() or not pending.exists() or (chatgpt and not attended()):
+            if loop.time() >= deadline or ready.exists() or not pending.exists() or (chatgpt and not attended()) or plan and not minds.on(plan, os.environ):
                 break
             first_start("her first line asked for")
             try:
@@ -572,6 +580,7 @@ async def write_first(*, attended=lambda: False, later: bool = False) -> bool:
                 print("first greeting: live", type(error).__name__, flush=True)
                 raise
             if segments:
+                opened.set()
                 break
         if not segments or ready.exists() or not pending.exists():
             if look:  # (said at once here too: the look can go on until setup is done, and vx greeted waits for this word)
@@ -789,8 +798,12 @@ def _context(history: list[dict]):
 
 def _online_mind():
     from brain import queen as bq
-    return bq._mind(os.environ["QUEEN"], os.environ.get("QUEEN_MODEL", ""), os.environ.get("QUEEN_EFFORT") or None,
+    provider = os.environ["QUEEN"]
+    mind = bq._mind(provider, os.environ.get("QUEEN_MODEL", ""), os.environ.get("QUEEN_EFFORT") or None,
                     os.environ.get("QUEEN_URL") or None)
+    if provider in bq.accounts.PLAN_NAMES:
+        mind.chat = bq._until_taken(mind.chat, opening=provider)
+    return mind
 
 
 async def live(running: list[str], feels: str, wait: float = WAIT):

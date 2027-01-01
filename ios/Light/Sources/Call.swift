@@ -124,6 +124,11 @@ final class CallSession: NSObject {
     private static let log = Logger(subsystem: "ai.viventium.light", category: "Voice")
     @ObservationIgnored private let deadline = VoiceDeadline()
     @ObservationIgnored private let modeDeadline = VoiceDeadline()
+    /// The room's connection is gone and the same call is being brought back (connectRoom): `gone` once that has taken a
+    /// minute. After five the call ends, and says so.
+    @ObservationIgnored private var lost = false
+    @ObservationIgnored private let lostDeadline = VoiceDeadline()
+    private var gone = false
     @ObservationIgnored private weak var confirmedAgent: RemoteParticipant?
     @ObservationIgnored private var confirmedSID: String?
     @ObservationIgnored private var signedStart = false
@@ -218,7 +223,7 @@ final class CallSession: NSObject {
         case .joining: return ""
         case .on:
             if !audioActive { return "Call audio paused" }
-            if playout.waitingForMedia { return "Reconnecting audio…" }
+            if playout.waitingForMedia { return gone ? Self.goneLine : "Reconnecting audio…" }
             if playout.snapshotPending { return "Your replies will be in chat when the call ends." }
             // The phone can publish before the Mac starts receiving its first words.
             guard !micMuted, playout.listening == true, !talked || mode == "wing" || mode == "listen" else { return "" }
@@ -278,6 +283,7 @@ final class CallSession: NSObject {
                     return await failed(id, "Allow the microphone for Viventium AI in Settings, then try again.")
                 }
             }
+            await NoteInput.restoring?.value
             guard joining(id) else { return }
             // Refresh the audio-session ID in callservicesd
             // before every outgoing transaction, including after an interruption.
@@ -330,12 +336,20 @@ final class CallSession: NSObject {
     }
 
 
+    static let goneLine = "No connection. I’ll be back as soon as it is."
+    static let endedLine = "The connection was gone too long, so the call ended. Tap a mode to talk again."
+
+    /// A lift, a tunnel, a Mac that restarts its network: LiveKit holds the same call and comes back into it by itself. Its
+    /// own ten tries are over in about a minute. These last about the five minutes this call waits (lostFor), three
+    /// seconds apart at most, so the call is back soon after the network is.
+    private static let patient = ConnectOptions(reconnectAttempts: 120, reconnectMaxDelay: 3)
+
     // Drain only the SDK operation at End. The caller can itself be waiting for leave().
     private func connectRoom(_ relay: Relay, token: String) async throws {
         let address = relay.url.absoluteString
         let attempt = Task { [self, room] in
             try Task.checkCancellation()
-            try await room.connect(url: address, token: token)
+            try await room.connect(url: address, token: token, connectOptions: Self.patient)
         }
         connection = attempt
         try await attempt.value
@@ -576,12 +590,13 @@ final class CallSession: NSObject {
                         try await kept.sendAudioData(to: room, agents: [identity])
                         if firstWords === kept { mark("first words handed over") }
                     } catch {
-                        if firstWords === kept { mark("first words not sent") }
+                        if firstWords === kept { firstWordsLost(id) }
                     }
                     return
                 }
                 try? await Task.sleep(for: .milliseconds(20))
             }
+            if let self, firstWords === kept { firstWordsLost(id) }
         }
         Task { [weak self] in
             var flowing: ContinuousClock.Instant?
@@ -595,6 +610,19 @@ final class CallSession: NSObject {
             kept.stopRecording()
         }
     }
+
+    /// What was said at the tap did not go: LiveKit waits for the way to the Mac itself and reads what it kept only once, so
+    /// nothing is left to send again. Whoever spoke is told in the Mac's own words for it (call/agent.py HEARING_LINES).
+    private func firstWordsLost(_ id: UUID) {
+        mark("first words not sent")
+        guard phase == .joining || phase == .on, callID == id, !micMuted else { return }
+        modeIssue = Self.notHeard
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            if let self, modeIssue == Self.notHeard { modeIssue = nil }
+        }
+    }
+    private static let notHeard = "That did not come through. Please type it, or say it again."
 
     private static func flows(_ track: LocalAudioTrack) async -> Bool {
         #if VIV_FRESH_RTP
@@ -922,6 +950,26 @@ final class CallSession: NSObject {
         renderedTail = nil
         receiverCheck?.cancel()
         playout.beginReconnect(on: captionRoute)
+        guard !lost, let id = callID else { return }  // (one wait for one loss, whatever way LiveKit tries next)
+        lost = true
+        lostFor(id)
+    }
+
+    /// Said after a minute; over after five.
+    private func lostFor(_ id: UUID) {
+        lostDeadline.arm(after: .seconds(60)) { [weak self] in
+            guard let self, callID == id, lost else { return }
+            gone = true
+            lostDeadline.arm(after: .seconds(240)) { [weak self] in
+                guard let self, callID == id, lost else { return }
+                await failed(id, Self.endedLine)
+            }
+        }
+    }
+
+    private func found() {
+        lostDeadline.cancel()
+        (lost, gone) = (false, false)
     }
 
     fileprivate func microphonePublished(_ sender: Room) {
@@ -932,6 +980,7 @@ final class CallSession: NSObject {
 
     fileprivate func reconnected(_ sender: Room, mode: ReconnectMode) {
         guard phase == .on, room === sender, room.connectionState == .connected else { return }
+        found()
         if mode == .quick {
             mediaEpoch &+= 1
             trimOnReceipt = true
@@ -1169,6 +1218,7 @@ final class CallSession: NSObject {
         receiver = nil
         playout = CallPlayout()
         modeDeadline.cancel()
+        found()
         confirmedAgent = nil
         confirmedSID = nil
         signedStart = false
@@ -1263,6 +1313,12 @@ final class CallSession: NSObject {
     /// The room closed without End here (her side ended it, or the network went for good).
     fileprivate func roomClosed() {
         guard phase == .on, room.connectionState == .disconnected, let id = callID else { return }
+        // (LiveKit gave up on a connection that never came back: that is no hanging up, and is said)
+        guard !lost else {
+            let message = gone ? Self.endedLine : "The connection was lost, so the call ended. Tap a mode to talk again."
+            Task { await failed(id, message) }
+            return
+        }
         if withCallKit { provider.reportCall(with: id, endedAt: nil, reason: .remoteEnded) }
         Task { await leave(id) }
     }

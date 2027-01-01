@@ -52,6 +52,7 @@
 .vx-face-options {
   touch-action: none;
   -webkit-touch-callout: none;
+  -webkit-user-select: none;
   user-select: none;
 }
 .vx-face-options:focus-visible {
@@ -69,6 +70,20 @@
   color: var(--chat-soft);
   font-size: 13px;
   pointer-events: none;
+}
+[data-compact='true'] .vx-orbit .vx-topic-detail > div {
+  max-height: calc(100cqh - 22px);
+}
+[data-compact='true'] .vx-orbit[data-access='true'] .vx-topic-detail > div {
+  display: flex;
+  align-items: safe center;
+  gap: 8px;
+}
+[data-compact='true'] .vx-orbit[data-access='true'] .vx-topic-detail :is(strong, time) {
+  display: none;
+}
+[data-compact='true'] .vx-orbit:has(.vx-topics) ~ :is(.vx-compact-touch, .vx-active-work) {
+  display: none;
 }
 .vx-active-work::before {
   content: '';
@@ -176,7 +191,8 @@
 .vx-topic-detail > div {
   flex: 1;
   min-width: 0;
-  max-height: min(calc(28cqh - 22px), 100px);
+  /* Leave room for the status, request and next step. */
+  max-height: clamp(3lh + 4px, 28cqh - 22px, 100px);
   overflow: auto;
   white-space: pre-wrap;
   padding: 2px 0;

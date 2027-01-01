@@ -145,7 +145,7 @@ async def receive(text: str, files: list[dict], capture: tuple):
         ref = files[0]
         try:
             media = await asyncio.to_thread(_check, ref, kind)
-        except TimeoutError:  # (a slow Mac has not looked at it yet: not received, so the page keeps it and Retry sends it again)
+        except TimeoutError:  # (a slow Mac has not looked at it yet: not received, so the page keeps it and sends it again)
             raise ValueError("Recording not checked") from None
         except (OSError, ValueError, SyntaxError):
             pass
@@ -234,6 +234,8 @@ def shown(row: dict) -> dict:
         if size != 64:
             return {} if size == 1 else {"noteError": FAILED}
     summary = {key: note[key] for key in ("id", "kind", "type")}
+    if row["role"] == "user" and note["kind"] in ("voice", "video") and type(note.get("at")) is int:
+        summary["at"] = note["at"]
     if note["kind"] == "gif" and row["role"] == "user" and len(row.get("files") or []) == 1:
         name = row["files"][0].get("name") or ""
         credit = re.search(r"(?:^| · )(GifSnap (?:[\w.-]{1,32} )?[\w-]{1,72}\.(?:webp|gif))\Z", name, re.ASCII)

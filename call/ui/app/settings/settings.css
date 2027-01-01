@@ -744,6 +744,20 @@ textarea.vs-input {
   background: linear-gradient(90deg, var(--line-2), transparent);
 }
 
+/* In the two Voice columns, move the facts together before splitting them. */
+#voice .vs-grp-head {
+  flex-wrap: wrap;
+  gap: 6px 0;
+}
+#voice .vs-grp-name {
+  margin-right: 16px;
+}
+#voice .vs-grp-line {
+  min-width: 0;
+  background-position: 16px;
+  background-repeat: no-repeat;
+}
+
 .vs-col-head {
   display: flex;
   flex-direction: column;

@@ -1,0 +1,130 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+index 002e01c..d27de58 100644
+--- a/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
++++ b/runtime_phase1/src/workers_projects_runtime/conversation_provider.py
+@@ -105,7 +105,7 @@ from .profile_runtime import (
+ )
+ 
+ from .run_evidence import markdown_body_lines
+-from .deliverables import NATIVE_MARKDOWN_LINK_OR_ESCAPE
++from .deliverables import NATIVE_MARKDOWN_LINK_OR_ESCAPE, link_place
+ 
+ from .store import (
+     ProviderAdmissionConflictError,
+@@ -2868,7 +2868,7 @@ def _mutable_native_file_link_start(text: str, *, incomplete: bool) -> int | Non
+                 continue
+             if match.re.groups < 2:
+                 return offset + match.start()
+-            destination = unquote(match.group(2).strip().removeprefix("<").removesuffix(">"))
++            destination = link_place(match.group(2))
+             try:
+                 parsed = urlsplit(destination)
+             except ValueError:
+diff --git a/runtime_phase1/src/workers_projects_runtime/deliverables.py b/runtime_phase1/src/workers_projects_runtime/deliverables.py
+index 7bf203e..448e7ea 100644
+--- a/runtime_phase1/src/workers_projects_runtime/deliverables.py
++++ b/runtime_phase1/src/workers_projects_runtime/deliverables.py
+@@ -14,7 +14,7 @@ from contextlib import contextmanager
+ from dataclasses import dataclass
+ from datetime import datetime
+ from functools import lru_cache
+-from urllib.parse import quote
++from urllib.parse import quote, unquote
+ 
+ 
+ # Escape tokens must be consumed outside links too, so malformed or escaped opening
+@@ -22,6 +22,16 @@ from urllib.parse import quote
+ NATIVE_MARKDOWN_LINK_OR_ESCAPE = re.compile(
+     r"\\.|(!?\[(?:\\.|[^\\[\]\r\n])*\])\((<[^>\r\n]*>|[^()\r\n]*)\)"
+ )
++# What an AI may write before a path in a link: signs nobody can see, and a scheme of its own without a host ("sandbox:/Users/...").
++BEFORE_PLACE = r"[\s\u200b-\u200f\u2060\ufeff]*(?:(?!file:)[A-Za-z][A-Za-z0-9+.-]*:(?://)?(?=/(?!/)))?"
++
++
++def link_place(destination: str) -> str:
++    """The destination of a Markdown link as the place it names; a public address is left as written."""
++    destination = destination.strip()
++    if destination.startswith("<") and destination.endswith(">"):
++        destination = destination[1:-1].strip()
++    return unquote(re.sub(rf"\A{BEFORE_PLACE}", "", destination))
+ 
+ 
+ SANDBOX_WORKSPACE_MOUNT = Path(os.environ.get("WPR_SANDBOX_WORKSPACE", "/workspace/project"))
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index d7afcce..b752a82 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -71,7 +71,7 @@ from .deliverables import (
+     capture_native_media, _native_media_snapshot, _native_file_reader, NATIVE_IMAGE_SUFFIXES,
+     NATIVE_MEDIA_MAX_ITEMS, NATIVE_MEDIA_MAX_BYTES, NATIVE_MEDIA_MAX_TOTAL_BYTES,
+     NativeFileSnapshot, copy_native_file, verified_native_file, native_output_sha256, native_file_image_mime,
+-    is_user_deliverable_relative_path, NATIVE_MARKDOWN_LINK_OR_ESCAPE,
++    is_user_deliverable_relative_path, NATIVE_MARKDOWN_LINK_OR_ESCAPE, BEFORE_PLACE, link_place,
+ )
+ from .failure_classification import (
+     FailureClassification,
+@@ -10601,7 +10601,7 @@ def _claude_native_edits(stdout: str, workspace_dir: str, since_ns: int | None =
+ 
+ 
+ _LOCAL_MARKDOWN_CITATION = re.compile(
+-    r"!?\[([^\]\r\n]+)\]\(\s*"
++    rf"!?\[([^\]\r\n]+)\]\({BEFORE_PLACE}"
+     r"(?:<(?:file://)?(?:/(?:Users|home|root|Volumes|private/var)/|~/)[^>\r\n]*>"
+     r"|(?:file://)?(?:/(?:Users|home|root|Volumes|private/var)/|~/)(?:[^()\s]|\([^()\r\n]*\))*)"
+     r"\s*\)"
+@@ -12069,9 +12069,7 @@ raise SystemExit(exit_code)
+             destinations.extend(native_edits)  # in code, never linking them, still delivers what it made this run)
+         for destination, expected_digest in destinations:
+             if expected_digest is None:
+-                if destination.startswith("<") and destination.endswith(">"):
+-                    destination = destination[1:-1].strip()
+-                destination = unquote(destination)
++                destination = link_place(destination)
+                 try:
+                     parsed = urlsplit(destination)
+                 except ValueError:
+@@ -12279,10 +12277,7 @@ raise SystemExit(exit_code)
+         def render(match: re.Match[str]) -> str:
+             if match.group(2) is None:
+                 return match.group(0)  # An escaped token is literal text, not a link.
+-            destination = match.group(2).strip()
+-            if destination.startswith("<") and destination.endswith(">"):
+-                destination = destination[1:-1].strip()
+-            destination = unquote(destination)
++            destination = link_place(match.group(2))
+             if destination.startswith("artifact_sha256:"):
+                 return match.group(0)  # Existing signed-artifact resolver owns this reference.
+             try:
+diff --git a/runtime_phase1/tests/test_run_output_files.py b/runtime_phase1/tests/test_run_output_files.py
+index 76407ee..76bda39 100644
+--- a/runtime_phase1/tests/test_run_output_files.py
++++ b/runtime_phase1/tests/test_run_output_files.py
+@@ -41,6 +41,28 @@ def test_the_runtime_lists_only_what_this_attempt_published(tmp_path, harness):
+     assert runtime.published_output_files(worker, "run-never", "") == []
+ 
+ 
++@pytest.mark.parametrize("harness", ["codex", "claude"])
++@pytest.mark.parametrize("before", ["sandbox:", "sandbox://", "\u200b\u200b", "\u200bsandbox:"])
++def test_a_link_with_a_scheme_or_unseen_signs_before_the_path_delivers_the_file(tmp_path, harness, before):
++    """A scheme of the AI's own, or signs nobody can see, before the path: the file is delivered all the same."""
++    runtime, worker, info, scope, _ = fixture(tmp_path, harness)
++    scope.update(images=[], file_output_transport="artifact_sha256")
++    scope.pop("output_transport", None)
++    worker["bootstrap_bundle_json"] = "{}"
++    path = Path(info.workspace_dir) / "list.csv"
++    path.write_bytes(b"cage,docket\n1,201\n")
++    digest = hashlib.sha256(path.read_bytes()).hexdigest()
++    said = f"[Download list.csv]({before}{path})\n\nSee [the page](https://example.com/a.csv), [mail](mailto:help)."
++    assert project(runtime, worker, info, said, scope, scope["run_id"]) == said.replace(f"{before}{path}", f"artifact_sha256:{digest}")
++    assert runtime.published_output_files(worker, "run-current", "") == [{"path": "list.csv", "sha256": digest}]
++
++
++def test_a_place_behind_any_scheme_is_masked_with_its_whole_link():
++    place = "/Users" "/pat/list.csv"
++    for before in ("", "file://", "sandbox:", "\u200b\u200b"):
++        assert profile_runtime._redact_text(f"[Download list.csv]({before}{place})\n\nDone.") == "Download list.csv\n\nDone."
++
++
+ @pytest.mark.parametrize("harness", ["codex", "claude"])
+ def test_a_file_selected_from_the_workers_tmpdir_is_listed_as_its_own_copy(tmp_path, harness):
+     """An authorized file elsewhere is delivered by a copy in $TMPDIR (the bootstrap's own instruction): the caller

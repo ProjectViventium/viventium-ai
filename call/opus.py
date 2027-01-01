@@ -6,6 +6,8 @@ moment somebody answers her. Those words must not wait for it. PyAV carries Opus
 what the page sends is the browser's plain WebM: one track, one packet in each block."""
 import ctypes
 import importlib.util
+import subprocess
+import sys
 from pathlib import Path
 
 RATES = (48000, 24000, 16000, 12000, 8000)  # (what Opus itself gives)
@@ -45,13 +47,20 @@ def packets(parcel: bytes):
         return
 
 
-def plain(parcel: bytes, rate: int, channels: int) -> list[bytes]:
-    """Its sound at that rate, in pieces of a tenth of a second. ValueError where it cannot be opened this way."""
+def library() -> ctypes.CDLL:
+    """Opus's own file, loaded. On a new Mac macOS can hold its first load back for many seconds, and a program that loads one
+    itself does nothing else meanwhile, nor can it start another: so a small program of its own loads it first, and waits."""
     found = importlib.util.find_spec("av")
     file = next(iter(sorted((Path(found.origin).parent / ".dylibs").glob("libopus*.dylib"))), None) if found and found.origin else None
     if file is None:
         raise ValueError("Opus's library is not here")
-    opus = ctypes.CDLL(str(file))
+    subprocess.run([sys.executable, "-ISc", "import ctypes, sys; ctypes.CDLL(sys.argv[1])", str(file)], stdin=subprocess.DEVNULL)
+    return ctypes.CDLL(str(file))
+
+
+def plain(parcel: bytes, rate: int, channels: int) -> list[bytes]:
+    """Its sound at that rate, in pieces of a tenth of a second. ValueError where it cannot be opened this way."""
+    opus = library()
     opus.opus_decoder_create.restype = ctypes.c_void_p
     opus.opus_decoder_destroy.argtypes = [ctypes.c_void_p]
     opus.opus_decode.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]

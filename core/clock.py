@@ -151,7 +151,7 @@ def show(text: str) -> bool:
 
 
 def _notify(item: dict, notify) -> None:
-    if notify(item.get("words") or item["what"]) is not False:
+    if notify(item["what"] if item.get("work") else item.get("words") or item["what"]) is not False:
         schedules.shown(item)
 
 
@@ -277,6 +277,19 @@ def own_words(item: dict, now: dt.datetime | None = None) -> str:
     return text if item.get("words") else f"Reminder: {text}"
 
 
+def _work_refused(reason: str, repeat: str) -> str:
+    if reason in ("changed", "account_changed", "stale_session"):
+        return "Your sign-in has changed. Save the schedule again on the Scheduling page with the account you want."
+    if reason in ("signed_out", "revoked", "revocation_unconfirmed", "session_expired", "scope_missing"):
+        return "You are signed out. Sign in and save the schedule again."
+    again = "Viventium AI will try again at the next scheduled time." if repeat else ""
+    if reason == "limited":
+        return "The plan has reached its limit. " + (again or "Save the schedule again when the limit resets.")
+    if reason == "off":
+        return "The plan is turned off. " + (again or "Turn it on and save the schedule again.")
+    return "Your sign-in could not be checked. " + (again or "Save the schedule again when it is available.")
+
+
 def woken(queen, item: dict) -> asyncio.Task:
     """A moment they asked her to keep has come: the same Queen, with her full context, decides (tell them, start the
     work it asks for, or say nothing). Its telling is marked as under way before anything is sent, and as out once
@@ -287,11 +300,11 @@ def woken(queen, item: dict) -> asyncio.Task:
     message cut short is tried again at the next pause; one whose delivery is unknown (a reply that raised after it
     began too) is never sent again by itself. Where her mind gave no telling of it, whichever mind and whatever the
     reason (none at all, half of one, or only a look), the words kept with it go out in its place the way hers would have
-    (own_words), and their receipt settles it like hers. Where something may be to be done (schedules.asks_work) it is
-    tried again first, unless an older reminder has no model or hits a limit. Then only its work waits, even if its
-    line's receipt is uncertain. A permanent refusal sends the line at once. If the call switches to Listen, the reminder goes
-    back to their current channel."""
-    from brain.queen import LOOKS, _words
+    (own_words), and their receipt settles it like hers. Work is tried again first. Where nobody said whether there
+    is work and the admitted plan fails, there is no model or a limit is reached, only the work waits, even if the
+    line's receipt is uncertain. A permanent refusal sends the line at once. If the call switches to Listen, the
+    reminder goes back to their current channel."""
+    from brain.queen import LOOKS, _read_file, _REPLY, _words, words_only
 
     from core import chatgpt_authorization as auth
 
@@ -309,8 +322,11 @@ def woken(queen, item: dict) -> asyncio.Task:
     @auth.unattended
     async def run() -> None:
         from core import accounts, jobs
-        from core.routines import _calls, _delivery, _id, _job, accepted
+        from core.routines import _calls, _delivery, _id, _job, _spoken, accepted
         occurrence = item["occurrence"]
+        path = item.get("path") if not item.get("said") else None
+        work = schedules.asks_work(item) or any(item.get(k) for k in ("tries", "told", "notified"))
+        tries = int(item.get("tries") or 0) + 1
 
         def begun(starting: bool = False) -> bool:
             return any(j.get("schedule") == item["id"] and schedules.same(str(j.get("occurrence", "")), occurrence)
@@ -321,6 +337,14 @@ def woken(queen, item: dict) -> asyncio.Task:
 
         def listens() -> bool:
             return getattr(queen, "mode", "") == "call" and getattr(queen, "call_mode", "talk") == "listen"
+
+        async def display(text: str) -> bool:
+            try:
+                await queen.show(text)
+                return True
+            except Exception:  # A closing call cannot confirm a notice.
+                log.exception("reminder notice")
+                return False
 
         only_written = queen.only_written or (lambda: False)
 
@@ -333,11 +357,26 @@ def woken(queen, item: dict) -> asyncio.Task:
             receipt: it may have gone out ("" for one that ended by itself)."""
             speech, unheard = None, only_written()  # (a talk that goes on while she writes it does not read it to them)
             try:
-                speech = queen._own(make())
+                # speech_created runs inside make(). Give the wake its own turn before it can claim a pending question.
+                current = _REPLY.set((queen, {"turn": queen.turn, "words": {}, "hands_next": ""}))
+                try:
+                    speech = queen._own(make())
+                finally:
+                    _REPLY.reset(current)
                 speech._unheard = unheard
                 # (its hand-off keeps the moment with the job, never run twice, and takes its words. It is this reply's own, not
                 # hers: two may be under way at once, and what they ask for meanwhile belongs to none)
                 speech._woken = (item["id"], occurrence, str(item.get("what") or ""))
+                speech._asked_under = asked or ""  # (its work's result is told under their own request too, Workers.start)
+                # Reserve the silent gap at due time, before the longer answer can take the voice.
+                if path:
+                    if busy and (page := getattr(queen, "played", None)):
+                        speech._write_ahead = getattr(page, "ahead", None)
+                    prior = getattr(queen.session, "current_speech", None)
+                    if (getattr(prior, "_before_sound_start", False) and not getattr(prior, "_due_first", None)
+                            and queen._background_step(speech)):
+                        prior._due_first = speech
+                speech._plain_reminder = not work and _words(words_only(item.get("words") or ""))
                 if queen._receipt is not None:  # (before yielding to the sender, even for a line said as written)
                     schedules.telegram_reply(item["id"], occurrence, speech.id)
                 going = asyncio.create_task(goes_out(speech))
@@ -357,11 +396,30 @@ def woken(queen, item: dict) -> asyncio.Task:
             return "send_voice_note" in called(speech) or \
                 any(i.type == "message" and _words(i.text_content) for i in speech.chat_items)
 
-        async def final_failure() -> None:
-            notice, broke = await line(lambda: queen.session.say(f'I could not start the work for "{item["what"]}".'))
-            got = broke or (await _delivery(queen, notice) if notice is not None else "refused")
+        async def final_failure(reason: str = "") -> None:
+            if reason:
+                text = why = reason
+                if not (item.get("notified") or item.get("told")):
+                    if queen.mode == "call" and _words(words_only(item.get("words") or "")):
+                        await line(lambda: queen.session.say(item["words"]))
+                    else:
+                        text = f"{own_words(item)}\n{why}"
+            else:
+                text = "I could not check the file." if path else f'I could not start the work for "{item["what"]}".'
+                why = "the file check failed" if path else "the work could not start"
+                count = "1 try" if tries == 1 else f"{tries} tries"
+                why = f"{why} ({count})"
+            if queen.mode == "call":
+                written = await display(text)
+                missed = bool(reason) or not written  # The reason was never spoken.
+            else:
+                notice, broke = await line(lambda: queen.session.say(text))
+                missed = (broke or (await _delivery(queen, notice) if notice is not None else "refused")) == "refused"
+                if missed and not (item.get("notified") or item.get("told")):
+                    await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
+                    return
             await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "failed",
-                                    why=f"the work could not start ({schedules.TRIES} tries)", unheard=got == "refused" or None)
+                                    why=why, unheard=missed or None)
 
         def cannot(speech) -> bool:
             """Whether her mind gave no telling of it: none was made, it failed (half a reminder is none), or it only looked.
@@ -373,37 +431,83 @@ def woken(queen, item: dict) -> asyncio.Task:
                 return False
             return broke == "refused" if broke else getattr(speech, "_broke_off", False) is True \
                 or calls <= set(LOOKS) and not worded(speech)
-        await queen._quiet()
+        # LiveKit queues the sound behind the current reply. Start the requested check at its own time.
+        current = getattr(getattr(queen, "session", None), "current_speech", None)
+        asked = item.get("asked_under") if not item.get("said") else None
+        busy = queen._receipt is None and current is not None and not (item.get("told") or item.get("notified"))
+        if not path and not busy:
+            await queen._quiet()
         if schedules._settled(item["id"], occurrence):
             return
         if listens():
             schedules.again(item["id"], occurrence)  # (Listen: the user's current channel takes it, core/schedules.where)
             return
+        # Only this plan needs the original sign-in. Another AI can still take the request.
+        plan, refusal = await asyncio.to_thread(auth.check_job, asked) if asked else (None, "")
+        if path:
+            try:
+                result = await _read_file(queen, path)
+            except (OSError, ValueError):
+                result = "The file could not be read."
+        # Claim before displaying anything, including a notice while another answer plays.
         if not await asyncio.to_thread(schedules.presenting, item["id"], occurrence):
             return  # (another process is telling it, or it was settled meanwhile)
         if listens():  # (it went to Listen meanwhile)
             back()
             return
+        shown = False
+        if busy:
+            shown = not path and not item.get("work") and await display(own_words(item))
+            if not path:
+                try:
+                    await queen._quiet()
+                except (RuntimeError, asyncio.CancelledError):
+                    back()
+                    raise
+                if not any(schedules.same(e["occurrence"], occurrence) for e in await asyncio.to_thread(schedules.inbox, item["id"])):
+                    return  # Cancelled or paused while waiting for the voice.
+                if listens():
+                    back()
+                    return
+                if shown and not work and only_written():
+                    await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told")
+                    return
         queen.record("woken", schedule={k: item.get(k) for k in ("id", "what", "when", "repeat", "occurrence")})
         at = schedules.instant(occurrence)
         behind = (schedules.instant(dt.datetime.now()) - at).total_seconds()
         late = (f" It came due at {schedules.local(at).strftime('%H:%M')}" + (f" ({item['late']})" if item.get("late") else "")
                 + ".") if behind > 120 else ""
+        # ("put it up" names nothing once other work lies between; the line she wrote then does. Where work was asked for, that
+        # line only says she could not look.)
+        kept = "" if item.get("work") or path or item.get("notified") or not item.get("words") else (
+            f" What you wrote for it then: \"{item['words']}\".")
         act = "Act on it now: tell the user, start a Worker if it needs work, or call no_reply."
         if item.get("said"):  # (core/schedules.hand_on: whatever else it asked for was done there)
             act = "You said it on a call they may have left: only tell them here too."
         if item.get("notified"):
             act = "Do not repeat the reminder. Do only the work it asks for. If there is none, call no_reply."
-        given_up = notify = False
-        last_try = item.get("told") and int(item.get("tries") or 0) + 1 >= schedules.TRIES
-        speech, broke = await line(lambda: queen._reply(instructions=(
-            f"It is {_now_text()}. A moment you scheduled has come: \"{item['what']}\" (set for {item['when']}).{late} {act}")))
-        if cannot(speech):  # (the words kept with it, as they are)
+        last_try = item.get("told") and tries >= schedules.TRIES
+        options = {"plan": plan} if plan else {}
+        if path:
+            import json
+            from livekit.agents.llm import FunctionCall, FunctionCallOutput
+            chat = options["chat_ctx"] = queen.chat_ctx.copy()
+            # The live question has its own answer in flight. It is not another request for this check.
+            if active := getattr(getattr(queen.session, "current_speech", None), "_typed_line", None):
+                chat.items[:] = [i for i in chat.items if i.id != active]
+            call = FunctionCall(name="read_file", call_id="call_" + item["id"], arguments=json.dumps({"path": path}))
+            chat.items.extend([call, FunctionCallOutput(name=call.name, call_id=call.call_id, output=result, is_error=False)])
+        while True:
+            given_up = notify = False
+            speech, broke = await line(lambda: queen._reply(**options, instructions=(
+                f"It is {_now_text()}. A moment you scheduled has come: \"{item['what']}\" (set for {item['when']}).{kept}{late} {act}")))
+            if not cannot(speech):
+                break
             if listens() or queen.taking_up():  # (or words of theirs came meanwhile: their answer is first)
                 back()
                 return
             # (what is to be done at it may begin yet, unless something of it was done already)
-            if not item.get("said") and schedules.asks_work(item) and (speech is None or called(speech) <= set(LOOKS)):
+            if not item.get("said") and work and (speech is None or called(speech) <= set(LOOKS)):
                 if last_try and speech is not None:
                     return await final_failure()
                 if item.get("notified") or item.get("told"):
@@ -412,21 +516,46 @@ def woken(queen, item: dict) -> asyncio.Task:
                     else:
                         await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off")
                     return
-                given_up = speech is not None and (int(item.get("tries") or 0) + 1 >= schedules.TRIES
-                                                   or getattr(speech, "_standing_no", False) is True)
+                given_up = speech is not None and (tries >= schedules.TRIES or getattr(speech, "_standing_no", False) is True)
+                if given_up and item.get("work") and refusal and plan is None:
+                    plan = await asyncio.to_thread(auth.own_job, asked)
+                    if plan is not None:  # The original sign-in recovered while another AI had its chance.
+                        options["plan"] = plan
+                        continue
+                    reason = _work_refused(refusal, item.get("repeat", ""))
+                    return await final_failure(f"The work could not start. {reason}")
                 status = getattr(speech, "_mind_status", None)
-                notify = not given_up and item.get("work") is None and (
-                    status == 404 or accounts.failure_of(status, subscription=True) in accounts.LIMITED)
+                notify = speech is not None and not given_up and item.get("work") is None and (
+                    plan is not None or status == 404 or accounts.failure_of(status, subscription=True) in accounts.LIMITED)
                 if not given_up and not notify:
                     await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                     if speech is not None:  # (nobody said there is work in it: only what is known)
                         await asyncio.to_thread(schedules.retry, item["id"], occurrence,
                                                 "the work could not start" if item.get("work") else "the reply broke off")
                     return
-            speech, broke = await line(lambda: queen.session.say(own_words(item)))
+            if path and given_up and not item.get("words"):
+                return await final_failure()
+            text = own_words(item)
+            if queen.mode == "call":
+                words = item.get("words") or ""
+                if not _words(words_only(words)):
+                    if not shown and not await display(text):
+                        await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
+                    elif notify:
+                        await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off", notified="told")
+                    elif given_up and item.get("work"):
+                        await final_failure()
+                    else:
+                        await asyncio.to_thread(schedules.done, item["id"], occurrence, None, "told")
+                    return
+                if not shown and text != words:
+                    await display(text)
+                text = words
+            speech, broke = await line(lambda: queen.session.say(text))
             if speech is None:  # (no way out: nothing was sent, woken again)
                 await asyncio.to_thread(schedules.unsaid, item["id"], occurrence)
                 return
+            break
         said = worded(speech)
         stopped = said and getattr(speech, "_person_stopped", False)
         # Its work has a job: the moment stays open under it until a Worker has it, whatever becomes of the message.
@@ -488,12 +617,18 @@ def woken(queen, item: dict) -> asyncio.Task:
             if notify:
                 await asyncio.to_thread(schedules.retry, item["id"], occurrence, "the reply broke off", notified=how)
             else:
-                # (a line in her open window is easily passed over; one the panel had already is not shown there again)
-                beside = how == "told" and (getattr(speech, "_unheard", False) or only_written()) and not any(
-                    "shown" in e for e in schedules.inbox(item["id"]) if schedules.same(e["occurrence"], occurrence))
+                # A pending check showed the request. Its answer is new even if they dismissed that request.
+                key = f"{item['id']} {occurrence}"
+                words = ""
+                if how == "told" and (getattr(speech, "_unheard", False) or only_written()):
+                    if item.get("work"):
+                        key += " answer"
+                        words = _spoken(speech)
+                    elif not any("shown" in e for e in schedules.inbox(item["id"]) if schedules.same(e["occurrence"], occurrence)):
+                        words = item.get("words") or item["what"]
                 await asyncio.to_thread(schedules.done, item["id"], occurrence, None, how)
-                if beside:
-                    await asyncio.to_thread(jobs.beside, f"{item['id']} {occurrence}", item.get("words") or item["what"])
+                if words:
+                    await asyncio.to_thread(jobs.beside, key, words)
             return
         if calls or getattr(speech, "_silent", False) is True:  # (no_reply, called or written, or another tool: nothing to tell)
             how = "failed" if item.get("told") else item.get("notified") or ("told" if item.get("said") else "quiet")

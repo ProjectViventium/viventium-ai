@@ -1,0 +1,76 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -18013,6 +18013,7 @@
+             env,
+             runtime_name=self.runtime_name,
+         )
++        account_setup = False
+         owner_sign_in = MARKER in worker  # (this Mac's owner's own sign-in: _owner_setup_allowed)
+         auth_source = ""
+         if MARKER in worker:
+@@ -18096,6 +18097,7 @@
+             and not (use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip())
+         ):
+             signed = self._inject_bound_account_auth(env) == "owner_managed"
++            account_setup = signed and self._bootstrap_env_value(worker, "WPR_CLAUDE_CODE_OWNER_SETUP") == "1"
+             catalog = self._owner_catalog(worker) if signed and "--setting-sources" not in command else None
+             permissions = settings.setdefault("permissions", {}) if catalog is not None else None
+             if isinstance(permissions, dict):
+@@ -18123,22 +18125,23 @@
+                     command.extend(["--setting-sources", ""])
+                 for directory in skills:
+                     command.extend(["--plugin-dir", str(directory)])
+-        if owner_sign_in and self._owner_setup_allowed(
++        if (owner_sign_in or account_setup) and self._owner_setup_allowed(
+             worker, restricted=restricted, read_only=read_only, native_web_locked=native_web_locked,
+             custom_route=custom_route, api_key=bool(use_api_key and str(env.get("ANTHROPIC_API_KEY") or "").strip()),
+         ):
+             command = _with_owner_setup(command)
+-            _owner_setup_environment(env)
++            env["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] = "0"  # connect in the background
++            if owner_sign_in:  # a named account keeps its own settings and sign-in folder
++                _owner_setup_environment(env)
+         return command, env
+
+     def _owner_setup_allowed(self, worker: dict, *, restricted: bool, read_only: bool, native_web_locked: bool,
+                              custom_route: bool, api_key: bool) -> bool:
+         """WPR_CLAUDE_CODE_OWNER_SETUP (off by default; the Worker's own setting, else the instance's): a task
+-        Worker on the owner's own sign-in on this host (_OWNER_SIGN_IN_SOURCES, or the current native account) starts
+-        Claude Code as it starts by itself for that owner: the owner's home and Claude Code folder, their settings,
++        Worker on a local subscription starts Claude Code with that account's own settings,
+         plugins, skills, agents and MCP servers. Never a conversation's own model, a restricted, read-only or
+         web-locked Worker, an API key, a custom endpoint, Bedrock, a token projected for this Worker, its own private
+-        login or a selected account (whose sign-in its own folder selects). The explicit model, effort, permission
++        login. The explicit model, effort, permission
+         mode and --settings given here still win over the owner's settings files; the Worker's own MCP config
+         (--mcp-config) and plugin directories stay in, on top of the owner's."""
+         value = (self._bootstrap_env_value(worker, "WPR_CLAUDE_CODE_OWNER_SETUP")
+diff --git a/runtime_phase1/tests/test_profile_runtime.py b/runtime_phase1/tests/test_profile_runtime.py
+--- a/runtime_phase1/tests/test_profile_runtime.py
++++ b/runtime_phase1/tests/test_profile_runtime.py
+@@ -13661,3 +13661,24 @@
+     assert "Codex ran out of room in the model's context window." in fields["failure_user_message"]
+     assert "thread_id" not in fields["failure_diagnostic_summary"]
+     assert not getattr(error, "failure_class", "")  # (no typed field: no account, route or automatic retry reads it)
++
++
++@pytest.mark.parametrize("job", [False, True])
++def test_a_named_job_loads_its_own_setup_without_changing_accounts(tmp_path, monkeypatch, job):
++    module = profile_runtime_module
++    account = tmp_path / "added"
++    account.mkdir()
++    monkeypatch.setattr(module, "_local_macos_claude_accounts", lambda: True)
++    monkeypatch.setattr(module, "mission_provider_account_selection", lambda _: SimpleNamespace(policy="personal_required"))
++    monkeypatch.setattr(module, "apply_bound_provider_account_environment",
++                        lambda _, env, **kw: env.update(CLAUDE_CONFIG_DIR=str(account)))
++    monkeypatch.setattr(HostClaudeCodeRuntime, "_inject_bound_account_auth", lambda self, env: "owner_managed")
++    command, env = _owner_setup_build(tmp_path, monkeypatch, "added", {"env": _OWNER_SETUP if job else {}})
++    assert env["CLAUDE_CONFIG_DIR"] == str(account)
++    assert "--mcp-config" in command
++    assert ("--strict-mcp-config" not in command) == job
++    if job:
++        assert "--setting-sources" not in command
++        assert env["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "0"
++    else:
++        assert "CLAUDE_CODE_MCP_STARTUP_WAIT_MS" not in env

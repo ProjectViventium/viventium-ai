@@ -204,7 +204,7 @@ function AgentChatInput({
     setEdit,
   } = useConversationDraft();
   const unsaved = unsent.findLast((line) => line.note && line.saved === false);
-  const unsentNotes = unsent.filter((line) => line.note && line.failed);
+  const unsentNotes = unsent.filter((line) => line.note && (line.failed || line.stalled));
   const failed = unsentNotes.at(-1);
   const more = unsentNotes.length - 1; // (each comes into the line as the one after it is settled)
   const lastRetry = useRef(-Infinity);
@@ -272,6 +272,25 @@ function AgentChatInput({
     const field = inputRef.current;
     if (field) placeCaret(field, field.value.length);
   }, [edit?.turn, inputRef]);
+  // An older WebKit (macOS 15.0) does not know `field-sizing`: there the box is given the height of its words.
+  useLayoutEffect(() => {
+    const field = inputRef.current;
+    if (!field || getComputedStyle(field).getPropertyValue('field-sizing') === 'content') return;
+    const row = field.parentElement!;
+    let width = 0;
+    const fit = () => {
+      if (!field.offsetWidth || field.offsetWidth === width) return;
+      width = field.offsetWidth;
+      row.style.minHeight = `${row.offsetHeight}px`; // (the talk above keeps still while it is measured)
+      field.style.height = 'auto';
+      field.style.height = `${field.scrollHeight}px`;
+      row.style.minHeight = '';
+    };
+    fit();
+    const sizes = new ResizeObserver(fit);
+    sizes.observe(field);
+    return () => sizes.disconnect();
+  }, [message, inputRef]);
   useEffect(() => () => waitingToSave.current?.abort(), [edit?.turn, room]);
   const isDisabled =
     (closed && (!window.vivKeeps || !!edit || files.length > 0)) ||
@@ -284,6 +303,12 @@ function AgentChatInput({
   const drafted = !!edit || choosing || message.trim().length > 0 || files.length > 0;
   // Recorder and edit guidance leave the draft's attachment warning intact.
   useEffect(() => setActionNotice(''), [drafted, inCall]);
+  const stopped = actionNotice === 'Recording stopped. Nothing was sent.';
+  useEffect(() => {
+    if (!stopped) return;
+    const timer = window.setTimeout(() => setActionNotice(''), 6000);
+    return () => window.clearTimeout(timer);
+  }, [stopped]);
   const status =
     edit?.conflict === null
       ? 'That message is no longer editable.'
@@ -437,7 +462,11 @@ function AgentChatInput({
       const kept = await outbox.add(text, [], undefined, later, undefined, undefined, true);
       setSaving(false);
       if (!kept) return setNotice(NOT_SAVED);
-    } else outbox.add(text, files, undefined, later);
+    } else {
+      // The first queue save must not also restore the submitted words in the box.
+      outbox.releaseDraft();
+      outbox.add(text, files, undefined, later);
+    }
     setMessage('');
     if (files.length) setFiles([]);
     caret.current = null;
@@ -492,29 +521,47 @@ function AgentChatInput({
         }}
       />
       {unsaved && (
-        <p role="status" className="flex items-center gap-1 px-1 text-xs">
-          {`Your ${noteName(unsaved)} is not saved. Keep this page open.`}
+        <p role="status" className="vx-take">
+          <span aria-hidden>Not saved yet</span>
+          <span className="sr-only">{`Your ${noteName(unsaved)} is not saved. Keep this page open.`}</span>
           <button
             type="button"
-            className="min-h-11 min-w-11 px-2 underline"
+            className="vx-retry"
+            aria-label="Retry save"
             onClick={() => outbox.retrySave(unsaved.key)}
           >
-            Retry save
+            Try again
           </button>
         </p>
       )}
       {failed && (
-        <p role="status" className="flex items-center gap-1 px-1 text-xs">
-          {asks
-            ? `Discard the ${noteName(failed)}?`
-            : `Your ${noteName(failed)} was not sent.` +
-              (more ? ` ${more} more ${more > 1 ? 'wait' : 'waits'}.` : '')}
+        <p role="status" className="vx-take">
+          <span aria-hidden>
+            {asks && 'Discard '}
+            {failed.otherMac ? (
+              'Note for another Mac'
+            ) : (
+              <>
+                {failed.note === 'video' ? 'Video' : 'Voice'}{' '}
+                {new Date(failed.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}
+              </>
+            )}
+            {asks ? '?' : ' · Not sent'}
+            {!asks && more > 0 && ` +${more}`}
+            {failed.stalled && !asks && ' ·'}
+          </span>
+          <span className="sr-only">
+            {asks
+              ? `Discard the ${noteName(failed)}?`
+              : `Your ${noteName(failed)} was not sent.` +
+                (more ? ` ${more} more ${more > 1 ? 'wait' : 'waits'}.` : '')}
+          </span>
           {(asks || !failed.otherMac) && (
             <button
               type="button"
               className={cn(
-                'min-h-11 min-w-11 px-2 underline disabled:opacity-50',
-                asks && 'mr-6 ml-auto'
+                'min-h-11 min-w-11 disabled:opacity-50',
+                asks ? 'mr-6 ml-auto' : 'vx-retry'
               )}
               disabled={inCall && !asks}
               onClick={(event) => {
@@ -529,13 +576,13 @@ function AgentChatInput({
                 if (!repeat) outbox.retry(failed.key);
               }}
             >
-              {asks ? 'Discard' : 'Retry'}
+              {asks ? 'Discard' : failed.stalled ? 'Try again' : 'Retry'}
             </button>
           )}
           {/* A second tap in the same place keeps the only copy, and one after the answer hits nothing. */}
           <button
             type="button"
-            className={cn('min-h-11 min-w-11 px-2 underline', !asks && 'ml-auto')}
+            className={cn('min-h-11 min-w-11', !asks && 'ml-auto')}
             onClick={() => setDiscarding(asks ? '' : failed.key)}
           >
             {asks ? 'Keep' : 'Discard'}
@@ -548,8 +595,8 @@ function AgentChatInput({
         </p>
       )}
       {status && (
-        <p role="status" className="text-muted-foreground px-1 text-xs">
-          {status}
+        <p role="status" className="text-muted-foreground mx-4 mt-2 text-xs">
+          {stopped && status === actionNotice ? 'Recording stopped' : status}
         </p>
       )}
       <div
@@ -609,6 +656,7 @@ function AgentChatInput({
         )}
         <textarea
           ref={inputRef}
+          rows={1}
           data-editing={!!edit || undefined}
           autoCorrect={searching ? 'off' : undefined}
           autoCapitalize={searching ? 'none' : undefined}
@@ -1182,9 +1230,12 @@ export function AgentControlBar({
   // Talk, Quiet or Listen was on as the Mac's app ended (window.vivTalks), or as her room went from under this window (an
   // update, a crash of hers): on again by itself in the same mode, lit at once, as a press would do it. Nobody has to press
   // it a second time. What they turned off stays off.
+  const connected = room.state === ConnectionState.Connected; // isConnected also includes a reconnect in progress
   useEffect(() => {
-    if (!isConnected && macWindow() && wishedOn(room.localParticipant)) back.current = true;
-  }, [isConnected, room]);
+    // The Mac window keeps first words while it reconnects. A browser resumes only once back in the room.
+    if (bridge || !wishedOn(room.localParticipant)) return;
+    if (connected || (macWindow() && !isConnected)) back.current = true;
+  }, [isConnected, connected, room, bridge]);
   useEffect(() => {
     const lights = !!window.vivTalks;
     if (lights && !away) {

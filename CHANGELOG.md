@@ -2,6 +2,39 @@
 
 What changed for people who use Viventium AI, one entry per public release, newest first.
 
+## 0.5.3 · release 176 · 1 January 2027
+
+Recording starts the moment you press, on your Mac and your iPhone.
+
+- Send several messages in a row. Viventium AI starts to answer each one at once. Each answer appears under its message.
+- If your chosen AI stays silent, another connected AI answers sooner.
+- Reminders come closer to their time while your Mac is awake.
+- Switch an AI off or on in Settings. Your choice counts from the next reply and the next job.
+- If an AI cannot answer, Accounts shows the reason when known and what to try next.
+
+### Also in this release
+
+- The first word of an answer from ChatGPT comes sooner.
+- You can interrupt the first answer of a call sooner.
+- Type during a call and each line gets its whole answer on the page, even when you speak before it is read aloud.
+- Ask for two things in one message and get both.
+- If Viventium AI closes before it has answered a message you typed, it answers when you open it again within six
+  hours.
+- Setup tries each AI you connect, tells you if chat and longer jobs both work, and lets you try again.
+- You can cancel Claude’s sign-in.
+- When an AI that failed its chat check answers again, Accounts no longer shows the failure.
+- If a plan has reached its limit, Try again in Accounts lets your next question go to it again.
+- Longer jobs can use the plugins and connectors of the account they run on.
+- If a job waits for an AI or a download, Work says why. It starts by itself once it can.
+- When you make Viventium AI forget something on the Memory page, you also see any coming reminder with the same
+  words.
+- On Telegram, each message gets its own answer, and a big file no longer holds up the next one.
+- Voice messages on Telegram have the same tone and pace as in a call.
+- On your iPhone, record a note even while it reconnects. The screen stays on until you are done.
+- On your Mac, switch cameras while you record a video note. Your choice is remembered.
+- On your Mac, a tall window shows more of your conversation, and your messages have lighter bubbles.
+- A saved report from Help shows more of what went wrong, and now lists your programs and browser extensions.
+
 ## 0.5.3 · release 175 · 29 December 2026
 
 You can connect a second AI during setup and keep going until you press Done.

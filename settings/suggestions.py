@@ -147,6 +147,7 @@ def _bundles(watch=None):
     for root in APP_FOLDERS:
         for folder in (root, root / "Utilities"):
             for path in _children(folder, watch, recursive=False):
+                path = path.resolve() if path.is_symlink() else path  # (macOS keeps Safari elsewhere and puts a link here)
                 if path.suffix.lower() != ".app":
                     continue
                 with suppress(OSError):
@@ -175,7 +176,7 @@ def apps(watch=None):
     found = {}
     for path in sorted(paths, key=lambda p: (-(dates.get(p) or _bundle_date(p)), p.stem.casefold())):
         found.setdefault(path.stem.casefold(), path)
-    return [dict(id=paths[path], name=path.stem, kind="app", icon=True) for path in list(found.values())[:40]]
+    return [dict(id=paths[path], name=path.stem, kind="app", icon=True) for path in found.values()]
 
 
 # Draw the Finder icon at exactly 64 pixels even on a Retina display. No application is opened.

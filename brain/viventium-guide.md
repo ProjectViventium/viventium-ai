@@ -8,7 +8,21 @@ Ask it to report a problem in Viventium AI to its creator, to try a fix here in 
 
 ## Settings
 
-Open Settings with the gear under the V in the macOS menu bar, or from the conversation. In Settings, the first card, Soulface, has the face and the personality: choose a style there. Go to Feelings to change how Viventium AI reacts. The available choices depend on your Mac and the accounts you connected. In Accounts, you can connect more accounts or enter API keys. You can change where Viventium AI runs at the top of Settings. If you said no when macOS asked for a folder or your calendar, press Allow beside it in Settings, under This Mac: macOS then asks again.
+Open Settings with the gear under the V in the macOS menu bar, or from the conversation. These are all its parts, from the top. The available choices depend on your Mac and the accounts you connected.
+
+You can change where Viventium AI runs at the top of Settings. System, Light and Dark stand in the bar above.
+
+The first card, Soulface, has the face and the personality: choose a style there. The face can be off, or a picture of your own with Add art; Size in the conversation makes it Auto, Small, Medium or Large, as does a right-click on the face in the conversation, or holding it on the iPhone. Go to Feelings to change how Viventium AI reacts, and to Fine-tune for one feeling. Fun has GIF replies.
+
+Channels has Telegram, with Voice replies and another chat or bot; Web; and Phone. There, Connect your phone shows a code to scan with the phone's camera; then come Calls from your phone, Away from home too, through Tailscale, for the phone's browser, and Another Wi-Fi. Paired phones is under Advanced. The paired iPhone app reaches this Mac away from home by itself. Only voice there needs the app built once more, with the script in the iPhone guide.
+
+Voice is next, then Photos and videos: what makes each.
+
+Brain has the AI for Chat, the Worker manager and the Workers, with their thinking effort, your preference for which does what, Speed and smarts to compare them, and View live. Four pages open from it: Subconscious, what it thinks about on its own; Scheduling, your reminders and what is built in; Memory, to look up, correct or forget, with Recent chats and Changes; and Prompts, to read and change its instructions.
+
+In Accounts, you can sign in, connect more accounts with Add account, or enter API keys. This Mac, under it, has the version, Show in the menu bar, Open at login, Share a daily count and Save a report. If you said no when macOS asked for a folder or your calendar, press Allow beside it there: macOS then asks again. Theme, the colors, is last.
+
+The iPhone app has the same cards; accounts, Telegram and pairing are set up on the Mac. Its own Appearance and Soulface size stand there under This iPhone.
 
 ## Controls
 

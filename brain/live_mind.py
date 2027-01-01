@@ -15,7 +15,7 @@ import os
 import subprocess
 
 from core import offered
-from core.live import first_conversation
+from core.live import _stamp as file_stamp, first_conversation
 from core.paths import data
 from settings import models
 from speech import live
@@ -75,13 +75,37 @@ def now() -> bool:
     return True
 
 
-async def swap(queen, session, chosen: dict, record) -> None:
+async def swap(queen, session, chosen: dict | None, record, *, switched=False, connection_changed=False) -> None:
     """The conversation goes on with this mind: its next request is asked of it. What the old one is still answering
     ends on the old one."""
     from brain import queen as bq
+    provider = chosen["QUEEN"] if chosen else os.environ["QUEEN"]
+
+    def available():
+        # Silence from the old model says nothing about the new one they picked.
+        if chosen and provider == os.environ.get("QUEEN") and chosen["QUEEN_MODEL"] != os.environ.get("QUEEN_MODEL"):
+            account = bq._account(provider)
+            if bq.accounts.refusal_for_routing(account, bq.accounts.states()) == "down":
+                bq.accounts.retry(account)
+        nexts = bq._next_subscriptions(provider)
+        if not chosen:
+            return nexts
+        # Keep the available plans in order, but take their models and thinking level from the incoming profile.
+        env = {**os.environ, **chosen}
+        effort = chosen["QUEEN_EFFORT"]
+        return [(name, row["env"]["QUEEN_MODEL"], effort if effort in row.get("efforts", ()) else row.get("effort", ""))
+                for name, *_ in nexts if (row := models.chosen_mind(name, env))]
+
+    nexts = await asyncio.to_thread(available)
+    if not chosen:  # A connection can arrive without a change to their chosen mind.
+        # Each backup checks its switch before answering. A disconnected plan must lose its call admission.
+        names = {name for name, *_ in nexts}
+        disconnected = connection_changed and "chatgpt_plan" in bq.NEXT and "chatgpt_plan" not in names
+        if not switched and not disconnected and names.issubset(bq.NEXT):
+            return
+        chosen = {key: os.environ.get(key, "") for key in ("QUEEN", "QUEEN_MODEL", "QUEEN_EFFORT")}
     before = {key: os.environ.get(key) for key in chosen}
     old = session.llm
-    nexts = await asyncio.to_thread(bq._next_subscriptions, chosen["QUEEN"])  # (who is signed in: not on her voice's loop)
     ready = bq._READY.set((chosen["QUEEN"], nexts))
     try:
         apply(chosen)
@@ -117,9 +141,9 @@ async def _retire(mind) -> None:
             log.debug("an old mind's close: %s", type(error).__name__)
 
 
-def _stamp(heard: tuple) -> tuple:
+def _stamp(heard: tuple, poll: bool) -> tuple:
     """The same look that follows Settings also takes a first list that missed setup. No extra wait or program call."""
-    if data("logs/.models-first", live.home()).exists() and (now := offered.changed()) != heard:
+    if poll and data("logs/.models-first", live.home()).exists() and (now := offered.changed()) != heard:
         try:
             from settings import service
             if service.keep_arrived():
@@ -127,7 +151,12 @@ def _stamp(heard: tuple) -> tuple:
         except Exception as error:  # noqa: BLE001 (a bad list must not stop a choice made in Settings)
             log.warning("could not follow the first model list: %s", type(error).__name__)
             heard = now
-    return live.stamp(), heard
+    from brain.queen import KEY_OF
+    from core import accounts, chatgpt_sign_in
+    from settings.runtime import own_is_off
+    # Accounts writes both the switches and the profile. Ignore voice download progress.
+    switches = {plan for plan in PLANS if KEY_OF[plan] in accounts.OWN and own_is_off(KEY_OF[plan])}
+    return (live.stamp()[:-1], file_stamp(chatgpt_sign_in.connection.file), file_stamp("settings.json"), switches), heard
 
 
 async def follow(queen, session, record, every: float = 1.0) -> None:
@@ -135,19 +164,35 @@ async def follow(queen, session, record, every: float = 1.0) -> None:
     once at its start too: a choice is written a while before it is marked as waiting (now), while its mind is being
     checked, and a conversation that opened in between kept the old mind to its end."""
     last, heard = None, ()
-    while True:
-        if last is not None:
+    lock = asyncio.Lock()
+
+    async def refresh(*, poll=False):
+        nonlocal last, heard
+        async with lock:
+            # Accounts can change between polls, just before the next turn takes its permission.
+            stamp, heard = await asyncio.to_thread(_stamp, heard, poll)
+            if stamp == last:
+                return
+            try:
+                chosen = await asyncio.to_thread(read)
+                own = {os.environ.get("QUEEN"), os.environ.get("CALL_QUEEN")}
+                if chosen:
+                    await swap(queen, session, chosen, record)
+                elif not own.isdisjoint(PLANS):
+                    switched = last is not None and not own.isdisjoint(last[-1] ^ stamp[-1])
+                    await swap(queen, session, None, record, switched=switched, connection_changed=last is not None and last[1] != stamp[1])
+                last = stamp
+            except Exception as error:  # noqa: BLE001 (it waits for the restart then, as every choice did before)
+                log.warning("the chosen mind could not be used in this conversation: %s", type(error).__name__)
+                record("error", source="mind change", error=f"{type(error).__name__}: {str(error)[:160]}")
+
+    queen._refresh_connection = refresh
+    try:
+        while True:
+            await refresh(poll=True)
             await asyncio.sleep(every)
-        stamp, heard = await asyncio.to_thread(_stamp, heard)
-        if stamp == last:
-            continue
-        last = stamp
-        try:
-            if chosen := await asyncio.to_thread(read):
-                await swap(queen, session, chosen, record)
-        except Exception as error:  # noqa: BLE001 (it waits for the restart then, as every choice did before)
-            log.warning("the chosen mind could not be used in this conversation: %s", type(error).__name__)
-            record("error", source="mind change", error=f"{type(error).__name__}: {str(error)[:160]}")
+    finally:
+        del queen._refresh_connection
 
 
 def goes_on(pending: dict) -> bool:

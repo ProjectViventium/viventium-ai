@@ -1,0 +1,12 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -73,7 +73,7 @@
+         account = mission_provider_account_selection(worker)
+         route = f"{profile}@{account.account_id}" if account else profile
+     switches = saved.get("workers")
+-    if (path not in _switches or (isinstance(switches, dict) and profile in (switches.get("out") or []))
++    if ((isinstance(switches, dict) and profile in (switches.get("out") or []))
+             or route in (saved.get("accounts_off") or []) or route in (saved.get("accounts_removed") or [])):
+         if recovering:
+             raise CoordinatorWorkerBlocked("worker_unavailable")

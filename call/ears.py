@@ -24,20 +24,24 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import contextvars
 import copy
 import dataclasses
 import io
 import itertools
 import os
+import plistlib
 import re
 import time
 import wave
+from collections.abc import Callable
+from pathlib import Path
 from types import SimpleNamespace
 
 import av
 from httpx2 import ConnectError
 from livekit import rtc
-from livekit.agents import DEFAULT_API_CONNECT_OPTIONS
+from livekit.agents import DEFAULT_API_CONNECT_OPTIONS, LanguageCode, stt
 from livekit.agents.utils.audio import calculate_audio_duration, silence_frame
 from livekit.agents.voice.room_io._input import _ParticipantAudioInputStream
 from livekit.agents.voice.agent_activity import AgentActivity
@@ -47,10 +51,12 @@ from openai import APIError
 
 from call import opus
 from core import later
+from core.paths import ROOT, data
 
 HERE = ("whisper_local", "mac_local")  # (STT: a hearing on this Mac, both at one address)
 FILLERS = frozenset(("thank you", "thank you so much", "thank you very much", "thanks", "thanks for watching",
                      "thank you for watching", "you", "bye", "bye bye"))
+SWITCH = -0.1  # mean log probability: retry only a weak change of language (see _sure)
 SURE = -0.25  # (avg_logprob: below it, a lone filler was not speech)
 NOTHING = 2  # (of 32768: an open line that carries no sound yet hands out 1; a microphone in a quiet room more than this)
 FIRST_WORDS = 5.0  # (seconds: how long words said before she was there wait for her ears to open)
@@ -58,6 +64,10 @@ SHORT = 2.0  # (seconds of sound: a line this short, or one dropped, is noted)
 LATE = 3.5  # (seconds a sentence waits for its words before the page says so: Whisper on a graphics chip takes 1 to 2)
 WHOLE = 0.4  # (of its own length: how long a piece is waited for where that is more than LATE. 50 s took 15.6 on a busy small Mac)
 BEFORE = 18  # (bits of 32 ms: the sound kept from before somebody begins, so that their first word is whole. A piece has 0.5 s of it)
+# (seconds a paused reply waits for the first word of the mind. The slowest of 299 first sounds took 4.9, a second one behind it
+# 5 and more: its program starts afresh. Giving up asks the same again from the start and cuts the reply.)
+DECIDES = 8.0
+ENDING = 1.5  # (seconds left of a reply: a word said over these answers it)
 GOES_OUT = 0.1  # (seconds a piece may take from its end until it is out for its words)
 ALONG = 3.0  # (seconds somebody speaks on before what they said so far stands on the page, and from then on the least between two looks)
 SETTLED = 10.0  # (seconds of sound: what somebody says without a pause is heard in parts of at least this while they go on)
@@ -76,6 +86,35 @@ BEGUN = 1.0  # (a sentence that ends this many seconds after a switch was begun 
 ENDS = 3.0  # (seconds of quiet that end a sentence: the voice filter takes 0.55, Grok's line up to 2.5: last_words)
 IN_A_ROW = 0.01  # (seconds of work here, the voice detection's or on kept words, before everything else has its turn again)
 APART = 0.3  # (seconds: no two sentences end this close together, the voice detection waits longer than that for an end)
+
+
+class Turns:
+    """LiveKit asks supports_language before each prediction, using the last substantial transcript."""
+    provider = "livekit"
+
+    def __init__(self, english, multilingual):
+        self.english = self.current = english
+        self.multilingual = multilingual
+        self.other = None
+
+    @property
+    def model(self):
+        return self.current.model
+
+    async def supports_language(self, language):
+        if not language or language.language == "en":
+            self.current = self.english
+            return True
+        if self.other is None:
+            self.other = self.multilingual()
+        self.current = self.other
+        return await self.other.supports_language(language)
+
+    async def unlikely_threshold(self, language):
+        return await self.current.unlikely_threshold(language or LanguageCode("en"))
+
+    async def predict_end_of_turn(self, chat_ctx, **kwargs):
+        return await self.current.predict_end_of_turn(chat_ctx, **kwargs)
 
 
 def in_one(parts) -> str:
@@ -106,22 +145,31 @@ async def nobody(_said: str) -> None:
     """(no page to tell)"""
 
 
-def ears(made, note, where, late=nobody):
+def ears(made, note, where, late=nobody, *, preview=None):
     """Her ears as speech/factory.stt() made them; on this Mac's Whisper, with heard() on each answer. note(kind,
     **fields) writes her turns log; where() says whom her ears follow now ("page" or "leg"); late(said) tells the page of a
     sentence that waits for its words (Waiting)."""
+    from core.speaking import _language
+    try:
+        made.last_language = LanguageCode(_language(None)[0].partition("-")[0] or "en")
+    except Exception:  # macOS may not have a preferred language available.
+        made.last_language = LanguageCode("en")
     if (own := on_this_mac(made)) is not made:
         if own is not None:  # (behind a connected plan's hearing)
             made.waiting = _sure(own, note, where, late, made).waiting
+            if not made.capabilities.streaming:
+                # A recording service gets the whole sentence. Its local backup can show a preview.
+                made.along = own.along
+                made.along.preview_only = True
         made = without_its_request(made)
     else:
         made = _sure(made, note, where, late)
-        made.along.here = where
     line = getattr(getattr(made, "capabilities", None), "streaming", False)
     made.wordless = 0.0  # (seconds of the longest voice since their last words that none were heard in: _their_pause, call/agent.py _on_no_words)
     if hasattr(by_piece := getattr(made, "here", None) if line else made, "recognize"):
         made.pieces = Pieces(by_piece)
         if by_piece is made and (along := getattr(made, "along", None)):
+            along.here = preview or where
             along.pieces, made.pieces.along = made.pieces, along
     return made
 
@@ -138,6 +186,10 @@ def on_this_mac(made):
     return own if getattr(own, "_client", None) is not None else None
 
 
+# The plugin passes on only text and language. Keep this piece's unconfirmed hearing separate from both.
+_recovery = contextvars.ContextVar("recovery", default=None)
+
+
 def _sure(made, note, where, late, asks=None):
     """This Mac's own hearing with heard() on each answer. asks: the ears that count it, where it stands behind others."""
     client, asks = made._client, asks or made
@@ -148,7 +200,30 @@ def _sure(made, note, where, late, asks=None):
         async def ask():
             asks.asked = getattr(asks, "asked", 0) + 1  # (a sound is out for its words: FirstWords' hold waits for them)
             try:
-                return await transcriptions.create(file=file, **{**asked, "timeout": GIVEN})
+                request = {**asked, "file": file, "timeout": GIVEN}
+                recovery = _recovery.get()
+                if recovery is not None:
+                    request["extra_body"] = {"recover": "1"}
+                answer = await transcriptions.create(**request)
+                if recovery is not None:
+                    recovery["candidate"] = getattr(answer, "candidate", "")
+                # -nlp keeps the server safe on silence. Whisper still scores the words.
+                # Only a weak switch gets a second reading. Keep the winning language.
+                language = LanguageCode(getattr(answer, "language", "") or "")
+                if language and language != "auto" and (answer.text or "").strip():
+                    score = confidence(answer)
+                    if score is None or score >= SWITCH:
+                        if words(answer.text, score):  # (a cough has no language)
+                            asks.last_language = language
+                    elif asked.get("language") == "auto" and asks.last_language and language != asks.last_language:
+                        with contextlib.suppress(Exception):  # keep the first transcript if the retry fails
+                            async with asyncio.timeout(2):
+                                retry = await transcriptions.create(**{**request, "language": asks.last_language})
+                            if (other := confidence(retry)) is not None and other > score and words(retry.text, other):
+                                return retry
+                        if words(answer.text, score):
+                            asks.last_language = language
+                return answer
             finally:
                 asks.asked -= 1
 
@@ -315,7 +390,8 @@ class Pieces:
         self.pause = 0.0  # (their last word before a pause, by her turn's own voice filter: one click behind it is no word)
         self.none = False  # (whether the one that went out last was heard, and no word was in it)
         self.along: Along | None = None
-        self.out = 0  # (how many wait for their words)
+        self.out = self.empty = 0  # (how many wait for their words; how many came back without one)
+        self.retry = None
         ask = hearing.recognize
 
         async def recognize(buffer, **asked):
@@ -328,11 +404,20 @@ class Pieces:
                 if self.along is not None:
                     before, buffer = await self.along.settled(buffer)
                     self.until = mine = time.monotonic() + waits
-                answer = await ask(buffer, **asked)
+                if self.retry and not before and calculate_audio_duration(buffer) < SHORT:
+                    answer = await self.retry(ask, buffer, asked)
+                else:
+                    answer = await ask(buffer, **asked)
                 if before and answer.alternatives:
                     last = answer.alternatives[0]
                     answer.alternatives[0] = dataclasses.replace(last, text=in_one((before, last.text)))
                 words = any(heard.text for heard in answer.alternatives[:1])
+                if words and not (line := answer.alternatives[0]).language:
+                    # Some recording services return only the text. The turn detector needs its language.
+                    from core.speaking import language_of
+                    line.language = LanguageCode(language_of(line.text))
+                    if line.language:
+                        hearing.last_language = line.language
                 self.none = not words
                 return answer
             finally:
@@ -340,6 +425,7 @@ class Pieces:
                 if self.until == mine:
                     self.until = 0.0
                 if not words:
+                    self.empty += 1
                     self.nothing.set()
                 if self.along is not None:
                     await self.along.over(words)
@@ -397,12 +483,27 @@ def _whole_turn(self, turn) -> bool:
     return False if pieces and pieces.hold(self) else _ends(self, turn)
 
 
+def _sounds(activity) -> list:
+    """The reply that is paused now, how many sounds of theirs ended over it, and how many of them were heard: they came as
+    words, or as a piece without one (counted from the pieces before it)."""
+    paused, kept = activity._paused_speech, vars(activity).get("_sounds")
+    if kept is None or kept[0] is not paused:
+        kept = activity._sounds = [paused, 0, -_empty(activity)]
+    return kept
+
+
+def _empty(activity) -> int:
+    return getattr(getattr(getattr(activity, "stt", None), "pieces", None), "empty", 0)
+
+
 def _their_pause(self, event) -> None:
     if event and (pieces := getattr(self.stt, "pieces", None)):
         pieces.pause = time.time() - event.silence_duration - event.inference_duration
     _pauses(self, event)
     if event and pieces:
         pieces.still(self)
+    if event and self._paused_speech is not None:
+        _sounds(self)[1] += 1
     if event and hasattr(self.stt, "wordless") and not self._audio_recognition._turn_transcript_received:
         self.stt.wordless = max(self.stt.wordless, event.speech_duration)
 
@@ -426,7 +527,7 @@ def left_to_play(output) -> float:
 
 
 def _voice_over_hers(self, event) -> None:
-    """A voice over hers stops her once it has lasted BARGE_IN_MIN (call/agent.py), the quiet behind it left out, or once it has
+    """A voice over hers stops her once it has lasted BARGE_IN_MIN (0.15 s by default), the quiet behind it left out, or once it has
     lasted LASTED with that quiet: a very short word, a cough. Over the last LASTED of her reply only the second does: held up
     there sooner it would count as cut off, and she would tell it again."""
     lasted = event.speech_duration
@@ -436,6 +537,252 @@ def _voice_over_hers(self, event) -> None:
 
 
 AgentActivity.on_vad_inference_done = _voice_over_hers
+
+
+def _listener_path():
+    """The same app identity check as the phone doors in vx."""
+    release = ROOT / ".vx-release"
+    if release.is_file():
+        app = Path(data(".vx-app").read_text().strip())
+        key, expected = "ViventiumSource", release.read_text().strip()
+    else:
+        app = Path(os.environ.get("VX_APP") or Path.home() / "Applications/Viventium AI.app")
+        key, expected = "ViventiumRoot", str(ROOT)
+    contents = app / "Contents"
+    if app.is_absolute() and plistlib.loads((contents / "Info.plist").read_bytes()).get(key) == expected:
+        return contents / "Helpers/ViventiumNearby"
+
+
+async def warm_listener(queen, phone_audio: Callable[[], bool]):
+    """Warm off the audio path. Older Macs keep ordinary interruptions."""
+    if not phone_audio() or getattr(queen, "_listener", None) is not None:
+        return
+    with contextlib.suppress(Exception):
+        if path := await asyncio.to_thread(_listener_path):
+            pipe = asyncio.subprocess.PIPE
+            child = await asyncio.create_subprocess_exec(path, "--listener", env={}, stdin=pipe, stdout=pipe,
+                                                         stderr=asyncio.subprocess.DEVNULL)
+            if not phone_audio() or queen.mode != "call" or getattr(queen, "_listener", None) is not None:
+                child.stdin.close()
+                return
+            queen._listener = child
+            queen.session.on("close", lambda _: child.stdin.close())
+
+
+async def _listening(queen, before, text, paused=False, near=False, *, verify=False) -> bool | None | asyncio.Task[bytes]:
+    child = getattr(queen, "_listener", None)
+    if child is None or child.returncode is not None:
+        return None
+    # Drain a late verdict against its own request, never the next person's words.
+    previous = getattr(child, "_verdict", None)
+    if previous is not None and not previous.done():
+        return None
+    prompt = f"Assistant: {' '.join(before.split())}\tHuman: {' '.join(text.split())}\tLabel:\n"
+    # One tab asks for verification after a question, two for the ending. Neither changes the prompt.
+    child.stdin.write((("\t\t" if near else "\t" if verify else "") + prompt).encode())
+
+    verdict = child._verdict = asyncio.create_task(child.stdout.readline())
+    done, _ = await asyncio.wait({verdict}, timeout=0.55 if paused else 0.35)
+    if done:
+        return {b"resume\n": True, b"turn\n": False}.get(verdict.result())
+    if paused:
+        return verdict  # This read alone can still help while the mind decides.
+    raise TimeoutError
+
+
+def _before(queen):
+    sync = queen.played.synchronizer()
+    before = sync._impl.synchronized_transcript if sync and sync.enabled else ""
+    if not before:  # Still thinking. Only use a previous reply from this call.
+        before = next((m.text_content for m in reversed(queen.session.history.items)
+                       if m.type == "message" and m.role == "assistant" and m.text_content), "")
+    return before
+
+
+async def _reaction(queen, line, phone_audio) -> str:
+    phone = phone_audio()
+    decide = getattr(queen, "paused_reply", None)
+    if queen.mode != "call" or queen.call_mode != "talk" or not (phone or decide):
+        return "off"
+    speech = queen.session.current_speech
+    if speech is None:
+        return "idle"  # the answer to a finished question can be just a sound
+    stopped_before = getattr(speech, "_person_stopped", False) is True
+    activity = queen._activity
+    turn, pause = activity._audio_recognition, activity._paused_speech
+    sounds = _sounds(activity)
+    sounds[2] += 1
+    if (line.metadata or {}).get("confirmed_interruption"):
+        return "turn"
+    if (turn._audio_transcript or turn._speech_start_time is None
+            or turn._last_speaking_time is None or turn._last_speaking_time - turn._speech_start_time > 1.2):
+        return "speech"
+    # Local recognition can finish one frame before LiveKit's own end-of-speech event.
+    if turn._speaking:
+        if not (pause and decide and turn._vad is not None and turn._turn_detection_mode != "stt"):
+            return "speech"
+        try:
+            async with asyncio.timeout(0.15):  # (that one frame)
+                await turn._wait_for_user_silence()
+        except TimeoutError:
+            pass
+    # (Still speaking: that is one more sound, begun while the words of this one were on their way.)
+    ended = turn._speech_start_time - 0.001 if turn._speaking and turn._speech_start_time else turn._last_speaking_time
+    language = line.language or getattr(queen.session.stt, "last_language", None)
+    local = phone and language and language.language in ("en", "es", "de")
+    if not local and not (pause and decide):
+        return "language"
+    before = _before(queen)
+    if pause is not None:
+        activity._cancel_false_interruption_timer()  # no automatic resume during the decision
+    context = before[-320:] or "No words have been spoken yet."
+    resume = late = None
+    if local:
+        near = left_to_play(queen.session.output.audio) <= ENDING
+        try:
+            resume = await _listening(queen, f"[Replying to the person’s last request] {context}", line.text, pause is not None, near)
+        except TimeoutError:
+            if not (pause and decide):
+                raise
+        if isinstance(resume, asyncio.Task):
+            if not decide:
+                raise TimeoutError
+            late, resume = resume, None
+
+    def same():
+        return (activity._paused_speech is pause
+                and queen.session.current_speech is speech and not getattr(speech, "interrupted", False)
+                and queen.mode == "call" and queen.call_mode == "talk" and phone_audio() == phone)
+
+    def current():
+        return not turn._speaking and turn._last_speaking_time == ended and same()
+
+    def another():
+        # (they made one more sound since, or one is over whose words are still due)
+        return turn._speaking or (turn._speech_start_time or ended) > ended or pause is not None and sounds[1] > sounds[2] + _empty(activity)
+
+    def sentence():
+        return another() and turn._last_speaking_time - (turn._speech_start_time or 0) > 1.2
+
+    # (Over her last words nothing is left to go on with: what they say there answers her.)
+    if (resume is None and decide and pause and pause.handle is speech and pause.agent_state == "speaking" and same()
+            and left_to_play(queen.session.output.audio) > ENDING):
+        # A sentence of theirs, Stop, or a mind without a word end this wait at once: then all goes on as without it.
+        # (People say mhm twice: another small sound waits, still paused, for a look of its own.)
+        asked, until = asyncio.ensure_future(decide(line.text, before)), time.monotonic() + DECIDES
+        try:
+            while same() and not sentence() and time.monotonic() < until:
+                if late and late.done():
+                    if not late.cancelled() and not late.exception():
+                        # Both can finish in one wakeup. A confirmed interruption wins that tie.
+                        if late.result() == b"turn\n" or (not asked.done() and late.result() == b"resume\n"):
+                            resume = late.result() == b"resume\n"
+                            break
+                    late = None  # an uncertain or dead listener still leaves the mind its say
+                if asked.done():
+                    resume = asked.result()
+                    break
+                await asyncio.wait({asked, late} if late else {asked}, timeout=0.05, return_when=asyncio.FIRST_COMPLETED)
+                if another():
+                    activity._cancel_false_interruption_timer()  # (the end of that sound starts it)
+            else:
+                resume = asked.done() and asked.result()
+        finally:
+            if not asked.done():
+                asked.cancel()
+                await asyncio.wait({asked}, timeout=0.5)
+    # (Stop pressed during this look closed the reply and the sound over it. Words said after a Stop are a turn as ever.)
+    stopped = getattr(speech, "_person_stopped", False) is True and not stopped_before
+    if resume is None and not stopped:
+        child = getattr(queen, "_listener", None)
+        return "busy" if child and child.returncode is None else "no_helper"
+    if not resume and not stopped:
+        return "turn"
+    again = pause is not None and another()  # (its words are still due)
+    if not stopped and not (same() if pause else current()):
+        return "changed"
+    interim, turn._audio_interim_transcript = turn._audio_interim_transcript, ""
+    if not again:
+        turn._reset_transcription_timeout()
+    if pause is not None:
+        # The recording has returned. Do not wait for its words again. (One more sound: the wait is for that one.)
+        if not again and (waiting := turn._end_of_turn_task):
+            waiting.cancel()
+            turn._end_of_turn_task = None
+        if not stopped and not again:
+            activity._start_false_interruption_timer(0)
+        elif not stopped and not turn._speaking:  # (no words in it: LiveKit goes on by itself, as after any noise)
+            activity._start_false_interruption_timer(pause.timeout)
+    if interim or stopped:
+        with contextlib.suppress(Exception):
+            page = queen.session._room_io._user_tr_output
+            await page.capture_text(line.text if stopped else " ")  # close the preview, as in Along.over
+            page.flush()
+    if stopped:
+        with contextlib.suppress(Exception):
+            await queen.heard(line.text)  # (kept in the talk, and not answered)
+        return "stopped"
+    return "resume"
+
+
+def listen_for_turns(queen, phone_audio: Callable[[], bool]):
+    """LiveKit cancels the paused reply on a final transcript, before on_user_turn_completed."""
+    original = queen.stt_node
+
+    async def retry(ask, buffer, asked):
+        pause = queen._activity._paused_speech
+
+        def paused():
+            return (pause and queen.mode == "call" and queen.call_mode == "talk" and phone_audio()
+                    and queen._activity._paused_speech is pause and queen.session.current_speech is pause.handle
+                    and not pause.handle.interrupted)
+
+        if not paused() or getattr(queen, "_listener", None) is None:
+            return await ask(buffer, **asked)
+        recovery = {}
+        scope = _recovery.set(recovery)
+        try:
+            answer = await ask(buffer, **asked)
+        finally:
+            _recovery.reset(scope)
+        # Two blank hearings stay blank unless this very pause gets a confirmed interruption.
+        if (text := recovery.get("candidate")) and answer.alternatives and not (line := answer.alternatives[0]).text:
+            # The plugin keeps its "auto" hint on an empty transcript.
+            language = line.language if line.language and line.language != "auto" else queen.session.stt.last_language
+            if language and language.language in ("en", "es", "de") and paused():
+                with contextlib.suppress(Exception):
+                    context = _before(queen)[-320:] or "No words have been spoken yet."
+                    decision = await _listening(queen, f"[Replying to the person’s last request] {context}", text, True, verify=True)
+                    if decision is False and paused():
+                        line.text, line.language = text, language
+                        line.metadata = {**(line.metadata or {}), "confirmed_interruption": True}
+        return answer
+
+    async def stream(audio, model_settings):
+        if (pieces := getattr(queen.session.stt, "pieces", None)) and os.environ.get("STT") == "mac_local":
+            pieces.retry = retry
+        async for event in original(audio, model_settings):
+            if event.type == stt.SpeechEventType.START_OF_SPEECH:
+                with contextlib.suppress(Exception):
+                    if queen.mode == "call" and queen.call_mode == "talk" and phone_audio() and queen.session.current_speech:
+                        queen._listener.stdin.write(b"\n")  # warm during speech, no words yet
+            elif event.type == stt.SpeechEventType.FINAL_TRANSCRIPT:
+                began = time.monotonic()
+                try:
+                    line = event.alternatives[0] if event.alternatives else None
+                    why = await _reaction(queen, line, phone_audio) if line and line.text else "empty"
+                except TimeoutError:
+                    why = "late"
+                except Exception as error:  # in doubt give them the floor
+                    why = type(error).__name__
+                # (how much was heard beside the verdict, never the words: Forget does not reach this log)
+                queen.record("listener", letters=len(line.text) if line else 0, why=why, resume=why == "resume",
+                             ms=round((time.monotonic() - began) * 1000))
+                if why in ("resume", "stopped"):
+                    continue
+            yield event
+
+    queen.stt_node = stream
 
 
 class Spoken:
@@ -456,7 +803,10 @@ class Spoken:
 
     def ends_a_part(self) -> bool:
         """(by the clock too: kept words come in one go, and are heard as a whole at once)"""
-        return bool(self.cut) and time.monotonic() - self.began >= ALONG and calculate_audio_duration(self.sound[self.cut:]) >= WIDER
+        # This Mac's recognizer needs context on both sides. A short ending alone
+        # can sound like different words over a fan. The page still gets previews.
+        rest = SETTLED if os.environ.get("STT") == "mac_local" else WIDER
+        return bool(self.cut) and time.monotonic() - self.began >= ALONG and calculate_audio_duration(self.sound[self.cut:]) >= rest
 
 
 class Along:
@@ -469,6 +819,7 @@ class Along:
 
     def __init__(self, transcriptions, made) -> None:
         self.transcriptions, self.made, self.pieces = transcriptions, made, None
+        self.preview_only = False
         self.here = lambda: "page"
         self.piece = Spoken()
         self.ended = collections.deque(maxlen=4)  # (pieces that are over, whose words may still be asked for)
@@ -494,11 +845,12 @@ class Along:
         if not self.next:
             self.next, piece.began = now + ALONG, now
         elif (piece.heard + len(piece.sound)) * calculate_audio_duration(piece.sound[-1]) > MOST:  # (a song, a machine. Nor is more kept)
+            self.stop()  # an outstanding preview must not schedule another after this limit
             self.next, piece.cut = float("inf"), 0
             piece.sound.clear()
         elif (self.look is None and self.settling is None and not self.pieces.out  # (this Mac's hearing does one thing at a time)
               and not event.raw_accumulated_silence and not self._unheard(activity)):  # (a quiet may be their end)
-            if piece.ends_a_part():
+            if not self.preview_only and piece.ends_a_part():
                 part = piece.sound[:piece.cut]
                 self.settling, self.settles = asyncio.create_task(self._part(piece, part)), patience(part)
             elif now >= self.next and self.here() == "page":
@@ -514,7 +866,7 @@ class Along:
         """Whether LiveKit gives her hearing silence now in place of their sound (AgentActivity.push_audio): while her loudspeaker
         is still being learned, and under a line of hers that nobody may stop. No piece would take the look's words back."""
         hers = activity._current_speech
-        return activity._session._aec_warmup_timer is not None or bool(
+        return getattr(activity._session, "_aec_warmup_timer", True) is not None or bool(
             hers and not hers.done() and not hers.interrupted and not hers.allow_interruptions)
 
     async def settled(self, buffer):
@@ -575,7 +927,8 @@ class Along:
         with contextlib.suppress(Exception):  # (its own words come in any case)
             answer = await self.transcriptions.create(
                 file=("file.wav", rtc.combine_audio_frames(sound).to_wav_bytes(), "audio/wav"), model=asked.model,
-                language=os.environ.get("STT_LANGUAGE", "en"), response_format="json", timeout=GIVEN, extra_body=how)
+                language=os.environ.get("STT_LANGUAGE") or "auto",
+                response_format="json", timeout=GIVEN, extra_body=how)
             words = (getattr(answer, "text", "") or "").strip()
             if said(words) and said(words) not in FILLERS and self.here() == "page":
                 self.page = activity.session._room_io._user_tr_output
@@ -635,7 +988,7 @@ async def wake(made, note) -> None:
     began = time.monotonic()
     with contextlib.suppress(Exception):  # (his words wake it then, as before)
         await client.audio.transcriptions.create(file=("wake.wav", _silence(), "audio/wav"), model="whisper-1",
-                                                 language=os.environ.get("STT_LANGUAGE", "en"),
+                                                 language=os.environ.get("STT_LANGUAGE") or "auto",
                                                  extra_body={"vad": "false"}, timeout=60)
         note("hearing_ready", seconds=round(time.monotonic() - began, 2))
 
@@ -663,7 +1016,7 @@ class FirstWords:
 
     def __init__(self) -> None:
         self.given, self.seconds = asyncio.Event(), 0.0  # (handed to her ears, and how long they are)
-        self.here = set()  # (the microphones whose words have come and are being opened)
+        self.here = set()  # (recordings being opened or finishing a late transfer)
         self.heard = False  # (words of theirs were heard in this room: the greeting's hold, call/agent.py they_speak_first)
         self.waiting = self.opening = None  # (what tells the page, also of words that are being opened)
 
@@ -682,14 +1035,12 @@ class FirstWords:
             return any(t.sid == track_id and not t.muted for p in room.remote_participants.values()
                        for t in p.track_publications.values())
 
-        asks: set[str] = set()  # (the microphones whose words are waited for)
-
         def waiting() -> Waiting:
             self.waiting = getattr(getattr(session, "stt", None), "waiting", None) or self.waiting or Waiting(None, lost)
             return self.waiting
 
         def opens(track_id: str) -> None:
-            if track_id in asks and not tells():
+            if track_id in early.asked and not tells():
                 self.opening = waiting()
                 self.opening.opens(early.asked[track_id] + OPENS)
 
@@ -698,7 +1049,6 @@ class FirstWords:
             try:
                 try:
                     early.asked[track_id] = time.monotonic()
-                    asks.add(track_id)
                     if track_id in self.here:
                         with contextlib.suppress(Exception):  # (whatever the page is told, the words go on)
                             opens(track_id)
@@ -724,7 +1074,8 @@ class FirstWords:
                 return frames
             finally:
                 self.given.set()
-                asks.discard(track_id)
+                early.asked.pop(track_id, None)
+                self.here.discard(track_id)
                 if self.opening:
                     self.opening.opened(bool(frames) or not on(track_id))
                     self.opening = None
@@ -767,8 +1118,10 @@ class _SoFar:
     Mac app's window packs 2.5 ms in a bit: on a busy Mac words that had come whole took 5 to 10 s to open, their time to come was
     over meanwhile, and they were thrown away."""
 
-    def __init__(self, reader, handler) -> None:
+    def __init__(self, reader, handler, sender: str = "") -> None:
         self.info, self._reader, self._handler = copy.copy(reader.info), reader, handler
+        # The signed sender distinguishes the phone and its call leg from Mac recordings, which can also be PCM.
+        self._phone = sender.startswith(("voice_assistant_user_phone_", "voice_assistant_leg_"))
         self._packed = "opus" in (reader.info.mime_type or "")
         if self._packed:
             self.info.mime_type = ""  # (what goes on from here is plain sound)
@@ -812,7 +1165,18 @@ class _SoFar:
 
     async def _pieces(self):
         track, came, now = (self.info.attributes or {}).get("trackId"), False, time.monotonic()
-        end = min(now, getattr(self._handler, "asked", {}).get(track, now)) + self._handler._timeout / 2 * CAME
+        asked = getattr(self._handler, "asked", {})
+        end = min(now, asked.get(track, now)) + self._handler._timeout / 2 * CAME
+        # The greeting and the reader wait for the same late transfer. Never pass just its beginning.
+        limit = getattr(self._handler, "limit", None)
+        extended = False
+        if self._phone and track in asked and limit and (deadline := limit.when()) is not None:
+            left = self._handler._timeout / 4
+            if deadline - now < left and not limit.expired():
+                end = now + left
+                limit.reschedule(end)
+                self._handler.here.add(track)
+                extended = True
         cut, pieces = vars(self._handler).setdefault("cut", set()), aiter(self._reader)
         cut.discard(track)
         while True:  # (nothing of it yet: LiveKit's own clock ends that, and the page is told)
@@ -824,6 +1188,8 @@ class _SoFar:
             except TimeoutError:
                 cut.add(track)
                 self._reader.close()  # (left open it would hear every event of the talk until her program ends)
+                if extended:
+                    raise ValueError("late recording cut short") from None
                 return
             came = True
             yield piece
@@ -874,7 +1240,7 @@ class _KeepsUp(silero_vad.VADStream):
 silero_vad.VADStream = _KeepsUp  # (what VAD.stream() makes: her turns' detection, and the one her hearing cuts sentences by)
 
 _reads = PreConnectAudioHandler._read_audio_task  # (hers and not one room's: a parcel may come before her session stands)
-PreConnectAudioHandler._read_audio_task = lambda self, reader, who: _reads(self, _SoFar(reader, self), who)
+PreConnectAudioHandler._read_audio_task = lambda self, reader, who: _reads(self, _SoFar(reader, self, who), who)
 
 
 def _no_gap(line) -> None:
@@ -897,11 +1263,15 @@ def _silence(seconds: float = 0.5, rate: int = 16000) -> bytes:
         return out.getvalue()
 
 
-def heard(answer, file, note, where):
-    """One answer of Whisper's: no words when words() says so, else as it was; noted when short or dropped."""
+def confidence(answer) -> float | None:
     segments = getattr(answer, "segments", None) or []
     scores = [s.avg_logprob for s in segments if isinstance(getattr(s, "avg_logprob", None), (int, float))]
-    sure = sum(scores) / len(scores) if scores else None
+    return sum(scores) / len(scores) if scores else None
+
+
+def heard(answer, file, note, where):
+    """One answer of Whisper's: no words when words() says so, else as it was; noted when short or dropped."""
+    sure = confidence(answer)
     text = getattr(answer, "text", "") or ""
     kept = words(text, sure)
     seconds = _seconds(file)

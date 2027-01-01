@@ -65,6 +65,8 @@
 	<dict>
 		<key>UIColorName</key>
 		<string>Launch</string>
+		<key>UIImageName</key>
+		<string>Glass</string>
 	</dict>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>

@@ -54,6 +54,7 @@ function keepsItsOwn(recorder: MediaRecorder & { byteStream: AsyncIterable<Uint8
   let apart: Blob[] | undefined;
   let cut = false;
   recorder.addEventListener('dataavailable', (piece) => {
+    if (recorder.state === 'paused') recorder.resume();
     (apart ?? pieces).push(piece.data);
     if (cut && piece.data.size) apart ??= []; // WebKit can answer requestData with an empty piece.
     more();
@@ -61,7 +62,11 @@ function keepsItsOwn(recorder: MediaRecorder & { byteStream: AsyncIterable<Uint8
   last.set(recorder, {
     waits() {
       cut = true;
-      if (recorder.state === 'recording') recorder.requestData(); // (what was said up to here is no part of it)
+      if (recorder.state === 'recording') {
+        // Flush the partial WebKit segment at the first live packet. Keep recording in case her line opens later.
+        recorder.pause();
+        recorder.requestData();
+      }
     },
     goes() {
       pieces.push(...(apart ?? []));
@@ -273,7 +278,7 @@ function keptByTheApp(
   };
   const endsItsOwn = () => {
     try {
-      if (real?.state === 'recording') real.stop();
+      if (real && real.state !== 'inactive') real.stop();
     } catch {
       // (already over)
     }

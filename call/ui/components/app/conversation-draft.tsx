@@ -25,6 +25,7 @@ import {
   leftBefore,
   macWindow,
   nativePair,
+  noteStorage,
   notesBefore,
   unsentBefore,
   watchCallReturn,
@@ -213,9 +214,19 @@ export function ConversationDraft({
   const now = useRef({ message, files, edit, replacement });
   useLayoutEffect(() => {
     const was = again.current;
+    const changed = message !== was.message || files !== was.files;
+    if (changed) again.current = { message, files };
+    const editing = edit && replacement !== now.current.replacement;
     now.current = { message, files, edit, replacement };
+    if ((changed || editing) && window.vivKeeps && nativePair()) {
+      // Replace the box in one write. A quit between clearing and refilling it loses the whole line.
+      if (changed) left.current = [];
+      setStored(false);
+      window.dispatchEvent(new Event('viv:keep', { cancelable: true }));
+      return;
+    }
     if (!left.current.length) return;
-    if (message !== was.message || files !== was.files) left.current = [];
+    if (changed) left.current = [];
     else if (!edit && left.current[0].edit) {
       const [first, ...rest] = left.current;
       left.current =
@@ -250,7 +261,6 @@ export function ConversationDraft({
       if (!left.current.length && (text || added.length || edit)) {
         const names = added.map((file) => file.name);
         left.current = [{ key: 'box', text, at: Date.now(), names }];
-        again.current = { message: text, files: added };
       }
       if (edit) {
         const { turn, revision, text, conflict } = edit;
@@ -277,8 +287,12 @@ export function ConversationDraft({
       });
     };
     window.addEventListener('viv:keep', keep);
-    return () => window.removeEventListener('viv:keep', keep);
-  }, [outbox, store]);
+    window.vivSavesInput = true;
+    return () => {
+      delete window.vivSavesInput;
+      window.removeEventListener('viv:keep', keep);
+    };
+  }, [outbox, setNotice, store]);
   useLayoutEffect(() => {
     pending.current = joining;
   }, [joining]);
@@ -290,9 +304,12 @@ export function ConversationDraft({
         void store();
         return false;
       }
+      outbox.releaseDraft();
+      return true;
+    };
+    outbox.releaseDraft = () => {
       left.current = [];
       setStored(false);
-      return true;
     };
     outbox.onChange = (lines, told, lost, write = true) => {
       setUnsent(lines);
@@ -326,7 +343,7 @@ export function ConversationDraft({
     ) => {
       if (sender?.kind !== ParticipantKind.AGENT) return;
       if (topic === 'viv.chat.saved') outbox.told(new TextDecoder().decode(data));
-      if (topic === 'viv.chat.retry') outbox.failed(new TextDecoder().decode(data));
+      if (topic === 'viv.chat.retry') outbox.rejected(new TextDecoder().decode(data));
       if (topic === 'viv.chat.working') outbox.working(new TextDecoder().decode(data));
     };
     room.on(RoomEvent.DataReceived, answer);
@@ -349,6 +366,14 @@ export function ConversationDraft({
   // crosses the boundary. Never copy files or auto-submit.
   const busy = Boolean(draft.writing || files.length || unsent.length || draft.addingGif);
   const heldNote = recording || unsent.some((line) => line.note && !line.saved);
+  const storage = outbox.noteStorage;
+  const opening = useRef(true);
+  useLayoutEffect(() => {
+    if (recording) return;
+    if (noteStorage(storage) && opening.current)
+      setNotice('The last recording could not finish saving here.');
+    opening.current = false;
+  }, [recording, storage, setNotice]);
   const holds = Boolean(
     recording ||
       draft.helpDraft ||
@@ -402,12 +427,14 @@ export function useSending(room: Room, on: boolean) {
   useEffect(() => {
     if (!on) return;
     outbox.here({
-      send: ({ key, text, files, beside, note }) =>
+      send: ({ key, text, files, beside, note, at }) =>
         way.current(text, {
           attributes: {
             'viv.turn': key,
-            ...(beside ? { 'viv.beside': beside } : {}),
-            ...(note ? { 'viv.note': note } : {}),
+            ...(beside
+              ? { 'viv.beside': beside }
+              : { 'viv.ageMs': String(Math.max(0, Date.now() - at)) }),
+            ...(note ? { 'viv.note': note, 'viv.noteAt': String(at) } : {}),
             ...(!beside &&
               files.some(isGif) &&
               (files.length === 1

@@ -137,7 +137,8 @@ def signed_out() -> bool:
     from core import helpers
     which = account()[0]
     seen = helpers._signed_in_added.get(which, {}) if which else helpers._signed_in
-    return bool(seen.get("tool")) and not seen.get("ok") and time.monotonic() - seen.get("at", -1e9) < helpers.SIGNED_OUT_FOR
+    missing = bool(seen.get("tool")) and not seen.get("ok") and time.monotonic() - seen.get("at", -1e9) < helpers.SIGNED_OUT_FOR
+    return missing and not any(route != _route(which) for route in _options(False))
 
 
 def nobodys() -> bool:
@@ -159,7 +160,9 @@ async def signed_in() -> bool:
         if await asyncio.to_thread(_off, _route(which)):
             return False
         with tempfile.TemporaryDirectory() as folder:
-            return await asyncio.wait_for(helpers._claude_signed_in(tool(), environment(home), folder, which), 8.0)
+            if await asyncio.wait_for(helpers._claude_signed_in(tool(), environment(home), folder, which), 8.0):
+                return True
+        return any(route != _route(which) for route in await asyncio.to_thread(_options, False))
     except Exception:  # noqa: BLE001 (not to be told: asked as before)
         return True
 
@@ -178,9 +181,18 @@ class _Refused(Exception):
     """Its provider refused the sign-in a turn ran on (its typed 401, 403 or limit), the account already marked, or they
     turned that sign-in off: the same turn may go on with their next Claude account (_Turn._run)."""
 
-    def __init__(self, status: int, route: str, worded: bool) -> None:
+    def __init__(self, status: int, route: str, worded: bool, detail=None) -> None:
+        self.detail = detail
         super().__init__(status)
         self.status, self.route, self.worded = status, route, worded
+
+
+class _Empty(_Refused):
+    """A successful result with no word or tool. The caller can retry an empty finish."""
+
+
+class _Slow(_Refused):
+    """Another sign-in gets this turn. A slow start is no refusal."""
 
 
 def _answered(route: str) -> None:
@@ -209,6 +221,24 @@ def next_route() -> str:
 
 LIMIT_ASKED = 120.0  # s between two asks of a sign-in at its limit, while another mind stands behind this one
 _limit_asked: dict[str, float] = {}  # by its route: when this process last asked it, its limit known
+
+
+def _options(backed: bool, positions=None):
+    """Choose as a new process would, including after a retry or a new sign-in."""
+    from core import accounts, helpers
+    if backed and _all_at_limit():
+        return None
+    if not accounts.added("claude", positions):
+        return []
+    return [route for which in helpers._sign_ins() if not accounts.resting(route := _route(which))]
+
+
+def handoff_wait(wait: float, routes: list[str] | None = None) -> float:
+    """Time for a second available sign-in after the first accepted the request but never answered."""
+    from brain import queen
+    if routes is None:
+        routes = _options(False)
+    return min(wait, queen.SILENT_WAIT / 2) if len(routes) > 1 else 0
 
 
 def _all_at_limit() -> bool:
@@ -366,6 +396,7 @@ class _Claude:
         self.when: dict[str, str] = {}  # each item id it was sent: the turn (their words' id) it was first sent in
         self.said = ""  # its last reply's words, as they streamed
         self.asked: tuple = (None, "", frozenset())  # (its last request: its reply's speech, their words' id, its notes)
+        self.writer = None
         self.turn = asyncio.Lock()
         self.waited = 0  # (turns that wait for it now: for its start, or behind the turn on it)
         self.events: asyncio.Queue = asyncio.Queue()
@@ -397,19 +428,26 @@ class _Claude:
             self.failure = queen._TurnedOff("her Claude subscription")
             self.dead = True
             return
+        from core import facts
+        self.source = facts.program(path)
         env = environment(home)
         self.folder = await asyncio.to_thread(tempfile.mkdtemp, prefix="vx-mind-")  # (0700: mkdtemp's own)
         try:
             signed = await helpers._claude_signed_in(path, env, self.folder, which)
-        except helpers.Unavailable:  # (an added account whose sign-in check did not answer as one)
-            signed = False
+        except helpers.Unavailable:
+            self.failure = APIConnectionError("Claude sign-in could not be checked", retryable=False)
+            self.stop()
+            return
         if not signed:
+            from core import accounts
+            await accounts.during_question_async(accounts.down, self.route, "provider_auth_missing")
             self.failure = NotSignedIn()
             self.stop()
             return
         if self.dead:  # (stopped while it was checked; one that is replaced and waited for goes on: retire)
             self.stop()
             return
+        self.plan = (helpers._signed_in_added.get(which, {}) if which else helpers._signed_in).get("plan")
         system = Path(self.folder) / "system.txt"
         text = self.instructions
         if self.seed:
@@ -424,6 +462,10 @@ class _Claude:
             return
         threading.Thread(target=self._read, name="claude-mind", daemon=True).start()
         told = await self.control({"subtype": "initialize", "hooks": {}, "sdkMcpServers": [SERVER]}, START_WAIT)
+        response = told.get("response") or {}
+        server = response.get("serverInfo") if isinstance(response, dict) else None
+        if isinstance(server, dict):
+            self.version = server.get("version")
         offered.keep(NEEDS, told.get("response"))  # (its models, as it names them: the list Settings offers)
         self.stood = True
         self._rest()
@@ -446,7 +488,16 @@ class _Claude:
         with contextlib.suppress(RuntimeError):  # (its loop closed: nobody is waiting)
             self.loop.call_soon_threadsafe(handler, *args)
 
+    version = ""
+    plan = ""
+
     def _got(self, event: dict) -> None:
+        if event.get("type") == "system" and event.get("subtype") == "init":
+            self.version = event.get("claude_code_version") or self.version
+            from core import facts
+            self.plan = facts.plan_of(event) or self.plan
+            self.actual = facts.model(event.get("model"))
+            self.thinking = facts.choice(event.get("effort"), facts.EFFORT)
         if event.get("type") == "control_response":
             response = event.get("response") or {}
             future = self.pending.pop(str(response.get("request_id") or ""), None)
@@ -611,7 +662,8 @@ class _Claude:
             if item.id not in self.known:
                 self.known[item.id] = _digest(item)
                 self.when[item.id] = turn
-                if not _note(item) and not _shown(item):
+                # (words asked about while a reply is only paused come again in the talk itself, or never)
+                if not _note(item) and not _shown(item) and not (getattr(item, "extra", None) or {}).get("paused"):
                     self.lasting.add(item.id)
 
     # (its turns)
@@ -711,6 +763,8 @@ class ClaudePlan(lk_llm.LLM):
         if self._effort not in EFFORTS:
             self._effort = "low"
         self._claude: _Claude | None = None
+        # Ten simultaneous written turns used 2.2 GiB including the bridge. Never exceed that burst on 8 GB.
+        self._writing = asyncio.Semaphore(10) if os.environ.get("SMALL_MAC_TIER") == "8" else contextlib.nullcontext()
         self.whole = list  # (her conversation's own list of tools, named by warm(); none until then)
         self.record = None  # (her conversation's own record, named by warm(): each reply's times go there, _Turn._keep)
 
@@ -752,7 +806,7 @@ class ClaudePlan(lk_llm.LLM):
         self._claude.retire()
         self._claude = _Claude(instructions, self._model, self._effort, tools=schemas(self.whole()))
 
-    def _for(self, chat_ctx, tools: dict, retry: tuple[str, str] | None = None) -> tuple[_Claude, list, bool]:
+    def _for(self, chat_ctx, tools: dict, retry: tuple[str, str] | None = None, writer=None) -> tuple[_Claude, list, bool]:
         """The process a request goes to, its context, and whether that process is the request's own (stopped after it):
         her conversation's next step goes to the warm one (what it is sent is decided once its turn is taken: _Turn);
         anything else to one of its own."""
@@ -766,6 +820,11 @@ class ClaudePlan(lk_llm.LLM):
             return self._alone(system, tools, retry), _said(items[lead:]), True
         instructions, rest = _message_text(head), _said(items[1:])
         held = self._claude
+        # Reserve the kept process through startup and any outstanding tool call.
+        # The next request on it picks up the other exchange by item id in new().
+        if writer is not None and held and held.writer is not None and held.writer is not writer and (
+                held.waited or held.turn.locked() or held.open and not held.writer.done()):
+            return self._alone(instructions, tools, retry), rest, True
         if (retry or held is None or held.dead or held.retired or held.instructions != instructions
                 or not held.holds(rest) or not held.fits(tools)):
             if held is not None:
@@ -773,6 +832,8 @@ class ClaudePlan(lk_llm.LLM):
             # (a reply leaves out tools that are not for it: started with those alone, it was started anew for the next one)
             held = self._claude = _Claude(instructions, self._model, self._effort,
                                           tools={**schemas(self.whole()), **tools}, retry=retry)
+        if not held.waited and not held.turn.locked() and not held.open:
+            held.writer = writer
         return held, rest, False
 
     def _alone(self, system: str, tools: dict | None = None, retry: tuple[str, str] | None = None) -> _Claude:
@@ -780,7 +841,9 @@ class ClaudePlan(lk_llm.LLM):
 
     def chat(self, *, chat_ctx, tools=None, conn_options=DEFAULT_API_CONNECT_OPTIONS, parallel_tool_calls=NOT_GIVEN,
              tool_choice=NOT_GIVEN, extra_kwargs=NOT_GIVEN) -> "_Turn":
-        return _Turn(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)
+        stream = _Turn(self, chat_ctx=chat_ctx, tools=tools or [], conn_options=conn_options)
+        stream.sent = asyncio.Event()
+        return stream
 
     async def aclose(self) -> None:
         held, self._claude = self._claude, None
@@ -795,19 +858,43 @@ class _Turn(lk_llm.LLMStream):
         (the account marked as a Worker's refusal marks it: _stream), the same turn goes on at once with their next Claude
         account not resting; none left, it fails as before and her backup answers."""
         from brain import queen
+        speech = queen._speech_now()
+        written = getattr(speech, "_typed_line", None) or (
+            hasattr(speech, "_reply_turn") and not getattr(speech, "_telegram_voice", False))
+        writer = speech if written and self._chat_ctx.items and self._chat_ctx.items[0].id == INSTRUCTIONS_ID else None
+        async with self._llm._writing if writer is not None else contextlib.nullcontext():
+            await self._request(writer)
+
+    async def _request(self, writer) -> None:
+        from brain import queen
         from core import accounts
         mind: ClaudePlan = self._llm
         own = self._conn_options.timeout
-        until = time.monotonic() + (own if mind._backed else max(own, queen.QUEEN_ALONE_WAIT))
+        began = time.monotonic()
         tried: set[str] = set()
         retry = None
-        if mind._backed and await asyncio.to_thread(_all_at_limit):
+        self._positions = {NEEDS: 1}
+        routes = await asyncio.to_thread(_options, mind._backed, self._positions)
+        if routes is None:
             raise APIStatusError("her Claude mind is at its limit", status_code=429, retryable=False)
+        # The startup check already allows for the handoff. Chat extends its idle timer here.
+        handoff = handoff_wait(own, routes)
+        until = began + (own if mind._backed else max(own, queen.QUEEN_ALONE_WAIT))
+        if handoff and not mind._backed:
+            if queen._STEP.get() is None:
+                until = began + own
+            else:
+                queen._step_waits_past(until - time.monotonic() + handoff)
+        held = mind._claude
+        if routes and held and held.stood and not held.open and held.route != routes[0]:
+            retry = await asyncio.to_thread(account)
         while True:
             try:
-                await self._once(until, retry)
+                await self._once(until, retry, writer, len(routes) > len(tried) + 1)
                 return
             except _Refused as refused:
+                if not refused.status and not refused.detail and not isinstance(refused, (_Slow, _Empty)):
+                    await accounts.during_question_async(accounts.down, refused.route, ask=_turn(self._chat_ctx.items))
                 tried.add(refused.route)
                 # Do not rely on the account file having recorded this turn's refusal. Start on the sign-in we choose.
                 retry = await asyncio.to_thread(account, frozenset(tried))
@@ -815,23 +902,47 @@ class _Turn(lk_llm.LLMStream):
                 if refused.status == 429:  # (asked just now: not again before LIMIT_ASKED, _all_at_limit)
                     _limit_asked[refused.route] = time.monotonic()
                 if refused.worded or nxt in tried or await asyncio.to_thread(accounts.resting, nxt):
-                    raise APIStatusError("her Claude mind was refused", status_code=refused.status,
-                                         retryable=False) from None
+                    if isinstance(refused, _Empty):
+                        return  # The observer sees the original empty finish and retries once.
+                    if (step := queen._STEP.get()) is not None:
+                        step["refused_route"] = refused.route  # This reply only, never the attempt log.
+                    if not refused.status:
+                        raise APIConnectionError("her Claude mind gave no answer", retryable=False) from None
+                    error = APIStatusError("her Claude mind was refused", status_code=refused.status, retryable=False)
+                    error.refusal = refused.detail
+                    raise error from None
+                if not refused.status and time.monotonic() >= until:
+                    # Accepted but never answered. Give the next sign-in one short attempt.
+                    until = time.monotonic() + handoff
                 log.warning("her Claude mind: its account was refused (%s); the same turn goes on with the next one",
                             refused.status)
 
-    async def _once(self, until: float, retry: tuple[str, str] | None) -> None:
+    async def _once(self, until: float, retry: tuple[str, str] | None, writer, another: bool) -> None:
         from brain import queen
+        attempt = queen._MIND_ATTEMPT.get()
+        if attempt is not None:
+            attempt.pop("_sent_route", None)
         mind: ClaudePlan = self._llm
         self._offered = schemas(self._tools)
-        claude, items, alone = mind._for(self._chat_ctx, self._offered, retry)
+        claude, items, alone = mind._for(self._chat_ctx, self._offered, retry, writer)
         if not alone and (ending := claude.draining) is not None and not ending.done():  # (a turn cut off just now)
             await asyncio.wait([ending], timeout=min(ENDING_WAIT, max(0.0, until - time.monotonic())))
             if not ending.done():
                 claude.retire()  # (stopped once it ends, at the latest after DRAIN_WAIT)
-            claude, items, alone = mind._for(self._chat_ctx, self._offered, retry)
+            claude, items, alone = mind._for(self._chat_ctx, self._offered, retry, writer)
         request = "claude_" + uuid.uuid4().hex[:16]
-        await self._take(claude, until, alone)
+        another = another and not claude.open
+        await self._take(claude, until, alone, writer, another)
+        while (writer is not None or claude.writer is not None) and claude.open and (owner := claude.asked[0]) \
+                and owner is not queen._speech_now() and not owner.done() and not owner.interrupted:
+            # A tool may have opened while we waited. Only the reply that called it can answer it.
+            claude.done()
+            try:
+                await asyncio.wait_for(asyncio.shield(owner), max(0, until - time.monotonic()))
+            except asyncio.TimeoutError:
+                raise APITimeoutError("her tool was still busy", retryable=False) from None
+            await self._take(claude, until, alone, writer)
+        claude.writer = writer
         turn = _turn(items)
         output = told = None
         noted: frozenset = frozenset()
@@ -881,10 +992,19 @@ class _Turn(lk_llm.LLMStream):
             claude.said = ""
             await self._still_on(claude)
             await claude.send(_frame(_content(items, told)))
+            self.sent.set()
+            if attempt is not None:
+                attempt["_sent_route"] = claude.route
             if not alone:
                 claude.asked = queen._speech_now(), turn, noted | {_message_text(i) for i in items if _note(i)}
                 claude.saw(items, turn)
-            finished = await self._stream(claude, request, until)
+            try:
+                finished = await self._stream(claude, request, until, another)
+            except APITimeoutError:
+                if not another or claude.said:
+                    raise
+                claude.retire()
+                raise _Slow(0, claude.route, False) from None
         finally:
             if finished or self._ended:  # (its result came, refused or not: the turn is over, nothing to interrupt)
                 claude.done()
@@ -919,21 +1039,42 @@ class _Turn(lk_llm.LLMStream):
             raise _Refused(401, claude.route, False)
 
     @staticmethod
-    async def _take(claude: _Claude, until: float, alone: bool) -> None:
+    def _silent_until(until: float, share: float = .5) -> float:
+        from brain import queen
+        now = time.monotonic()
+        return now + min(queen.SILENT_WAIT * share, (until - now) / 2)
+
+    @staticmethod
+    async def _take(claude: _Claude, until: float, alone: bool, writer=None, another=False) -> None:
         """The process ready and its turn taken, within the attempt's time; stopped if it was the request's own. One that is
-        replaced meanwhile (_Claude.retire) still answers this turn, under the instructions it was asked with."""
+        replaced meanwhile (_Claude.retire) still answers this turn, under the instructions it was asked with. Two that wait
+        for its start take their turns as they were asked: nothing stands between its being ready and the turn."""
         claude.waited += 1
+        taken = False
         try:
-            await claude.ready(until)
+            try:
+                await claude.ready(_Turn._silent_until(until) if another else until)
+            except APITimeoutError:
+                if not another:
+                    raise
+                claude.retire()
+                raise _Slow(0, claude.route, False) from None
+            except (NotSignedIn, APIConnectionError) as error:
+                if claude.failure is not error:
+                    raise
+                raise _Refused(401 if isinstance(error, NotSignedIn) else 0, claude.route, False) from None
+            try:
+                taken = await asyncio.wait_for(claude.turn.acquire(), max(0.05, until - time.monotonic()))
+            except asyncio.TimeoutError:
+                if (writer is None and claude.writer is None) or (claude.draining is not None and not claude.draining.done()):
+                    claude.stop()
+                raise APITimeoutError("her Claude process was still busy", retryable=False) from None
             if await asyncio.to_thread(_off, claude.route):  # (turned off since this process started)
                 claude.retire()
                 raise _Refused(401, claude.route, False)
-            try:
-                await asyncio.wait_for(claude.turn.acquire(), max(0.05, until - time.monotonic()))
-            except asyncio.TimeoutError:  # (still ending a turn cut off: no use now, the next turn starts anew)
-                claude.stop()
-                raise APITimeoutError("her Claude process was still busy", retryable=False) from None
         except BaseException:
+            if taken:
+                claude.done()
             if alone:
                 claude.stop()
             raise
@@ -942,15 +1083,21 @@ class _Turn(lk_llm.LLMStream):
             if claude.retired:  # (called off or failed: ended with the last that waited; one whose turn was taken stays)
                 claude.retire()
 
-    async def _stream(self, claude: _Claude, request: str, until: float) -> bool:
+    async def _stream(self, claude: _Claude, request: str, until: float, another=False) -> bool:
         """Her words as the process gives them, until its turn's result. True when it ended on its own."""
         from brain import queen
         worded = streamed = False
+        from core import facts
         error = reset = None
+        assistant = {}
+        account = "added" if "@" in claude.route else "own"
+        position = self._positions.get(claude.route)
         block = False
         self._split = {"sent_at": time.time()}
+        # Allow a four-second first word after send. A header never restarts this clock.
+        deadline = self._silent_until(until, share=.7) if another else until
         while True:
-            wait = queen.QUEEN_IDLE_WAIT if worded else until - time.monotonic()
+            wait = queen.QUEEN_IDLE_WAIT if worded else deadline - time.monotonic()
             try:
                 event = await asyncio.wait_for(claude.events.get(), max(0.0, wait))
             except asyncio.TimeoutError:
@@ -978,23 +1125,32 @@ class _Turn(lk_llm.LLMStream):
                 inner = event.get("event") or {}
                 delta = inner.get("delta") or {}
                 if inner.get("type") == "content_block_start":
-                    block = (inner.get("content_block") or {}).get("type") == "text"  # (a further piece of the same answer)
+                    content = inner.get("content_block") or {}
+                    block = content.get("type") == "text"  # Keep the boundary for spacing even before the first delta.
+                    if not block or content.get("text"):
+                        deadline = until
+                        self._split.setdefault("ttft_ms", None)
                 elif inner.get("type") == "content_block_delta" and delta.get("type") == "text_delta" and delta.get("text"):
                     streamed = worded = True
                     self._word(claude, request, delta["text"], apart=block)
                     block = False
                 elif inner.get("type") == "message_start":
                     streamed = False
-                    if not worded:  # (of the message her first word comes in)
-                        self._split["ttft_ms"] = event.get("ttft_ms")
+                    if not worded and event.get("ttft_ms") is not None:
+                        deadline = until
+                        self._split["ttft_ms"] = event["ttft_ms"]
                 elif inner.get("type") == "message_delta":
                     self._split["message_delta_at"] = time.time()
             elif kind == "rate_limit_event":  # (its provider's own reset, when it refuses for a limit)
                 info = event.get("rate_limit_info") or {}
+                if not isinstance(info, dict):
+                    continue
+                facts.window(PROVIDER, info, account, position=position)
                 if info.get("status") == "rejected" and isinstance(info.get("resetsAt"), (int, float)):
                     reset = info["resetsAt"]
             elif kind == "assistant":
                 if event.get("error"):
+                    assistant = event
                     error = event["error"]
                     continue
                 if not streamed:  # (its words came whole, not as they were made)
@@ -1007,21 +1163,39 @@ class _Turn(lk_llm.LLMStream):
                 self._usage(request, event.get("usage") or {})
                 self._split["result_at"] = time.time()
                 self._keep(claude, request, event)
+                from core import accounts, helpers
+                details = accounts.refusal(version=claude.version, plan=claude.plan)
+                route = dict(who=PROVIDER, account=account, position=position, model=facts.model(claude.model),
+                             effort=facts.choice(claude.effort, facts.EFFORT), actual=getattr(claude, "actual", None),
+                             thinking=getattr(claude, "thinking", None), source=getattr(claude, "source", None))
+                facts.changed("program", (PROVIDER, position), **route, program_version=details["program_version"], plan_kind=details["plan_kind"])
                 if event.get("is_error") or error:
-                    from core import accounts, helpers
+                    body, native = facts.response(assistant, event)
+                    # Preserve the original retry decision. Only a supplied number is a provider status.
                     status = event.get("api_error_status")
                     status = status if isinstance(status, int) else ERRORS.get(str(error or ""))
                     if status in (401, 403):
                         which = claude.route.partition("@")[2]  # (refused for its sign-in: checked again at the next start)
                         (helpers._signed_in_added.get(which, {}) if which else helpers._signed_in)["at"] = -1e9
-                    if isinstance(status, int) and (failure := accounts.failure_of(status, subscription=True)):
-                        # (as a Worker's refusal marks its account: the same states and rests, its provider's own reset)
+                    failure = accounts.failure_of(status, subscription=True)
+                    if failure:
                         claude.retire()
-                        await accounts.during_question_async(accounts.down, claude.route, failure, until=reset)
-                        raise _Refused(status, claude.route, worded or bool(claude.said))
-                    if isinstance(status, int):
-                        raise APIStatusError("her Claude mind was refused", status_code=status, retryable=False)
-                    raise APIConnectionError("her Claude mind ended its answer with an error", retryable=False)
+                    from settings import runtime
+                    plan = claude.plan or (await accounts.during_question_async(runtime.plan_of, "claude") if "@" not in claude.route else "")
+                    detail = accounts.refusal(body, code=error, version=claude.version, plan=plan)
+                    reason = accounts.advice_reason(detail, native)
+                    await accounts.during_question_async(accounts.down, claude.route, failure, until=reset,
+                                                         ask=_turn(self._chat_ctx.items), reason=reason,
+                                                         status=status, quote=native.get("quote"))
+                    row = queen._MIND_ATTEMPT.get()
+                    await accounts.during_question_async(facts.fact, "refusal", **route, **detail, **native,
+                                                         step=facts.step.get(), app=status if status != native["http"] else None,
+                                                         ms=round(1000 * (time.time() - self._split["sent_at"])),
+                                                         link=row.get("link") if row else None)
+                    raise _Refused(status or 0, claude.route, worded or bool(claude.said), detail)
+                if not worded and not claude.said and not any(i.type == "function_call_output" for i in self._chat_ctx.items[-1:]) \
+                        and not (queen._WAITING.get() or {}).get("paused"):  # (silence they asked for is an answer, not a failed account)
+                    raise _Empty(0, claude.route, False)
                 from core import accounts
                 await accounts.during_question_async(_answered, claude.route)
                 return True
@@ -1065,14 +1239,22 @@ class _Turn(lk_llm.LLMStream):
 
 # -- Her chain and her conversation ----------------------------------------------------------------------------------
 
-def _for_good(llm, error: Exception) -> bool:
+def _for_good(llm, error: APIStatusError) -> bool:
     """Whether its provider's refusal stands for this answer, by its status alone: the sign-in or key not taken, or a plan
     that ran out or is at its limit. (A key's 429 is how fast it is asked, and passes by itself: asked again as before.)"""
     from brain import queen
     from core import accounts
     plan = isinstance(llm, (ClaudePlan, queen._ChatGPTPlan, queen._GrokPlan))
-    failure = accounts.failure_of(getattr(error, "status_code", -1), subscription=plan)
+    if plan and error.status_code == 400:  # Retrying this same request cannot correct it.
+        return True
+    failure = accounts.failure_of(error.status_code, subscription=plan)
     return bool(failure) and (plan or accounts.kind(failure) != "limited")
+
+
+def _handed_on() -> bool:
+    """Whether this attempt was ended early because it showed nothing and another mind was ready (queen._until_taken)."""
+    from brain.queen import _MIND_ATTEMPT
+    return bool((_MIND_ATTEMPT.get() or {}).get("silent"))
 
 
 def own_recovery(chain, attended=lambda: True, answer=lambda: None) -> None:
@@ -1147,6 +1329,7 @@ def own_recovery(chain, attended=lambda: True, answer=lambda: None) -> None:
                 raise APIConnectionError("Asked once already as this request's recovery attempt.", retryable=False)
             if llm in recovering:
                 tried.add(llm)
+            handed = _handed_on()
             try:
                 async for chunk in generate(llm=llm, check_recovery=check_recovery):
                     if llm in awaiting and chunk.has_response():
@@ -1158,6 +1341,9 @@ def own_recovery(chain, attended=lambda: True, answer=lambda: None) -> None:
                 if llm in online and _for_good(llm, error):
                     refused[llm] = error
                 raise
+            finally:
+                if _handed_on() and not handed:  # (ended early for the next one, not heard out: asked again if that one fails)
+                    tried.discard(llm)
         stream._try_generate = try_generate
         return stream
     chain.chat = asked
@@ -1167,11 +1353,13 @@ def _answers_first(minds: list):
     """The mind of her chain that will answer: her chosen one, or, while its subscription is known to be at its limit or
     refused, the next of theirs (brain/queen._next_subscriptions)."""
     from brain import queen
-    from core import accounts
-    if len(minds) > 1 and isinstance(minds[1], ClaudePlan) and isinstance(minds[0], queen._ChatGPTPlan) \
-            and accounts.states().get(accounts.route(queen.KEY_OF["chatgpt_plan"]), {}).get("state"):
-        return minds[1]
-    return minds[0]
+    for mind in minds[:-1]:
+        name = (PROVIDER if isinstance(mind, ClaudePlan) else
+                "chatgpt_plan" if isinstance(mind, queen._ChatGPTPlan) else
+                "xai_plan" if isinstance(mind, queen._GrokPlan) else "")
+        if not name or not queen._rests(name):
+            return mind
+    return minds[-1]
 
 
 def _minds(queen) -> list:
@@ -1183,16 +1371,23 @@ def _minds(queen) -> list:
     return getattr(mind, "_llm_instances", None) or [mind]
 
 
+def same_words(mind, items) -> None:
+    """The answer begun while a reply was paused is this turn's: its process read these words already, so it goes on with them."""
+    if (held := getattr(mind, "_claude", None)) is not None:
+        items = _said([item for item in items if item.id != INSTRUCTIONS_ID])
+        held.saw(items, _turn(items))
+
+
 def stand_ready(queen) -> None:
     """They begin to speak (call/agent.py answers_ready): the process of the mind that will answer them stands ready
     again where it has ended, so that no answer waits for its start. The talk itself is never looked at here."""
-    from brain.queen import MIND
+    from brain.queen import MIND, _rests
     minds = _minds(queen)
     ended = [each for each in minds if isinstance(each, ClaudePlan) and each.ended()]
     if not ended or MIND["aside"]:  # (aside: her backup answers now)
         return
     first, by = _answers_first(minds), MIND["by"]
-    if first in ended and (by is None or by[0] == PROVIDER):  # (by: the subscription that answers in her chosen mind's place)
+    if first in ended and (by is None or by[0] == PROVIDER) and not _rests(PROVIDER):
         first.stand_ready(queen.instructions)
 
 

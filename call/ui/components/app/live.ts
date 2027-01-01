@@ -64,7 +64,8 @@ export function useLive(onMode: (id: string) => void, shown?: string) {
             if (pageModes.shows(at)) mode.current(id); // (never one older than this page's own last choice)
           },
           look,
-          accounts: () => window.dispatchEvent(new Event(ACCOUNTS_MOVED)),
+          accounts: (answered) =>
+            window.dispatchEvent(new CustomEvent(ACCOUNTS_MOVED, { detail: answered })),
         });
       } catch {
         // (a message that is not one of these is left alone)

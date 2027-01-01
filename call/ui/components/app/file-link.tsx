@@ -372,6 +372,7 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   }, [missing, room]);
   const [busy, setBusy] = useState<false | 'read' | 'save' | 'open'>(false);
   const [error, setError] = useState('');
+  const [early] = useState(isPicture); // (a name that already stood there is not taken away again)
   const [undrawn, setUndrawn] = useState(''); // (its bytes are no picture after all: its link alone, as for any other file)
   // A valid old ID can be reused under a different filename. Only the agent's
   // byte stream identifies this file. Never save an alias without showing its name.
@@ -578,6 +579,8 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
   )
     return <>{children}</>;
   if (how === 'label') return alone ? null : <>{children}</>; // (a file she never offered: her label, plain)
+  // (offered right above these words, by its own name: that is the one way to it, and her name for it here is words)
+  if (id && files && files !== 'only' && [...files.values()].includes(id)) return <>{children}</>;
   if (!id)
     return (
       <a
@@ -603,8 +606,10 @@ export function FileLink({ href, children, title, ...rest }: ComponentProps<'a'>
         retry={() => setError('')}
       />
     );
+  // A picture's name comes with it, not a moment before; by itself where the picture takes long or does not come.
+  const waits = early && !shown ? ' animate-in fade-in-0 fill-mode-both delay-1000' : '';
   return (
-    <span ref={holder} className={isPicture ? 'inline-block max-w-full' : undefined}>
+    <span ref={holder} className={isPicture ? 'inline-block max-w-full' + waits : undefined}>
       {shown && !shown.gif && shown.url !== undrawn && (
         // eslint-disable-next-line @next/next/no-img-element -- (her file's own bytes, on this page only)
         <img

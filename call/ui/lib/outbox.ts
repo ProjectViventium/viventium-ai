@@ -7,6 +7,7 @@ import type { Left } from './native-call';
 // `beside`: her number of the spoken turn these files go along with. `later`: it goes once what she says now is over, and
 // so does each such line behind it, one for each answer.
 export type NoteKind = 'voice' | 'video';
+type NoteOutcome = (status: 'sent' | 'retry' | 'waiting') => void;
 export type Unsent = {
   key: string;
   text: string;
@@ -14,6 +15,7 @@ export type Unsent = {
   at: number;
   working?: boolean;
   failed?: boolean;
+  stalled?: boolean; // Submitted, but refused on this connection. Retry here or on reconnect.
   saved?: boolean; // Confirmed by the store that owns this line.
   beside?: string;
   note?: NoteKind;
@@ -150,15 +152,34 @@ export class Outbox {
     write?: boolean
   ) => void | Promise<boolean> = () => {};
   onProblem: (message: string) => void = () => {};
+  releaseDraft: () => void = () => {};
   keepWords: (lines: Unsent[]) => Promise<boolean> = async () => false;
   /** The numbers of the lines they pressed Stop on, until her answer to each has ended. */
   readonly stopped = new Set<string>();
   private way?: Way;
+  private outcomes = new Map<string, NoteOutcome>();
+
+  // One outcome for this take, never for replays of a saved queue. A slow
+  // receipt still counts as waiting, not proof of delivery or failure.
+  noteOutcome(report: NoteOutcome) {
+    const key = this.newest;
+    if (!key || !this.way) return report('waiting');
+    const waiting = () => this.outcomes.get(key)?.('waiting');
+    const timer = setTimeout(waiting, 4000);
+    globalThis.addEventListener?.('pagehide', waiting);
+    this.outcomes.set(key, (status) => {
+      this.outcomes.delete(key);
+      clearTimeout(timer);
+      globalThis.removeEventListener?.('pagehide', waiting);
+      report(status);
+    });
+  }
   private round = 0; // (one stretch in which she is here: nothing of an earlier one counts)
   private leaving?: Unsent;
   private left = new Set<string>(); // (gone out in this stretch, her word not here yet)
   private kept = new Set<string>(); // (those that waited for what she said, and have gone)
   private early = new Set<string>(); // (her word was quicker than the end of the sending)
+  private retries = new Map<string, { count: number; waiting: boolean }>();
   private timers = new Set<ReturnType<typeof setTimeout>>();
   private waits = new Map<string, ReturnType<typeof setTimeout>>(); // (for her word about each line that has left)
   private rests = false;
@@ -166,7 +187,14 @@ export class Outbox {
   private begins = false; // (her answer to a line that waited is about to)
 
   // What the store holds of each note, or is about to. A null entry means Discard is waiting for the store.
-  private saving = new Map<string, { failed: boolean; done: Promise<void> } | null>();
+  private saving = new Map<
+    string,
+    {
+      failed: boolean;
+      done: Promise<void>;
+      state?: 'writing' | 'refused';
+    } | null
+  >();
   reading?: boolean; // Read the local queue once per page, even if the room changes.
   private readonly persistNotes: boolean;
   private readonly mac?: string; // Empty on a phone that cannot name its Mac. Absent in a Mac window.
@@ -178,6 +206,27 @@ export class Outbox {
     this.mac = mac;
     this.lines = lines;
     this.mirror = mirror;
+  }
+
+  // The window may go only when every take is on disk or has its receipt.
+  get noteStorage() {
+    if (!this.persistNotes) return 'secure';
+    let writing = false;
+    for (const line of this.lines) {
+      if (!line.note) continue;
+      const copy = this.saving.get(line.key);
+      if (copy?.state === 'writing') {
+        writing = true;
+        continue;
+      }
+      if (line.saved) {
+        if (copy?.state === 'refused' && copy.failed !== !!line.failed) return 'refused';
+        continue;
+      }
+      if (line.saved === false && !this.saving.has(line.key)) return 'refused';
+      writing = true;
+    }
+    return writing ? 'writing' : 'secure';
   }
 
   async restore() {
@@ -249,7 +298,11 @@ export class Outbox {
     const failed = !!line.failed;
     const before = this.saving.get(key);
     if (before === null || before?.failed === failed) return;
-    const copy = { failed, done: Promise.resolve() };
+    const copy = {
+      failed,
+      done: Promise.resolve(),
+      state: 'writing' as 'writing' | 'refused' | undefined,
+    };
     copy.done = (async () => {
       await before?.done;
       if (!this.lines.some((one) => one.key === key)) return;
@@ -265,12 +318,15 @@ export class Outbox {
           type: file.type,
           bytes,
         });
+        copy.state = undefined;
         if (this.lines.some((one) => one.key === key)) this.saved(key, true);
         else await writeNote(key);
       } catch {
+        copy.state = 'refused';
+        copy.failed = !failed; // (what an earlier write left there, also for a Discard that waits for this one)
         if (this.saving.get(key) !== copy) return;
         if (this.lines.some((one) => one.key === key && one.saved)) {
-          copy.failed = !failed;
+          this.saved(key, true);
           this.onProblem('Could not update the saved note.');
         } else {
           this.saving.delete(key);
@@ -288,18 +344,46 @@ export class Outbox {
 
   private setFailed(key: string, failed: boolean) {
     const line = this.lines.find((one) => one.key === key && one.note);
-    if (!line || line.otherMac || this.saving.get(key) === null || !!line.failed === failed) return;
+    if (!line || line.otherMac || this.saving.get(key) === null) return;
+    if (!line.stalled && !!line.failed === failed) return;
     this.left.delete(key);
+    this.retries.delete(key);
     if (!failed) this.stopped.delete(key); // (they ask for it again: an earlier Stop was not for this one)
-    const changed = { ...line, working: false, failed, stopped: this.stopped.has(key) };
-    this.lines = this.lines.map((one) => (one === line ? changed : one));
-    this.onChange(this.lines, undefined, undefined, line.saved);
+    // (kept back until now: Retry is when it is sent)
+    const stays = failed || line.stalled;
+    const changed = {
+      ...line,
+      at: stays ? line.at : Date.now(),
+      working: false,
+      stalled: false,
+      failed,
+      stopped: this.stopped.has(key),
+    };
+    this.lines = stays
+      ? this.lines.map((one) => (one === line ? changed : one))
+      : inTurn([...this.lines.filter((one) => one !== line), changed]);
     void this.save(changed);
-    if (!failed) void this.go();
+    this.onChange(this.lines, undefined, undefined, line.saved);
+    if (this.way) queueMicrotask(() => void this.go());
   }
 
   failed(key: string) {
     this.setFailed(key, true);
+  }
+
+  // Only the receiver can ask for another copy of a submitted note. A local interruption,
+  // an unreadable file and a recording for another Mac still need the person's decision.
+  rejected(key: string) {
+    if (this.early.has(key) || (!this.left.has(key) && this.leaving?.key !== key)) return;
+    if (!this.lines.some((line) => line.key === key && line.note && queued(line))) return;
+    const retry = this.retries.get(key) ?? { count: 0, waiting: false };
+    if (retry.waiting) return;
+    this.outcomes.get(key)?.('retry');
+    retry.waiting = true;
+    this.retries.set(key, retry);
+    this.mark(key, false);
+    // A refusal can arrive before the last write finishes. Start its timer only once it has.
+    if (this.left.has(key)) this.waitFor(key);
   }
 
   retry(key: string) {
@@ -307,12 +391,15 @@ export class Outbox {
   }
 
   async discard(key: string) {
+    const pending = (line: Unsent) =>
+      line.key === key && line.note && (line.failed || line.stalled);
+    if (this.saving.get(key) === null || !this.lines.some(pending)) return;
+    // Held from the press on, so no new connection or reload sends it while the store answers.
+    this.failed(key);
     const copy = this.saving.get(key);
-    if (copy === null || !this.lines.some((line) => line.key === key && line.note && line.failed))
-      return;
     this.saving.set(key, null);
     await copy?.done;
-    const line = this.lines.find((one) => one.key === key && one.failed);
+    const line = this.lines.find(pending);
     if (!line) return;
     if (line.saved) {
       try {
@@ -360,22 +447,32 @@ export class Outbox {
   }
 
   private next() {
+    // A refused take goes again before those behind it, until its tries here are used up.
+    const again = this.lines.find(
+      ({ key }) => this.retries.has(key) && !(this.left.has(key) && !this.waits.has(key))
+    );
     const waits =
       this.answering ||
       this.begins ||
       this.lines.some((one) => this.kept.has(one.key) && this.left.has(one.key));
     return this.lines.find(
-      (one) => queued(one) && !this.left.has(one.key) && !(one.later && waits)
+      (one) =>
+        (!again || !one.note || one === again) &&
+        queued(one) &&
+        !this.left.has(one.key) &&
+        !(one.later && waits)
     );
   }
 
   /** She is here, by this way; undefined: she is not, and every line waits. */
   here(way?: Way) {
+    this.outcomes.forEach((report) => report('waiting'));
     this.round += 1;
     this.way = way;
     this.leaving = undefined;
     this.rests = this.begins = false;
     this.left.clear();
+    this.retries.clear();
     this.timers.forEach(clearTimeout);
     this.timers.clear();
     this.waits.clear();
@@ -391,6 +488,7 @@ export class Outbox {
       this.early.add(key);
       if (!recorded) return this.mark(key, false);
     }
+    this.outcomes.get(key)?.('sent');
     this.remove(key, true);
   }
 
@@ -398,6 +496,7 @@ export class Outbox {
     const line = this.lines.find((one) => one.key === key);
     if (!line) return;
     this.saving.delete(key);
+    this.retries.delete(key);
     if (accepted && line.note && this.persistNotes) {
       void writeNote(key).catch(() => {
         if (line.saved) this.onProblem('Could not remove the saved note.');
@@ -416,6 +515,7 @@ export class Outbox {
     }
     this.lines = this.lines.filter((one) => one !== line);
     this.onChange(this.lines, accepted ? key : undefined);
+    if (line.note && this.way) queueMicrotask(() => void this.go());
     if (!accepted) return;
     if (!this.stopped.has(key)) return;
     this.way?.stop(); // (her answer to it begins now)
@@ -434,28 +534,41 @@ export class Outbox {
 
   /** Her word, said again and again: all of this line is with her, and she is at it. */
   working(key: string) {
-    if (this.early.has(key)) return;
+    if (this.early.has(key) || this.retries.get(key)?.waiting) return;
     this.mark(key, true);
     if (this.left.has(key)) this.waitFor(key);
   }
 
-  private mark(key: string, working: boolean) {
-    if (!this.lines.some((line) => line.key === key && !!line.working !== working)) return;
-    this.lines = this.lines.map((line) => (line.key === key ? { ...line, working } : line));
+  private mark(key: string, working: boolean, stalled = false) {
+    const current = this.lines.find((line) => line.key === key);
+    if (!current || (!!current.working === working && !!current.stalled === stalled)) return;
+    this.lines = this.lines.map((line) =>
+      line === current ? { ...line, working, stalled } : line
+    );
     this.onChange(this.lines);
   }
 
   /** Her word about a line that has left is waited for, then it goes again. */
   private waitFor(key: string) {
     const files = this.lines.find((line) => line.key === key)?.files.length;
+    const retry = this.retries.get(key);
     const before = this.waits.get(key);
     if (before) {
       clearTimeout(before);
       this.timers.delete(before);
+      this.waits.delete(key);
     }
+    // Cap repeated refusals on this connection, never turn Send into a
+    // private draft. A new connection (or reload) starts with the same key.
+    if (retry?.waiting && retry.count >= 3) {
+      this.mark(key, false, true);
+      return queueMicrotask(() => void this.go());
+    }
+    const delay = retry?.waiting ? AGAIN_MS * 4 ** retry.count++ : files ? FILE_MS : TOLD_MS;
     this.waits.set(
       key,
-      this.later(files ? FILE_MS : TOLD_MS, () => {
+      this.later(delay, () => {
+        if (retry) retry.waiting = false;
         this.left.delete(key);
         this.mark(key, false);
       })
@@ -525,7 +638,7 @@ export class Outbox {
         this.told(key);
       } else if (!this.lines.some((one) => one.key === key && queued(one))) {
         continue;
-      } else if (gone) {
+      } else if (gone || this.retries.get(key)?.waiting) {
         this.left.add(key);
         if (!line.note && !way.receipts())
           this.later(OLDER_MS, () => way.receipts() || this.told(key));

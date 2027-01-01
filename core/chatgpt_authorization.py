@@ -27,7 +27,7 @@ class Purpose(StrEnum):
 
 
 # (and the heartbeat's check-in: her own turn at a moment nobody asked for, which the person allowed the plan to take as
-# it takes their own turns, core/routines.beat; and her telling of a job they asked for in their own attended turn,
+# it takes their own turns, core/routines.beat; and work they scheduled or her telling of a job they asked for,
 # own_job; and the first look at a few of their notes, while they sit at setup's window: brain/first_look. Every other
 # unattended purpose stays refused.)
 ATTENDED = (Purpose.TURN, Purpose.FIRST_GREETING, Purpose.LIVE_GREETING, Purpose.CHECK_IN, Purpose.OWN_JOB, Purpose.FIRST_LOOK)
@@ -45,8 +45,7 @@ class Admission:
 
 
 def capture(purpose, *, attended=False):
-    """Only the attended entry points (and the check-in the person allowed, and her telling of their own job: own_job)
-    can admit work. Helpers borrow the turn."""
+    """Only attended entry points, the allowed check-in and own_job can admit work. Helpers borrow the turn."""
     if not attended or purpose not in ATTENDED:
         return Admission(purpose, denied="authorization_required")
     try:
@@ -118,21 +117,27 @@ def _signed(approval) -> str:
 
 
 def asked_under(approval) -> str:
-    """What a job raised in a reply to the person's own attended turn keeps of that turn's admission: which sign-in and
-    consent it arose under, as a digest, never the ids. "" for any other reply: one with no admission, a refused one, or
-    another purpose's (a check-in's, a greeting's)."""
+    """A job or schedule keeps a digest of the sign-in and consent for the person's own request.
+    No binding for a refused turn, a check-in, a greeting or any other purpose."""
     ok = isinstance(approval, Admission) and approval.purpose == Purpose.TURN and not approval.denied
     return _signed(approval) if ok else ""
 
 
-def own_job(asked: str):
-    """Her telling of a job the person asked for in their own attended turn (asked_under): admitted as their turn is,
-    since it arises from their own activity, and only under the sign-in and consent it was asked
-    under. Else None: her backup answers it, as any reply without the plan's authority."""
+def check_job(asked: str) -> tuple[Admission | None, str]:
+    """Keep the reason from the same check that admitted or refused the original sign-in."""
     if not asked:
-        return None
+        return None, ""
     approval = capture(Purpose.OWN_JOB, attended=True)
-    return None if approval.denied or _signed(approval) != asked else approval
+    if approval.denied:
+        return None, approval.denied
+    if _signed(approval) != asked:
+        return None, "changed"
+    return approval, ""
+
+
+def own_job(asked: str):
+    """Admit their scheduled request or the telling of their job under the original sign-in and consent."""
+    return check_job(asked)[0]
 
 
 current = ContextVar("chatgpt_plan_admission", default=None)

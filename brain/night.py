@@ -405,6 +405,7 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
     target = day_file(routine)
     entries, problem, changes = [], "", []
     from core import life  # (each message as it stands now, by its line in the record alone)
+    seen = life.revision()
     try:
         changes = life.in_force()  # (the change list unreadable: the day is not given at all, never as said)
         record = life.record_rows()
@@ -437,7 +438,7 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
             continue
         if row.get("role") == "worker" and len(text) > LONG:
             text = text[:LONG] + f"\n(cut here: the whole result is line {n} of {life.record_where(routine)})"
-        files = life.visible_files(row, changes, text=text).get("files") or []
+        files = life.visible_files(row, changes, text=text, number=n).get("files") or []
         who = "a notice the app showed" if row.get("notice") else row.get("role") or "-"  # (never her own words)
         entries.append((at, n, row.get("channel") or "-", who, text, files))
     part.pop("unread", None)
@@ -464,8 +465,12 @@ def day(routine: str, part: dict) -> tuple[int, int, str]:
         body.append(f"=== {mark} | {dt.datetime.fromtimestamp(at).strftime('%Y-%m-%d %H:%M')} | {channel} | {role} | {n}\n{text}")
         for f in files:
             body.append("file: " + " ".join(str(f.get(k)) for k in ("path", "name", "kind") if isinstance(f, dict) and f.get(k)))
-    with private_file(target, "w") as f:  # (their words on disk: their alone)
-        f.write(head + "\n" + "\n".join(body) + ("\n" if body else "(nothing was said in this span)\n"))
+    with life.change_lock():
+        if seen != life.revision():
+            part["read_to"] = part["from"]
+            return 0, 0, "the conversation changed while it was read"
+        with private_file(target, "w") as f:
+            f.write(head + "\n" + "\n".join(body) + ("\n" if body else "(nothing was said in this span)\n"))
     return len(entries), len(words.split()), problem
 
 
@@ -1469,7 +1474,8 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
     if kept.get("failed"):  # (no Worker writes their Life without its verified copy when a night commits)
         return _failed_before(routine_id, item, occurrence, night,
                               f"the copy of your Life folder before the night could not be made whole ({kept['failed']}); nothing was run")
-    if _catching(routine_id, occurrence) and not routines._quiet_moment():  # (a catch-up's last look before its Worker:
+    catching = _catching(routine_id, occurrence)
+    if catching and not routines._quiet_moment():  # (a catch-up's last look before its Worker:
         why = "you are talking with Viventium AI"  # the same quiet moment catch_up chose it in; it gives way, comes again)
         _status(routine_id, state="waiting", why=why, occurrence=occurrence, catch_up=True)
         day_file(routine_id).unlink(missing_ok=True)
@@ -1481,7 +1487,8 @@ async def _run(routine: dict, item: dict, occurrence: str, night: str, think) ->
                               "its Worker did not start, so nothing in your Life folder was changed", copies=copies["failed"])
     if routine_id == "dreaming":
         note_file().unlink(missing_ok=True)
-    _caffeinate()
+    if not catching:  # Daytime catch-up must let an idle Mac sleep.
+        _caffeinate()
     outcome = await _try_routes(routine, item, occurrence, night, part, lines, words, think,
                                 held if held.get("occurrence") == occurrence else {})
     if outcome is None:
@@ -1562,7 +1569,8 @@ async def _recover(routine: dict, held: dict, attempt_file: Path) -> bool | None
     why = why or await _not_same(held, xp)
     found = None
     if not why:
-        _caffeinate()
+        if not held.get("catch_up"):
+            _caffeinate()
         watch = asyncio.create_task(_watch(routine_id, occurrence, where, held, attempt_file))
         try:
             found = await _follow(xp, held, attempt_file)
@@ -1734,7 +1742,7 @@ def ready(order: list[str], local: bool) -> tuple[list[str], float]:
     waiting = [t for t in order if t not in now]  # (resting or refused)
     probes = [t for t in waiting if accounts.probe_due(t)  # (at its limit or refused, its probe due: tried, as the last)
               and (accounts.last_found(t, known) or {}).get("state") != "sign_in"]  # (never with its own sign-in missing)
-    ends = [accounts.probe_at(last) or accounts.rest_end(last)
+    ends = [accounts.probe_at(last) or accounts.rest_end(last, work=True)
             for last in (accounts.last_found(t, known) for t in waiting if t not in probes)]
     return now + probes, (min(ends) if ends and not now and not probes else 0.0)
 

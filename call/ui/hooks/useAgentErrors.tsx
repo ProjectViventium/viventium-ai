@@ -1,6 +1,24 @@
 import { useEffect, useRef } from 'react';
+import { Track } from 'livekit-client';
 import { useAgent, useSessionContext } from '@livekit/components-react';
-import { nativePair } from '@/lib/native-call';
+
+// A full reconnect removes and restores participants. useAgent keeps the old departure
+// until disconnect, even as the same room reports her new state and microphone.
+export function useRoomAgent() {
+  const agent = useAgent();
+  if (agent.state !== 'failed') return agent;
+  const participant = agent.internal.agentParticipant;
+  const state = agent.attributes['lk.agent.state'];
+  if (!participant || (state !== 'listening' && state !== 'thinking' && state !== 'speaking'))
+    return agent;
+  const publication = participant.getTrackPublication(Track.Source.Microphone);
+  return {
+    state,
+    isConnected: true,
+    identity: participant.identity,
+    microphoneTrack: publication && { participant, publication },
+  } as const;
+}
 
 // When her side of the room fails (a restart, or she could not answer), the room is closed; the page then says so in
 // its own place and joins again by itself (components/app/app.tsx), so there is nothing to press and no toast to read.
@@ -22,8 +40,9 @@ export function useAgentErrors({
   onLeft?: () => void;
   coming?: () => Promise<boolean | undefined>; // (whether she is on her way to this room, or in it; undefined: not known)
 } = {}) {
-  const agent = useAgent();
+  const agent = useRoomAgent();
   const { isConnected, connectionState, end } = useSessionContext();
+  const connected = connectionState === 'connected';
   const said = useRef(false); // (this room's end already reported)
   const joined = useRef(false); // (she was in this room)
 
@@ -34,23 +53,20 @@ export function useAgentErrors({
     }
   }, [isConnected]);
   useEffect(() => {
-    // A full LiveKit rejoin temporarily removes remote participants.
-    // Let the SDK restore the room before concluding the agent is gone.
-    if (nativePair() && connectionState !== 'connected') return;
-    if (isConnected && agent.state === 'failed' && !said.current) {
+    if (connected && agent.state === 'failed' && !said.current) {
       said.current = true;
       console.warn('conversation ended:', agent.failureReasons);
       if (joined.current) onLeft?.();
       else onFailed?.();
       end();
     }
-  }, [agent, isConnected, connectionState, end, onFailed, onLeft]);
+  }, [agent, connected, end, onFailed, onLeft]);
   // Her start has taken half a minute on a busy Mac. The page stays for as long as she is on her way (LiveKit's own limit
   // is HER_START_MS), so it is still there when she comes; with nobody on the way, said twice, it is a failed start, as
   // before. An answer that did not come is no answer: a busy Mac, or a phone just awake.
   const { isConnected: here } = agent;
   useEffect(() => {
-    if (!isConnected || here || !coming) return;
+    if (!connected || here || !coming) return;
     let timer = 0;
     let nobody = 0;
     const look = async () => {
@@ -70,7 +86,7 @@ export function useAgentErrors({
       window.clearTimeout(timer);
       timer = -1;
     };
-  }, [isConnected, here, coming, onFailed, end]);
+  }, [connected, here, coming, onFailed, end]);
   useEffect(() => {
     if (isConnected && agent.isConnected) {
       joined.current = true;

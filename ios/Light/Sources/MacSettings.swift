@@ -339,14 +339,16 @@ final class MacSettingsPage: NSObject, WKNavigationDelegate, WKUIDelegate {
             if web === coming, (400 ..< 500).contains(code) { drop(self.web) }  // (this iPhone may not see them any more)
             return failed(web, code == 404
                 ? "This Mac version only shares calls and chat. Update Viventium AI on your Mac for settings access."
-                : "Settings are unavailable on this connection. Reconnect on your home network.")
+                : code == 403 ? "Settings are unavailable on this connection. Reconnect on your home network." : Self.unreached)
         }
         decisionHandler(.allow)
     }
 
+    private static let unreached = "Couldn’t reach Viventium AI. Check that your Mac is awake and connected."
+
     private func missed(_ web: WKWebView, _ error: Error) {
         guard (error as NSError).code != NSURLErrorCancelled else { return }
-        failed(web, "Couldn’t reach Viventium AI. Check that your Mac is awake and connected.")
+        failed(web, Self.unreached)
     }
 
     func webView(_ web: WKWebView, didFailProvisionalNavigation _: WKNavigation!, withError error: Error) { missed(web, error) }

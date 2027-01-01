@@ -474,10 +474,7 @@ def read(item: str) -> dict:
 
 
 def write(item: str, **fields) -> None:
-    path = note(item)
-    tmp = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.tmp")
-    private_write(tmp, json.dumps({"id": item, "pid": os.getpid(), "at": time.time(), **fields}))
-    os.replace(tmp, path)
+    private_write(note(item), json.dumps({"id": item, "pid": os.getpid(), "at": time.time(), **fields}))
 
 
 def alive(pid) -> bool:

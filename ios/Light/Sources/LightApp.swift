@@ -142,6 +142,7 @@ private struct PrivacyCover: View {
         // shows it for a moment as the app comes back.
         if phase == .background {
             (dark ? Look.page : Look.chatGround).ignoresSafeArea()
+                .overlay { Image("Glass") }
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .transition(.identity)

@@ -178,12 +178,17 @@ def _ask(url: str, form: dict | None = None, wait: float = AUTH_WAIT) -> tuple[i
     request = urllib.request.Request(url, data=data, method="POST" if form is not None else "GET", headers={
         "Accept": "application/json", "User-Agent": UA,
         **({"Content-Type": "application/x-www-form-urlencoded"} if form is not None else {})})
+    from core import facts
+    started = time.perf_counter()
     try:
         with urllib.request.urlopen(request, timeout=wait) as answer:
+            facts.reached(url, started, headers=getattr(answer, "headers", None))
             status, raw = answer.status, answer.read(1 << 20)
     except urllib.error.HTTPError as e:
+        facts.reached(url, started, headers=e.headers, error=e)
         status, raw = e.code, e.read(1 << 20)
-    except (urllib.error.URLError, OSError, ValueError):
+    except (urllib.error.URLError, OSError, ValueError) as error:
+        facts.reached(url, started, error=error)
         return 0, {}
     try:
         said = json.loads(raw.decode("utf-8"))

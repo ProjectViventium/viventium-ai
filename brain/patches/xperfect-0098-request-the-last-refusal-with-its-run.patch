@@ -1,0 +1,81 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -5977,6 +5977,10 @@
+         require_worker(worker_id, request)
+         return {"items": [RunResponse(**item) for item in store.list_runs_for_worker(worker_id, tenant_id=_tenant_filter(ctx))]}
+
++    def _worker_runtime(worker: dict):
++        selector = getattr(service.runtime, "_runtime_for_worker", None)
++        return selector(worker) if callable(selector) else service.runtime
++
+     @app.get("/v1/workers/{worker_id}/runs/{run_id}/output-files")
+     def worker_run_output_files(worker_id: str, run_id: str, request: Request,
+                                 attempt_id: str | None = None) -> dict[str, object]:
+@@ -5988,10 +5992,7 @@
+         if not run or run.get("worker_id") != worker_id:
+             raise HTTPException(status_code=404, detail="Run not found")
+         attempt = str(run.get("active_attempt_id") or "") if attempt_id is None else attempt_id
+-        runtime = service.runtime
+-        selector = getattr(runtime, "_runtime_for_worker", None)
+-        if callable(selector):
+-            runtime = selector(worker)
++        runtime = _worker_runtime(worker)
+         published = getattr(runtime, "published_output_files", None)
+         files = published(worker, run_id, attempt) if callable(published) else []
+         refused = getattr(runtime, "provider_native_output_file_rejections", None)
+@@ -6271,10 +6272,40 @@
+             raise HTTPException(status_code=404, detail="Recurring schedule not found")
+         return RecurringScheduleDefinitionResponse(**definition)
+
++    def _run_refusal(run: RunResponse) -> dict | None:
++        """The final error of this attempt only. A host transcript must still belong to the same launch."""
++        ids = run.worker_id, run.run_id, run.active_attempt_id
++        try:
++            worker = store.get_worker(run.worker_id)
++            if not worker:
++                return None
++            runtime = _worker_runtime(worker)
++            path = runtime._attempt_run_root(*ids) / "stdout.log"
++            claim = None
++            if not path.is_file():
++                claim = runtime._attempt_transcript(*ids)
++                if not claim:
++                    return None
++                path = claim[0]
++            event = json.loads(_read_tail(path, 65536).rstrip().rsplit("\n", 1)[-1])
++            if claim and runtime._attempt_transcript(*ids) != claim:
++                return None
++            if (event.get("type") == "result" and event.get("is_error") is True
++                    and str(event.get("api_error_status")) == str(run.failure_status_code)):
++                fields = ("is_error", "api_error_status", "api_error_type", "error", "result", "message", "code",
++                          "request_id", "usage", "claude_code_version", "rateLimitTier", "subscriptionType", "planType")
++                return {k: event[k] for k in fields if k in event}
++        except (OSError, ValueError, AttributeError, RecursionError):
++            pass
++        return None
++
+     @app.get("/v1/runs/{run_id}", response_model=RunResponse)
+-    def get_run(run_id: str, request: Request) -> RunResponse:
+-        run = require_run(run_id, request)
+-        return RunResponse(**run)
++    def get_run(run_id: str, request: Request, refusal: bool = False) -> RunResponse:
++        run = RunResponse(**require_run(run_id, request))
++        if (refusal and run.failure_class == "provider_request_rejected" and run.active_attempt_id
++                and run.failure_status_code and _can_show_internal_details(_auth_context(request))):
++            run.refusal = _run_refusal(run)
++        return run
+
+     @app.get("/v1/schedules/{schedule_id}", response_model=ScheduleResponse)
+     def get_schedule(schedule_id: str, request: Request) -> ScheduleResponse:
+diff --git a/runtime_phase1/src/workers_projects_runtime/models.py b/runtime_phase1/src/workers_projects_runtime/models.py
+--- a/runtime_phase1/src/workers_projects_runtime/models.py
++++ b/runtime_phase1/src/workers_projects_runtime/models.py
+@@ -795,6 +795,7 @@
+     failure_user_message: str = ""
+     failure_recommended_recovery: str = ""
+     failure_diagnostic_summary: str = ""
++    refusal: dict | None = Field(default=None, exclude_if=lambda value: value is None)
+     upstream_request_id: str = ""
+     failure_status_source: Literal["http_response", "harness_reported", "adapter_synthesized", "unavailable"] = "unavailable"
+     failure_status_code: int | None = None

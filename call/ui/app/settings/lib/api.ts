@@ -97,6 +97,16 @@ export type Band = {
 };
 export type Nature = { id: string; name: string; sign: string; line?: string; rests: number[] };
 export type Account = {
+  advice?: string;
+  declined?: 'mind' | 'plan';
+  failed_at?: number;
+  setupCheck?: {
+    what: string;
+    sentence: string;
+    action: string;
+    done: boolean;
+    failed_at?: number;
+  };
   companion?: boolean; // shortened for a paired phone
   id: string;
   name: string;
@@ -108,6 +118,7 @@ export type Account = {
   // state: how it was last found when it is not answering ("limited", "sign_in", "down"), else ""
   // by: what found its fault, "voice" (her voice's own provider) or "" (a turn of her mind's)
   key: {
+    advice?: string;
     name: string;
     on: boolean;
     use: boolean;
@@ -138,6 +149,7 @@ export type Account = {
     removed?: boolean; // this Mac's own sign-in removed from the page: not used, not shown; Add account offers it back
     order?: string[]; // their order of its sign-ins ("" this Mac's own, else an added account's id): the top one first
     stays?: string; // why this Mac's own cannot go, only while it is her Workers' last way to run
+    brings?: string[]; // as an added account's
   };
   // The conscious mind on your subscription: a sign-in Viventium makes itself (in your browser, kept in its Keychain
   // item), apart from the Workers' own. setup: where to approve it and your one-time code, while one waits for you;
@@ -166,6 +178,7 @@ export type Account = {
   credit?: { plan: string; url: string };
 };
 export type Added = {
+  advice?: string;
   id: string;
   label: string;
   status: string; // "ready" once its sign-in is done
@@ -178,6 +191,7 @@ export type Added = {
   plan_name?: string; // its plan, where its own Worker jobs reported one (Codex does; Claude does not)
   line?: string; // how much is left, as its jobs last reported it, with its time; absent until then
   email?: string; // the address it is signed in with, where it can be told
+  brings?: string[]; // the connections of the account itself, once a job has asked its program; absent until then
 };
 export type MediaKind = 'photos' | 'videos';
 
@@ -200,7 +214,8 @@ export type Settings = {
   backup_now: string; // the backup answers for the mind right now, and why ("key", "limited", "sign_in", "refused", "down"); "" when not
   backup_of?: string; // the mind choice backup_now is about (never another, painted before the answer comes)
   backup_seen?: number; // when its account was last found so (epoch seconds)
-  last_mind?: { provider?: string; model?: string };
+  mind_chosen_at?: number;
+  last_mind?: { provider?: string; model?: string; seen?: number };
   paused?: boolean; // the mind runs on your subscription, turned off or not signed in, with no backup: replies pause
   accounts: Account[];
   usage_status?: 'available' | 'partial' | 'unsupported' | 'unavailable';
@@ -317,6 +332,7 @@ export type Change = Partial<{
   add_account: { id: string };
   remove_account: { id: string; account: string }; // account "": this Mac's own sign-in (Viventium stops using it)
   add_back: { id: string }; // this Mac's own sign-in, removed before, used again
+  retry_plan: string;
   accounts_order: { id: string; order: string[] };
   account_input: { account: string; value: string };
   account_signin: { id: string; account: string };

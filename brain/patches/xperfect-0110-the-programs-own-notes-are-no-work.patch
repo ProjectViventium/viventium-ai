@@ -1,0 +1,122 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+index ee81491..50a4a80 100644
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -87,17 +87,23 @@ def has_structured_failure_evidence(*texts: str) -> bool:
+     return any(_collect_structured_failure_evidence(text or "") for text in texts)
+ 
+ 
++# What the program tells about itself and about the message it was given.
++PROGRAM_NOTES = ("system", "rate_limit_event", "control_response", "command_lifecycle")
++
++
+ def _refused_work(stdout: str) -> str:
+-    """Only a complete first refusal can certify that no action ran. Keep no transcript."""
++    """Only a complete first refusal can certify that no action ran. Keep no transcript.
++
++    The program's own notes are no work, whichever it writes: work shows as a tool call.
++    """
+     try:
+         events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
++        events = [event for event in events if event["type"] not in PROGRAM_NOTES]
+         if not events or not _is_provider_failure_record(events[-1]) or events[-1]["type"] != "result":
+             return "unknown"
+         action = False
+         for event in events[:-1]:
+             kind = event["type"]
+-            if kind == "rate_limit_event" or kind == "system" and event.get("subtype") in ("init", "api_retry", "hook_started", "hook_response"):
+-                continue
+             if kind in ("assistant", "user"):
+                 blocks = event["message"]["content"]
+                 if any(b["type"] == "tool_result" and not b.get("is_error") for b in blocks):
+@@ -105,7 +111,8 @@ def _refused_work(stdout: str) -> str:
+                 if any(b["type"] == "tool_use" for b in blocks):
+                     action = True
+                     continue
+-                if kind == "assistant" and _safe_http_status(event.get("api_error_status")) and all(
++                # (an older program names the refusal here in words alone; its status stands in the result)
++                if kind == "assistant" and (_safe_http_status(event.get("api_error_status")) or event.get("error")) and all(
+                     b["type"] == "text" for b in blocks
+                 ):
+                     continue
+diff --git a/runtime_phase1/tests/test_collected_claude_failure_status.py b/runtime_phase1/tests/test_collected_claude_failure_status.py
+index dc69594..6351c37 100644
+--- a/runtime_phase1/tests/test_collected_claude_failure_status.py
++++ b/runtime_phase1/tests/test_collected_claude_failure_status.py
+@@ -3,9 +3,11 @@ process does (_private_cli_failure_classification): a 403 in its result stays a
+ import json
+ import subprocess
+ 
++import pytest
+ from fastapi.testclient import TestClient
+ 
+ from workers_projects_runtime.api import create_app
++from workers_projects_runtime.failure_classification import _refused_work
+ from workers_projects_runtime.profile_runtime import HostClaudeCodeRuntime
+ 
+ 
+@@ -59,3 +61,64 @@ def test_collected_claude_403_keeps_its_typed_status(tmp_path, monkeypatch):
+     assert run["failure_class"] == "provider_request_rejected"
+     assert run["failure_status_code"] == 403 and run["failure_status_source"] == "harness_reported"
+     assert "synthetic-private-transcript-marker" not in json.dumps(run)
++
++
++def _system(subtype, **more):
++    return {"type": "system", "subtype": subtype, "session_id": "s", **more}
++
++
++START = [_system("hook_started"), _system("hook_response"), _system("dev_intent"), _system("init"), _system("status", status="requesting")]
++ANSWERED = {"type": "control_response", "response": {"subtype": "success", "request_id": "r"}}
++
++
++def _message(state):
++    return {"type": "command_lifecycle", "command_uuid": "m", "state": state, "session_id": "s"}
++
++
++# The order in which a message given by the relay is taken up; its refusal ends it as cancelled.
++TAKEN = [ANSWERED, _message("queued"), _system("dev_intent"), _message("started"), _system("init"), {"type": "rate_limit_event"}]
++SAID = {"type": "assistant", "is_api_error_message": True, "api_error_status": 400, "message": {
++    "role": "assistant", "content": [{"type": "text", "text": "API Error: 400 synthetic"}]}}
++REFUSED = {"type": "result", "subtype": "success", "is_error": True, "api_error_status": 400, "num_turns": 1,
++           "result": "API Error: 400 synthetic", "session_id": "s"}
++OLDER = {"type": "assistant", "error": "authentication_failed", "message": SAID["message"]}
++CALL = {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t", "name": "Bash", "input": {}}]}}
++
++
++def _back(failed):
++    return {"type": "user", "message": {"role": "user", "content": [
++        {"type": "tool_result", "tool_use_id": "t", "is_error": failed, "content": ""}]}}
++
++
++@pytest.mark.parametrize("lines, work", [
++    ([*START, SAID, REFUSED], "none"),
++    ([ANSWERED, *START, SAID, REFUSED], "none"),
++    ([*START, _system("a_note_of_a_later_version"), SAID, REFUSED, _system("session_state_changed")], "none"),
++    ([*START, _system("api_retry", error_status=400), {"type": "rate_limit_event"}, SAID, REFUSED], "none"),
++    ([*TAKEN, SAID, REFUSED, _message("cancelled")], "none"),
++    ([*TAKEN, OLDER, REFUSED, _message("cancelled")], "none"),
++    ([_system("init"), _system("status"), OLDER, REFUSED], "none"),
++    ([*TAKEN, CALL, OLDER, REFUSED, _message("cancelled")], "action"),
++    ([*TAKEN, CALL, _back(False), OLDER, REFUSED, _message("cancelled")], "receipt"),
++    ([*TAKEN, {"type": "assistant", "error": "server_error", "message": CALL["message"]}, REFUSED, _message("cancelled")], "action"),
++    ([*TAKEN, OLDER, dict(REFUSED, num_turns=2), _message("cancelled")], "unknown"),
++    ([*TAKEN, OLDER, _message("cancelled")], "unknown"),
++    ([*START, CALL, SAID, REFUSED], "action"),
++    ([*START, CALL, _back(True), SAID, REFUSED], "unknown"),
++    ([*START, CALL, _back(False), SAID, REFUSED], "receipt"),
++    ([*START, _system("task_started"), SAID, dict(REFUSED, num_turns=2)], "unknown"),
++    ([*START, {"type": "assistant", "message": {"role": "assistant", "content": [{"type": "text", "text": "Sent."}]}}, SAID, REFUSED], "unknown"),
++    ([*START, {"type": "a_kind_of_a_later_version"}, SAID, REFUSED], "unknown"),
++    ([*START, SAID, REFUSED, *START, SAID, REFUSED], "unknown"),
++    ([*START, SAID], "unknown"),
++    (START, "unknown"),
++])
++def test_the_programs_own_notes_are_no_work_but_a_tool_call_is(lines, work):
++    """A refusal before any work is given to another AI; one after work, or an unclear one, never is."""
++    assert _refused_work("\n".join(json.dumps(line) for line in lines)) == work
++
++
++def test_a_run_refused_at_its_first_request_says_that_no_work_was_done(tmp_path, monkeypatch):
++    run = _collected(tmp_path, monkeypatch, [*TAKEN, SAID, REFUSED, _message("cancelled")])
++    assert run["failure_class"] == "provider_request_rejected" and run["failure_status_code"] == 400
++    assert "work=none" in run["failure_diagnostic_summary"].split("; ")

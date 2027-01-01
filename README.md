@@ -177,8 +177,10 @@ Suggestions after `@` come from your apps and from your history in Chrome, Edge,
 Mac and your paired phone until you pick one and send it.
 A GIF search goes to GifSnap. A report from Help goes to Viventium AI's makers only when you press Send.
 **Save a report**, in the Help menu and in Settings under **This Mac**, puts one small text file in your Downloads
-folder. It shows what failed, how long things took, and when you talked in the last two days, never your words, names,
-files or keys. It goes nowhere unless you send it.
+folder. It lists programs and browser extensions by name or identifier, and your Mac's screens, sound, network and
+permissions by kind, never by the names you gave them. It shows account types, limits, the reason an account gave
+for a refusal, how long things took and when you talked in the last two days. It leaves out your conversations,
+files and keys. It goes nowhere unless you send it.
 
 By default, Viventium AI adds its build and the approximate time since the last check to one daily update check, without an ID or activity details.
 Turn off **Share a daily count** in Settings under **This Mac** to keep checking for updates without sharing counts.

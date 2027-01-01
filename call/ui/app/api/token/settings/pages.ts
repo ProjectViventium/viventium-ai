@@ -155,7 +155,7 @@ const SHOWN: Record<string, (state: Row) => Row> = {
   subconscious,
 };
 const CHANGES: Record<string, string[]> = {
-  memory: ['look', 'older', 'still', 'correct', 'forget', 'undo'],
+  memory: ['look', 'older', 'still', 'correct', 'forget', 'undo', 'cancelReminder'],
   scheduling: ['add', 'remove', 'pause', 'routine'], // (a held night is let go at the Mac, where its run is seen)
   subconscious: ['coordinator', 'card', 'add', 'remove', 'every_cortex', 'surfacing'],
   prompts: ['keep', 'reset'],

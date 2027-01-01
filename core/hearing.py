@@ -69,9 +69,27 @@ def session(path, threads):
     return onnxruntime.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
 
 
-def written_otherwise(piece: str, script: str) -> bool:
-    """Whether this piece of a word has a letter of another script than the language told."""
-    return any(c.isalpha() and unicodedata.name(c, script).split()[0] != script for c in piece)
+def scripts_for(language: str) -> tuple[str, ...]:
+    """One script when told, otherwise Latin and every preferred script the model can write."""
+    language = language.lower().replace("_", "-").split("-")[0]
+    if language != "auto":
+        return (SCRIPT.get(language, "LATIN"),) if language in KNOWN else ()
+    try:
+        from Foundation import NSLocale, NSLocaleScriptCode, NSOrthography
+        codes = set()
+        for tag in NSLocale.preferredLanguages():
+            script = NSLocale.componentsFromLocaleIdentifier_(tag).get(NSLocaleScriptCode)
+            codes.add(script or NSOrthography.defaultOrthographyForLanguage_(tag).dominantScript())
+    except Exception:  # No access to the Mac's languages leaves every spelling available.
+        return ()
+    if not codes:
+        return ()
+    return ("LATIN",) + tuple(name for code, name in (("Cyrl", "CYRILLIC"), ("Grek", "GREEK")) if code in codes)
+
+
+def written_otherwise(piece: str, *scripts: str) -> bool:
+    """Whether this piece of a word has a letter outside the allowed scripts."""
+    return any(c.isalpha() and unicodedata.name(c, scripts[0]).split()[0] not in scripts for c in piece)
 
 
 def parakeet(folder: Path):
@@ -88,15 +106,13 @@ def parakeet(folder: Path):
     barred = {}
 
     def left_out(language: str):
-        """The pieces never written: the model picks the language by itself, and then spells English in Cyrillic now and
-        then. It cannot be told the language, so letters of another script than the told one's are not offered to it."""
-        language = language.lower().replace("_", "-").split("-")[0]
-        if language not in KNOWN:
+        """The model picks the language itself and can spell English in Cyrillic. Limit its choices before it picks."""
+        scripts = scripts_for(language)
+        if not scripts:
             return None
-        script = SCRIPT.get(language, "LATIN")
-        if script not in barred:
-            barred[script] = np.array([not p.startswith("<") and written_otherwise(p, script) for p in pieces])
-        return barred[script]
+        if scripts not in barred:
+            barred[scripts] = np.array([not p.startswith("<") and written_otherwise(p, *scripts) for p in pieces])
+        return barred[scripts]
 
     def words(sound, language: str) -> tuple[str, float]:
         made, length = features.run(["features", "features_lens"],
@@ -229,21 +245,40 @@ class Hearing:
             stop.terminate = True
             raise
 
-    async def hear(self, sound, language: str, filtered: bool = True, measured: list | None = None) -> str:
+    async def hear(self, sound, language: str, filtered: bool = True, measured: list | None = None, *,
+                   recovery: dict | None = None) -> str:
         """The words in this sound. measured: gets how sure the model was of each piece's words and the voice filter of its
-        speech, whatever is then made of them."""
+        speech, whatever is then made of them. Only a paused phone call asks for a possible word after two blank hearings."""
         sure = await asyncio.to_thread(self.speech, sound) if filtered or len(sound) > LONGEST else []
         said = []
         for piece, voice in pieces_of(sound, sure):
-            if filtered and sum(s >= SURE for s in voice) < SHORTEST:
+            spoken = [s for s in voice if s >= SURE]
+            if filtered and len(spoken) < SHORTEST:
                 continue
-            if filtered and len(piece) < ALONE:
+            short = filtered and len(piece) < ALONE
+            if short:
                 piece = np.concatenate((piece, SILENCE))
+            elif filtered and len(sound) <= LONGEST:
+                # Trim both edges of short lines. On longer speech, a cut at the
+                # start changed words near the end of a sentence over a fan.
+                active = np.flatnonzero(np.asarray(voice) >= SURE)
+                start, end = active[0] - 4, active[-1] + 5
+                if start > 0 and end < len(voice):
+                    if len(piece) > 5 * RATE:
+                        start = 0
+                    piece = piece[start * 512:end * 512]
             async with self.turn:
                 words, certain = await self._asked(piece, language)
                 if filtered and not words:
                     words, certain = await self._asked(np.concatenate((SILENCE, piece, SILENCE)), language)
-            spoken = [s for s in voice if s >= SURE]
+                if short and not words and recovery is not None:
+                    # Her last sounds can hide a single word. Keep four windows before its onset.
+                    start = (np.flatnonzero(np.asarray(voice) >= SURE)[0] - 4) * 512
+                    if start > 0:
+                        guess, score = await self._asked(piece[min(start, len(SILENCE)):], language)
+                        # A laugh taken for words scores far lower than a short spoken word.
+                        if guess and score >= -0.6 and np.mean(spoken) >= VOICE:
+                            recovery["candidate"] = guess  # only the call's listener can confirm it
             if measured is not None and words and spoken:
                 measured.append((certain, float(np.mean(spoken))))
             if filtered and len(spoken) <= BRIEF and certain < WORDS and np.mean(spoken) < VOICE:
@@ -269,13 +304,18 @@ def app(hearing: Hearing):
         except Exception as error:  # noqa: BLE001 (whatever cannot be read as sound: said so, by the kind of error only)
             print(f"not a sound: {type(error).__name__}", flush=True)
             return web.json_response({"error": {"message": "this is not a sound"}}, status=400)
-        language = asked.get("language") or os.environ.get("STT_LANGUAGE", "en")
+        language = asked.get("language") or os.environ.get("STT_LANGUAGE") or "auto"
         measured = []
-        text = await hearing.hear(sound, language, asked.get("vad", "") not in ("false", "0"), measured)
+        recovery = {} if asked.get("recover") == "1" and len(sound) < ALONE else None
+        text = await hearing.hear(sound, language, asked.get("vad", "") not in ("false", "0"), measured, recovery=recovery)
         if asked.get("response_format", "json") == "text":
             return web.Response(text=text)
-        answer = {"text": text}
+        answer = {"text": text, **(recovery or {})}
         if asked.get("response_format") == "verbose_json":
+            if language == "auto":
+                # This decoder produces words, not a language id. Never echo the automatic setting as a language.
+                from core.speaking import language_of
+                language = language_of(text or answer.get("candidate", ""))
             answer |= {"task": "transcribe", "language": language, "duration": len(sound) / RATE, "segments": []}
             if measured:  # (how sure it was, of the piece it was least sure of, for the call's log only and under names of its
                 # own: it is judged here already, and Whisper's measure is another)

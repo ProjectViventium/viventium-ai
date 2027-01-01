@@ -215,9 +215,24 @@ def save(card, phase):
     return public(card)
 
 
+def _withdrawn(card):
+    """A preview is an exact approval. Do not display or send an older copy after Forget."""
+    from core import life
+    if not card.get("report") or life.revision() == (0, 0):
+        return False
+    try:
+        changes = life.in_force()
+        return any(changes.copied(text, card.get("prepared")) != text for text in card["report"].values()
+                   if isinstance(text, str))
+    except life.Unreadable:
+        return True
+
+
 def public(card):
     visible = {k: v for k, v in card.items() if k in
                ("id", "revision", "phase", "report", "number", "idea", "trial", "example", "undo", "change", "before", "away")}
+    if _withdrawn(card):
+        visible.pop("report", None)
     if card["phase"] == "filed" and card.get("copy", {}).get("stage") == "stopped":
         visible["stopped"] = card["copy"]["summary"]
     if card.get("pending_trial"):
@@ -260,6 +275,7 @@ def preview(case, summary, facts, omit=(), fix=None):
     if "Edit" in report and too_large(report):
         del report["Edit"]
     check_report(report)
+    case["prepared"] = time.time()
     case["report"] = report
     return save(case, "preview")
 
@@ -309,7 +325,7 @@ def deliver(card_id):
         card = cases.get(card_id)
         if not card or card["phase"] not in ("waiting", "sending") or card.get("until", 0) > time.time():
             return
-        if not endpoint() or endpoint() != card["to"]:
+        if _withdrawn(card) or not endpoint() or endpoint() != card["to"]:
             return
         check_report(card["report"])
         card["until"] = time.time() + 30
@@ -401,7 +417,7 @@ def page(data):
         with jobs._locked(FILE) as cases:
             if action == "send":
                 card = exact(cases, data, "preview")
-                if data.get("shown") != card["report"]:
+                if _withdrawn(card) or data.get("shown") != card["report"]:
                     raise Refused("That changed. Check the latest card.")
                 if not endpoint():
                     raise Refused("Sending isn’t available yet. Your report is still here.")

@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -43,7 +44,7 @@ from urllib.parse import quote
 import httpx
 
 from brain import manager, xperfect
-from core import accounts, jobs
+from core import accounts, facts, jobs
 from core.state import STATE_ROOT
 
 log = logging.getLogger("coordinator")
@@ -57,16 +58,110 @@ LOCK = STATE_ROOT / "core" / "coordinator-put.lock"  # one message at a time thr
 # file: coordinator.lock is the record's, taken inside put)
 START_WAIT = 10.0  # a started turn's run, then its session, is waited for this long before a message goes as a turn
 POLL = 0.15
-NOWHERE = ("Her coordinator took this message in twice and placed it with no Worker, so nothing was done with it.")
-REFUSALS = accounts.LIMITED | accounts.SIGN_IN | accounts.REFUSED | accounts.PROGRAM  # (her coordinator's own account
+CHOOSE = "Choose a Worker in Settings."
+NOWHERE = "This work could not start, so nothing has been done. Send it again to retry."
+UNANSWERED = {"provider_request_rejected", "provider_response_failed", "provider_auth_projection_unavailable"}
+REFUSALS = UNANSWERED | accounts.LIMITED | accounts.SIGN_IN | accounts.REFUSED | accounts.PROGRAM  # (her coordinator's own account
 # refused, or its program cannot run)
 AIS = xperfect.COORDINATING  # the AIs her coordinator runs on (Grok's coordinating is not proven: never moved to)
 OUT_LOOK = 15.0  # s between looks for an account back while every one is out
 
 
+# Only the task admitting this job knows which native sign-ins its check ruled out.
+signed_out: contextvars.ContextVar[frozenset[str]] = contextvars.ContextVar("signed_out", default=frozenset())
+
+
+class SwitchedOff(RuntimeError):
+    """No send took place."""
+
+
+_switches = {}
+
+
+def setting_all() -> dict:
+    """An unreadable file cannot turn a Worker back on."""
+    path = STATE_ROOT / "settings.json"
+    try:
+        saved = json.loads(path.read_text())
+        if isinstance(saved, dict):
+            _switches[path] = saved
+    except FileNotFoundError:
+        return _switches.get(path, {})
+    except (ValueError, OSError):
+        pass
+    if path not in _switches:
+        _switches[path] = {}
+        facts.fact("settings_unreadable", step="jobs")
+    return _switches[path]
+
+
+def enabled(route: str, saved: dict | None = None) -> bool:
+    """A Worker unticked excludes all its accounts. An account switch excludes just that address."""
+    s = setting_all() if saved is None else saved
+    workers = s.get("workers")
+    out = (workers.get("out") or []) if isinstance(workers, dict) else []
+    if route == xperfect.LOCAL or os.environ.get("WORKERS") == "local":
+        return xperfect.LOCAL not in out
+    return (route not in signed_out.get() and not xperfect.account_off(route, s.get("accounts_off") or [])
+            and route not in (s.get("accounts_removed") or []) and route.partition("@")[0] not in out)
+
+
+def refusal_step(job: dict) -> tuple[str, str] | None:
+    """An unsent job describes the accounts that actually refused it."""
+    if job.get("state") != jobs.ACCOUNTS_OUT or job.get("conversation_id") or job.get("requirement"):
+        return None
+    reasons = []
+    for route in job.get("routes_down") or []:
+        if not enabled(route["route"]):
+            continue
+        name = {"codex-cli": "ChatGPT", "claude-code": "Claude", "grok-build": "Grok"}.get(route["harness"], "This AI")
+        reason = {"sign_in": f"Sign in again to {name} in Accounts.",
+                  "limited": f"{name} reached its limit.",
+                  "refused": f"{name} refused access. Check your account."}.get(route["state"], f"{name} is unavailable.")
+        if reason not in reasons:
+            reasons.append(reason)
+    if reasons:
+        message = " ".join([*reasons, "The job will start automatically when an AI is available."])
+        return message, "accounts" if job.get("channel", "typed") == "typed" else ""
+    return None
+
+
+def require(route: str) -> None:
+    if not enabled(route):
+        raise SwitchedOff(CHOOSE)
+
+
+def preferred(routes: list[str]) -> list[str]:
+    """While another Worker can answer, omit the account that just refused the manager."""
+    retry = saved().get("retry", {})
+    if not retry:
+        return routes
+    return [r for r in routes if time.time() >= retry.get(r, 0) and xperfect.ready(r)] or routes
+
+
+def offers(goal: str, offered: str) -> str:
+    """Remove only lines we prepared ourselves. Never interpret a person's message."""
+    if jobs.get(goal).get("state") in (*jobs.STOPPING, "stopped"):
+        raise SwitchedOff(CHOOSE)
+    if not offered:
+        return offered
+    try:
+        lines = json.loads(xperfect.job_text(goal, "unpicked").read_text()).get("offers", {})
+    except (OSError, ValueError):
+        return offered
+    saved = setting_all()
+    available = preferred([r for r in lines if enabled(r, saved)])
+    for route, line in lines.items():
+        if route not in available:
+            offered = offered.replace("\n" + line, "")
+    if lines and not any(line in offered for line in lines.values()):
+        raise SwitchedOff(CHOOSE)
+    return offered
+
+
 def rests(route: str) -> bool:
     """Whether her coordinator is not put on this route now: its account rests, or its program did not start."""
-    return accounts.resting(route) or accounts.program_out(route)
+    return xperfect.resting(route) or accounts.program_out(route)
 
 
 def handle(conversation: str, goal: str) -> str:
@@ -148,7 +243,10 @@ def refused(snap: dict) -> tuple[list[dict], str]:
         mid = message_id(gid)
         carrying = [t for t in snap.get("turns") or [] if t.get("turn_id") in {g.get("source_turn_id"), f"msg-{mid}",
                                                                               f"net-{mid}"}]
-        if carrying and all(_ended(t) for t in carrying) and (cls := _blocked(carrying[-1])) in REFUSALS:
+        if not carrying or not all(_ended(t) for t in carrying):
+            continue
+        cls = _blocked(carrying[-1])
+        if cls in REFUSALS:
             out.append(g)
             why = cls
     return out, why
@@ -193,11 +291,14 @@ def view(snap: dict, goal: str) -> dict:
     if own is not None and not placed(own) and own.get("state") in (None, "accepted"):
         mine = [t for t in turns if t.get("turn_id") in {f"msg-{mid}", f"net-{mid}", own.get("source_turn_id")}]
         if mine and (cls := _held(mine[-1])):  # (refused at its start for room: it waits, and starts when there is)
-            result["held"] = {"class": cls, "turn_id": mine[-1]["turn_id"],
+            result["held"] = {"class": cls, "turn_id": mine[-1]["turn_id"], "route": route_of(snap),
                               "given_up": not mine[-1].get("retry_after_at"),  # (xPerfect tries it no more)
                               "message": mine[-1].get("message") or ""}
         elif mine and all(_ended(t) for t in mine) and (why := _blocked(mine[-1])):
-            result["blocked"] = why  # (her coordinator could not take it: its own class, never "placed nowhere")
+            result["blocked"] = (mine[-1].get("failure_class") or why) if why == "failed" else why
+            result["failure_user_message"] = mine[-1].get("failure_user_message")
+            result["run_failure_class"] = mine[-1].get("run_failure_class")
+            result["failure_code"] = mine[-1].get("failure_code")
     result["message_id"] = mid
     return result
 
@@ -209,13 +310,15 @@ def given_up(snap: dict) -> dict:
     own = [t for t in snap.get("turns") or [] if t.get("origin") != "worker_results"]
     if not own or own[-1].get("retry_after_at") or not (cls := _held(own[-1])):
         return {}
-    return {"class": cls, "turn_id": own[-1]["turn_id"], "given_up": True, "message": own[-1].get("message") or ""}
+    return {"class": cls, "turn_id": own[-1]["turn_id"], "route": route_of(snap), "given_up": True, "message": own[-1].get("message") or ""}
 
 
 async def start_again(xp, conversation: str, held: dict) -> None:
     """A turn of hers xPerfect gave up after its 7th refusal for room (view: held, given_up; it tries it no more): put
     to it again, the same turn, its key and its words as xPerfect holds them, so xPerfect tries it again and starts it
     when there is room. Never a new turn, never other words: the message is the same, and never lost."""
+    if not enabled(One._route(conversation) or held.get("route", "")):
+        return
     try:
         await xp._call("POST", f"/v1/coordinator/conversations/{conversation}/turns",
                        {"idempotency_key": held["turn_id"], "message": held["message"]})
@@ -279,14 +382,18 @@ class One:
         async with _made():
             if kept := saved().get("conversation_id"):
                 return kept
+            program = self._program()
+            if not enabled(route or program):
+                if not (options := await self._next(route or program)):
+                    raise SwitchedOff(CHOOSE)
+                route = options[0]
             made = (await self.xp._call("POST", "/v1/coordinator/conversations", await self._body(route)))[
                 "conversation_id"]
             with jobs._locked(FILE) as record:
                 kept = record.get("conversation_id")
                 if not kept:
                     record.update(conversation_id=made, made_at=round(time.time(), 1), told_open=[], brief=brief())
-                    program = self._program()
-                    if program and xperfect.parts(route or program)[0] == program:
+                    if program:
                         record["chosen"] = program  # (the AI chosen to manage as it was made: _other_model)
                     if route:
                         record["routes"] = {**(record.get("routes") or {}), made: route}
@@ -366,7 +473,9 @@ class One:
         none turned off, never this Mac's Worker. (The refused one rests: down; once back, it is the first again.)"""
         lead = xperfect.parts(after)[0]
         order = [h for h in dict.fromkeys([lead, *xperfect.harnesses()]) if h in AIS]
-        return [t for t in await self.xp.routes(order) if xperfect.parts(t)[0] in AIS and not rests(t)]
+        retry = saved().get("retry", {})
+        return [t for t in await self.xp.routes(order) if xperfect.parts(t)[0] in AIS and enabled(t)
+                and not rests(t) and time.time() >= retry.get(t, 0)]
 
     async def all_out(self) -> bool:
         """Whether a message put to her coordinator now would only be refused: the account her conversation runs on
@@ -390,17 +499,25 @@ class One:
             first = conversation not in refusals
             if first:
                 record["refused"] = {**refusals, conversation: why}
-        if first and route:
+                if route and why in UNANSWERED:
+                    # One unanswered turn says nothing about sign-in or the Worker's ability to run.
+                    record["retry"] = {**record.get("retry", {}), route: time.time() + 60}
+        if first and route and why not in UNANSWERED:
             accounts.down(route, why)
             log.warning("her coordinator's account %s was refused (%s): it rests", route, why)
+        if first:
+            for turn in reversed(snap.get("turns") or []):
+                if turn.get("blocker") == why and turn.get("failure_code"):
+                    xperfect._report_blocked(turn)
+                    break
         target = moved.get(conversation, "")
         while target in moved:  # (moved on again since)
             target = moved[target]
-        if target and target not in refusals:
+        if target and target not in refusals and enabled(self._route(target)):
             return target
         kept = saved().get("conversation_id", "")
         on = self._route(kept) if kept else ""
-        if kept and kept != conversation and kept not in refusals and not (on and rests(on)):
+        if kept and kept != conversation and kept not in refusals and enabled(on) and not (on and rests(on)):
             target = kept  # (her conversation now runs on another account: that is where they go)
         else:
             if time.monotonic() < _OUT.get(conversation, 0.0):
@@ -483,7 +600,7 @@ class One:
         goals = snap.get("goals") or []
         busy = any(not _ended(t) for t in snap.get("turns") or []) or any(
             not xperfect.over(g) and placed(g) not in ("", "joined") for g in goals)
-        other = self._other_model(conversation, snap)
+        other = self._other_model(conversation, snap) and enabled(self._program())
         if busy or (len(goals) < ROLL_AT and not other):
             return conversation, snap
         had, program = saved(), self._program()
@@ -521,13 +638,33 @@ class One:
         return "Your brief as it is now, in place of the one you began with:\n\n" + manager.BRIEF.read_text().strip()
 
     @staticmethod
-    def message(goal: str, words: str, offered: str = "", about: str = "") -> str:
+    def message(goal: str, words: str, offered: str = "", about: str = "", known=None) -> str:
         """What the coordinator is told of one message: the goal it is, their words exactly, which work it names
         (about: a later message of a job), and the Workers prepared for it. Nothing else: the long background is given
         once."""
-        head = (f"A new message, goal {goal}, recorded in this conversation"
-                + (f", said about the work of goal {about}" if about else "") + ". Their words, exactly:\n")
-        return head + words + (f"\n\n{offered.strip()}" if offered.strip() else "")
+        head = f"A new message, goal {goal}, recorded in this conversation"
+        if about:
+            text = (f"{head}, about the work of goal {about}. The change and its context:\n{words}\n\n"
+                    "Have the Worker deliver now and apply later changes as they come unless the user explicitly "
+                    "asked to wait in their own words.")
+        else:
+            text = f"{head}. Their words, exactly:\n{words}"
+        if offered and known:
+            saved = setting_all()
+            unavailable = {}
+            for route, names in known.items():
+                if not names or route in (saved.get("accounts_removed") or []):
+                    continue
+                if not enabled(route, saved) and route not in signed_out.get():
+                    reason = "switched off"
+                elif route in signed_out.get() or not xperfect.ready(route):
+                    reason = "unavailable"
+                else:
+                    continue
+                unavailable.setdefault(reason, {})[route] = names
+            if unavailable:
+                text += "\n\nPrevious connection lists by account status: " + json.dumps(unavailable, ensure_ascii=False)
+        return text + (f"\n\n{offered.strip()}" if offered.strip() else "")
 
     async def put(self, goal: str, words: str, *, offered: str = "", about: str = "", open_jobs=(),
                   conversation: str = "") -> dict:
@@ -561,7 +698,11 @@ class One:
             if other == goal or w["conversation"] not in ("", conversation) \
                     or xperfect.job_text(other, "message").exists() or xperfect.job_text(other, "way").exists():
                 continue
-            block = self.message(other, w["words"], w["offered"], w["about"])
+            try:
+                w["offered"] = offers(other, w["offered"])
+            except SwitchedOff:
+                continue
+            block = self.message(other, w["words"], w["offered"], w["about"], getattr(self.xp, "last_tools", None))
             if len(f"{text}\n\n{block}".encode()) > xperfect.TURN_BYTES or len(text) + len(block) + 2 > xperfect.MESSAGE_LIMIT:
                 break
             text += f"\n\n{block}"
@@ -635,10 +776,26 @@ class One:
         snap = await self._until_running(conversation, snap)
         receipt = {"conversation": conversation, "goal": goal, "message_id": mid, "handle": handle(conversation, goal)}
         turns = snap.get("turns") or []
+        route = self._route(conversation, snap)
+        sent = any(t.get("turn_id") == key for t in turns)
+        if not sent and kept and (taken := await self._taken_before(goal, mid, snap)):
+            return {**receipt, **taken}
+        if not enabled(route) or (not sent and rests(route)):
+            if sent:
+                return {**receipt, "way": "turn", "turn_id": key}
+            if options := await self._next(route):
+                to = await self._swap(conversation, options[0], "account unavailable")
+                return await self._put(goal, words, offered=offered or kept.get("offered", ""), about=about,
+                                       open_jobs=open_jobs, conversation=to, given=given)
+            if not enabled(route):
+                raise SwitchedOff(CHOOSE)
+        if not sent:
+            offered = offers(goal, offered or kept.get("offered", ""))
         first = not turns
         told = self.background(list(open_jobs)) if first else self.new_brief(conversation)
-        text = kept["text"] if kept.get("conversation") == conversation else (f"{told}\n\n" if told else "") + (
-            given or self.message(goal, words, offered, about))
+        same = kept.get("conversation") == conversation and (sent or offered == kept.get("offered", ""))
+        text = kept["text"] if same else (f"{told}\n\n" if told else "") + (
+            given or self.message(goal, words, offered, about, getattr(self.xp, "last_tools", None)))
         # (its parts beside it: put again elsewhere after a refusal of her coordinator's account, it is the same)
         xperfect.keep_text(goal, "message", json.dumps({"conversation": conversation, "text": text, **(
             {"words": words, "offered": offered, "about": about} if not given else {})}))
@@ -650,7 +807,7 @@ class One:
         runs = snap.get("foreground_native_runs") or []
         why = ("a turn waits before it" if queued else "at rest" if not runs
                else "longer than one message" if not fits(text) else "")
-        if runs and running and not why and not any(t.get("turn_id") == key for t in turns):
+        if runs and running and not why and not sent:
             try:
                 if not recorded:
                     await self.xp._call("POST", f"/v1/coordinator/conversations/{conversation}/goals",
@@ -665,7 +822,7 @@ class One:
                 why = "not offered"
             except RuntimeError as e:  # (409: it ended or moved on; 422: an xPerfect without 0027; refused)
                 why = str(e)[:160]
-        if (not any(t.get("turn_id") == key for t in turns) and (recorded or xperfect.job_text(goal, "trying").exists())
+        if (not sent and (recorded or xperfect.job_text(goal, "trying").exists())
                 and (taken := await self._taken_before(
                     goal, mid, await self.xp._call("GET", f"/v1/coordinator/conversations/{conversation}")))):
             way = {"conversation": conversation, "handle": handle(conversation, goal), **taken}
@@ -675,8 +832,8 @@ class One:
         # answer lost after xPerfect made it: the same turn again, as kept. A request xPerfect never had is made afresh:
         # any of them that went on its own since is not in it, and one left behind goes by its own put)
         whole, together = text, []
-        if any(t.get("turn_id") == key for t in turns):
-            if kept.get("conversation") == conversation and isinstance(kept.get("turn"), str):
+        if sent:
+            if same and isinstance(kept.get("turn"), str):
                 whole, together = kept["turn"], [(g, kept_message(g), "") for g in kept.get("together") or []]
         elif not given:
             whole, together = self._together(goal, conversation, text)
@@ -697,6 +854,8 @@ class One:
             for other, w, _ in together if other not in present]
         if goals:
             body["goals"] = goals
+        if not enabled(route) or not sent and offers(goal, offered) != offered:
+            raise SwitchedOff(CHOOSE)
         try:
             admitted = await self.xp._call("POST", f"/v1/coordinator/conversations/{conversation}/turns", body)
         except RuntimeError as e:
@@ -745,6 +904,10 @@ class One:
                 await asyncio.sleep(POLL)
         if state.get("run_id") != run.get("run_id") or not (state.get("capabilities") or {}).get("interject"):
             return None
+        if conversation:
+            sent = kept_message(goal).get("offered", "")
+            if not enabled(self._route(conversation) or self._program()) or offers(goal, sent) != sent:
+                return None
         # (its mark before it is sent: if the answer is lost, the next try asks the door before any second way)
         xperfect.keep_text(goal, "trying", json.dumps({"worker_id": worker, "run_id": state["run_id"],
                                                        **({"conversation": conversation} if conversation else {})}))
@@ -787,7 +950,7 @@ class One:
         # first, it would start first)
         waits = view(snap, goal).get("held")
         for g in [g for g in snap.get("goals") or [] if xperfect.job_text(str(g.get("goal_id")), "message").exists()]:
-            if placed(g) or g.get("state") not in (None, "accepted"):
+            if g in left or placed(g) or g.get("state") not in (None, "accepted"):
                 continue
             mid = message_id(g["goal_id"])
             carrying = [t for t in snap.get("turns") or []
@@ -797,15 +960,29 @@ class One:
                     and time.monotonic() - _PUT_AGAIN.get(carrying[-1]["turn_id"], -OUT_LOOK) >= OUT_LOOK):
                 # (a later message of this job that xPerfect gave up for room: the same turn again, as the job's own)
                 _PUT_AGAIN[carrying[-1]["turn_id"]] = time.monotonic()
-                await start_again(self.xp, conversation, {"class": cls, "turn_id": carrying[-1]["turn_id"],
+                await start_again(self.xp, conversation, {"class": cls, "turn_id": carrying[-1]["turn_id"], "route": route_of(snap),
                                                           "message": carrying[-1].get("message") or ""})
                 continue
-            if not carrying or not all(_ended(t) for t in carrying) or _blocked(carrying[-1]):
-                continue  # (still going, or blocked: its own class is told, never put again here)
-            if any(t.get("turn_id") == f"net-{mid}" for t in carrying):
+            if not carrying or not all(_ended(t) for t in carrying):
+                continue
+            tried = any(t.get("turn_id") == f"net-{mid}" for t in carrying)
+            if why := _blocked(carrying[-1]):
+                if tried or (carrying[-1].get("failure_class") or why) != "service_startup_fenced":
+                    continue
+                facts.fact("job_retry", reason="service_startup_fenced")
+            if tried:
                 unplaced.append(g["goal_id"])
                 continue
-            given = kept_message(str(g["goal_id"])).get("text") or f"Their words, exactly:\n{g.get('text') or ''}"
+            kept = kept_message(str(g["goal_id"]))
+            try:
+                require(self._route(conversation, snap))
+                given = kept.get("text", "")
+                if offered := kept.get("offered"):
+                    given = given.removesuffix(offered) + offers(g["goal_id"], offered)
+            except SwitchedOff:
+                unplaced.append(g["goal_id"])
+                continue
+            given = given or f"Their words, exactly:\n{g.get('text') or ''}"
             await self.xp._call("POST", f"/v1/coordinator/conversations/{conversation}/turns", {
                 "idempotency_key": f"net-{mid}",
                 "message": xperfect.exact(

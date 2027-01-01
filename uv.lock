@@ -587,6 +587,11 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/2a/39/e50c7c3a983047577ee07d2a9e53faf5a69493943ec3f6a384bdc792deb2/httpx-0.28.1-py3-none-any.whl", hash = "sha256:d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad", size = 73517, upload-time = "2024-12-06T15:37:21.509Z" },
 ]
 
+[package.optional-dependencies]
+socks = [
+    { name = "socksio" },
+]
+
 [[package]]
 name = "httpx2"
 version = "2.16.0"
@@ -1561,6 +1566,46 @@ crypto = [
 ]
 
 [[package]]
+name = "pyobjc-core"
+version = "13.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/36/5f/b14b6b66a38f628af7a0983728f8d7360f17b68075bcd86631872aa7bb71/pyobjc_core-13.1.tar.gz", hash = "sha256:fd73c9020389c325d2045992134a8d89f8f554b46084c8ff36fe05a54bc9996e", size = 1084546, upload-time = "2026-11-24T20:24:42.003Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/22/52/f8e991a89c6795045a608dcb04486efb1a0bb5b6ac7440b3d6be9414d746/pyobjc_core-13.1-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:0882594c79adee620a30dcb9ef370dcc2d40c43d5039aa44432b2d36b5af00ff", size = 770376, upload-time = "2026-11-24T20:13:09.121Z" },
+    { url = "https://files.pythonhosted.org/packages/72/7b/a7302a7acbca02a4ee074825ce03a4dafac769f2a7ab147d6eb45181a9b6/pyobjc_core-13.1-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:1afdf8c1b153c34f21fe1ec55638752bc319e44cc323b56c3ff330e8e2b4b80c", size = 773640, upload-time = "2026-11-24T20:13:10.571Z" },
+    { url = "https://files.pythonhosted.org/packages/fe/7a/7343c6026988200d957074a3b3a943848895690047c967ec1f516c0913f4/pyobjc_core-13.1-cp313-cp313t-macosx_10_13_universal2.whl", hash = "sha256:91dfc1f50fa16753817eeb6b7fbd5de1290e3ebfe1bbfce677fe914de8365122", size = 816344, upload-time = "2026-11-24T20:13:11.968Z" },
+]
+
+[[package]]
+name = "pyobjc-framework-cfnetwork"
+version = "13.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyobjc-core" },
+    { name = "pyobjc-framework-cocoa" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f0/84/b747535b0d8ea44521a1c7b696b4b8494f7feecc53ed1864c70d5c331d22/pyobjc_framework_cfnetwork-13.1.tar.gz", hash = "sha256:117bb989b29389eb3b5db196e1342ba685db0f8e15472618cc1bd8fd7d18a169", size = 47905, upload-time = "2026-11-24T20:25:00.01Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/fb/88/f0b6d5abce7f6c5215b130e23824ee601740519fb0c4457e8b5abf9b8de2/pyobjc_framework_cfnetwork-13.1-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:4fd42aad56a283ebbf35d41d0e0ce2764788e6fbf889d8ec5107d3c2b7d0672e", size = 19931, upload-time = "2026-11-24T20:14:57.668Z" },
+    { url = "https://files.pythonhosted.org/packages/0b/1a/72a74a2fe5ec684c3ea03373a5649f0ad9c3593d1001f67b8ba42f07959b/pyobjc_framework_cfnetwork-13.1-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:f13d8ac30b47857a7763114532a5feee4a8ea12b344c97beb1d671d4810d3c6f", size = 19942, upload-time = "2026-11-24T20:14:58.454Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/e7/d8a57255a9123cfd6d29da5625b23b5487c510fb90e4a57839751553bbd9/pyobjc_framework_cfnetwork-13.1-cp313-cp313t-macosx_10_13_universal2.whl", hash = "sha256:d1d7d2cbbc5a2d4a39245c2045b245a7b2db3a3ad00568d0afa817e4fbd9cf7d", size = 20233, upload-time = "2026-11-24T20:14:59.224Z" },
+]
+
+[[package]]
+name = "pyobjc-framework-cocoa"
+version = "13.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyobjc-core" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/8d/f9/20f550e334092a7e762fc9a9e8214ea4750b622c08b594c20782910daa31/pyobjc_framework_cocoa-13.1.tar.gz", hash = "sha256:2f373dedbfffc236ed2f6278b45ea5f053940e621a486b2e9f4d23a06b06ba22", size = 3135708, upload-time = "2026-11-24T20:25:04.293Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4a/87/1d78863d3fbbaba5b3b04dc7316c598c95948eeced8c4acc3bb59e0bd9b0/pyobjc_framework_cocoa-13.1-cp312-cp312-macosx_10_13_universal2.whl", hash = "sha256:97c0be3d7142597a7d895fe5e79721e9d2500a472136c017f0cbf27b18d3dda1", size = 391700, upload-time = "2026-11-24T20:15:12.523Z" },
+    { url = "https://files.pythonhosted.org/packages/f5/71/afdc9f7c89a5448538ce362c2d4d4592669fe2e13367be84cdd70a0d8ca1/pyobjc_framework_cocoa-13.1-cp313-cp313-macosx_10_13_universal2.whl", hash = "sha256:a1c1de3cdb469d66a7514a4c038f41eb8410f8ae1bbaf5fc56a297cd1607bf7a", size = 391768, upload-time = "2026-11-24T20:15:13.6Z" },
+    { url = "https://files.pythonhosted.org/packages/64/90/92882da221ae4a8f00e4eb14512fb392158ba203275bb5926a27cbf486aa/pyobjc_framework_cocoa-13.1-cp313-cp313t-macosx_10_13_universal2.whl", hash = "sha256:1316e2863994355be6d57cf63a7f370484adcfb068610e69d1c3d2640d6c5e66", size = 395764, upload-time = "2026-11-24T20:15:14.807Z" },
+]
+
+[[package]]
 name = "pyyaml"
 version = "6.0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1696,6 +1741,15 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/a2/87/a6771e1546d97e7e041b6ae58d80074f81b7d5121207425c964ddf5cfdbd/sniffio-1.3.1.tar.gz", hash = "sha256:f4324edc670a0f49750a81b895f35c3adb843cca46f0530f79fc1babb23789dc", size = 20372, upload-time = "2024-02-25T23:20:04.057Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/e9/44/75a9c9421471a6c4805dbf2356f7c181a29c1879239abab1ea2cc8f38b40/sniffio-1.3.1-py3-none-any.whl", hash = "sha256:2f6da418d1f1e0fddd844478f41680e794e6051915791a034ff65e5f100525a2", size = 10235, upload-time = "2024-02-25T23:20:01.196Z" },
+]
+
+[[package]]
+name = "socksio"
+version = "1.0.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/f8/5c/48a7d9495be3d1c651198fd99dbb6ce190e2274d0f28b9051307bdec6b85/socksio-1.0.0.tar.gz", hash = "sha256:f88beb3da5b5c38b9890469de67d0cb0f9d494b78b106ca1845f96c10b91c4ac", size = 19055, upload-time = "2020-04-17T15:50:34.664Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/37/c3/6eeb6034408dac0fa653d126c9204ade96b819c936e136c5e8a6897eee9c/socksio-1.0.0-py3-none-any.whl", hash = "sha256:95dc1f15f9b34e8d7b16f06d74b8ccf48f609af32ab33c608d08761c5dcbb1f3", size = 12763, upload-time = "2020-04-17T15:50:31.878Z" },
 ]
 
 [[package]]
@@ -1841,18 +1895,20 @@ name = "viventium-ai"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
-    { name = "httpx" },
+    { name = "httpx", extra = ["socks"] },
     { name = "livekit-agents", extra = ["anthropic", "assemblyai", "openai", "silero", "turn-detector", "xai"] },
     { name = "ptts" },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "pyobjc-framework-cfnetwork", marker = "sys_platform == 'darwin'" },
     { name = "truststore" },
 ]
 
 [package.dev-dependencies]
 sign-in = [
-    { name = "httpx" },
+    { name = "httpx", extra = ["socks"] },
     { name = "numpy" },
     { name = "pyjwt", extra = ["crypto"] },
+    { name = "pyobjc-framework-cfnetwork", marker = "sys_platform == 'darwin'" },
     { name = "truststore" },
 ]
 test = [
@@ -1861,18 +1917,20 @@ test = [
 
 [package.metadata]
 requires-dist = [
-    { name = "httpx", specifier = ">=0.27" },
+    { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
     { name = "livekit-agents", extras = ["openai", "silero", "turn-detector", "assemblyai", "anthropic", "xai"], specifier = "~=1.8.11" },
     { name = "ptts", specifier = "==0.10.0" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "pyobjc-framework-cfnetwork", marker = "sys_platform == 'darwin'" },
     { name = "truststore", specifier = ">=0.10" },
 ]
 
 [package.metadata.requires-dev]
 sign-in = [
-    { name = "httpx", specifier = ">=0.27" },
+    { name = "httpx", extras = ["socks"], specifier = ">=0.27" },
     { name = "numpy", specifier = ">=1.26" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
+    { name = "pyobjc-framework-cfnetwork", marker = "sys_platform == 'darwin'" },
     { name = "truststore", specifier = ">=0.10" },
 ]
 test = [{ name = "playwright", specifier = ">=1.48" }]

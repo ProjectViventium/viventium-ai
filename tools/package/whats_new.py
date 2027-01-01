@@ -25,7 +25,7 @@ CHANGELOG = 'CHANGELOG.md'
 NOTES = 'brain/whats-new.md'
 TITLE = '# What is new'
 TAIL = ('Everything else is in the changelog.',
-        'Settings, This Mac, shows your version and why an update may be waiting.')
+        'Open Settings, then This Mac, to see your version and why an update has not been installed yet.')
 WIDTH = 118  # (the changelog's own line width)
 MOST_LINES = 9  # (under the title, the two closing lines counted)
 

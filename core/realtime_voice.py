@@ -38,7 +38,7 @@ from livekit.agents import APIConnectionError, APIError, APIStatusError, utils
 from livekit.agents import tts as lk
 from livekit.agents.types import APIConnectOptions, DEFAULT_API_CONNECT_OPTIONS
 
-from core import codex_grant, key_models, plans
+from core import codex_grant, facts, key_models, plans
 
 URL = "wss://api.openai.com/v1/realtime"
 MODELS = {"chatgpt_plan": "gpt-realtime-2.1", "openai": "gpt-realtime-2.1-mini"}  # the routes this engine speaks for,
@@ -102,8 +102,10 @@ def _refusal(error: dict) -> APIError:
     status = {"authentication_error": 401, "invalid_api_key": 401, "permission_error": 403, "insufficient_quota": 402,
               "rate_limit_error": 429, "rate_limit_exceeded": 429, "server_error": 500, "model_not_found": GONE}
     status = status.get(code) or status.get(kind) or 400
-    return APIStatusError(f"OpenAI realtime: {code or kind or 'error'}"[:120], status_code=status,
-                          **({"retryable": False} if status == 429 else {}))
+    failure = APIStatusError(f"OpenAI realtime: {code or kind or 'error'}"[:120], status_code=status,
+                             **({"retryable": False} if status == 429 else {}))
+    failure.native_report = facts.response({}, {"error": error})[1]
+    return failure
 
 
 def _mark(grant) -> bytes:
@@ -185,8 +187,10 @@ async def opened(session: aiohttp.ClientSession, headers: dict, model: str, voic
                 "type": "realtime", "output_modalities": ["audio"],
                 "audio": {"output": {"voice": voice, "format": {"type": "audio/pcm", "rate": RATE}}}}})
     except aiohttp.WSServerHandshakeError as e:  # (a limit is asked once, not again and again: LiveKit would, for a 429)
-        raise APIStatusError("OpenAI realtime refused the line", status_code=e.status,
-                             **({"retryable": False} if e.status == 429 else {})) from None
+        failure = APIStatusError("OpenAI realtime refused the line", status_code=e.status,
+                                 **({"retryable": False} if e.status == 429 else {}))
+        failure.native_report = {"http": e.status}
+        raise failure from None
     except (aiohttp.ClientError, TimeoutError, OSError) as e:
         if ws is not None:
             await ws.close()
@@ -306,6 +310,10 @@ class Voice(lk.TTS):
             return
         self._stood = True
         away = getattr(e, "not_connected", False)
+        if not away:
+            native = facts.native_error(e)
+            facts.fact("refusal", step="voice", who=self.route, model=facts.model(self._model), account="own" if self.plan else "key",
+                       app=None if native.get("http") else e.status_code, **native)
         if not away and e.status_code not in (*plans.REFUSED, 429, GONE):
             return
         if self.plan is not None and not away:

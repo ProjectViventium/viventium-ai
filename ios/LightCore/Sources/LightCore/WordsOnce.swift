@@ -5,7 +5,7 @@
 /// one arrives the live reply is still owed it, so both count as one. An interrupted reply is never saved: the last saved
 /// one comes back then, and an old answer is not shown again.
 public struct WordsOnce: Equatable, Sendable {
-    private var away = false
+    public private(set) var away = false
     private var live = false
     private var owed = false
     private var seen = true  // (all of it came with the app in front and the page in the room)

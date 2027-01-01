@@ -27,7 +27,7 @@ export function chatState(account: Account, line: 'key' | 'mind' | 'plan'): stri
     line === 'key'
       ? account.key.by === 'voice'
       : line === 'plan' &&
-        state === 'limited' &&
+        ['limited', 'down', 'refused', 'sign_in'].includes(state) &&
         account.plan?.accounts?.some((x) => x.status === 'ready' && x.use && !x.state);
   return passed ? '' : state;
 }
@@ -82,6 +82,44 @@ export function conversationMind(
       state: 'paused',
     };
   }
+  // Chat and background work can use different subscriptions.
+  const line = mind.connection || (mind.where === 'key' ? 'key' : account?.mind ? 'mind' : 'plan');
+  const row = account?.[line];
+  // (this Mac's own sign-in is off, and another they added to the same plan answers)
+  const extra =
+    line === 'plan' &&
+    row?.use === false &&
+    account?.plan?.accounts?.some((a) => a.use && a.status === 'ready');
+  const state = account && row ? chatState(account, line) : '';
+  const again = row && 'checking' in row && row.checking ? { again: true as const } : {};
+  const unavailable = row && !extra && (!row.on || !row.use || (state && state !== 'connected'));
+  const last = settings.last_mind;
+  const switched = (last?.seen ?? 0) < (settings.mind_chosen_at ?? 0);
+  if (
+    !switched &&
+    last?.provider &&
+    last.seen &&
+    (!settings.backup_of || settings.backup_of === id) &&
+    last.seen >= (settings.backup_seen ?? 0) &&
+    ((settings.backup_now && settings.backup_seen) ||
+      (plan && last.provider !== plan && (row?.use !== false || extra)))
+  ) {
+    return { label: last.provider + ' answered', detail: configured, state: 'backup', ...again };
+  }
+  if (plan && settings.backup_answers && (mind.needs || unavailable)) {
+    const next = settings.parts.mind.options.find(
+      (o) => o.where === 'plan' && o.model === settings.backup_answers
+    );
+    const other = next && settings.accounts?.find((a) => a.id === next.account);
+    if (other?.product && other !== account)
+      return {
+        label: other.product + ' answers for now',
+        detail: configured,
+        state: 'backup',
+        accounts: true,
+        ...again,
+      };
+  }
   if (settings.backup && settings.backup_now && settings.backup_of === id) {
     return {
       label: settings.backup + ' · Backup',
@@ -89,18 +127,20 @@ export function conversationMind(
       state: 'backup',
     };
   }
-  let again = {};
+  if (mind.where !== 'mac' && row?.use === false && !extra) {
+    return {
+      label: (mind.model || mind.provider) + ' · Switched off',
+      detail: configured,
+      state: 'connection',
+      accounts: true,
+    };
+  }
   if (mind.where === 'plan' && !mind.needs && account) {
-    // Chat and background work can share a provider but use different subscriptions.
-    const line = mind.connection || (account.mind ? 'mind' : 'plan');
-    const row = account[line];
-    const state = chatState(account, line);
     if (row && 'checking' in row && row.checking) {
       if (!row.on) return { label: 'Checking plan…', detail: configured, state: 'pending' };
       // (on as last known: it keeps its name while it is asked again, never a word that comes and goes in a talk)
-      again = { again: true };
     }
-    if (row && (!row.on || !row.use || (state && state !== 'connected'))) {
+    if (unavailable) {
       return {
         label: PLAN_TROUBLE[state] ?? 'Check connection',
         detail: configured,
@@ -127,9 +167,12 @@ export function conversationMind(
     };
   }
   return {
-    label: [mind.model || mind.provider, mind.needs ? 'Needs setup' : shownWhere]
-      .filter(Boolean)
-      .join(' · '),
+    label:
+      switched && plan && !mind.needs
+        ? 'Next answer · ' + (mind.model || mind.provider) + ' · ' + shownWhere
+        : [mind.model || mind.provider, mind.needs ? 'Needs setup' : shownWhere]
+            .filter(Boolean)
+            .join(' · '),
     detail: configured,
     state: mind.needs ? 'setup' : 'selected',
     ...(mind.where === 'mac' && !mind.needs ? { local: true as const } : {}),

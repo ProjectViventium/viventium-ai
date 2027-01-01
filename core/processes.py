@@ -69,17 +69,20 @@ def open_files(roots, fields):
             raise RuntimeError(f'Cannot check processes holding the release: {error}') from None
     def lsof(*options):
         result = subprocess.run(['/usr/sbin/lsof', *options, '-nP', '-F' + fields], capture_output=True, text=True,
-                                timeout=15)
+                                timeout=60)  # (0.5 s on a quiet Mac, 10 s seen on a busy one)
         if result.returncode:
             raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
         return result
-    result = lsof()
-    if not result.stderr.strip():
-        return result.stdout
+    for _ in range(4):  # (a disk image or a stick that comes or goes in this very second: looked at again once it has)
+        result = lsof()
+        if not result.stderr.strip():
+            return result.stdout
+        if unreadable := unreadable_devices():
+            break
+        time.sleep(1)
     # lsof warned. Only when the mount table shows unreadable mounts, none of them on a root's own device, is it asked
     # again with -w (its warnings about those mounts left out: it lists every other file system in full, the
     # release's own included). Otherwise, or if lsof still writes anything, the check refuses as it always did.
-    unreadable = unreadable_devices()
     if not unreadable or unreadable & devices:
         raise RuntimeError('Cannot check processes holding the release: ' + result.stderr.strip())
     result = lsof('-w')

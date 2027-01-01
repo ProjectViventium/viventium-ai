@@ -333,9 +333,22 @@ struct Reaching: View {
         needsLocalNetwork ? "Local Network is off" : paired.missed > 0 ? "Waiting for your Mac" : "Finding your Mac"
     }
 
+    /// The phone cannot tell a Mac that is off from one on another network, so the sentence holds for both. Its own
+    /// network it knows.
+    static func waiting(network: String, away: Bool) -> String {
+        network == "no network" ? "This iPhone has no network. I’ll reconnect as soon as it does."
+            : away ? "I’ll reconnect as soon as your Mac is on, with Viventium AI open."
+            : "I’ll reconnect as soon as your Mac is on, with Viventium AI open, and both are on your home network."
+    }
+
     private var line: String? {
         needsLocalNetwork ? "Turn on Local Network for Viventium AI in Settings, and it connects on its own."
-            : paired.missed > 0 ? "I’ll reconnect as soon as Viventium AI is open on your Mac." : nil
+            : paired.missed > 0 ? Self.waiting(network: paired.network, away: comesFromAway) : nil
+    }
+
+    /// Whether this iPhone reaches its Mac from anywhere: through the relay, or the way they set up themselves.
+    private var comesFromAway: Bool {
+        paired.away != nil || paired.address.map { PeerRoute.atOnce(origin: $0, scanned: paired.scanned, root: paired.root) } == true
     }
 
     var body: some View {

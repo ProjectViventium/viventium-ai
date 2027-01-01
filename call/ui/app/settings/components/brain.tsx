@@ -23,7 +23,7 @@ import {
   refusedKey,
 } from '../lib/needed';
 import './brain.css';
-import { Bench, Missing, type Save, askFor, toItsAccount, turnedOff } from './choices';
+import { Bench, Missing, type Save, askFor, goToAccount, toItsAccount, turnedOff } from './choices';
 import {
   Check,
   Disc,
@@ -472,7 +472,8 @@ function Line({
           <Expand
             open={more}
             onOpened={() => {
-              // (what the press opened comes into sight, also at the window's lower edge)
+              // A later press may already have taken focus to Accounts while the list opened.
+              if (document.activeElement?.closest('#accounts')) return;
               const rows = document
                 .getElementById(`${id}-rest`)
                 ?.querySelectorAll('.vs-pick, .vs-ai-absent');
@@ -533,13 +534,9 @@ const AWAY: Record<string, string> = {
 const AWAY_PLAN: Record<string, string> = {
   ...AWAY,
   sign_in: 'needs you to sign in (Accounts).',
-  refused: 'is refused for your subscription at its provider.',
+  refused: 'refused this account.',
+  down: 'did not answer.',
 };
-const mindWhere = (settings: Settings) =>
-  settings.parts.mind.options.find((o) => o.id === settings.choices.mind.id)?.where;
-const mindName = (settings: Settings) =>
-  settings.parts.mind.options.find((o) => o.id === settings.choices.mind.id)?.model ??
-  'The one you talk to';
 
 // What gave the last reply, by the name a person reads (Grok 4.7, never grok-4.7), and only when it is another than the
 // one chosen: that one's name stands right above.
@@ -558,6 +555,23 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
   const [bench, setBench] = useState(false);
   const [open, setOpen] = useState<Role>();
   const [more, setMore] = useState<Role>();
+  const seen = settings.last_mind?.seen ?? 0;
+  const [initial] = useState({ id: settings.choices.mind.id, seen });
+  const last =
+    initial.id === settings.choices.mind.id || seen > initial.seen ? lastReply(settings) : '';
+  const selected = chosenOptions('mind', settings)[0];
+  const mind = selected?.model ?? 'The one you talk to';
+  const fallback = settings.backup_answers || settings.backup;
+  const plan =
+    selected?.where === 'plan' && settings.accounts.find((a) => a.id === selected.account)?.product;
+  const answer = last && seen >= (settings.backup_seen ?? 0) && settings.last_mind?.provider;
+  const next = settings.parts.mind.options.find(
+    (o) => o.where === 'plan' && o.model === settings.backup_answers
+  );
+  const other = settings.accounts.find((a) => a.id === next?.account)?.product;
+  const model = last && last !== answer ? ` (${last})` : '';
+  const why = AWAY_PLAN[settings.backup_now] ?? AWAY_PLAN.down;
+  const because = `${plan} ${why.slice(0, -1)}, so`; // (the same words, going on)
   // The mind's declared backup stays in one short line, under Chat, open or closed.
   const backup = settings.paused ? (
     // (their choice holds: the mind is off, or not signed in, and nothing else is declared to answer)
@@ -570,20 +584,25 @@ export function Brain({ settings, save }: { settings: Settings; save: Save }) {
       // (its online mind set aside, as LiveKit's fallback recorded it: the backup answers now, with a quick check; said
       // only of the choice the finding is about, never of one just chosen and not yet asked)
       <p className="vs-hint vs-backup" role="status" data-now="true">
-        Backup selected: {settings.backup_answers ?? settings.backup}. {mindName(settings)}{' '}
-        {(mindWhere(settings) === 'plan' ? AWAY_PLAN : AWAY)[settings.backup_now] ?? AWAY.down}
+        {plan && answer && answer !== plan
+          ? `${because} ${answer}${model} answered instead.`
+          : plan && other && plan !== other
+            ? `${because} Viventium AI will try ${other} next.`
+            : selected?.where === 'plan'
+              ? `${mind} ${why} Backup: ${fallback}.`
+              : `Backup selected: ${fallback}. ${mind} ${AWAY[settings.backup_now] ?? AWAY.down}`}
         {settings.backup_seen
           ? ` (last found at ${new Date(settings.backup_seen * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })})`
-          : ''}
+          : ''}{' '}
+        <button type="button" className="vs-act" onClick={() => goToAccount(selected?.account)}>
+          Accounts
+        </button>
       </p>
     ) : (
       <p className="vs-hint vs-backup">Backup: {settings.backup}.</p>
     )
   ) : null;
-  // (never right behind a new choice: that reply was from before it)
-  const [chosen] = useState(settings.choices.mind.id);
-  const last = chosen === settings.choices.mind.id ? lastReply(settings) : '';
-  const lastMind = last && (
+  const lastMind = !settings.backup_now && last && (
     <p className="vs-hint vs-backup" role="status">
       Last reply: {last}.
     </p>

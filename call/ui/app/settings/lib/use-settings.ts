@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { ACCOUNTS_MOVED } from '@/lib/live';
 import { SOUL_SAVED, soulView } from '@/lib/soul-signals';
 import { type Change, type Settings, look, save as post, show } from './api';
 import { chosenSince, keepHere, recall, recallHere, remember, sending } from './last';
@@ -163,9 +164,14 @@ export function useSettings(phone = false, offline = false, covered = false) {
   }, [refresh]);
   useEffect(() => {
     if (!seen || offline || covered) return;
+    const moved = () => refresh(true);
+    window.addEventListener(ACCOUNTS_MOVED, moved);
     // (a phone whose first reading was lost asks again soon: until one comes, nothing there takes a press)
     const timer = setInterval(() => refresh(busy), busy || !current ? BUSY : CALM);
-    return () => clearInterval(timer);
+    return () => {
+      window.removeEventListener(ACCOUNTS_MOVED, moved);
+      clearInterval(timer);
+    };
   }, [busy, current, seen, offline, covered, refresh]);
   const under = useRef(covered);
   useEffect(() => {

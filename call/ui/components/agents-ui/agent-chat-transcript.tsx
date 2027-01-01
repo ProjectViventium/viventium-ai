@@ -840,6 +840,10 @@ export function AgentChatTranscript({
   // (what is said in another window is no answer to this one's line)
   const own = messages.filter((m) => !elsewhere(m));
   const hers = own.findLast((m) => !m.from?.isLocal);
+  // A new reply isn't part of the send animation. Settle the question before painting it.
+  useLayoutEffect(() => {
+    if (gliding.length) endGlide();
+  }, [hers?.id]);
   // (one they pressed Stop on asks for nothing more, and one kept for later for nothing yet)
   const drawn = own.filter(
     (m) =>
@@ -855,6 +859,15 @@ export function AgentChatTranscript({
     `${hers?.id} ${hers?.message.length}`
   );
   const now = messages.findLastIndex((m) => !m.attributes?.['viv.later']) + 1;
+  // Keep one line of room for each earlier typed answer. Its first words
+  // must not push the newer question up.
+  let firstWaiting = now;
+  while (place && firstWaiting > 0) {
+    const line = messages[firstWaiting - 1];
+    if (!line.from?.isLocal || !line.attributes?.['viv.turn'] || line.attributes['viv.stopped'])
+      break;
+    firstWaiting--;
+  }
   const rows = place ? messages.toSpliced(now, 0, THINKS) : messages;
   const latestEdit = rows.findLastIndex((row) => 'edit' in row && !!row.edit);
   const startEdit = useStartEdit();
@@ -1053,6 +1066,9 @@ export function AgentChatTranscript({
                       )}
                     </MessageContent>
                   </Message>
+                  {index >= firstWaiting && index < now - 1 && (
+                    <div aria-hidden className="vx-thinking mt-[12px]" />
+                  )}
                 </MessageScrollerItem>
               );
             })}

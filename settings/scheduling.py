@@ -159,10 +159,17 @@ def apply(want: dict) -> dict:
             return no("That time has passed.")
         start = schedules.ahead(when, repeat, zone)  # (a repeating one whose hour is gone today starts at its next turn)
         # (asked again because its answer was lost on a phone's way: it is kept once)
-        if not any((i["what"], i.get("repeat", ""), i.get("zone", "")) == (what, repeat, zone) and not i.get("paused")
-                   and any(schedules.same(i["at"], schedules.stamp(schedules.instant(at, zone)), zone) for at in (when, start))
-                   for i in schedules.upcoming()):
-            schedules.add(start, what, repeat, zone)
+        existing = next((i for i in schedules.upcoming() if not i.get("paused")
+                         and (i["what"], i.get("repeat", ""), i.get("zone", "")) == (what, repeat, zone)
+                         and any(schedules.same(i["at"], schedules.stamp(schedules.instant(at, zone)), zone)
+                                 for at in (when, start))), None)
+        if existing is None or repeat and schedules.asks_work(existing):
+            from core import chatgpt_authorization as auth
+            asked = auth.asked_under(auth.capture(auth.Purpose.TURN, attended=True))
+            if existing is None:
+                schedules.add(start, what, repeat, zone, asked_under=asked)
+            elif asked:
+                schedules.renew(existing["id"], asked)
     if "remove" in want and not schedules.cancel(str(want["remove"])):
         return no("That one is already gone.")
     if "pause" in want and not schedules.pause(str(want["pause"].get("id", "")), bool(want["pause"].get("paused"))):

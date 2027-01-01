@@ -687,7 +687,8 @@ export function Character({
       <div className="vs-feelings-title" id="feelings">
         <span className="vs-kv">
           <span className="vs-h3">Feelings</span>
-          <span className="vs-hint">
+          {/* (off: the line goes and its room stays, so the switch does not move under the pointer) */}
+          <span className="vs-hint" style={c.on ? undefined : { visibility: 'hidden' }}>
             Drag the color for the feeling right now, the dashed line for its usual level.
           </span>
         </span>

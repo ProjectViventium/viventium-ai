@@ -57,11 +57,15 @@ html[data-viv-phone] .vx-typing textarea {
 .vx-typing[data-recording] > :is(textarea, button:not(.vx-record)) {
   display: none;
 }
+/* The hint and camera clear the whole box, including an earlier unsent note. */
+.vx-typing[data-recording] {
+  position: static;
+}
 /* The sliding phone transcript has its own stacking level. Keep controls above it. */
-html[data-viv-inline] .vx-compose-wrap:has(.vx-hands-free, .vx-recording video) {
+html[data-viv-inline] .vx-compose-wrap:has(.vx-hands-free, .vx-slide, .vx-recording video) {
   z-index: 2;
 }
-.vx-chat .vx-composer :has(> .vx-draft :is(.vx-hands-free, .vx-recording video)) {
+.vx-chat .vx-composer :has(> .vx-draft :is(.vx-hands-free, .vx-slide, .vx-recording video)) {
   overflow: visible;
 }
 .vx-typing:has([aria-expanded='true']) .vx-hands-free {
@@ -180,26 +184,83 @@ html[data-viv-inline] .vx-compose-wrap:has(.vx-hands-free, .vx-recording video) 
     box-shadow 80ms;
 }
 .vx-slide {
-  margin-inline: auto;
+  position: absolute;
+  bottom: calc(100% + 8px);
+  right: 5px;
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  height: 34px;
+  padding-inline: 13px;
+  border-radius: 18px;
+  background: var(--chat-glass);
+  backdrop-filter: blur(18px);
+  box-shadow: 0 4px 16px -6px var(--chat-shadow);
   font-size: 13px;
+  font-weight: 500;
+  pointer-events: none;
+}
+.vx-slide span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.vx-recording > svg {
+  margin-right: 4px;
+}
+@media (max-width: 640px) {
+  .vx-compose-wrap:has(.vx-slide) .vx-mind {
+    max-width: calc(100% - 174px);
+    margin-left: 0;
+  }
+}
+.vx-take {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin: 5px 11px -8px 15px;
+  font-size: 13px;
+  line-height: 1.35;
   color: var(--chat-soft);
+}
+.vx-take button {
+  flex: none;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 8px;
+  color: var(--chat-ink);
+  font-weight: 500;
+}
+.vx-take button + button {
+  margin-left: 0;
+}
+.vx-take button.vx-retry {
+  margin-left: auto;
+  padding-inline: 13px;
+  background: var(--chat-hover) padding-box;
+  border-block: 6px solid transparent;
+  border-radius: 22px;
 }
 @media (max-width: 420px) {
   .vx-recording {
     gap: 6px;
     font-size: 14px;
   }
-  .vx-slide {
+  .vx-take {
+    margin-top: 6px;
     font-size: 12px;
+    gap: 2px;
+  }
+  .vx-take button {
+    padding-inline: 5px;
   }
 }
 @media (max-width: 365px) {
+  .vx-take button.vx-retry {
+    padding-inline: 6px;
+  }
   .vx-typing textarea::placeholder {
     font-size: 14px;
-  }
-  .vx-slide {
-    max-width: 60px;
-    text-align: center;
   }
 }
 
@@ -358,7 +419,6 @@ html[data-viv-inline] .vx-compose-wrap:has(.vx-hands-free, .vx-recording video) 
 .vx-edited {
   font-size: 12px;
   color: var(--chat-soft);
-  margin-inline-start: 0.6em;
 }
 @media (hover: hover) {
   [data-slot='message']:not(:hover) .vx-edit:not([data-latest], :focus-visible) {
@@ -477,7 +537,8 @@ html[data-viv-phone] .vx-note[data-kind='voice'] {
   > :is(p, .vx-caption) {
   font-size: 16px;
   background: var(--chat-sent);
-  border-radius: 19px 19px 6px 19px;
+  box-shadow: var(--sent-shadow, none);
+  border-radius: var(--sent-corners, 19px 19px 6px 19px);
   padding: 8px 15px;
   line-height: 1.38;
 }
@@ -794,8 +855,24 @@ html[data-box-glass] .vx-voice[data-voice-glass] {
   width: 0;
   min-width: 0;
   flex: 1;
-  max-width: 164px;
   height: 39px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .vx-trace {
+    animation: vx-unfold 180ms cubic-bezier(0.22, 0.78, 0.25, 1);
+  }
+  @keyframes vx-unfold {
+    from {
+      clip-path: inset(0 0 0 100%);
+    }
+    to {
+      clip-path: inset(0);
+    }
+  }
+  .vx-slide {
+    transform-origin: bottom right;
+    animation: vx-change 180ms ease-out;
+  }
 }
 .vx-note[data-kind='video'] {
   position: relative;
@@ -1046,6 +1123,19 @@ html[data-box-glass] .vx-voice[data-voice-glass] {
 .vx-actions :is(button, a):is(:hover, :focus-visible) {
   background: var(--chat-hover);
 }
+.vx-press-time,
+.vx-typing > .vx-record[data-press]:has(.vx-press-time) svg {
+  display: none;
+}
+.vx-typing > .vx-record[data-press] .vx-press-time {
+  display: inline;
+  font-size: 12px;
+  font-weight: 600;
+}
+.vx-typing > .vx-record[data-press] {
+  transition-duration: 0ms;
+}
+.vx-typing > .vx-record[data-press],
 .vx-typing[data-recording] > .vx-record,
 .vx-choices button[aria-pressed='true'] {
   background: var(--chat-ink);
@@ -1059,6 +1149,11 @@ html[data-box-glass] .vx-voice[data-voice-glass] {
   .vx-rec-dot {
     transform: none;
     box-shadow: none;
+  }
+  .vx-typing > .vx-record,
+  .vx-typing > .vx-record svg {
+    animation: none;
+    transition: none;
   }
   .vx-trace {
     visibility: hidden;

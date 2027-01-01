@@ -23,6 +23,7 @@ export function asSent(line: Unsent, me: LocalParticipant): ReceivedMessage {
     from: me,
     attributes: {
       'viv.turn': line.key,
+      ...(!line.later && !line.beside && { 'viv.sentAt': String(line.at) }),
       ...(line.note && { 'viv.note': line.note }),
       [working ? (line.stopped ? 'viv.stopped' : 'viv.working') : 'viv.unsent']: '1',
       ...(line.later && { 'viv.later': '1' }), // (she is not at it, and nothing she says now is about it)
@@ -53,7 +54,8 @@ export function confirmed(
 /** What each line that waits stands behind now: the last message, and one of theirs behind the other. */
 export function standing(behind: Map<string, string>, last: string | undefined, unsent: Unsent[]) {
   if (!last) return;
-  for (const { key } of unsent) {
+  for (const { key, note } of unsent) {
+    if (note) continue; // Its own time survives a later delivery and a reload.
     behind.delete(key); // (inPlace goes by the order they were set in: the one that goes first, first)
     behind.set(key, last);
     last = key;
@@ -118,7 +120,7 @@ export function chatMessages(
       timestamp: at,
       message: '',
       from: me,
-      attributes: { 'viv.elsewhere': '1' },
+      attributes: { 'viv.elsewhere': '1', 'viv.noteAt': String(at) },
       noteError: `${note === 'video' ? 'Video' : 'Voice'} note kept. ${failed ? 'Tap Retry' : 'It sends'} once you are back on the connection you recorded it on.`,
     }));
   // (a note kept for another Mac belongs to that conversation: here it is named beside the box alone)

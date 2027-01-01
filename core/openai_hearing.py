@@ -32,7 +32,11 @@ async def recording(key: str, sound: bytes, language: str, words: list[str]) -> 
             return await ears.recognize(frame, conn_options=APIConnectOptions(max_retry=0, timeout=WAIT))
     except APIStatusError as e:  # (no credit comes with the status of "too often", and says so in its code alone)
         empty = "insufficient_quota" in accounts.codes(e.body)
-        raise APIStatusError("OpenAI did not take this recording", status_code=402 if empty else e.status_code) from None
+        from core import facts
+        facts.http_error(e)
+        error = APIStatusError("OpenAI did not take this recording", status_code=402 if empty else e.status_code)
+        error.native_report = e.native_report
+        raise error from None
 
 
 BY_KEY = Engine(recording=recording)

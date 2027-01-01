@@ -11,10 +11,14 @@ const STANDS = 10_000;
 export const LINES: Record<string, string> = {
   late: 'Still working out what you said. You can also type.',
   lost: 'That did not come through. Please type it, or say it again.',
+  none: 'No sound is coming from your microphone. Check that it is on, or type.', // (hooks/use-said.ts)
 };
 /** The same where Talk is off by then: nobody would hear them say it. */
 export const LOST_DARK =
   'That did not come through. Please type it, or press Talk and say it again.';
+/** While LiveKit makes the line again: nothing said then is kept, and what is typed waits (lib/outbox.ts). */
+export const LINE_GONE =
+  "Viventium AI is reconnecting and can't hear you right now. Type it, or say it again in a moment.";
 
 export function watchHearing(
   room: Room,

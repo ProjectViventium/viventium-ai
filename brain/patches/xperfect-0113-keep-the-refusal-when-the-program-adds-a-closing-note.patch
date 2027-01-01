@@ -1,0 +1,43 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/api.py b/runtime_phase1/src/workers_projects_runtime/api.py
+--- a/runtime_phase1/src/workers_projects_runtime/api.py
++++ b/runtime_phase1/src/workers_projects_runtime/api.py
+@@ -1559,13 +1559,17 @@
+             subtitle="Worker terminal",
+         )
+
+-    def _read_tail(path: Path | None, max_bytes: int = 16000) -> str:
++    def _read_tail(path: Path | None, max_bytes: int = 16000, *, whole_lines: bool = False) -> str:
+         if path is None or not path.exists():
+             return ""
+         with path.open("rb") as handle:
+             handle.seek(0, 2)
+             size = handle.tell()
+             handle.seek(max(size - max_bytes, 0))
++            if whole_lines and size > max_bytes:
++                # Include the preceding newline so an exact boundary keeps its first record.
++                handle.seek(-1, 1)
++                handle.readline(max_bytes + 1)
+             return _redact_text(handle.read().decode("utf-8", errors="replace"))
+
+     def _profile_runtime_label(worker: dict) -> str:
+@@ -6287,10 +6291,18 @@
+                 if not claim:
+                     return None
+                 path = claim[0]
+-            event = json.loads(_read_tail(path, 65536).rstrip().rsplit("\n", 1)[-1])
++            for line in reversed(_read_tail(path, 65536, whole_lines=True).split("\n")):
++                try:
++                    event = json.loads(line)
++                except (ValueError, RecursionError):
++                    continue
++                if isinstance(event, dict) and event.get("type") == "result":
++                    break
++            else:
++                return None
+             if claim and runtime._attempt_transcript(*ids) != claim:
+                 return None
+-            if (event.get("type") == "result" and event.get("is_error") is True
++            if (event.get("is_error") is True
+                     and str(event.get("api_error_status")) == str(run.failure_status_code)):
+                 fields = ("is_error", "api_error_status", "api_error_type", "error", "result", "message", "code",
+                           "request_id", "usage", "claude_code_version", "rateLimitTier", "subscriptionType", "planType")

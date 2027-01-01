@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AudioPresets,
   DefaultReconnectPolicy,
   DisconnectReason,
   ParticipantEvent,
@@ -198,7 +199,12 @@ export function App({
           ...ONE_CHANNEL,
           ...(input && input !== 'default' && { deviceId: { exact: input } }),
         },
-        publishDefaults: { stopMicTrackOnMute: true, ...EARLY },
+        // Keep quieter speech sounds over a fan on the local microphone.
+        publishDefaults: {
+          stopMicTrackOnMute: true,
+          ...EARLY,
+          ...(!nativePair() && { audioPreset: AudioPresets.musicHighQuality }),
+        },
         ...(nativePair() && {
           reconnectPolicy: new PairedReconnectPolicy(new DefaultReconnectPolicy()),
         }),
@@ -268,6 +274,7 @@ export function App({
   // A native call keeps the page's room even when WebKit sleeps. Never start a
   // second room alongside that leg. Swift owns route changes and any deferred retry.
   const [onCall, setOnCall] = useState(false);
+  const [holdingRoom, setHoldingRoom] = useState(false);
   const away = useAway(); // (closed on this Mac, kept behind its window)
   const wasAway = useRef(away);
   const [sent, setSent] = useState(false); // (a line they sent waits for her)
@@ -284,7 +291,12 @@ export function App({
   }, [away, connectionState, end, forget]);
   useEffect(() => {
     if (!nativePair()) return;
-    const read = () => setOnCall(window.vivCallActive === true);
+    const read = () => {
+      // The call keeps the mic while it lets a disconnected page rejoin on its own.
+      const held = window.vivCallActive === true;
+      setHoldingRoom(held);
+      setOnCall(held || document.documentElement.hasAttribute('data-viv-phone-call'));
+    };
     read();
     window.addEventListener('vivCallActive', read);
     return () => window.removeEventListener('vivCallActive', read);
@@ -295,11 +307,15 @@ export function App({
       gaveUp.current = false;
       nativePair()?.postMessage('joined');
     }
-    // (cut off while a call on the phone goes on: the app shows what this page misses. A resumed line loses nothing.)
-    else if (
-      window.vivCallActive &&
-      (connectionState === 'reconnecting' || connectionState === 'disconnected')
-    )
+    if (!window.vivCallActive) return;
+    // A brief signalling resume loses no words. Only report a sustained break.
+    if (connectionState === 'signalReconnecting') {
+      const timer = window.setTimeout(() => {
+        if (window.vivCallActive) nativePair()?.postMessage('apart');
+      }, 1000);
+      return () => window.clearTimeout(timer);
+    }
+    if (connectionState === 'reconnecting' || connectionState === 'disconnected')
       nativePair()?.postMessage('apart');
   }, [connectionState]);
   useEffect(() => {
@@ -388,7 +404,7 @@ export function App({
       return;
     }
     const bridge = nativePair();
-    if (bridge && (onCall || window.vivCallActive)) return;
+    if (bridge && (holdingRoom || window.vivCallActive)) return;
     // Behind its closed window it asks for no room until it is opened again, but for a line they sent: that goes to her.
     const rests = away && !sent;
     const opened = wasAway.current && !away;
@@ -563,7 +579,7 @@ export function App({
       joining.current = null;
       setChecking(false);
     });
-  }, [connectionState, round, start, end, room, onCall, away, sent, forget, visits]);
+  }, [connectionState, round, start, end, room, holdingRoom, away, sent, forget, visits]);
 
   function retry() {
     if (joining.current || connectionState !== 'disconnected') return;

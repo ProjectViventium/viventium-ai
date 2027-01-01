@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import select
+import sys
 import time
 from pathlib import Path
 
@@ -46,7 +47,8 @@ WHOLE_KEPT = 2 * 86400     # a whole-text file no carried message names is remov
 def append(role: str, text: str, channel: str, call_id: str = "", files: list[dict] | None = None,
            heard: bool = False, item: str = "", file_offer: str = "", once: bool = False, at: float | None = None,
            notice: bool = False, opener: bool = False, own: list[str] | None = None, note: dict | None = None,
-           reply: str = "", meant: list[dict] | None = None, beside: str = "") -> int:
+           reply: str = "", meant: list[dict] | None = None, beside: str = "", sent_ms: int | None = None, since: str = "",
+           answer_to: str = "") -> int:
     """One message into the log. Her replies are kept exactly as she wrote them, their outer spaces and line breaks too
     (literal text); his words and Worker results as they came, trimmed at their ends. The log is
     only ever appended to, so the row a message lands on is its one identity for her memory (every
@@ -59,15 +61,25 @@ def append(role: str, text: str, channel: str, call_id: str = "", files: list[di
     opener: her line written on their return, the next call's hello until said or answered (brain/greeting.py shown).
     own: for a message that also holds words they passed on (forwarded, quoted): the pieces of it they said themself,
     [] for none; the rest is content, never their order (core/life.own_now). None: all of it is theirs.
-    meant: the older files of theirs it answers to, each with the row it came in: not sent with it, so never in files."""
+    meant: the older files of theirs it answers to, each with the row it came in: not sent with it, so never in files.
+    since: the line of a recording that other words of theirs passed while it was heard (they sent it before those): a
+    fact beside their words, read back with them on every channel, never one of them."""
     if not text or not text.strip() or role not in ("user", "assistant", "worker"):
         return 0
+    # A streamed reply already names its speech. LiveKit assigns other answers independent item ids.
+    if role == "assistant" and not reply and not answer_to and (current := getattr(sys.modules.get("brain.queen"), "_speech_now", None)):
+        speech = current()
+        if getattr(speech, "_forgetting", False):
+            answer_to = speech.id
     line = (json.dumps({"t": time.time() if at is None else at, "role": role, "text": text if role == "assistant" else text.strip(),
                         # (exact: a rounded time could fall before a channel's last look and never reach it)
                         "channel": channel, "call_id": call_id,
                         **({"files": files} if files else {}), **({"meant": meant} if meant else {}), **({"heard": True} if heard else {}),
+                        **({"sent_ms": sent_ms} if type(sent_ms) is int and role == "user" and channel == "typed" else {}),
                         **({"note": note} if note else {}),  # (a recording in this row, never a file offer)
+                        **({"since": since} if since else {}),
                         **({"reply": reply} if reply else {}),  # (the streamed answer, before LiveKit assigned the item)
+                        **({"answer_to": answer_to} if answer_to else {}),
                         **({"item": item} if item else {}), **({"beside": beside} if beside else {}),
                         **({"file_offer": file_offer} if file_offer else {}),
                         **({"notice": True} if notice else {}), **({"opener": True} if opener else {}),
@@ -173,12 +185,16 @@ def _rows_in() -> tuple[int, bool]:
     return _COUNTED["count"], not tail or tail.endswith(b"\n")
 
 
+def whole_path(text: str) -> Path:
+    return STATE / "whole" / (hashlib.sha256(text.encode()).hexdigest()[:24] + ".txt")
+
+
 def whole(text: str):
     """A file that holds exactly `text` (made once, his alone: core/state.private_file; its name comes from the text):
     the exact reference for words that are carried somewhere only in part."""
     from core.state import private_dir, private_file
-    folder = private_dir(STATE / "whole")  # (beside the log, wherever a test puts it)
-    path = folder / (hashlib.sha256(text.encode()).hexdigest()[:24] + ".txt")
+    path = whole_path(text)
+    private_dir(path.parent)
     try:
         same = path.read_text() == text
     except OSError:

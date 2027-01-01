@@ -109,6 +109,7 @@ def private_host(value):
 APPROVED_ADDRESSES = {
     "call/ui/fonts/CommitMono-OFL.txt": {b"eigi0088" b"@gmail.com"},  # copyright notice
     "brain/night.py": {b"night" b"@viventium.invalid"},  # synthetic record source
+    "tools/menubar/main.swift": {b"uBlock0" b"@raymondhill.net"},  # the public id of a browser extension, not an address
     "brain/patches/xperfect-0058-a-failure-reason-keeps-no-e-mail-address-id-or-token.patch":
         {b"pat.quill" b"@example.invalid"},  # the made-up address its own test redacts
     "brain/patches/xperfect-0064-what-the-programs-offer.patch":
@@ -548,7 +549,7 @@ def export(destination, *, payload):
                 if not private_relay_kept(payload, source.read_bytes()):
                     continue
             elif target.suffix not in TEXT_SUFFIXES and not BINARY.fullmatch(name) and name not in ROOT_FILES | COMMUNITY | WORKER_TOOLS | SOUL_MODULES | IPHONE_PROJECT | {
-                "profiles/resources.tsv", "call/ui/app/api/token/settings/reason.js", "call/ui/lib/mac-key.js", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
+                "profiles/resources.tsv", "call/ui/app/api/token/settings/reason.js", "call/ui/lib/mac-key.js", "call/ui/lib/wav.js", "call/ui/LICENSE", "call/ui/.prettierignore", "call/ui/.prettierrc", "call/ui/.gitignore", "call/ui/.npmrc", "call/ui/.env.example", "speech/tts/.python-version", "tools/media/make", "tools/desktop/hold"
             }:
                 raise SystemExit(f"Unreviewed file type: {name}")
             contents = source.read_bytes()
@@ -573,6 +574,10 @@ def export(destination, *, payload):
         if not archive_pin.is_file() or not re.fullmatch(rf"{pin} [0-9a-f]{{64}}\n", archive_pin.read_text()):
             raise SystemExit("The xPerfect archive checksum must match the selected commit.")
         (tree / "brain/xperfect.pin").write_text(pin + "\n")
+        # Check the exact staged patch series before the app can replace a working copy.
+        sys.path.insert(0, str(ROOT))
+        from core.downloads import xperfect_proof
+        xperfect_proof(tree, pin)
         if payload:
             ship_page(tree)
         scan(tree)

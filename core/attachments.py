@@ -70,7 +70,8 @@ SHEETS = 6  # at most, of one paper without text: the photo they sent before it 
 # What of a file she has before her:
 OPEN = {"picture": "its picture", "seen": "its picture", "pages": "pictures of its pages",
         "part": "pictures of its first pages", "text": "its text", "start": "the beginning of its text"}
-KEEP_TURNS = 6  # a reply carries the pictures and file texts from at most this many recent user messages...
+KEEP_TURNS = 6  # a reply carries the pictures and file texts of this many recent user messages...
+KEEP_TEXT = 25_000  # ...of older ones the newest texts that fit in this many characters (two long documents, or many small)...
 KEEP_MESSAGES = 4  # ...at most this many of them with pictures...
 KEEP_PICTURES = 8  # ...and at most this many pictures; older ones keep their line (what, where), not the content
 TOPIC = "lk.chat"  # LiveKit's chat: a message's text stream names its attachments, which come as byte streams here
@@ -1163,12 +1164,26 @@ def record_text(item) -> str:
     return "\n".join(filter(None, [words, missed]))
 
 
-def settle(chat_ctx, keep_turns: int = KEEP_TURNS, keep_messages: int = KEEP_MESSAGES, keep_pictures: int = KEEP_PICTURES) -> None:
-    """Keep one reply's context light: the pictures and file texts of his last `keep_turns` messages only, the pictures
-    from at most `keep_messages` of them and `keep_pictures` in all; an older message keeps his words and each file's
-    neutral line. Changes only this context (a reply's own copy), never the messages it shares with her lasting one."""
+def text_of(item) -> int:
+    """How many characters of its files' texts a message carries (a video's lines are not one: they go with its pictures);
+    0 for anything in a conversation that is no message with a file."""
+    fold = set((getattr(item, "extra", None) or {}).get("fold") or [])
+    return sum(len(c) for c in item.content if isinstance(c, str) and c in fold and not _frame(c)) if fold else 0
+
+
+def _frame(part: str) -> bool:
+    return part.startswith("(picture") and "attached:" in part
+
+
+def settle(chat_ctx, keep_turns: int = KEEP_TURNS, keep_messages: int = KEEP_MESSAGES, keep_pictures: int = KEEP_PICTURES,
+           keep_text: int = KEEP_TEXT) -> None:
+    """Keep one reply's context light: the pictures and file texts of his last `keep_turns` messages, the pictures
+    from at most `keep_messages` of them and `keep_pictures` in all, and behind them the newest file texts that fit in
+    `keep_text` characters (one that has left never comes back as the talk goes on: what stands before her stays the same); an
+    older message keeps his words and each file's neutral line. Changes only this context (a reply's own copy), never the
+    messages it shares with her lasting one."""
     from livekit.agents.llm import ImageContent
-    turns = messages = images = 0
+    turns = messages = images = older = 0
     for i in range(len(chat_ctx.items) - 1, -1, -1):
         item = chat_ctx.items[i]
         if item.type != "message" or item.role != "user":
@@ -1182,34 +1197,48 @@ def settle(chat_ctx, keep_turns: int = KEEP_TURNS, keep_messages: int = KEEP_MES
             messages, images = messages + 1, images + count
         if keep_all or not (count or fold):
             continue
-        texts_too = turns > keep_turns
+        older += text_of(item) if turns > keep_turns else 0
+        texts_too = older > keep_text
         kept = [plain.get(c, c) if isinstance(c, str) else c for c in item.content if not isinstance(c, ImageContent)
-                and not (isinstance(c, str) and c in fold and (texts_too or c.startswith("(picture") and "attached:" in c))]
-        chat_ctx.items[i] = item.model_copy(update={"content": kept or [""]})
+                and not (isinstance(c, str) and c in fold and (texts_too or _frame(c)))]
+        if kept != item.content:
+            chat_ctx.items[i] = item.model_copy(update={"content": kept or [""]})
 
 
-async def reopened(chat_ctx) -> dict[str, tuple]:
+async def reopened(chat_ctx, older: bool = False) -> dict[str, tuple]:
     """Their last few messages with the files open again, behind a new start of hers: what came back from the record is the
     words and each file's neutral line. Made by message() from the kept files, as the first time, for as many messages as settle()
     leaves open; one that is gone since says so in its line. A recording or a video keeps its neutral line: it would have to be
-    heard anew at every start. {item id: (the message as it stands, the message with its files open)}; nothing is changed here."""
-    made, turns, see = {}, 0, None
+    heard anew at every start. `older`: the messages behind those instead, where the texts of their papers alone come back until
+    KEEP_TEXT is full, what lies behind that is not read, and any other file keeps its line. {item id: (the message as it stands,
+    the message with its files open)}; nothing is changed here."""
+    made, turns, full, see = {}, 0, 0, None
+    lines_only = ("audio/", "video/", *(("image/", "application/octet-stream") if older else ()))
     for item in reversed(chat_ctx.items):
         if item.type != "message" or item.role != "user":
             continue
         turns += 1
-        if turns > KEEP_TURNS:
+        if older and turns <= KEEP_TURNS:
+            continue
+        if not older and turns > KEEP_TURNS:
             break
         extra = getattr(item, "extra", None) or {}
         files = [ref for ref in extra.get("files") or [] if ref.get("path")]
-        heard = [ref for ref in files if str(ref.get("type", "")).startswith(("audio/", "video/"))]
+        heard = [ref for ref in files if str(ref.get("type", "")).startswith(lines_only)]
+        if older and (full := full + text_of(item)) > KEEP_TEXT:
+            break
         if extra.get("of") or len(heard) == len(files):  # (open already, or nothing to open)
             continue
         if see is None:
             see = await asyncio.to_thread(sees)
         words = (item.text_content or "").removesuffix("\n".join(lines(files))).rstrip("\n")  # (all that stands there, whoever's
         # words they are: extra["said"] goes on saying which are theirs)
-        now = await message([words, *(ref for ref in files if ref not in heard)], see=see)
+        now = await message([words, *(ref for ref in files if ref not in heard)], see=see and not older)
+        if older:
+            if not (size := text_of(now)):  # (nothing of it can be read here: its line stands there as it is)
+                continue
+            if (full := full + size) > KEEP_TEXT:
+                break
         made[item.id] = item, item.model_copy(update={"content": [*now.content, *lines(heard)], "extra": {
             **extra, **{k: now.extra[k] for k in ("fold", "plain", "of") if k in now.extra}}})
     return made
@@ -1371,6 +1400,27 @@ class Inbox:
         """A message of theirs is on its way here, its files too, or being taken."""
         return self._next < self._places
 
+    def late(self, lines) -> None:
+        """The lines the app's end left without an answer, once `lines` gives them: each takes its place then, as if it had
+        just come in. What is typed meanwhile waits for none of them."""
+        async def taken() -> None:
+            for words in await lines():
+                place, self._places = self._places, self._places + 1
+                self.came = words.created_at = time.time()
+                async with self._turn:
+                    await self._turn.wait_for(lambda place=place: self._next == place)
+                try:
+                    await self.on_message(words, self.owner() or "")
+                except Exception:  # noqa: BLE001 (the next one has its answer all the same)
+                    logging.getLogger(__name__).warning("a message left without its answer was not taken up", exc_info=True)
+                finally:
+                    async with self._turn:
+                        self._next += 1
+                        self._turn.notify_all()
+        task = asyncio.get_running_loop().create_task(taken())
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
     def _message_opened(self, reader, identity: str) -> None:
         place, began = self._places, time.time()  # (original order and time: when the message began to arrive)
         self._places += 1
@@ -1524,13 +1574,23 @@ class Inbox:
             await self._deliver(reader, identity, place, began, claims)
 
     async def _deliver(self, reader, identity: str, place: int, began: float, claims) -> None:
+        arrived_ms = int(began * 1000)  # before any wait to read a file
         words, item, at_work = None, line_id(reader.info), None
         attrs = getattr(reader.info, "attributes", None) or {}
         turn = attrs.get("viv.beside", "")
         marks = ("viv.note", "viv.gif", "viv.gifs")
         capture = tuple(attrs.get(key) for key in marks) if any(key in attrs for key in marks) else None
         try:
-            personal = not capture or (item and not turn and self.linked_page and self.linked_page(identity))
+            personal = not capture
+            if item and not turn and self.linked_page:
+                # Returning text already has a signed owner. Wait only for a new sender or a returning recording.
+                owner = self.owner()
+                if identity not in self.room.remote_participants and (identity == owner if capture else not owner):
+                    from livekit.agents.utils import wait_for_participant
+                    with contextlib.suppress(TimeoutError, RuntimeError):
+                        async with asyncio.timeout(min(self.wait, 5)):
+                            await wait_for_participant(self.room, identity=identity)
+                personal = not capture or self.linked_page(identity)
             if personal and self._allowed(identity) and not (item and await self._again(item, identity, reader, capture, claims)):
                 text = await reader.read_all()
                 files = await self.take(list(getattr(reader.info, "attachments", None) or []), identity)
@@ -1579,14 +1639,27 @@ class Inbox:
                     stored = words.extra.get("files") if heard else files and all(map(kept, files))
                     if not stored:
                         raise ValueError("Recording not stored")
+                    # Display order only. A delayed upload must never backdate her
+                    # record or change which answer is current.
+                    stamp = attrs.get("viv.noteAt")
+                    if heard and isinstance(stamp, str) and len(stamp) <= 13 and stamp.isdecimal():
+                        if 0 < int(stamp) <= int(began * 1000):
+                            words.extra["note"]["at"] = int(stamp)
+                # Allow an offline message to take its place in the display.
+                # Subtract a duration from this host's time, never trust a phone clock.
+                age = attrs.get("viv.ageMs")
+                if (item and not turn and isinstance(age, str) and len(age) <= 13 and age.isdecimal()
+                        and int(age) < arrived_ms and self.linked_page and self.linked_page(identity)):
+                    words.extra["sent_ms"] = arrived_ms - int(age)
                 if turn in self.still_come and not sent:  # (she is saying that it still comes: it cuts none of that off)
                     await self._behind_her(place)
                 self.still_come.discard(turn)
                 words.created_at = began
                 if sent:
-                    words.content.append(f"(They sent this at {time.strftime('%H:%M', time.localtime(sent))}, before what they "
-                                         "said since. What they said since counts, also where it takes this back, but not "
-                                         "what they pressed Stop on.)")
+                    words.extra["since"] = (f"(They sent this at {time.strftime('%H:%M', time.localtime(sent))}, before what "
+                                            "they said since. What they said since counts, also where it takes this back, but "
+                                            "not what they pressed Stop on.)")
+                    words.content.append(words.extra["since"])
                 words.extra["stream"] = reader.info.stream_id
                 if item:
                     words.id = item
@@ -1880,6 +1953,22 @@ def result_offers(outcomes, *, visible: bool = False, channels: tuple[str, ...] 
     """The file offers recorded for these Worker outcomes, keyed by the hash of the offered bytes."""
     return {ref["sha256"]: ref for row, ref in _offers(visible)
             if ref.get("worker_result") in outcomes and (not channels or row.get("channel") in channels)}
+
+
+def page_offers(job: str, version, refs: dict, shown: dict) -> dict:
+    """Reuse a confirmed earlier link only while it still opens the published bytes."""
+    outcomes = [[job, v] for v in {version, *shown.values()}]
+    recorded = result_offers(outcomes, channels=("call", "typed"))
+    offers = {}
+    for digest, candidates in refs.items():
+        ref = recorded.get(digest)
+        if ref in candidates:
+            offers[digest] = ref
+        elif ref and digest in shown and ref["worker_result"] == [job, shown[digest]]:
+            with contextlib.suppress(OSError, ValueError):
+                worker_file(ref)
+                offers[digest] = ref
+    return offers
 
 
 FILE_MARK = "#viv-file-"  # (a link's target naming a file of hers: link(); the page's FileLink, Telegram)

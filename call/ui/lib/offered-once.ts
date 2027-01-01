@@ -181,17 +181,30 @@ export function amongst<T extends { timestamp?: number; attributes?: Record<stri
   lines: T[],
   beside: T[]
 ): T[] {
-  if (!beside.length) return lines;
-  const all = [...lines];
-  let from = 0;
-  for (const line of beside) {
-    const later = all.findIndex(
-      (one, n) =>
-        n >= from &&
-        (!!one.attributes?.['viv.later'] || (one.timestamp ?? 0) > (line.timestamp ?? 0))
-    );
-    from = later < 0 ? all.length : later;
-    all.splice(from++, 0, line);
+  // Both words and takes can wait offline. Live copies carry an elapsed time,
+  // so a phone ahead of this clock cannot push a message into the future.
+  const at = (line: T) => {
+    const a = line.attributes;
+    const time = line.timestamp || 0;
+    const sent = Number(a?.['viv.sentAt']);
+    if (Number.isSafeInteger(sent) && sent > 0) return sent;
+    const age = Number(a?.['viv.ageMs']);
+    if (Number.isSafeInteger(age) && age >= 0 && age < time) return time - age;
+    return Number(a?.['viv.noteAt']) || time;
+  };
+  const timed = (line: T) => {
+    const a = line.attributes;
+    return !!a && !a['viv.later'] && !!(a['viv.noteAt'] || a['viv.sentAt'] || a['viv.ageMs']);
+  };
+  if (!beside.length && !lines.some(timed)) return lines;
+  const insert = [...beside, ...lines.filter(timed)].sort((a, b) => at(a) - at(b));
+  const all: T[] = [];
+  let next = 0;
+  for (const line of lines) {
+    if (timed(line)) continue;
+    while (next < insert.length && (line.attributes?.['viv.later'] || at(insert[next]) < at(line)))
+      all.push(insert[next++]);
+    all.push(line);
   }
-  return all;
+  return all.concat(insert.slice(next));
 }

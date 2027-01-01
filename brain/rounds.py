@@ -63,6 +63,7 @@ from dataclasses import dataclass, field, replace
 
 from core import chatgpt_authorization as plan_auth
 from core import offered, state
+from core.offloop import OrderedIO, beside
 from settings import catalog, models
 from settings import subconscious as page
 
@@ -1493,6 +1494,7 @@ def last_runs() -> dict:
         return {}
 
 
+@beside(OrderedIO())
 def _remember(key: str, fields: dict) -> None:
     from core.state import optional_write_failed, private_file
     path = runs_file()
@@ -1651,6 +1653,9 @@ class Subconscious:
                 gone = True
                 continue
             talk.append((role, words if word is None else word))
+            if word is not None and isinstance(ref, dict):
+                from core import life
+                ref = {**ref, "view": life.line_mark(word)}
             refs.append(ref)
             count += i >= start and role != RESULT
         if not gone and all(word is None for word in now):
@@ -1660,7 +1665,20 @@ class Subconscious:
 
     def stands(self, refs: list) -> bool:
         """Whether every row these were made from still stands (none they asked to forget since)."""
-        return not refs or "" not in self.current(list(refs))
+        if not refs:
+            return True
+        now = self.current(list(refs))
+        if "" in now:
+            return False
+        if any(word is not None for word in now):
+            from core import life
+            try:
+                gone = life.in_force().forgotten
+            except life.Unreadable:
+                return False
+            return not any(ref and word and ref.get("row") in gone and ref.get("view") != life.line_mark(word)
+                           for ref, word in zip(refs, now))
+        return True
 
     def kept(self, thoughts: list | tuple) -> list[Thought]:
         """Her thoughts, without any made from what they asked to forget since it was thought."""

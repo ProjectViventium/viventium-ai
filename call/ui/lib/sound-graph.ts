@@ -106,7 +106,22 @@ export function quietOn(track: Track) {
       last = [];
       from = performance.now() + REST; // (the count tells of the microphone before for a moment longer)
     },
+    db: level.db,
     close: level.close,
+  };
+}
+
+/** Told of each piece of a microphone's sound how loud and how long it is: whether nothing comes from it any more. Exact silence
+ * alone does not say that, for some cut out whatever is no voice. One that let its room be heard for 8 s, without a gap, does
+ * not: silent for 3 s it is muted or off. -Infinity: nobody knows. */
+export function soundless() {
+  let room = 0;
+  let none = 0;
+  return (db: number, ms: number): boolean => {
+    if (db === -Infinity) none = 0;
+    else if (db > -100) [none, room] = [0, (none ? 0 : room) + (db < THEIRS ? ms : 0)];
+    else [none, room] = [none + ms, room < ROOM ? 0 : room];
+    return none > 3000 && room >= ROOM;
   };
 }
 

@@ -1,6 +1,7 @@
 """Ordered, disposable status and telemetry work; never conversation history or cleanup."""
 import asyncio
 import contextvars
+import functools
 import logging
 import queue
 import threading
@@ -70,3 +71,19 @@ class OrderedIO:
 
     async def drain(self):
         await self.run(lambda: None)
+
+
+def beside(io):
+    """For a small record no answer waits for: called on a loop, its write goes into this queue, so a disk that stands still
+    holds up nobody's talk. Called without a loop it is done at once."""
+    def its(function):
+        @functools.wraps(function)
+        def later(*args, **kwargs):
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                return function(*args, **kwargs)
+            io.submit(function, *args, **kwargs)
+        later.queue = io
+        return later
+    return its

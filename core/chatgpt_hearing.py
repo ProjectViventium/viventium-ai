@@ -48,7 +48,10 @@ async def recording(grant: str, sound: bytes, language: str, words: list[str]) -
             why = await _why(answer)
             if "page" in why:  # (never answered, never got round: somebody else hears, and the account is not blamed)
                 raise APIConnectionError("ChatGPT put a page in front of its hearing")
-            raise APIStatusError("ChatGPT did not take this recording", status_code=answer.status, body=why)
+            from core import facts
+            error = APIStatusError("ChatGPT did not take this recording", status_code=answer.status, body=why)
+            facts.http_error(error)
+            raise error
         try:
             text = (await answer.json(content_type=None))["text"]
         except (ValueError, KeyError, TypeError):

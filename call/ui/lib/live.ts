@@ -14,6 +14,7 @@ export type Live = {
   art?: string;
   palette?: boolean;
   accounts?: boolean;
+  answered?: boolean;
 };
 
 export const LOOK_AGAIN = 'viv:look'; // (presence.tsx looks again at once)
@@ -27,7 +28,7 @@ export function liveAsk(
     microphone: (on: boolean) => unknown;
     mode: (id: string, at?: number) => void;
     look: () => void;
-    accounts: () => void;
+    accounts: (answered: boolean) => void;
   }
 ): void {
   if (typeof said.ears === 'boolean') page.microphone(said.ears);
@@ -37,5 +38,5 @@ export function liveAsk(
     [said.presence, said.face, said.art].some((moved) => typeof moved === 'string')
   )
     page.look();
-  if (said.accounts === true) page.accounts();
+  if (said.accounts === true) page.accounts(said.answered === true);
 }

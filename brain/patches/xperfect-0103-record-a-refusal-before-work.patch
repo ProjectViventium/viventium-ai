@@ -1,0 +1,57 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/failure_classification.py b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+--- a/runtime_phase1/src/workers_projects_runtime/failure_classification.py
++++ b/runtime_phase1/src/workers_projects_runtime/failure_classification.py
+@@ -87,6 +87,36 @@
+     return any(_collect_structured_failure_evidence(text or "") for text in texts)
+
+
++def _refused_work(stdout: str) -> str:
++    """Only a complete first refusal can certify that no action ran. Keep no transcript."""
++    try:
++        events = [json.loads(line) for line in stdout.splitlines() if line.strip()]
++        if not events or not _is_provider_failure_record(events[-1]) or events[-1]["type"] != "result":
++            return "unknown"
++        action = False
++        for event in events[:-1]:
++            kind = event["type"]
++            if kind == "rate_limit_event" or kind == "system" and event.get("subtype") in ("init", "api_retry", "hook_started", "hook_response"):
++                continue
++            if kind in ("assistant", "user"):
++                blocks = event["message"]["content"]
++                if any(b["type"] == "tool_result" and not b.get("is_error") for b in blocks):
++                    return "receipt"
++                if any(b["type"] == "tool_use" for b in blocks):
++                    action = True
++                    continue
++                if kind == "assistant" and _safe_http_status(event.get("api_error_status")) and all(
++                    b["type"] == "text" for b in blocks
++                ):
++                    continue
++            return "unknown"
++    except (ValueError, TypeError, KeyError, AttributeError):
++        return "unknown"
++    if action:
++        return "action"
++    return "none" if events[-1].get("num_turns", 1) == 1 else "unknown"
++
++
+ def compact_provider_failure_diagnostic(
+     *,
+     stdout: str,
+@@ -95,6 +125,7 @@
+     exit_code: int | None,
+ ) -> str:
+     """Return a content-free provider fingerprint for durable operator evidence."""
++    transcript = stdout
+     stdout, stderr = _latest_native_attempt(stdout, stderr)
+     failure_class = str(classification.failure_class or "unknown").strip().lower()
+     if not re.fullmatch(r"[a-z0-9_]{1,64}", failure_class):
+@@ -153,6 +184,8 @@
+             reason = "provider_auth_rejected"
+
+     parts = [f"class={failure_class}"]
++    if failure_class == "provider_request_rejected" and reason != "spent":
++        parts.append(f"work={_refused_work(transcript)}")
+     if reason:
+         parts.append(f"reason={reason}")
+     if status is not None:

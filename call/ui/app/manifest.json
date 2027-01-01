@@ -1,0 +1,8 @@
+{
+  "name": "Viventium AI",
+  "start_url": "/",
+  "display": "standalone",
+  "icons": [
+    { "src": "/icon.png", "sizes": "96x96", "type": "image/png" }
+  ]
+}

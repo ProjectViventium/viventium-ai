@@ -1,0 +1,64 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -239,19 +239,18 @@
+     "native_input_expired", "model_configuration_required", "provider_auth_missing",
+     "provider_connected_account_reconnect_required", "provider_unauthorized",
+     # An account's own typed limits and refusal: the caller can move the conversation to another account.
+-    "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden",
++    "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden", "provider_response_failed",
+     # The program itself: not there or too old by its own answer, or it gave none at its start.
+     "runtime_dependency_missing", "runtime_not_answering",
+ })
+
+
+-def _forbidden(run: dict | None) -> bool:
+-    """A turn's run its provider refused for this account, by the provider's own typed status: a structured request
+-    rejection that kept the provider's 403 (a plan or project that will not serve it, as Claude Code's answer for a
+-    payment past due). A 400 stays the request's own failure. Never read from words."""
+-    return (bool(run) and run.get("failure_structured") == 1
+-            and run.get("failure_class") == "provider_request_rejected"
+-            and type(run.get("failure_status_code")) is int and run["failure_status_code"] == 403)
++def _rejection(run: dict | None) -> str:
++    """Keep a rejected request distinct from an account denial. Both can move an unplaced goal."""
++    if (run and run.get("failure_structured") == 1 and run.get("failure_class") == "provider_request_rejected"
++            and type(run.get("failure_status_code")) is int):
++        return {400: "provider_request_rejected", 403: "provider_forbidden"}.get(run["failure_status_code"], "")
++    return ""
+
+
+ _RETRYABLE_ADMISSION_CODES = frozenset({
+@@ -2139,8 +2138,8 @@
+                     if (run and run.get("failure_structured") == 1
+                             and run.get("failure_class") in _SAFE_FOREGROUND_FAILURE_CODES):
+                         blocker = run["failure_class"]
+-                    elif _forbidden(run):
+-                        blocker = "provider_forbidden"
++                    else:
++                        blocker = _rejection(run) or blocker
+                 with self.store._connect() as conn:
+                     conn.execute("UPDATE coordinator_turns SET blocker=? WHERE conversation_id=? AND turn_id=?", (blocker, conversation_id, turn["turn_id"]))
+                 if ended and not self._request_may_resume(record):
+diff --git a/runtime_phase1/tests/test_coordinator.py b/runtime_phase1/tests/test_coordinator.py
+--- a/runtime_phase1/tests/test_coordinator.py
++++ b/runtime_phase1/tests/test_coordinator.py
+@@ -443,6 +443,8 @@
+     (1, 'provider_quota_exhausted', 'provider_quota_exhausted'),
+     (1, 'provider_forbidden', 'provider_forbidden'),
+     (0, 'provider_forbidden', 'failed'),
++    (1, 'provider_response_failed', 'provider_response_failed'),
++    (0, 'provider_response_failed', 'failed'),
+     (1, 'unclassified', 'failed'),
+ ])
+ def test_foreground_failure_keeps_only_a_safe_typed_recovery_reason(
+@@ -520,7 +522,9 @@
+
+ @pytest.mark.parametrize('structured,status,expected', [
+     (1, 403, 'provider_forbidden'),  # (the provider's own 403: a plan that will not serve this account)
+-    (1, 400, 'failed'),  # (the request's own fault)
++    (1, 400, 'provider_request_rejected'),
++    (0, 400, 'failed'),
++    (1, 422, 'failed'),
+     (1, None, 'failed'),
+     (0, 403, 'failed'),  # (not the provider's own typed answer)
+ ])

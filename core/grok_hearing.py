@@ -14,10 +14,10 @@ import functools
 from types import SimpleNamespace
 
 import aiohttp
-from livekit.agents import APIStatusError
+from livekit.agents import APIConnectionError, APIStatusError, APITimeoutError, DEFAULT_API_CONNECT_OPTIONS
 from livekit.plugins.xai import stt as xai
 
-from core import accounts, grok_sign_in, plans
+from core import accounts, facts, grok_sign_in, plans
 from core.plan_hearing import Engine
 
 ADDRESS = "https://api.grok.com/v1/stt"  # (as xAI's page writes it; its own program asks the same of api.x.ai)
@@ -33,26 +33,32 @@ def _known(words: list[str]) -> list[str]:
     return [word[:50] for word in words[:100]]  # (as many, and as long, as xAI takes)
 
 
-async def _status(answer) -> int:
+async def _status(answer, by_key=False) -> int:
     """What xAI's refusal means: a plan with nothing left comes with the 403 of an account it refuses, and says so in its
     code alone (core/accounts.py CODE_STATUS)."""
+    body = None
     with contextlib.suppress(aiohttp.ClientError, TimeoutError, OSError):
         async with asyncio.timeout(1):
-            return accounts.status_meant(answer.status, SimpleNamespace(body=await answer.content.read(1 << 16)))
-    return answer.status
+            body = await answer.content.read(1 << 16)
+    status = accounts.status_meant(answer.status, SimpleNamespace(body=body))
+    code = next((c for c in accounts.codes(body) if c in accounts.KINDS), None)
+    facts.fact("refusal", step="hearing", who="xai" if by_key else "xai_plan", account="key" if by_key else "own",
+               http=answer.status, app=status if status != answer.status else None, code=code)
+    return status
 
 
 async def recording(token: str, sound: bytes, language: str, words: list[str], by_key: bool = False):
     form = aiohttp.FormData()
-    form.add_field("language", language)
-    form.add_field("format", "true")
+    if language:
+        form.add_field("language", language)
+        form.add_field("format", "true")
     for word in _known(words):
         form.add_field("keyterm", word)
     form.add_field("file", sound, filename="audio.wav", content_type="audio/wav")  # (last: xAI's page asks for it so)
     async with aiohttp.ClientSession() as session, session.post(address(by_key), data=form, headers=HEADERS(token),
                                                                 allow_redirects=False) as answer:
         if answer.status != 200:
-            raise APIStatusError("Grok did not take this recording", status_code=await _status(answer))
+            raise APIStatusError("Grok did not take this recording", status_code=await _status(answer, by_key))
         return xai._prerecorded_transcription_to_speech_event(await answer.json(), enable_diarization=False)
 
 
@@ -73,7 +79,7 @@ class _Session:
 
     async def _answered(self, _session, _context, done) -> None:
         if done.response.status >= 400:  # (aiohttp's own error for a line that is refused has the status, not the answer)
-            self._refused = await _status(done.response)
+            self._refused = await _status(done.response, self._to == address(True))
 
     @property
     def closed(self) -> bool:
@@ -83,6 +89,8 @@ class _Session:
         await self._real.close()
 
     async def ws_connect(self, _address, *, headers, **asked):
+        # LiveKit always puts a language in its query. An omitted field lets the service detect it.
+        asked["params"] = [(k, v) for k, v in asked["params"] if k != "language" or v]
         try:
             return await self._real.ws_connect(self._to, headers=self._headers, **asked)
         except aiohttp.WSServerHandshakeError as e:
@@ -123,6 +131,25 @@ JUDGE = {"smart_turn": 0.7, "smart_turn_timeout": 2500}
 def line(token: str, language: str, words: list[str], conn_options, by_key: bool = False) -> _Line:
     made = xai.STT(api_key=token, language=language, **JUDGE, **({"keyterm": _known(words)} if words else {}))
     return _Line(stt=made, opts=made._opts, conn_options=conn_options, api_key=token, http_session=_Session(token, address(by_key)))
+
+
+class Direct(xai.STT):
+    """A selected key uses the same unsteered requests, without adding a backup."""
+
+    def stream(self, *, language=None, conn_options=DEFAULT_API_CONNECT_OPTIONS):
+        return _Line(stt=self, opts=self._sanitize_options(language=language or self._opts.language),
+                     conn_options=conn_options, api_key=self._api_key, http_session=_Session(self._api_key, address(True)))
+
+    async def _recognize_impl(self, buffer, *, language, conn_options):
+        from livekit import rtc
+        try:
+            async with asyncio.timeout(conn_options.timeout):
+                return await recording(self._api_key, rtc.combine_audio_frames(buffer).to_wav_bytes(),
+                                       language or self._opts.language, [], by_key=True)
+        except TimeoutError:
+            raise APITimeoutError() from None
+        except aiohttp.ClientError:
+            raise APIConnectionError("Speech recognition is unavailable") from None
 
 
 ENGINE = Engine(recording=recording, line=line)

@@ -4,7 +4,6 @@ import { useEffect, useMemo, useRef } from 'react';
 import { useTheme } from 'next-themes';
 import { AnimatePresence, motion } from 'motion/react';
 import {
-  useAgent,
   useLocalParticipant,
   useRemoteParticipants,
   useSessionContext,
@@ -23,6 +22,7 @@ import { listenForMute } from '@/components/app/conversation-state';
 import { useEarlier, useStanding } from '@/components/app/earlier';
 import { useOfferedFiles } from '@/components/app/file-link';
 import { useLive } from '@/components/app/live';
+import { useRoomAgent } from '@/hooks/useAgentErrors';
 import { chatMessages } from '@/lib/chat-receipt';
 import { hisLines } from '@/lib/his-lines';
 import { endMenuVoice, menuVoice } from '@/lib/menu-voice';
@@ -80,7 +80,7 @@ export function ViewController({
     [heardHere, localParticipant]
   );
   const received = useStanding(filed, earlier, known, withdrawn);
-  const { outbox, unsent, edit, setEdit } = useConversationDraft();
+  const { outbox, unsent, edit, setEdit, inputRef } = useConversationDraft();
   useEffect(() => {
     if (!edit) return;
     const line = known.find((row) => row.id === edit.turn) as { edit?: string | null } | undefined;
@@ -108,13 +108,13 @@ export function ViewController({
     for (const key of saved) outbox.told(key, true);
   }, [outbox, saved]);
   const voiceAvailable = localParticipant.permissions?.canPublish !== false;
-  const agent = useAgent();
+  const agent = useRoomAgent();
   const { resolvedTheme } = useTheme();
   const { mode, setMode, modes, mind, hasSettings } = useCallMode();
   const chooseMode = useChooseMode(setMode); // (the top bar's Mode: lib/mode-tap.ts)
   useLive(setMode, mode); // (the menu bar's ears, Quiet and Listen, and eyes, through her agent: live.ts)
   useOfferedFiles(isConnected); // (which of her links name files she sent: file-link.tsx)
-  useSeen(); // (whether this page is in view, for her agent: call-mode.tsx)
+  useSeen(inputRef); // (whether this page is in view or in use, for her agent: call-mode.tsx)
   // One conversation: typing works at once; the microphone, or a tap on a mode in the top bar, makes it a call in the
   // same room. Her voice in this Mac's menu bar, in this conversation, is the same call (lib/menu-voice.ts).
   const others = useRemoteParticipants({ room });

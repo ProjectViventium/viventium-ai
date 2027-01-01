@@ -30,6 +30,7 @@ export default function SoulOptions({
   close: () => void;
 }) {
   const panel = useRef<HTMLDivElement>(null);
+  const place = useRef<DOMRect>(undefined);
   const [kept] = useState(() => recall<Settings>('settings'));
   const [word, setWord] = useState(() => mood(kept));
   useEffect(() => {
@@ -41,6 +42,15 @@ export default function SoulOptions({
       .catch(() => undefined);
     return () => asked.abort();
   }, [word, kept]);
+  // Her face goes to its other place; the menu stays, so the next press finds the size it was aimed at.
+  useLayoutEffect(() => {
+    const was = place.current;
+    if (!was) return;
+    const { style } = panel.current!;
+    const now = panel.current!.getBoundingClientRect();
+    style.marginLeft = `${(parseFloat(style.marginLeft) || 0) + was.left - now.left}px`;
+    style.marginTop = `${(parseFloat(style.marginTop) || 0) + was.top - now.top}px`;
+  }, [size]);
   const visible = usePathname() === '/' && !!activity;
   useLayoutEffect(() => {
     if (!visible) {
@@ -102,7 +112,10 @@ export default function SoulOptions({
               name="face-size"
               value={id}
               checked={size === id}
-              onChange={() => onSize(id)}
+              onChange={() => {
+                place.current = panel.current!.getBoundingClientRect();
+                onSize(id);
+              }}
             />
             {name}
           </label>

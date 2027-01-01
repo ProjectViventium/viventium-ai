@@ -91,12 +91,18 @@ class _Off(Exception):
     """They turned this plan off."""
 
 
-def _grant(plan: Plan) -> Any:
+def _check_on(plan: Plan) -> None:
+    from core.provider_switch import turned_off
     from settings.runtime import own_is_off
-    from speech.live import read
-    if plan.needs in (read(("KEYS_OFF",)) or {}).get("KEYS_OFF", "").split() or own_is_off(plan.needs):
+    if own_is_off(plan.needs) or turned_off(plan.needs):
         raise _Off
-    return plan.grant()
+
+
+def _grant(plan: Plan, previous=None) -> Any:
+    _check_on(plan)
+    grant = plan.grant() if previous is None else plan.renewed(previous)
+    _check_on(plan)  # The switch may have changed while the sign-in was being fetched.
+    return grant
 
 
 async def asked(plan: Plan, ask: Callable[[Any], Any], wait: float | None = None):
@@ -119,7 +125,7 @@ async def asked(plan: Plan, ask: Callable[[Any], Any], wait: float | None = None
                 refused = e
             try:
                 async with asyncio.timeout(OPEN):
-                    grant = await asyncio.to_thread(plan.renewed, grant)
+                    grant = await asyncio.to_thread(_grant, plan, grant)
             except (*plan.away, TimeoutError):
                 grant = None
             if not grant:

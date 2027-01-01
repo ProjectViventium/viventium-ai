@@ -5,6 +5,75 @@ import Foundation
 import Network
 import SystemConfiguration
 
+#if canImport(FoundationModels)
+import FoundationModels
+
+// A separate, local use of the signed helper. No network services or shared dialogue.
+if CommandLine.arguments.dropFirst() == ["--listener"] {
+    guard #available(macOS 26, *), SystemLanguageModel.default.isAvailable else { exit(1) }
+    Task.detached {
+        let rules = """
+        A voice assistant is talking. While it talks, the human says something short. Classify their intent in their own language.
+        listening: the human reacts to a statement and wants nothing. A hum, laugh, exclamation or brief agreement can mean they are following along.
+        interrupting: the human explicitly asks for a change, a pause, silence or an answer. The assistant must stop.
+        other: the assistant was asking a question, or the intent is unclear.
+
+        """
+        let kind = DynamicGenerationSchema(name: "Kind", anyOf: ["listening", "interrupting", "other"])
+        guard let schema = try? GenerationSchema(root: kind, dependencies: []) else { exit(1) }
+        let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 8)
+        func warmEnding() -> LanguageModelSession {
+            let rules = """
+            Classify the human's utterance. Output one letter. Understand the human in their own language.
+            A: the human is listening and reacting with a brief sound, laughter, agreement, understanding, surprise or interest.
+            B: the human interrupts to ask for something, stop the assistant, disagree, correct something, or answer a question. Use B for all requests to pause, all commands and all disagreements, even if only one word, in any language.
+            """
+            let ending = LanguageModelSession(instructions: rules)
+            ending.prewarm(promptPrefix: Prompt("Assistant: "))
+            return ending
+        }
+        var session = LanguageModelSession(instructions: rules)
+        session.prewarm(promptPrefix: Prompt("Assistant: "))
+        var ending = warmEnding()
+        while let line = readLine() {
+            if line.isEmpty {
+                session.prewarm(promptPrefix: Prompt("Assistant: "))
+                ending.prewarm(promptPrefix: Prompt("Assistant: "))
+                continue
+            }
+            let parts = line.split(separator: "\t")
+            let prompt = parts.joined(separator: "\n")
+            func classify(_ model: LanguageModelSession) async -> String? {
+                try? await model.respond(to: prompt, schema: schema, includeSchemaInPrompt: false, options: options)
+                    .content.jsonString
+            }
+            let near = line.hasPrefix("\t\t")
+            if near {
+                let options = GenerationOptions(sampling: .greedy, maximumResponseTokens: 3)
+                let answer = try? await ending.respond(to: prompt, options: options)
+                print(answer?.content.trimmingCharacters(in: .whitespacesAndNewlines) == "A" ? "resume" : "turn")
+            } else if !line.hasPrefix("\t") && parts.first?.last == "?" {
+                print("unsure")  // A hum can answer this question or follow a story that asks one. The mind decides.
+            } else {
+                switch await classify(session) {
+                case "\"listening\"": print("resume")
+                case "\"interrupting\"":
+                    let check = rules + "If the assistant asks the human a question, the label is always other.\n"
+                    let second = await classify(LanguageModelSession(instructions: check))
+                    print(second == "\"interrupting\"" ? "turn" : "unsure")
+                default: print("unsure")
+                }
+            }
+            fflush(stdout)
+            if near { ending = warmEnding() }
+            else { session = LanguageModelSession(instructions: rules) }
+        }
+        exit(0)
+    }
+    dispatchMain()
+}
+#endif
+
 // Peer Wi-Fi can also use infrastructure Wi-Fi. Accept it only while the Mac's
 // selected IPv4 service owns the saved address and no second Wi-Fi radio is up.
 // Never guess a BSD interface name. Ordinary LAN calls work independently.

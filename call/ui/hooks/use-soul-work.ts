@@ -46,7 +46,7 @@ function roomCue(room: Room, cue?: (name: string) => void) {
   };
 }
 
-// Only an open Work or Active panel needs these notifications. The face may be
+// Work also shows pending access when the panel is closed. The face may be
 // switched off or unavailable. Neither a frame nor a background timer is required.
 const work = new Set(['work_changed', 'finished', 'success', 'failure', 'partial', 'cancelled']);
 export function watchWork(room: Room, refresh: () => void) {

@@ -11,11 +11,11 @@ Worker results whose call hung up.
 """
 import asyncio
 import contextlib
+import contextvars
 import io
 import re
 import datetime as dt
 import hashlib
-from itertools import groupby
 import json
 import logging
 import os
@@ -41,14 +41,13 @@ from livekit.agents import AgentSession  # noqa: E402
 from brain import feelings  # noqa: E402
 from brain import prompts as ledger  # noqa: E402
 from brain import queen as bq  # noqa: E402
-from brain.queen import (Queen, Receipt, Workers, _presented, _spoke, queen_llm, speakable, unbroken,  # noqa: E402
-                         voice_controls, voice_only, words_only, written_call, segments)
+from brain.queen import (Queen, Receipt, Workers, _presented, _spoke, queen_llm, unbroken,  # noqa: E402
+                         voice_controls, words_only, written_call, segments)
 from chat.telegram_html import LINK, markdown_to_html, quoted_fences  # noqa: E402
 from livekit.agents import RunContext, function_tool  # noqa: E402
 from livekit.agents.llm import ToolError, ToolResult  # noqa: E402
 from livekit.agents.voice.agent_session import SessionConnectOptions  # noqa: E402
 from livekit.agents.voice.io import TextOutput  # noqa: E402
-from livekit.agents.voice.transcription.filters import filter_emoji, filter_markdown  # noqa: E402
 from core import (attachments, clock, helpers, jobs, last_lines, life, relationship, schedules,  # noqa: E402
                   telegram_approvals, tooltrace)
 from core.state import STATE_ROOT, call_live, closed_file, log_file, setting  # noqa: E402
@@ -66,12 +65,13 @@ HOLDS = 5  # tries, about a minute: so long the rest of a reply that has begun k
 RECEIPT_CHECK = 1020.0  # s before checking for an orphaned receipt
 BACKOFF = (2.0, 60.0)  # s before the next try of such a message: the first wait, doubling, and the longest
 TURNS = Path(os.environ.get("VX_TURNS") or data("logs", ROOT) / "turns.jsonl")  # (a test run keeps its own: the Live view reads yours)
-GATHER = 1.5  # s: messages that arrive this close together are answered as one turn
+GATHER = 1.5  # s for the rest of an album or a split text
 ANSWER_WAIT, ANSWER_LATE, ANSWER_RETRY = 300, 30, 5
 ANSWER_INTERRUPT = 6  # the LiveKit handle normally ends within five seconds of a forced interrupt
 INBOX_SPEECH = "_speech"  # the saved reply attempt, or a LiveKit speech id from an older inbox
 INBOX_RETRY = "_retry_batch"
 INBOX_HEARD = "_heard"  # the words of its voice note, once heard whole: an answer that is tried again does not wait for them again
+INBOX_PASSED = "_passed"  # (on a message of theirs: words sent after it were answered before it had reached her)
 KEEP_AGAIN = 5.0  # s before a message that could not be kept (a full disk) is tried again, the poll held meanwhile
 TOLD = "_told"  # (on a message kept in the inbox: he has been told of its file that did not arrive, _answer)
 STATUS_EVERY = 4.5  # s between "typing…" signs: Telegram shows one for about 5 s
@@ -104,8 +104,9 @@ def note(kind: str, **fields) -> None:  # same telemetry as calls (logs/turns.js
 WAITS = (1, 2, 4, 8, 16)  # s between tries of a request that may pass: a message out (send) and a file in (download)
 # All the time the files of one turn of his may take to arrive, tries and waits together: a network that hangs instead
 # of failing would otherwise hold his next words for minutes (an album is ten files), and
-# she is fast first. The files of one turn share it (Telegram._answer sets Bot.receive_by).
+# she is fast first. The files of one turn share it within their own task.
 RECEIVE_WITHIN = 60.0
+RECEIVE_BY = contextvars.ContextVar("receive_by", default=float("inf"))
 # s a file's request may stay silent before it is asked again, on a new connection: 10, then 20, then what is left. Silent,
 # not slow: it counts from one piece to the next, so a big file on a weak line that keeps coming is never cut off. Longer
 # each time, so a connection that died costs 10 s and a Telegram that is slow to begin is still waited for.
@@ -175,8 +176,7 @@ class BeforeBody(httpx.WriteTimeout):
 
 
 class OutagePage(ValueError):
-    """An answer that is not Telegram's (its outage page, a proxy's). Words go again once Telegram answers; a file may have
-    arrived, and never goes twice (_file_out)."""
+    """An outage or proxy page may hide a successful delivery."""
 
     def __init__(self, why: str, code: int) -> None:
         super().__init__(why)
@@ -196,7 +196,6 @@ class Bot:
         self.files = f"https://api.telegram.org/file/bot{token}/"
         self.pause = asyncio.sleep  # (a test records the waits instead of sleeping them)
         self.clock = time.monotonic  # (and gives its own time)
-        self.receive_by = None  # (when the files of the turn being read must have arrived: set by the channel)
         self._token = token  # (its address carries it: never in a reason told to her, a log or the turn log)
 
     async def call(self, method: str, files=None, **params):
@@ -275,7 +274,7 @@ class Bot:
         offset = None
         while True:
             try:
-                batch = await self.call("getUpdates", timeout=50, allowed_updates=["message"],
+                batch = await self.call("getUpdates", timeout=50, allowed_updates=["message", "callback_query"],
                                         **({"offset": offset} if offset else {}))
             except (httpx.HTTPError, RuntimeError, ValueError) as e:  # network blip, another poller (409), an outage page
                 log.warning("getUpdates: %s", e)
@@ -293,7 +292,7 @@ class Bot:
         Telegram's message. An error answer is never taken for his file.
         Raises NotReceived, with the tries it took."""
         tries, why, refusals, notice = 0, "", 0, ""
-        deadline = min(self.clock() + RECEIVE_WITHIN, self.receive_by or float("inf"))
+        deadline = min(self.clock() + RECEIVE_WITHIN, RECEIVE_BY.get())
         for wait in (*WAITS, None):
             left = deadline - self.clock()
             if left <= 0:
@@ -426,12 +425,7 @@ async def transcribe(recording: Path) -> str:
 async def spoken(text: str) -> str:
     """What a voice note says: her voice's own controls kept, stage text ("*laughs*" too), markdown and emoji not (as
     calls)."""
-    async def words():
-        yield text
-    out = voice_only(attachments.link_labels(sounds.unstaged(words())))
-    for step in (filter_markdown, speakable, filter_emoji):  # (as a call: addresses are never spelled aloud)
-        out = step(out)
-    return "".join([piece async for piece in out]).strip()
+    return (await bq.heard_aloud(text)).strip()
 
 
 def shown(text: str, *, extra=()) -> str:
@@ -459,18 +453,33 @@ async def speak(text: str) -> bytes:
     her voice has said the last word there is little left to do."""
     live_voice.now()  # (the voice the settings page gives now: a choice never waits for a restart)
     voice = tts(http_session=http())
-    said = await spoken(text)
+    said = sounds.native_text(await spoken(text))
 
-    frames = (chunk.frame for _, value in sounds.pieces(said) async for chunk in voice.synthesize(value))
-    first = await anext(frames, None)
+    async with contextlib.AsyncExitStack() as stack:
+        if hasattr(voice, "stream"):
+            from livekit.agents import tts as lk_tts
+            from speech.tokenizer import SentenceTokenizer
 
-    async def sound():
-        if first is not None:
-            yield bytes(first.data)
-        async for frame in frames:
-            yield bytes(frame.data)
-    return await ffmpeg(sound(), "-f", "s16le", "-ar", str(first.sample_rate if first is not None else voice.sample_rate), "-ac", "1",
-                        "-i", "pipe:0", "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1")
+            await stack.enter_async_context(voice)
+            if not voice.capabilities.streaming:  # As in Queen.tts_node, keep a cue with its sentence.
+                tokenizer = SentenceTokenizer(sounds.documented(),
+                                              context_sentences=sounds.native_controls().get("context_sentences", 0))
+                voice = await stack.enter_async_context(lk_tts.StreamAdapter(tts=voice, sentence_tokenizer=tokenizer))
+            stream = await stack.enter_async_context(voice.stream())
+            stream.push_text(said)
+            stream.end_input()
+        else:
+            stream = voice.synthesize(said)
+        first = await anext(stream, None)
+
+        async def sound():
+            if first is not None:
+                yield bytes(first.frame.data)
+            async for chunk in stream:
+                yield bytes(chunk.frame.data)
+        rate = first.frame.sample_rate if first is not None else voice.sample_rate
+        return await ffmpeg(sound(), "-f", "s16le", "-ar", str(rate), "-ac", "1", "-i", "pipe:0",
+                            "-c:a", "libopus", "-b:a", "48k", "-f", "ogg", "pipe:1")
 
 
 DOWNLOAD_LIMIT = 20_000_000  # bytes: the most Telegram's cloud Bot API lets a bot download (getFile)
@@ -627,6 +636,23 @@ def _forwarded(msg: dict) -> bool:
     return any(key in msg for key in FORWARDED)
 
 
+def _full_text(msg: dict) -> bool:
+    # (Telegram on a computer cuts a long text at the last line end or space in the second half of its 4,096)
+    return len((msg.get("text") or "").encode("utf-16-le")) >= 2 * 2048 and not _forwarded(msg)
+
+
+def _together(first: dict, following: dict) -> bool:
+    if first.get("chat", {}).get("id") != following.get("chat", {}).get("id"):
+        return False
+    if any(key in first or key in following for key in (INBOX_SPEECH, INBOX_RETRY)):
+        return all(first.get(k) == following.get(k) for k in (INBOX_SPEECH, INBOX_RETRY))
+    if first.get("media_group_id"):
+        return first["media_group_id"] == following.get("media_group_id")
+    return (_full_text(first) and bool(following.get("text")) and not following.get("reply_to_message")
+            and not _forwarded(following) and not _command(following)
+            and 0 <= following.get("date", 0) - first.get("date", 0) <= GATHER)
+
+
 def _whose(msg: dict, sender, bot) -> tuple[str, bool]:
     """(who wrote a message they forwarded or answer to, as far as Telegram says, on one line; whether that is the person
     themself: `sender`, Telegram's id for them)."""
@@ -678,7 +704,8 @@ def _kept_file(other: dict, found: tuple[str, str, str, int, str], digest: str =
 
     def of(row: dict, its) -> dict | None:
         for ref in row.get("files") or []:
-            if (its(ref) and ref.get("name") == kept and life.row_now(row["row"], changes=changes).strip()
+            if (its(ref) and ref.get("name") == kept and changes.recording(ref, row["row"])
+                    and life.row_now(row["row"], changes=changes).strip()
                     and (not size or ref.get("bytes") == size) and not attachments.check(ref)):
                 return {**ref, "row": row["row"], "digest": row["digest"]}
         return None
@@ -904,6 +931,25 @@ def _open_fence(text: str) -> tuple[str, str] | None:
     return (fence, opener) if fence else None
 
 
+class _ChatQueen(Queen):
+    async def llm_node(self, chat_ctx, tools, model_settings):
+        speech = bq._speech_now(self)
+        if hasattr(speech, "_before_tool") and self.session.current_speech is not speech:
+            self._background_step(speech)  # Telegram has no shared audio output to wait for.
+        async with contextlib.aclosing(super().llm_node(chat_ctx, tools, model_settings)) as stream:
+            async for chunk in stream:
+                calls = getattr(getattr(chunk, "delta", None), "tool_calls", None)
+                if calls and (mark := getattr(speech, "_before_tool", None)) and any(
+                        c.name not in (*bq.LOOKS, "no_reply") for c in calls):
+                    try:
+                        mark()  # Persist before LiveKit can execute the call.
+                    except OSError:
+                        speech._inbox_failed = True
+                        return
+                    speech._before_tool = None
+                yield chunk
+
+
 class Telegram:
     @property
     def chat_id(self):
@@ -923,13 +969,11 @@ class Telegram:
         if bot is not None:
             self.bot.authorize = lambda chat: self.chat_id is not None and chat == self.chat_id
         self.voice_next, self.voice_speeches = False, set()  # replies owed as voice notes
-        self.reply_attempt: tuple[str | None, str] | None = None
         self.inbox_settled: dict[str, dict] = {}  # finished messages whose inbox removal can be retried
         self.written: set[str] = set()  # replies that were a tool call written as text: they settle nothing
-        self.writing: dict | None = None  # the reply being written: its messages go out as each is finished (_written)
         self.pending, self.last_message, self.gathering = [], 0.0, None
         self.greeting = None  # the next call's first line, written after a pause here (brain/greeting.py)
-        self.turn = asyncio.Lock()  # her replies to their messages, one at a time (_answer)
+        self.turn = asyncio.Lock()  # prepare and begin in order, then let LiveKit think beside the earlier replies
         self._voice_lock = asyncio.Lock()  # serialize watcher and turn refreshes without delaying the channel clock
         self.upkeep = clock.Upkeep()  # what every always-on process looks after, each tick (core/clock.py)
         self.memory_job, self.last_said, self.remembered = None, 0.0, 0.0  # chat -> Life memory (wall clock)
@@ -941,6 +985,7 @@ class Telegram:
         self.settled: dict[str, asyncio.Future] = {}  # a reply's message (LiveKit item) -> its outcome, when it comes
         self.outcomes: dict[str, Receipt] = {}  # the outcomes known, the latest few
         self.tool_items: dict[str, list[str]] = {}  # a reply -> what its tools put in the outbox (a voice note, the chat)
+        self.sounds: dict[str, dict] = {}  # a voice note that is a sound alone -> the words it answers (_settle_item)
         self.files_sent: set[str] = set()  # replies whose send_file reached him (sent directly, not through the outbox)
         self.document_task: asyncio.Task | None = None
         self.mind_streak = 0  # her mind's failures in a row here, with no answer between (_mind_silent: what he is told)
@@ -958,7 +1003,7 @@ class Telegram:
         # Someone to tell is here only once the bot has its owner's chat (with none: she "told" an owed result
         # nine times, each refused). Every reply's receipt is Telegram's own: each of its messages accepted.
         await asyncio.to_thread(live_voice.now)
-        self.queen = Queen(history=relationship.recent(bq.history_room()), call_id=CHANNEL, record=note, channel=CHANNEL,
+        self.queen = _ChatQueen(history=relationship.recent(bq.history_room()), call_id=CHANNEL, record=note, channel=CHANNEL,
                            show=self.text, mode="chat", extra_tools=self._tools(), present=lambda: bool(self.chat_id),
                            show_approval=self.show_approval, show_notice=self.notice,
                            receipt=self._receipt, queue_worker_files=self._queue_worker_files,
@@ -986,7 +1031,10 @@ class Telegram:
         try:
             async for update in self.bot.updates():
                 try:
-                    await self._message(update.get("message") or {})
+                    if query := update.get("callback_query"):
+                        await self._callback(query)
+                    else:
+                        await self._message(update.get("message") or {})
                 except Exception:
                     log.exception("message failed")
         finally:
@@ -995,6 +1043,39 @@ class Telegram:
             watching_voice.cancel()
             watching_mind.cancel()
             await asyncio.gather(watching_voice, watching_mind, clock_task, sender, return_exceptions=True)
+
+    async def _callback(self, query: dict) -> None:
+        """Only the owner can ask for the saved message. Nothing goes back through the mind."""
+        message = query.get("message") or {}
+        chat = message.get("chat") or {}
+        data = query.get("data")
+        if (chat.get("type") != "private" or str((message.get("from") or {}).get("id")) != self.bot.id
+                or not isinstance(data, str) or not data.startswith("saved:")
+                or not telegram_approvals.owns(telegram_approvals.read(OWNER), self.bot.id, chat.get("id"),
+                                               (query.get("from") or {}).get("id"))):
+            return
+        queued = []
+        unavailable = "This reply is no longer available."
+        with jobs._locked(OUTBOX, list) as out:
+            notice = next((e for e in out if e["chat"] == chat["id"] and e["item"].startswith(UNSURE)
+                           and e.get("message_id") in (None, message.get("message_id"))
+                           and any(b.get("callback_data") == data for row in e.get("buttons", []) for b in row)), None)
+            if notice and notice.get("tap") != query["id"]:
+                try:
+                    queued = [e for e in out if e["item"] == notice["item"][len(UNSURE):] and e["chat"] == chat["id"]
+                              and e["state"] == "unknown" and not self._withdrawn(e)]
+                except life.Unreadable:
+                    unavailable = "I couldn't check this reply. Please try again."
+                # A fresh request starts with the first missing message. Keep the reminder time and approval age.
+                for n, e in enumerate(queued):
+                    e.pop("until", None)
+                    e.update(state="pending", settled=False, next=time.time(), why="", part=n, parts=len(queued))
+                if queued:
+                    notice["tap"] = query["id"]
+        if queued:
+            self.wake.set()
+        await self.bot.call("answerCallbackQuery", callback_query_id=query["id"],
+                            **({} if queued else {"text": unavailable}))
 
     async def _message(self, msg: dict) -> None:
         chat, user = msg.get("chat", {}), msg.get("from", {})
@@ -1024,6 +1105,9 @@ class Telegram:
             asyncio.get_running_loop().create_task(self._adopt())
         if any(_same(msg, kept) for kept in self.pending + self._kept()):  # (Telegram resends after a restart)
             return
+        if OUTBOX.exists() and any(e["chat"] == self.chat_id and msg.get("message_id") in e.get("answers", ())
+                                   and e.get("bot") == self.bot.id for e in json.loads(OUTBOX.read_text())):
+            return  # a resend after the reply was saved and its input removed (another bot counts from one again)
         # Kept before it is taken: the next poll acknowledges it to Telegram, so one that cannot be kept
         # yet (a full disk) holds the poll and is tried again until it is, never taken and then lost on a restart.
         while True:
@@ -1033,41 +1117,110 @@ class Telegram:
             except OSError as e:
                 log.warning("message not kept yet (%s); trying again in %s s", type(e).__name__, KEEP_AGAIN)
                 await asyncio.sleep(KEEP_AGAIN)
+        note("turn_time", stage="intake", turn_id=_his_id(msg), sent_ms=int(msg.get("date") or 0) * 1000)
         if await self._approval_message(msg):
             self._answered([msg])
             return
-        # Messages sent together are one turn, like a person reading them all before answering. Later
-        # ones get their own reply, in order, each with its own decisions: revising a reply to cover
-        # several messages lost work on the local model.
         self.pending.append(msg)
         self.last_message = time.monotonic()
         if self.gathering is None:
             self.pending = self._kept()
             self.gathering = asyncio.create_task(self._gather())
+        elif event := getattr(self, "_arrived", None):
+            event.set()
 
     async def _gather(self) -> None:
-        try:
-            while self.pending:
-                while (left := self.last_message + GATHER - time.monotonic()) > 0:
-                    await asyncio.sleep(left)
-                msgs, self.pending = self.pending, []
-                msgs = [msg for msg in msgs if _his_id(msg) not in getattr(self, "inbox_settled", {})]
-                # Recover the saved attempt. Its durable outbox still owns delivery.
-                for (speech, _), group in groupby(msgs, key=lambda msg: (msg.get(INBOX_SPEECH), msg.get(INBOX_RETRY))):
-                    batch = list(group)
-                    if speech:
-                        if (batch[0].get("chat") or {}).get("id", self.chat_id) == self.chat_id and not self._outgoing(speech):
-                            self._stalled(batch, final=True, unknown=True)
-                    elif not await self._answer_kept(batch):
-                        continue
+        self._arrived = asyncio.Event()
+        self._answering = {}  # Inbox order, including after a restart.
+        self._recovering = None
+
+        async def answer(batch):
+            try:
+                if await self._answer_kept(batch):
                     self._finish_inbox(batch)
+            except Exception:  # (one that cannot be answered now stays in the inbox and ends no other answer)
+                log.exception("a message stays open")
+            finally:
+                self._heard(_his_id(batch[0]))  # Also release a failed, silent or cancelled note.
+                self._answering.pop(_his_id(batch[0]), None)
+                self._arrived.set()
+                self.wake.set()
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                while self.pending or self._answering:
+                    if not self.pending or self._recovering and not self._recovering.done():
+                        await self._arrived.wait()
+                        self._arrived.clear()
+                        continue
+                    first = self.pending.pop(0)
+                    batch = [first]
+                    try:
+                        if _his_id(first) in getattr(self, "inbox_settled", {}):
+                            continue
+                        batch = await self._sent_as_one(first)
+                        if speech := self._started(first):
+                            if (first.get("chat") or {}).get("id", self.chat_id) == self.chat_id and not self._outgoing(speech):
+                                self._stalled(batch, final=True, unknown=True)
+                            self._finish_inbox(batch)
+                        else:
+                            clips = [(k, m[k]) for m in batch if _own_words(m)
+                                     for k in ("voice", "video_note", "video", "audio") if m.get(k)]
+                            is_note = any(k in ("voice", "video_note") for k, _ in clips)
+                            # More than one minute of sound takes several pieces. Let the next text through at once, where the
+                            # mind can weigh a "cancel that" against the recording it passes (Queen.lets_pass). Any other mind
+                            # hears their voice notes first, and only those.
+                            spoken = clips and (sum(c.get("duration") or 0 for _, c in clips) <= 60 if bq.mind_decides() else is_note)
+                            chat = (first.get("chat") or {}).get("id")
+                            # (True: not with her yet, whatever it is. _tell_order takes it back)
+                            self._answering[_his_id(first)] = (chat, asyncio.Event() if spoken else None, is_note, True)
+                            group.create_task(answer(batch))
+                    except Exception:
+                        log.exception("a message stays in the inbox")
+                        if INBOX_RETRY not in first:
+                            retry = _his_id(first)
+                            with contextlib.suppress(OSError, ValueError):
+                                self._mark_inbox(batch, INBOX_RETRY, retry)
+                            self.pending.extend({**msg, INBOX_RETRY: retry} for msg in batch)
         finally:
             self.gathering = None
+        if self.pending:  # (one that came in the very step the last answer ended)
+            self.gathering = asyncio.create_task(self._gather())
+
+    async def _sent_as_one(self, first: dict) -> list[dict]:
+        """Only albums, text cut at the limit, and previously saved batches belong together."""
+        batch = [first]
+        while True:
+            while self.pending and _together(batch[-1], self.pending[0]):
+                batch.append(self.pending.pop(0))
+            left = self.last_message + GATHER - time.monotonic()
+            more = first.get("media_group_id") or _full_text(batch[-1])
+            if self.pending or not more or INBOX_RETRY in first or INBOX_SPEECH in first or left <= 0:
+                return batch
+            self._arrived.clear()
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self._arrived.wait(), left)
 
     async def _answer_kept(self, batch: list[dict]) -> bool:
         keys = {_his_id(msg) for msg in batch}
         for attempt in range(2):
             msgs = [msg for msg in self._kept() if _his_id(msg) in keys]
+            # A restart can leave an already recorded turn waiting here. Never submit the original
+            # media or forwarded words again after a withdrawal.
+            if msgs and life.revision() != (0, 0):
+                try:
+                    changes = life.in_force()
+                    for i, msg in enumerate(msgs):
+                        n = life.row_of_item(_his_id(msg))
+                        if n in changes.forgotten:
+                            kept = life.own_now(n, changes)
+                            msgs[i] = {"chat": msg["chat"], "message_id": msg["message_id"], "text": kept,
+                                       "from": msg.get("from", {})} if kept else None
+                    msgs = [m for m in msgs if m]
+                except life.Unreadable:
+                    # A new message cannot be a withdrawal of a recorded turn.
+                    if any(life.row_of_item(_his_id(msg)) for msg in msgs):
+                        return False
             if not msgs:
                 return True
             try:
@@ -1075,11 +1228,11 @@ class Telegram:
                     return True
             except Exception:
                 log.exception("answer failed")
-                if speech := next((msg[INBOX_SPEECH] for msg in self._kept()
-                                   if _his_id(msg) in keys and msg.get(INBOX_SPEECH)), None):
+                if speech := next((a for msg in self._kept() if _his_id(msg) in keys and (a := self._started(msg))), None):
                     if not self._outgoing(speech):
                         self._stalled(msgs, final=True, unknown=True)
                     return True
+            self._heard(_his_id(batch[0]))  # A retry must not hold up the next question.
             self._stalled(msgs, final=bool(attempt))
             if not attempt:
                 await asyncio.sleep(ANSWER_RETRY)
@@ -1107,25 +1260,53 @@ class Telegram:
                     msg.pop(field, None)
         _private(INBOX, json.dumps(kept))
 
-    async def _reply_kept(self, msgs: list[dict], kind: str, *, voice: bool = False, **options):
-        # LiveKit creates its speech id inside generate_reply. Keep our attempt first and tie its outbox entries to it.
+    @staticmethod
+    def _started(msg: dict) -> str | None:
+        if speech := msg.get(INBOX_SPEECH):  # A tool, or an earlier version that marked every attempt.
+            return speech
+        if (attempt := msg.get(INBOX_RETRY)) and OUTBOX.exists():
+            # A draft cut before any part went out is safe to answer again.
+            if any(e.get("attempt") == attempt and not (e.get("cut") and e["state"] == "nothing" and not e.get("message_id"))
+                   for e in json.loads(OUTBOX.read_text())):
+                return attempt
+
+    def _reply_kept(self, msgs: list[dict], kind: str, *, voice: bool = False, **options):
+        # A batch can be answered again until a tool starts or a reply reaches the outbox.
         attempt = f"attempt-{uuid4().hex}"
-        self._mark_inbox(msgs, INBOX_SPEECH, attempt)
-        self.reply_attempt = (None, attempt)
+        self._mark_inbox(msgs, INBOX_RETRY, attempt)
+        replies = self.__dict__.setdefault("_replies", {})
+        replies[None] = dict(attempt=attempt, answers=[m["message_id"] for m in msgs if m.get("message_id")], chat=self.chat_id,
+                             bot=getattr(self.bot, "id", ""))
         self.voice_next = voice
         try:
             reply = Queen.reply_to_turn(self.queen, self.session, **options)
-        except BaseException:
-            # LiveKit emits speech_created before it starts a task. A synchronous failure before that event is safe to retry.
-            not_started = self.reply_attempt == (None, attempt)
-            self.reply_attempt = None
+            replies[reply.id] = replies[None]
+            reply._before_tool = lambda: self._mark_inbox(msgs, INBOX_SPEECH, attempt)
+        finally:
             self.voice_next = False
-            if not_started:
-                self._mark_inbox(msgs, INBOX_SPEECH, None)
-            raise
-        self.reply_attempt = (reply.id, attempt)
+            replies.pop(None)
         note(kind, id=reply.id)
-        return reply, await self._wait_reply(reply, msgs)
+        return reply
+
+    async def _waited(self, reply, msgs: list[dict]) -> str:
+        """_wait_reply, and then what of this reply was a sound alone."""
+        waited = await self._wait_reply(reply, msgs)
+        if getattr(reply, "_inbox_failed", False):
+            raise OSError("Could not save the message before the action")
+        # LiveKit creates no message for a sound alone. Take only this completed reply's own voice cue.
+        if waited == "reply" and getattr(reply, "_telegram_voice", False) and self.queen.lone_sound(reply):
+            cue, direction = self.queen.voiced(reply.id, "")
+            item = f"{reply.id}-voice"
+            chat = self.queen.chat_ctx.copy()  # (she sees that she answered, as after a sound in a call: Queen._sounded)
+            chat.add_message(role="assistant", content=[""], id=item, extra={"sounded": True})
+            await self.queen.update_chat_ctx(chat)
+            words = (getattr(reply, "_reply_turn", None) or {}).get("words") or self.queen._words  # (this reply's own)
+            if words.get("speech") is reply and not any(getattr(i, "text_content", "") for i in reply.chat_items):
+                self.sounds[item] = words["input"]
+            self._enqueue(item, reply.id, "", voice=True, voiced=cue, direction=direction,
+                          kept="(voice note)", ends=self._ends(reply))
+            self.tool_items.setdefault(reply.id, []).append(item)
+        return waited
 
     async def _wait_reply(self, reply, msgs: list[dict]) -> str:
         """Wait for the same reply through a stall; only an ended reply can be retried."""
@@ -1134,6 +1315,7 @@ class Telegram:
         try:
             await asyncio.wait_for(finished.wait(), ANSWER_WAIT)
         except asyncio.TimeoutError:
+            self._recovering = asyncio.current_task()  # a stalled attempt gets its retry before another starts
             if not self._outgoing(reply.id, some=True):
                 self._stalled(msgs)
             log.warning("reply %s still running after %s s", reply.id, ANSWER_WAIT)
@@ -1244,13 +1426,54 @@ class Telegram:
             and telegram_approvals.enrolled(owner, bot, (msg.get("chat") or {}).get("id"), (msg.get("from") or {}).get("id"))
             for msg in msgs)
 
+    def _heard(self, item):
+        if (pending := getattr(self, "_answering", {}).get(item)) and pending[1]:
+            pending[1].set()
+
+    async def _after_notes(self, msgs):
+        item = _his_id(msgs[0])
+        pending = getattr(self, "_answering", {})
+        if item not in pending:
+            return
+        chat, spoken, *_ = pending[item]
+        # Only their own words follow a recording. Unrelated files and forwards can go on.
+        follows = spoken is not None or any(_own_words(m) and m.get("text") for m in msgs)
+        for key, (where, heard, is_note, _) in tuple(pending.items()):
+            if key == item:
+                break
+            if heard and where == chat and (is_note or follows):
+                await heard.wait()
+
+    def _tell_order(self, msgs, words, turn_ctx):
+        """Words that passed a message of theirs, whatever it was that took its time to come: she knows of it now, and once it is
+        here that it was sent first, after a restart too (as on the page: core/attachments.Inbox)."""
+        pending, at = getattr(self, "_answering", {}), lambda m: time.strftime("%H:%M", time.localtime(m.get("date") or time.time()))
+        kept = {_his_id(m): m for m in self._kept()}
+        if chat := pending.get(words.id):
+            pending[words.id] = (*chat[:3], False)  # (with her now: her answer to it begins)
+            late = []
+            for key, (where, _, _, on_its_way) in pending.items():
+                if key == words.id:
+                    break
+                if on_its_way and where == chat[0] and key in kept:
+                    late.append(kept[key])
+            if late:
+                if any(map(_own_words, msgs)):  # (what they only pass on takes nothing back)
+                    self._mark_inbox(late, INBOX_PASSED, "1")
+                for m in late:
+                    what, *_ = _media(m) or _voice(m) or ("a message",)
+                    turn_ctx.add_message(role="system", created_at=words.created_at - 1e-3, content=(
+                        f"At {at(m)} they sent {what} that has not reached you yet: it is still being fetched, read or heard here. It "
+                        "comes to you by itself once that is done, and you answer it then. What they say about it before that "
+                        "counts for it."))
+        if passed := next((m for m in msgs if kept.get(_his_id(m), {}).get(INBOX_PASSED)), None):
+            words.extra["since"] = (f"(They sent this at {at(passed)}, before what they said since. What they said since counts, also "
+                                    "where it takes this back.)")
+            words.content.append(words.extra["since"])
+
     async def _answer(self, msgs: list[dict]) -> bool:
         """Her one reply to these messages; True once it is settled: written and kept for sending (the outbox sends it,
         across a restart too, never writing it again), or nothing to send."""
-        # One turn at a time, in the order sent: messages whose file is still downloading are never overtaken by later
-        # ones, and a reply starts from her context once the reply before it is done, work it handed off included.
-        # (Begun together, a later reply saw the earlier words still unanswered and started their work again: four
-        # jobs for two.)
         async with self.turn:
             # Recovered inbox entries go through the same raw reply path.
             ordinary = []
@@ -1263,149 +1486,166 @@ class Telegram:
             msgs = ordinary
             if not msgs:
                 return True
-            texts, heard, voice = [], [], False  # (his words and his files, in the order sent: core/attachments.message)
-            passed, notes = [], []  # (what they only passed on, forwarded or quoted: content, never their order; its voice notes)
-            named, meant = {}, []  # (each quoted piece as the record keeps it, and the older files they answer to: _quoted)
-            own_file = False  # (a file of their own arrived: it asks for something even with no words)
-            silent = True  # (nothing in these messages but voice notes with no words in them)
-            as_heard = False  # (words of a voice note of his were heard)
-            missed, received, status = [], asyncio.Event(), None  # (his files that did not arrive, with their messages)
-            clock = lambda: getattr(self.bot, "clock", time.monotonic)()  # noqa: E731 (the files' clock: a turn with files)
-            if any(_media(msg) or _voice(msg) for msg in msgs):
-                # The files of this turn share one time to arrive, and he sees she is at work meanwhile: "typing…" kept
-                # up beside the downloads, never waited on (a stalled courtesy must not spend a file's time).
-                self.bot.receive_by = clock() + RECEIVE_WITHIN
-                status = asyncio.create_task(self._show(lambda: "typing", received.is_set))
-                await asyncio.sleep(0)  # (its first sign is asked for now, before the files: shown, never waited on)
-            try:  # (his files' time: whatever ends it, done, failed or cancelled, ends the "typing…" with it)
-                for msg in msgs:
-                    quoted, by_name, older = await self._quoted(msg)
-                    if older:
-                        meant.append(older)
-                    if quoted:
-                        texts.append(quoted)
-                        passed.append(quoted)
-                        named[id(quoted)] = by_name
-                    said = msg.get("text") or msg.get("caption") or ""  # ("/start" too: he opened the chat, she answers)
-                    spoken_note, media, forwarded = _voice(msg), _media(msg), _forwarded(msg)
-                    whose = self._whose(msg, msg)
-                    if forwarded and (said.strip() or media):
-                        said = _apart("Forwarded", whose, said if said.strip() else f"[{media[0]}: {media[2]}]")
-                        passed.append(said)
-                    silent = silent and not said.strip() and not quoted
-                    if media:  # a file of any kind: kept whole here, and given to her as what it is (after its caption)
-                        got = await self._receive(*media)
-                        texts += [said, got]
-                        said, silent = "", False
-                        if got.get("error"):
-                            missed.append((msg, got))
-                        else:
-                            got.update(telegram_message=_his_id(msg), telegram_file=_file_identity(msg, media[1]))
-                            own_file = own_file or not forwarded
-                    if spoken_note:  # kept first, like any file; then heard as his own words, or as words he passed on
-                        voice = voice or not forwarded
-                        before = msg.get(INBOX_HEARD)  # (heard whole at an earlier try: nothing is fetched or heard again)
-                        started, kept = time.time(), before["file"] if before else await self._receive(*spoken_note)
-                        if kept.get("error"):  # (one that did not arrive is a file that did not arrive: never his words)
-                            texts += [kept, said]
-                            silent = False
-                            missed.append((msg, kept))
-                            continue
-                        else:
-                            kept.update(telegram_message=_his_id(msg), telegram_file=_file_identity(msg, spoken_note[1]))
-                            (notes if forwarded else heard).append(kept)
-                            heard_at, ours = clock(), False  # (ours: the channel's own words, when none of his were heard)
-                            try:
-                                words = before["words"] if before else await transcribe(Path(kept["path"]))
-                                if not isinstance(words, attachments.Parts):
-                                    with contextlib.suppress(OSError):
-                                        self._mark_inbox([msg], INBOX_HEARD, {"words": words, "file": kept})
-                                silent = silent and not words.strip()
-                                if not words.strip():
-                                    words, ours = "[They sent a voice note, but no words were heard in it]", True
-                            except Exception as e:  # (could not be heard is not silence: she says so, in her own words)
-                                words, silent, ours = f"[They sent a voice note, but it could not be heard: {str(e)[:120]}]", False, True
-                            # Hearing it is not his files' time (a minute of it left the next file no
-                            # time to be asked for, then called it missing).
-                            self.bot.receive_by += clock() - heard_at
-                        note("heard", seconds=round(time.time() - started, 2), text=words)
-                        # Marked, in this turn and in the history: she heard them ("I'm text only" to a voice note).
-                        texts.append(_apart("Forwarded voice note", whose, words) if forwarded else
-                                     words if ours else "(voice note) " + words)
-                        if forwarded:
-                            passed.append(texts[-1])
-                        as_heard = as_heard or not (ours or forwarded)
-                    texts.append(said)
-            finally:
-                received.set()
-                if status is not None:
-                    status.cancel()
-            # A file that did not arrive is told to him by the channel itself, in a message of its own, before anything
-            # of hers runs: kept for sending (across a restart too) under his message's own id, so it goes once, whatever
-            # her mind then does (answers, stays silent, is unavailable or never finishes). A message of his kept in the
-            # inbox remembers it was told, however long it stays owed (the outbox keeps settled notices only a while).
-            for msg, ref in missed:
-                if not any(isinstance(v, dict) and v.get("file_id") and v.get("file_name") for v in msg.values()):
-                    ref.pop("name", None)  # A storage name made from a file id is not theirs.
-                if not msg.get(TOLD):
-                    self._enqueue(_missed_id(msg), None, _not_arrived(ref), plain=True)
-                ref["told"] = True
-            # Nothing else in the turn (no words of his, no file that arrived; a message he replied to is context, not
-            # his words): it is answered by that, without her mind, and kept as what he sent (his history, her context,
-            # the turn log), never as an empty turn: each message once, under its own id (never the notice's: one id,
-            # one row), however its turn is gathered or answered.
-            if missed and not heard and not notes and not any((m.get("text") or m.get("caption") or "").strip() for m in msgs) \
-                    and all(t.get("error") for t in texts if isinstance(t, dict)):
-                kept = {r.get("item") for r in life.record_rows() if r}
-                new = []
-                for msg, ref in missed:
-                    if (item := _his_id(msg)) in kept:
+        # Downloads and transcription can run beside later messages.
+        texts, heard, voice = [], [], False  # (his words and his files, in the order sent: core/attachments.message)
+        passed, notes = [], []  # (what they only passed on, forwarded or quoted: content, never their order; its voice notes)
+        named, meant = {}, []  # (each quoted piece as the record keeps it, and the older files they answer to: _quoted)
+        own_file = False  # (a file of their own arrived: it asks for something even with no words)
+        silent = True  # (nothing in these messages but voice notes with no words in them)
+        as_heard = False  # (words of a voice note of his were heard)
+        missed, received, status = [], asyncio.Event(), None  # (his files that did not arrive, with their messages)
+        clock = lambda: getattr(self.bot, "clock", time.monotonic)()  # noqa: E731 (the files' clock: a turn with files)
+        deadline = None
+        if any(_media(msg) or _voice(msg) for msg in msgs):
+            # The files of this turn share one time to arrive, and he sees she is at work meanwhile: "typing…" kept
+            # up beside the downloads, never waited on (a stalled courtesy must not spend a file's time).
+            deadline = RECEIVE_BY.set(clock() + RECEIVE_WITHIN)
+            status = asyncio.create_task(self._show(lambda: "typing", received.is_set))
+        try:  # (his files' time: whatever ends it, done, failed or cancelled, ends the "typing…" with it)
+            if status:
+                await asyncio.sleep(0)
+            for msg in msgs:
+                quoted, by_name, older = await self._quoted(msg)
+                if older:
+                    meant.append(older)
+                if quoted:
+                    texts.append(quoted)
+                    passed.append(quoted)
+                    named[id(quoted)] = by_name
+                said = msg.get("text") or msg.get("caption") or ""  # ("/start" too: he opened the chat, she answers)
+                spoken_note, media, forwarded = _voice(msg), _media(msg), _forwarded(msg)
+                whose = self._whose(msg, msg)
+                if forwarded and (said.strip() or media):
+                    said = _apart("Forwarded", whose, said if said.strip() else f"[{media[0]}: {media[2]}]")
+                    passed.append(said)
+                silent = silent and not said.strip() and not quoted
+                if media:  # a file of any kind: kept whole here, and given to her as what it is (after its caption)
+                    got = await self._receive(*media)
+                    texts += [said, got]
+                    said, silent = "", False
+                    if got.get("error"):
+                        missed.append((msg, got))
+                    else:
+                        got.update(telegram_message=_his_id(msg), telegram_file=_file_identity(msg, media[1]))
+                        own_file = own_file or not forwarded
+                if spoken_note:  # kept first, like any file; then heard as his own words, or as words he passed on
+                    voice = voice or not forwarded
+                    before = msg.get(INBOX_HEARD)  # (heard whole at an earlier try: nothing is fetched or heard again)
+                    started, kept = time.time(), before["file"] if before else await self._receive(*spoken_note)
+                    if kept.get("error"):  # (one that did not arrive is a file that did not arrive: never his words)
+                        texts += [kept, said]
+                        silent = False
+                        missed.append((msg, kept))
                         continue
-                    what = [{k: ref[k] for k in ("what", "name") if ref.get(k)}]
-                    record = attachments.missing_text(what)
-                    row = relationship.append("user", record, channel=CHANNEL, call_id=CHANNEL, item=item)
-                    note("turn", id=item, role="user", text=record)
-                    new.append((record, what, row))
-                if new:
-                    with contextlib.suppress(Exception):  # (the record has them whatever happens; her context, for her next reply)
-                        chat = self.queen.chat_ctx.copy()
-                        for record, what, row in new:  # (as attachments.message makes it: none of it is his words)
-                            extra = {"said": "", "missing": what}
-                            if row:
-                                extra.update(memory_row=row, memory_digest=life.row_ref(row)["digest"])
-                            chat.add_message(role="user", content=[record], extra=extra)
-                        await self.queen.update_chat_ctx(chat)
-                return True
-            if missed:
-                self._told([msg for msg, _ in missed])
-            if voice and silent:  # (a genuinely silent note: one plain notice, no thought of hers, no voice)
-                self._enqueue(f"silent-{msgs[-1].get('message_id', time.time_ns())}", None, NO_WORDS)
-                note("silent", messages=len(msgs))
-                return True
-            words = await attachments.message([t for t in texts if t], heard=heard)
-            if passed:  # (shown to her and kept whole, in the order sent; the runtime acts on their own pieces alone)
-                whole = [t for t in texts if isinstance(t, str) and t.strip()]
-                own = [t.strip() for t in whole if not any(t is p for p in passed)]
-                # (a file of theirs with no words: one piece without words, never "nothing is theirs")
-                words.extra.update(said="\n".join(own), own=own or ([""] if own_file else []), whole="\n".join(whole), passed="\n".join(passed),
-                                   # (alone, or with a bare place or contact of theirs, which asks for nothing)
-                                   forwarded=not own and not own_file and any(map(_forwarded, msgs)))
-                if meant:  # (the record's own field: a Worker's brief and a restart still know which file, and where)
-                    words.extra["meant"] = meant
-                if named:  # (people read the record: a file they answer to stands there by its name)
-                    words.extra["whole"] = "\n".join(named.get(id(t), t) for t in whole)
-            for ref in notes:  # (heard above, never read again: kept and named like a voice note of theirs, but not called theirs)
-                words.content.append(attachments.line(ref, "a voice note they forwarded"))
-                words.extra.setdefault("files", []).append(attachments._ref_of(ref))
-            if not (words.text_content or "").strip():
-                return True
-            words.id = _his_id(msgs[0])
+                    else:
+                        kept.update(telegram_message=_his_id(msg), telegram_file=_file_identity(msg, spoken_note[1]))
+                        (notes if forwarded else heard).append(kept)
+                        heard_at, ours = clock(), False  # (ours: the channel's own words, when none of his were heard)
+                        try:
+                            words = before["words"] if before else await transcribe(Path(kept["path"]))
+                            if not isinstance(words, attachments.Parts):
+                                with contextlib.suppress(OSError):
+                                    self._mark_inbox([msg], INBOX_HEARD, {"words": words, "file": kept})
+                            silent = silent and not words.strip()
+                            if not words.strip():
+                                words, ours = "[They sent a voice note, but no words were heard in it]", True
+                        except Exception as e:  # (could not be heard is not silence: she says so, in her own words)
+                            words, silent, ours = f"[They sent a voice note, but it could not be heard: {str(e)[:120]}]", False, True
+                        # Hearing it is not his files' time (a minute of it left the next file no
+                        # time to be asked for, then called it missing).
+                        RECEIVE_BY.set(RECEIVE_BY.get() + clock() - heard_at)
+                    note("heard", seconds=round(time.time() - started, 2), text=words)
+                    # Marked, in this turn and in the history: she heard them ("I'm text only" to a voice note).
+                    texts.append(_apart("Forwarded voice note", whose, words) if forwarded else
+                                 words if ours else "(voice note) " + words)
+                    if forwarded:
+                        passed.append(texts[-1])
+                    as_heard = as_heard or not (ours or forwarded)
+                texts.append(said)
+        finally:
+            if deadline is not None:
+                RECEIVE_BY.reset(deadline)
+            received.set()
+            if status is not None:
+                status.cancel()
+        # One wait for all earlier clips, even with a stalled download or a missing duration.
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(attachments.HEARD_BESIDE if bq.mind_decides() else None):
+                await self._after_notes(msgs)
+        if any((m.get("chat") or {}).get("id", self.chat_id) != self.chat_id for m in msgs):
+            return True
+        # A file that did not arrive is told to him by the channel itself, in a message of its own, before anything
+        # of hers runs: kept for sending (across a restart too) under his message's own id, so it goes once, whatever
+        # her mind then does (answers, stays silent, is unavailable or never finishes). A message of his kept in the
+        # inbox remembers it was told, however long it stays owed (the outbox keeps settled notices only a while).
+        for msg, ref in missed:
+            if not any(isinstance(v, dict) and v.get("file_id") and v.get("file_name") for v in msg.values()):
+                ref.pop("name", None)  # A storage name made from a file id is not theirs.
+            if not msg.get(TOLD):
+                self._enqueue(_missed_id(msg), None, _not_arrived(ref), plain=True)
+            ref["told"] = True
+        # Nothing else in the turn (no words of his, no file that arrived; a message he replied to is context, not
+        # his words): it is answered by that, without her mind, and kept as what he sent (his history, her context,
+        # the turn log), never as an empty turn: each message once, under its own id (never the notice's: one id,
+        # one row), however its turn is gathered or answered.
+        if missed and not heard and not notes and not any((m.get("text") or m.get("caption") or "").strip() for m in msgs) \
+                and all(t.get("error") for t in texts if isinstance(t, dict)):
+            kept = {r.get("item") for r in life.record_rows() if r}
+            new = []
+            for msg, ref in missed:
+                if (item := _his_id(msg)) in kept:
+                    continue
+                what = [{k: ref[k] for k in ("what", "name") if ref.get(k)}]
+                record = attachments.missing_text(what)
+                row = relationship.append("user", record, channel=CHANNEL, call_id=CHANNEL, item=item)
+                note("turn", id=item, role="user", text=record)
+                new.append((record, what, row))
+            if new:
+                with contextlib.suppress(Exception):  # (the record has them whatever happens; her context, for her next reply)
+                    chat = self.queen.chat_ctx.copy()
+                    for record, what, row in new:  # (as attachments.message makes it: none of it is his words)
+                        extra = {"said": "", "missing": what}
+                        if row:
+                            extra.update(memory_row=row, memory_digest=life.row_ref(row)["digest"])
+                        chat.add_message(role="user", content=[record], extra=extra)
+                    await self.queen.update_chat_ctx(chat)
+            return True
+        if missed:
+            self._told([msg for msg, _ in missed])
+        if voice and silent:  # (a genuinely silent note: one plain notice, no thought of hers, no voice)
+            self._enqueue(f"silent-{msgs[-1].get('message_id', time.time_ns())}", None, NO_WORDS)
+            note("silent", messages=len(msgs))
+            return True
+        if len(msgs) > 1 and _full_text(msgs[0]) and all(m.get("text") and not _forwarded(m) for m in msgs):
+            # (Telegram cuts inside a word only where a piece is full: a shorter one ended at a space or a line it took away)
+            texts[-len(msgs):] = ["".join(m["text"] + ("" if m is msgs[-1] or len(m["text"].encode("utf-16-le")) >= 2 * 4096 else "\n")
+                                          for m in msgs)]
+        words = await attachments.message([t for t in texts if t], heard=heard)
+        if passed:  # (shown to her and kept whole, in the order sent; the runtime acts on their own pieces alone)
+            whole = [t for t in texts if isinstance(t, str) and t.strip()]
+            own = [t.strip() for t in whole if not any(t is p for p in passed)]
+            # (a file of theirs with no words: one piece without words, never "nothing is theirs")
+            words.extra.update(said="\n".join(own), own=own or ([""] if own_file else []), whole="\n".join(whole), passed="\n".join(passed),
+                               # (alone, or with a bare place or contact of theirs, which asks for nothing)
+                               forwarded=not own and not own_file and any(map(_forwarded, msgs)))
+            if meant:  # (the record's own field: a Worker's brief and a restart still know which file, and where)
+                words.extra["meant"] = meant
+            if named:  # (people read the record: a file they answer to stands there by its name)
+                words.extra["whole"] = "\n".join(named.get(id(t), t) for t in whole)
+        for ref in notes:  # (heard above, never read again: kept and named like a voice note of theirs, but not called theirs)
+            words.content.append(attachments.line(ref, "a voice note they forwarded"))
+            words.extra.setdefault("files", []).append(attachments._ref_of(ref))
+        if not (words.text_content or "").strip():
+            return True
+        words.id = _his_id(msgs[0])
+        async with self.turn:
             await self._sync_voice_tool()
             turn_ctx = self.queen.chat_ctx.copy()
             turn_ctx.items = [item for item in turn_ctx.items if item.id != words.id]
             for item, parts in self._under_way().items():  # (their words may be an answer to it)
                 turn_ctx.add_message(role="assistant", content=["\n\n".join(unbroken(e["text"]) for e in parts)], id=item,
                                      created_at=parts[0]["first"])
+            self._tell_order(msgs, words, turn_ctx)
             # (the voice switch off, or none of his voice heard: her answer is text, and nothing tells her that she heard it)
             spoken_back = as_heard and voice_on()
             # (the runtime acts on his own words only, never on what a file says)
@@ -1413,8 +1653,10 @@ class Telegram:
             await self.queen.prepare(turn_ctx, text, words.created_at, voice_note=spoken_back, turn_id=words.id, message=words,
                                      attended=self._owners_own(msgs))
             begun = time.time()
-            reply, waited = await self._reply_kept(msgs, "answering", voice=spoken_back, user_input=words, chat_ctx=turn_ctx)
-            replies = [reply]
+            reply = self._reply_kept(msgs, "answering", voice=spoken_back, user_input=words, chat_ctx=turn_ctx)
+        replies = [reply]
+        try:
+            waited = await self._waited(reply, msgs)
             if waited != "reply":
                 self._worker_sign_in(msgs, *replies)
                 return waited == "settled"
@@ -1423,8 +1665,12 @@ class Telegram:
                 if any(item.type in ("function_call", "function_call_output") for item in getattr(reply, "chat_items", ())):
                     self._stalled(msgs, final=True, unknown=True)
                     return True
-                reply, waited = await self._reply_kept(msgs, "redo", instructions=REDO, again=reply)  # (the same message's)
+                async with self.turn:
+                    if not any(i.id == words.id for i in turn_ctx.items):
+                        turn_ctx.items.append(words)
+                    reply = self._reply_kept(msgs, "redo", instructions=REDO, again=reply, chat_ctx=turn_ctx)
                 replies.append(reply)
+                waited = await self._waited(reply, msgs)
                 if waited != "reply":
                     self._worker_sign_in(msgs, *replies)
                     return waited == "settled"
@@ -1435,6 +1681,9 @@ class Telegram:
                     return True
             self._worker_sign_in(msgs, *replies)
             await self._mind_silent(reply, begun, msgs)
+        finally:
+            for handle in replies:
+                self._replies.pop(handle.id, None)
         return True  # (written and kept: the outbox sends it, outside the turn)
 
     def _worker_sign_in(self, msgs: list[dict], *replies) -> None:
@@ -1498,8 +1747,6 @@ class Telegram:
         if self.queen.making_ahead:  # (written while its check runs, given to nobody yet: Queen.tell_ahead says it again then)
             return
         speech = ev.speech_handle
-        if self.reply_attempt and self.reply_attempt[0] is None and ev.source == "generate_reply":
-            self.reply_attempt = (speech.id, self.reply_attempt[1])
         note("speech", id=speech.id)  # (telemetry: when a reply began)
         if self.voice_next:
             speech._telegram_voice = True
@@ -1527,12 +1774,11 @@ class Telegram:
         (`open`, _settle_item): its history and its receipt are of all of it. A voice note is made of the whole reply, and
         a tool call written as text is never sent."""
         try:
-            speech = self.session.current_speech
+            speech = bq._speech_now(self)
             if speech is None or speech.interrupted or speech.id in self.voice_speeches:
                 return
-            if self.writing is None or self.writing["speech"] != speech.id:
-                self.writing = {"speech": speech.id, "item": f"{speech.id}-{uuid4().hex}", "text": "", "out": 0}
-            now = self.writing
+            if not (now := getattr(speech, "_telegram_writing", None)):
+                now = speech._telegram_writing = {"item": f"{speech.id}-{uuid4().hex}", "text": "", "out": 0}
             now["text"] = (now["text"] + piece).lstrip()  # (as its whole text is read: _item)
             if "}" not in piece or len(_finished(_unvoiced_text(now["text"]))) <= now["out"]:
                 return
@@ -1568,15 +1814,15 @@ class Telegram:
         """The file an earlier version kept from the message they answer, once Telegram's own copy proves which it is. Its
         time is its own, never taken from the files of this turn."""
         clock = getattr(self.bot, "clock", time.monotonic)
-        by, began = getattr(self.bot, "receive_by", None), clock()
-        self.bot.receive_by = None
+        by, began = RECEIVE_BY.get(), clock()
+        RECEIVE_BY.set(float("inf"))
         try:
             digest = hashlib.sha256(await self.bot.download(found[1], expected_size=found[3])).hexdigest()
         except Exception as error:  # noqa: BLE001 (not to be had: its line has its name alone)
             log.warning("a file answered to could not be checked (%s)", type(error).__name__)
             return None
         finally:
-            self.bot.receive_by = by and by + clock() - began
+            RECEIVE_BY.set(by + clock() - began)
         return await asyncio.to_thread(_kept_file, other, found, digest)
 
     @staticmethod
@@ -1593,16 +1839,18 @@ class Telegram:
         if item.type != "message":
             return
         text = (item.text_content or "").strip()
-        speech = self.session.current_speech if item.role == "assistant" else None
+        speech = bq._speech_now(self) if item.role == "assistant" else None
         # (of his messages, his words and the file references only: what was read from a file is never logged)
         kept, own = self._on_record(item) if item.role == "user" else (item.text_content, None)
         note("turn", id=item.id, role=item.role, text=last_lines.as_read(kept) if own is not None else kept,
              interrupted=item.interrupted, metrics=dict(item.metrics or {}), speech=speech.id if speech is not None else None,
              **({"files": item.extra["files"]} if item.role == "user" and (getattr(item, "extra", None) or {}).get("files") else {}))
         if item.role == "user":  # his words and what he sent (references), never what was read from it
+            self._heard(item.id)  # LiveKit has added the words, even if the reply is still being written.
             row = relationship.append("user", kept, channel=CHANNEL, call_id=CHANNEL, own=own,
                                       files=(getattr(item, "extra", None) or {}).get("files"), item=item.id, once=True,
-                                      meant=(getattr(item, "extra", None) or {}).get("meant"))
+                                      meant=(getattr(item, "extra", None) or {}).get("meant"),
+                                      since=(getattr(item, "extra", None) or {}).get("since", ""))
             if row and isinstance(getattr(item, "extra", None), dict):  # (its row: the one identity her memory changes it by)
                 item.extra["memory_row"] = row
                 item.extra["memory_digest"] = life.row_ref(row)["digest"]
@@ -1611,8 +1859,10 @@ class Telegram:
             return
         if item.role != "assistant":
             return
-        writing, self.writing = getattr(self, "writing", None), None
-        began = writing["item"] if writing and writing["out"] and speech is not None and writing["speech"] == speech.id else ""
+        writing = getattr(speech, "_telegram_writing", None)
+        if writing:
+            speech._telegram_writing = None
+        began = writing["item"] if writing and writing["out"] else ""
         if item.interrupted or not text:  # a reply cut short is never sent, so never said: only what was out before stays
             if began:
                 self._close(speech.id, item.id)
@@ -1664,8 +1914,8 @@ class Telegram:
         else:
             parts = [("text", p) for p in (_finished if more else _messages)(_unvoiced_text(text))]
         now = time.time()
-        live_speech, attempt = getattr(self, "reply_attempt", None) or (None, None)
-        attempt = attempt if speech and live_speech in (None, speech) else None
+        replies = getattr(self, "_replies", {})
+        source = (replies.get(speech) or replies.get(None)) if speech else None
         with jobs._locked(OUTBOX, list) as out:
             mine = [e for e in out if e["item"] == (began or item)]
             if mine and not (began or more):  # (the same one again, from a turn answered again after a restart: its
@@ -1678,14 +1928,14 @@ class Telegram:
                 ends = {k: mine[0][k] for k in ("until", "moment") if k in mine[0]}
             at = out.index(mine[-1]) + 1 if mine else len(out)  # (right behind its first messages, before anything since)
             out[at:at] = [{"key": f"{item}:{n}", "item": item, "speech": speech, "part": n, "parts": len(parts),
-                           **({"attempt": attempt} if attempt else {}), **({"notice": True} if notice else {}),
+                           **({"notice": True} if notice else {}),
                            "kind": kind, "text": words, **({"voiced": voiced} if voiced and kind == "voice" else {}),
                            **({"direction": direction} if direction and kind == "voice" else {}),
                            **({"follows_voice": True} if n and parts[0][0] == "voice" else {}),
                            **({"buttons": buttons} if buttons and kind == "plain" and n == len(parts) - 1 else {}),
                            **({"open": True} if more else {}), **({"asked": asked} if asked else {}), **(ends or {}),
                            "kept": (kept or unbroken(text)) if n == 0 and not more else "",
-                           "chat": self.chat_id, "state": "pending", "first": now, "next": now}
+                           "chat": self.chat_id, **(source or {}), "state": "pending", "first": now, "next": now}
                           for n, (kind, words) in enumerate(parts) if n >= len(mine)]
         self.wake.set()
         if began:  # (every message of it may have its outcome already)
@@ -1698,7 +1948,8 @@ class Telegram:
         anew, here or elsewhere, a reminder is worded for the hour it then is, a check-in of yesterday is over."""
         if not told and (speech is None or getattr(self.queen, "asked", lambda _: True)(speech)):
             return {}
-        return {"until": time.time() + RETRY_FOR, **({"moment": True} if getattr(speech, "_woken", None) else {})}
+        wake = getattr(speech, "_woken", None)
+        return {"until": time.time() + RETRY_FOR, **({"moment": wake[1]} if wake else {})}
 
     def _close(self, speech: str, item: str = "") -> None:
         """A reply that ended before its last word, its first messages kept for sending as she wrote them: those not sent
@@ -1748,8 +1999,7 @@ class Telegram:
         """One message at a time (_due): a {MSG_BREAK} line starts a new one, typed like a person. One that cannot have
         reached Telegram (NOT_SENT, its limit, its own error) is tried again with the same words, while they hold (_ends);
         one Telegram refuses (no such chat, the bot blocked) is not; one whose answer was lost after it was sent is unknown,
-        never sent twice: they are told so once Telegram answers again (UNSURE). One answered by an outage page goes again
-        then too: a lost answer is worse than a second copy.
+        never sent again without their request: they are told once Telegram answers again (UNSURE).
         Each is kept "sending" before it goes out, so a stop in between leaves it unknown, never sent
         again (_reconcile). What fails on this Mac (a full disk) counts as a failed try and never ends the loop."""
         while True:
@@ -1769,9 +2019,11 @@ class Telegram:
 
     async def _deliver_outgoing(self, entry):
         """Drain through the durable receipt; pending messages stay on current data."""
+        if self._withdrawn(entry):
+            return await self._keep_receipt(self._mark, entry, "nothing", None, "withdrawn")
         if time.time() > entry.get("until", float("inf")):
             return await self._keep_receipt(self._mark, entry, "failed", None, "Telegram was out of reach while its words held")
-        if entry["item"].startswith(UNSURE) or entry.get("why") == OutagePage.__name__:  # (only once Telegram answers)
+        if entry["item"].startswith(UNSURE):  # (only once Telegram answers)
             try:
                 await self.bot.call("sendChatAction", chat_id=entry["chat"], action="typing")
             except (httpx.HTTPError, RuntimeError, ValueError) as error:
@@ -1834,10 +2086,18 @@ class Telegram:
         reply whose every message has its outcome gets its history and receipt, if a stop came before them. One it was
         still writing is a reply cut short (_close). A reminder left waiting goes whenever it can: its moment was settled as
         its process ended (core/schedules._after_crash), so nobody words it again."""
+        due = {}
+        with contextlib.suppress(OSError, ValueError):  # A missing time must not block other messages.
+            due = {p["speech"]: row["occurrence"] for row in schedules.inbox()
+                   if (p := row.get("presenting")) and p.get("speech") and row.get("occurrence")}
         with jobs._locked(OUTBOX, list) as out:
             for e in out:
-                if e.pop("moment", None):
+                if e.get("moment") is True:  # Earlier versions kept only the link through the speech id.
+                    e["moment"] = due.get(e.get("speech"), True)
+                if e.get("moment"):
                     e.pop("until", None)
+                if e["state"] == "pending" and e.get("why") == OutagePage.__name__:
+                    e["state"] = "unknown"  # Earlier versions queued an unconfirmed send for another try.
                 if e["state"] == "sending":
                     e.update(state="unknown", why="its process stopped while it was being sent")
                 if e.pop("open", None):
@@ -1846,6 +2106,15 @@ class Telegram:
         for item in items:
             self._settle(item)
 
+    @staticmethod
+    def _withdrawn(entry: dict) -> bool:
+        """Pending replies may outlive a restart. Never send a stale quote or its recording."""
+        changes = life.in_force()  # A missing list is empty. Unreadable reaches the sender's retry.
+        n = life.row_of_item(entry["item"])
+        return n in changes.forgotten or any(
+            changes.copied(text, entry.get("first")) != text
+            for key in ("text", "kept", "voiced") if (text := entry.get(key)))
+
     async def _send(self, entry: dict, links=LOOK, *, claim=False) -> tuple[str, int | None, str]:
         """(sent | again | refused | unknown, Telegram's message id, why). links: how her links to files are drawn
         (_file_links), read by the sender before it marked this message as being sent; else read here."""
@@ -1853,14 +2122,27 @@ class Telegram:
             links = await _file_links(entry["text"])
         if not entry.get("chat"):
             return "refused", None, "no chat to send to yet"
+        # A restart settled the reminder. Date the copy at delivery, without changing the recorded words.
+        dated = entry["text"]
+        if "until" not in entry and entry.get("moment") and not entry["part"]:
+            if entry["moment"] is True:
+                dated = "Delayed reminder: " + entry["text"]
+            else:
+                with contextlib.suppress(ValueError):
+                    dated = clock.own_words({"occurrence": entry["moment"], "words": entry["text"]})
+            if entry["kind"] != "voice":
+                entry = {**entry, "text": dated}
         if entry["kind"] == "voice":
             if not voice_on():
                 self._as_text(entry, "voice replies switched off")
                 return "replaced", None, ""
             try:
                 started = time.time()
-                caption = readable(shown(unbroken(entry["text"])), link=links)
+                caption = readable(shown(unbroken(dated)), link=links)
                 fits = len(readable(shown(unbroken(entry["text"])))) <= 1024  # (as _enqueue decided: else its words follow)
+                if dated != entry["text"] and len(caption) > 1024:
+                    self._as_text(entry, "late reminder too long for a caption")
+                    return "replaced", None, ""
                 token = delivery.instructions.set(entry.get("direction", ""))
                 try:
                     ogg = await speak(unbroken(entry.get("voiced") or entry["text"]))
@@ -1877,13 +2159,19 @@ class Telegram:
                     request[:10] == code for job in jobs.open_jobs(strict=True) for request in jobs.open_questions(job)):
                 return "failed", None, "The approval request is no longer open."
         # Nothing has gone to Telegram yet. A stop during synthesis leaves a pending note, and a cut can withdraw it.
+        if claim and self._withdrawn(entry):
+            return "nothing", None, "withdrawn"
         if claim and not self._sending(entry):
             return "replaced", None, ""
+        reply = {}
+        if entry.get("answers") and not entry["part"]:
+            params = {"message_id": entry["answers"][0], "allow_sending_without_reply": True}
+            reply["reply_parameters"] = json.dumps(params) if entry["kind"] == "voice" else params
         try:
             if entry["kind"] == "voice":
                 made = time.time() - started
                 sent = await self.bot.call("sendVoice", files={"voice": ("reply.ogg", ogg, "audio/ogg")}, chat_id=entry["chat"],
-                                           **({"caption": caption} if fits else {}))
+                                           **reply, **({"caption": caption} if fits else {}))
                 note("sent", voice=True, seconds=round(time.time() - started, 2), made=round(made, 2), text=entry.get("voiced") or entry["text"])
             elif entry["kind"] == "plain":  # (the channel's own words, exactly as written, with its buttons if any)
                 how = {"buttons": "sent"} if entry.get("buttons") else {}
@@ -1894,8 +2182,8 @@ class Telegram:
                 except RuntimeError as e:  # (Telegram refused the message with its buttons: the same answer, as text)
                     if not entry.get("buttons") or getattr(e, "code", 0) != 400:
                         raise
-                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"],
-                                               text=written_out(entry["text"], entry["buttons"]))
+                    text = entry["text"] if entry["item"].startswith(UNSURE) else written_out(entry["text"], entry["buttons"])
+                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=text)
                     # (said in her log: which way it went, and Telegram's reason with any address it quoted left out)
                     reason = re.sub(r"'[^']*'", "'…'", str(e).partition(": ")[2])[:200]
                     how = {"buttons": "as text", "refused": f"400 {reason}"}
@@ -1904,16 +2192,16 @@ class Telegram:
                 try:  # Markdown as real formatting (main's Telegram HTML), else exactly as she wrote it; a link of hers to a
                     # file she never offered is its label, in this message only (attachments.shown_as_link)
                     html = markdown_to_html(entry["text"], link=links, alone=getattr(links, "alone", None))
-                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=html, parse_mode="HTML")
+                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=html, parse_mode="HTML", **reply)
                 except RuntimeError as e:
                     if "parse" not in str(e).lower() and "entit" not in str(e).lower():
                         raise
-                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=entry["text"])
+                    sent = await self.bot.call("sendMessage", chat_id=entry["chat"], text=entry["text"], **reply)
                 note("sent", voice=False, part=entry["part"], parts=entry["parts"], text=entry["text"])
             return "sent", (sent or {}).get("message_id"), ""
-        except (*NOT_SENT, OutagePage) as e:  # never reached Telegram, or nothing says it did (_deliver_outgoing waits for it)
+        except NOT_SENT as e:
             return "again", None, type(e).__name__
-        except (httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.WriteTimeout) as e:
+        except (OutagePage, httpx.ReadTimeout, httpx.RemoteProtocolError, httpx.ReadError, httpx.WriteError, httpx.WriteTimeout) as e:
             return "unknown", None, f"sent, but Telegram's answer was lost ({type(e).__name__})"  # (never sent twice)
         except RuntimeError as e:  # (Telegram's server error or rate limit may pass, by its code; any other is its refusal)
             if passes(e):
@@ -1941,7 +2229,7 @@ class Telegram:
                 out[at + 1:at + 1] = [{"key": f"{entry['key']}-t{n}", "item": entry["item"], "speech": entry["speech"],
                                        "part": n, "parts": len(texts), "kind": "text", "text": words, "chat": entry["chat"],
                                        "kept": unbroken(entry["text"]) if n == 0 else "", "state": "pending", "first": now,
-                                       "next": now, **{k: mine[k] for k in ("until", "moment") if k in mine}}
+                                       "next": now, **{k: mine[k] for k in ("until", "moment", "answers", "attempt") if k in mine}}
                                       for n, words in enumerate(texts)]
         if not texts:
             self._settle(entry["item"])  # (its receipt now: silent, never its timeout waited out)
@@ -1964,6 +2252,7 @@ class Telegram:
             mine.update(state=state, message_id=sent, why=why)
             item = mine["item"]  # (its reply may have got its own id while it was being sent)
         if state == "sent" and entry["chat"] == self.chat_id and not entry["item"].startswith("document-notice-"):
+            note("turn_time", stage="delivered", speech=entry.get("speech"))
             self._retry_worker_files()
         self._settle(item)
 
@@ -1984,44 +2273,65 @@ class Telegram:
             parts = [e for e in out if e["item"] == item and e["state"] != "replaced"]  # (a voice note sent as text)
             if not parts or any(e["state"] in ("pending", "sending") or e.get("open") for e in parts):
                 return
-            first = not parts[0].get("settled")
+            requested = any(e.get("tap") and e["item"] == UNSURE + item for e in out)
         counted = [e for e in parts if e["state"] != "nothing"]  # (a sound alone with voice replies off: nothing to send)
         states = {e["state"] for e in counted}
         went = [e for e in counted if e["state"] == "sent"]
-        cut = any(e.get("cut") for e in parts)  # (she never wrote its end: only what went was said)
+        cut = any(e.get("cut") or e.get("why") == "withdrawn" for e in parts)  # (she never wrote its end: only what went was said)
         done = "unknown" if "unknown" in states else "partial" if cut else "silent" if not counted else \
             "sent" if states == {"sent"} else "partial" if went else next(s for s in ("refused", "failed") if s in states)
         whole = next((e.get("kept") for e in parts if e.get("kept")), "")
         recorded_approval = bool(went) and item.startswith("worker-approval-")
-        reached = whole if done == "sent" or recorded_approval else "\n\n".join(
-            e["text"] if e["kind"] == "plain" else unbroken(e["text"]) for e in went)
+
+        def sent_words(messages: list[dict]) -> str:
+            return "\n\n".join(e["text"] if e["kind"] == "plain" else unbroken(e["text"]) for e in messages)
+
+        reached = whole if done == "sent" or recorded_approval else sent_words(went)
         why = next((e.get("why") for e in parts if e.get("why")), "")
         row = None
-        if first:
-            if reached and not parts[0].get("notice"):  # (with her reply's own id: its row is found by it; Light's
-                # notice is kept as Light's by the Queen, never here as her words)
+        if any(not e.get("settled") for e in parts):
+            # A tap can deliver just the missing messages. Keep the original partial row and its id intact.
+            new = [e for e in went if not e.get("settled")]
+            history_id, history_text = item, reached
+            if new and reached and not parts[0].get("notice"):
                 asked = parts[0].get("asked", "")
-                row = relationship.append("assistant", reached, channel=CHANNEL, call_id=CHANNEL,
-                                          item=f"asked-{asked}" if asked else item, once=True)
+                if len(new) < len(went) and not asked:
+                    history_id, history_text = f"saved-{new[0]['key']}", sent_words(new)
+                row = relationship.append("assistant", history_text, channel=CHANNEL, call_id=CHANNEL,
+                                          item=f"asked-{asked}" if asked else history_id, once=True,
+                                          answer_to=parts[0].get("speech") or "")
                 for message in self.queen.chat_ctx.items:
-                    if message.type == "message" and message.id == item and row:
+                    if message.type == "message" and message.id == history_id and row:
                         message.extra.update(memory_row=row, memory_digest=life.row_ref(row)["digest"])
                 self.last_said = time.time()
                 self._greet_later()
             ids = {parts[0].get("speech"), parts[0].get("attempt")} - {None}
-            covered = cut and any(msg.get(INBOX_SPEECH) in ids for msg in self._kept())  # (_stalled tells them)
+            covered = cut and any((msg.get(INBOX_SPEECH) or msg.get(INBOX_RETRY)) in ids for msg in self._kept())  # (_stalled tells them)
             if done == "unknown" and not item.startswith(UNSURE) and parts[0]["chat"] == self.chat_id and not covered:
                 text = next(e["text"] for e in counted if e["state"] == "unknown")
                 words = " ".join((readable(shown(text), link=_Drawn(set())) or text).split())
                 self._enqueue(UNSURE + item, None, f"This may not have reached you: “{words[:60].rstrip()}"
-                              f"{'…' * (len(words) > 60)}”. If it didn't, ask me again.", plain=True)
+                              f"{'…' * (len(words) > 60)}”. If it didn't, ask me again.", plain=True,
+                              buttons=[[{"text": "Send saved reply", "callback_data": "saved:" + uuid4().hex}]])
+            if requested and done == "sent" and (speech := parts[0].get("speech")):
+                mine = [e for e in out if e.get("speech") == speech and e["state"] != "replaced"]
+                if all(e["state"] == "sent" and not e.get("cut") and not e.get("open") for e in mine):
+                    words = unbroken(next((e["kept"] for e in mine if e.get("kept")), ""))
+                    for job in jobs.confirm_saved_reply(CHANNEL, speech, words, [e.get("message_id") for e in mine]):
+                        self.queen._track_aside(asyncio.create_task(self.queen.resettle(job)))
             # A failed history write must leave this item recoverable. The row's own id makes a replay safe.
             with jobs._locked(OUTBOX, list) as out:
                 for e in out:
                     if e["item"] == item:
                         e["settled"] = True
                 out[:] = [e for e in out if not e.get("settled")] + [e for e in out if e.get("settled")][-200:]
-            if done not in ("sent", "silent"):
+            asked = getattr(self, "sounds", {}).pop(item, None)
+            if asked and done not in ("sent", "unknown"):  # (a sound alone that never went: their words still have no answer)
+                asked["state"] = "lost"
+            if requested:  # The first attempt removed these words from the running chat.
+                if row and not recorded_approval:
+                    asyncio.get_running_loop().create_task(self._unsaid(history_id, history_text, self.last_said, row))
+            elif done not in ("sent", "silent") or asked and done == "silent":
                 log.warning("a reply was not sent (%s): %s", done, why)
                 asyncio.get_event_loop().create_task(self._unsaid(item, reached, parts[0]["first"] if cut else 0.0, row))
         receipt = Receipt({"sent": "delivered", "failed": "undelivered", "partial": "cut"}.get(done, done),
@@ -2035,7 +2345,7 @@ class Telegram:
     async def _unsaid(self, item: str, reached: str = "", began: float = 0.0, row: int | None = None) -> None:
         """A reply that never reached him leaves her context: she never believes she said it. One half sent keeps
         only the messages that went, so she knows what he saw; one cut short before it was hers (stopped hard, or by a
-        restart) comes into it with them, at the time it began."""
+        restart) comes into it with them, at the time it began. A saved message comes back when delivered."""
         chat = self.queen.chat_ctx.copy()
         if any(i.type == "message" and i.id == item for i in chat.items):
             if reached:
@@ -2046,6 +2356,9 @@ class Telegram:
                 chat.items[:] = [i for i in chat.items if i.type != "message" or i.id != item]
             await self.queen.update_chat_ctx(chat)
         elif reached and began:
+            # On restart the record may already be in context under a new live id.
+            if row and any(i.type == "message" and i.extra.get("memory_row") == row for i in chat.items):
+                return
             kept = {"memory_row": row, "memory_digest": life.row_ref(row)["digest"]} if row else {}
             chat.add_message(role="assistant", content=[reached], id=item, created_at=began, extra=kept)
             await self.queen.update_chat_ctx(chat)

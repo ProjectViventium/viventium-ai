@@ -99,7 +99,8 @@ export async function drawPoster(
   } catch {
     return; // Privacy controls can restrict canvas reads. Leave the image in place.
   }
-  const empty = (data: Uint8ClampedArray) => data.every((v, i) => v === data[i % 4]);
+  // (compressed, an even frame is a few levels apart from one place to the next, and still one dark tile to the eye)
+  const empty = (data: Uint8ClampedArray) => data.every((v, i) => Math.abs(v - data[i % 4]) <= 8);
   if (!empty(pixels)) return { pixels, blank: false };
   const blank = { pixels, blank: true };
   if (
@@ -362,7 +363,7 @@ export function AttachedFiles({
             className={
               gif
                 ? 'flex max-w-full items-start'
-                : 'bg-foreground/5 flex max-w-60 items-center gap-1.5 rounded-xl p-1 pr-2 text-xs'
+                : 'bg-foreground/5 flex max-w-60 items-center gap-1.5 rounded-xl p-1 pr-2 text-xs max-sm:max-w-full'
             }
           >
             {gif ? (
@@ -374,7 +375,11 @@ export function AttachedFiles({
             )}
             {!gif && (
               <span className="min-w-0">
-                <span className="block truncate" title={file.name}>
+                {/* (on a phone the whole name: files often differ only in its last words) */}
+                <span
+                  className="block truncate max-sm:wrap-anywhere max-sm:whitespace-normal"
+                  title={file.name}
+                >
                   {file.name}
                 </span>
                 {!(file instanceof File && PICTURE.test(file.type)) && (

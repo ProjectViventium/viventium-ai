@@ -561,6 +561,11 @@ final class OpeningWords {
 final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate,
     WKScriptMessageHandler, WKScriptMessageHandlerWithReply, WKDownloadDelegate, NSApplicationDelegate {
     static let shared = MacWorkspace()
+    private override init() {
+        super.init()
+        NotificationCenter.default.addObserver(self, selector: #selector(hidingNote(_:)),
+                                               name: NSApplication.willHideNotification, object: nil)
+    }
     private var win: NSWindow?
     private var view: WKWebView?
     private var origin: URL?
@@ -641,7 +646,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
                 const look = () => document.hidden ? setTimeout(look, 20) : requestAnimationFrame(() => requestAnimationFrame(done))
                 look()
             })
-            """, arguments: [:], in: nil, in: .page) { _ in over(true) }
+            """, arguments: [:], in: nil, in: .page) { if case .success = $0 { over(true) } }  // (a page that went made none: windowWillClose opens it anew)
     }
     private func givesWay() {
         guard let after else { return }
@@ -818,6 +823,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.add(self, name: "appearance")
         config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "vivPress")
+        config.userContentController.addScriptMessageHandler(self, contentWorld: .page, name: "vivNoteInput")
         let browser = WKWebView(frame: rect, configuration: config)
         // (until her page paints, the window's own colour shows, never WebKit's white: a dark open never flashes white)
         if browser.responds(to: Selector(("_setDrawsBackground:"))) || browser.responds(to: Selector(("setDrawsBackground:"))) {
@@ -867,6 +873,9 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         seen()
         keepOpeningWords()
     }
+    func windowWillMiniaturize(_ notification: Notification) {
+        if notification.object as? NSWindow === win { hidingNote(notification) }
+    }
     private func apply(_ theme: String) {
         guard let win, ["dark","light","system"].contains(theme) else { return }
         win.appearance = theme == "system" ? nil : NSAppearance(named: theme == "light" ? .aqua : .darkAqua)
@@ -893,8 +902,8 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
             send(NSApp.isActive && win?.isKeyWindow == true ? "hear" : "not now")
             return
         }
-        if theme == "note started" || theme == "note ended" {
-            return markNote(message, active: theme == "note started")
+        if ["note started", "note ended", "note locked", "note writing", "note secure", "note refused"].contains(theme) {
+            return markNote(message, active: ["note started", "note locked"].contains(theme))
         }
         if theme == "talks" || theme == "talks no more" {
             // (no choice of theirs: a page put away turns its microphone off, and one whose microphone this app itself stopped, as
@@ -963,6 +972,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
         guard trusted(message.frameInfo) else { return replyHandler(false, nil) }
+        if message.name == "vivNoteInput" { return noteInput(message, replyHandler) }
         if message.name == "vivPress", let pair = message.body as? [String], pair.count == 2 {
             let id = pair[0], ask = pair[1]
             if ask == "start" || ask.hasPrefix("start ") {
@@ -1087,6 +1097,15 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         guard let load = asked else {
             let seen = put == nil && (hasDrawn || drawing) && (win?.isVisible == true || Self.talks() != nil)
             if silent > 0 || !seen { steady = now } else if now - steady >= 120 { patience = 6 }
+            // A page that still answers keeps its window. Reload remains the person's choice.
+            if drawn { blank = 0 }
+            if seen, ready, !drawn, !starts, !updates, !unseen, openingWords == nil, apart >= 3, answered == loads {
+                blank += 1
+                if blank == 8, let sheet = recovery as? Cover {
+                    sheet.offerReload?()
+                    sheet.hint?.stringValue = "If the conversation stays blank, save a report from Help, then restart your Mac."
+                }
+            }
             if seen { asks() }
             return
         }
@@ -1148,7 +1167,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
             if let said = said as? String, self.loads == mine { (self.answered, self.inBox) = (mine, said) }
         }
     }
-    private var lookedAt = 0.0
+    private var lookedAt = 0.0, blank = 0
     private var asked: Int?, answered: Int?  // (the load of her page that was asked and is silent yet, and the last one that has answered)
     private var silent = 0, idle = 0  // (looks since it was asked, and those of them in which its program did nothing)
     private var worked = Double.infinity  // (s of the processor its first thread had used at the last look)
@@ -1206,18 +1225,41 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         offerRecovery(opening, action: nil)
         load()
     }
+    /// Ending WebKit can skip pagehide. Give the page time to leave its room before the next window needs it.
+    func leaveRoom(_ finished: @escaping () -> Void) {
+        guard let view else { return finished() }
+        var left = false
+        func once() {
+            guard !left else { return }
+            left = true
+            finished()
+        }
+        view.callAsyncJavaScript("await window.vivLeave?.()", arguments: [:], in: nil, in: .page) { _ in once() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { once() }  // (a page that no longer answers)
+    }
+
     /// A page open through a whole switch is still the version before's. It is loaded once more, where it stands. While somebody
     /// talks in it, or words or files in it are not sent, it stays as it is until a later look (each 2 minutes). Talk left on
     /// where nobody speaks holds nothing: it is on again by itself (keepsTalking).
     func renew() {
         let now = releaseStamp()
         guard now != nil, loadedOn != nil, loadedOn != now else { return }
-        if put != nil { win?.close(); return }
-        guard openingWords == nil else { return }  // (said at the opening and not with her yet: the page that stands here takes them)
-        ifNothingHeld(talking: Self.talks() != nil && !talkedJustNow()) {
-            // (in a program of its own: loaded into the one whose talk had just come back, it stood still for half a minute)
-            self.anew("an update moved in while it was open")
+        guard let old = view else { return }
+        func replace() {
+            leaveRoom {
+                guard self.view === old else { return }
+                if self.put != nil { self.win?.close(); return }
+                // A file or words may have arrived while the old page was leaving. Keep it and resume that visit.
+                func resume() { old.evaluateJavaScript("window.vivResume?.()") }
+                self.ifNothingHeld(talking: Self.talks() != nil && !talkedJustNow(), otherwise: resume) {
+                    guard self.openingWords == nil else { return resume() }
+                    self.anew("an update moved in while it was open")
+                }
+            }
         }
+        if put != nil { return replace() }
+        guard openingWords == nil else { return }  // (said at the opening and not with her yet: the page that stands here takes them)
+        ifNothingHeld(talking: Self.talks() != nil && !talkedJustNow(), replace)
     }
     /// An update moves in while her page stands here: her parts go and come back, and the page says that, not that something is
     /// wrong (window.vivUpdates: call/ui/lib/start-call.ts). Told at each look while it lasts, so a page loaded since knows it.
@@ -1229,16 +1271,17 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     /// Something its Settings page shows changed on this Mac: the page looks at once (lib/use-settings.ts).
     func lookAgain() { view?.evaluateJavaScript("window.dispatchEvent(new Event('vs-look'))") }
     /// Runs `go` if her page is there and nothing in it would be lost: no microphone on, no words or files not sent, no
-    /// sent line that still waits for her.
-    func ifNothingHeld(talking: Bool = false, _ go: @escaping () -> Void) {
-        guard ready, !turningOff, let view, talking || view.microphoneCaptureState == .none else { return }
+    /// sent line that still waits for her, no file being chosen: macOS gives it to the page that asked for it alone.
+    func ifNothingHeld(talking: Bool = false, otherwise: @escaping () -> Void = {}, _ go: @escaping () -> Void) {
+        guard ready, !turningOff, win?.attachedSheet == nil, let view, talking || view.microphoneCaptureState == .none else { return otherwise() }
         view.evaluateJavaScript("""
             !!window.vivDraft || !!document.documentElement.dataset.vivNoteId ||
             [...document.querySelectorAll('textarea,input')].some(e => e.value.trim()
                 && !['checkbox', 'radio', 'range', 'file', 'hidden'].includes(e.type))
                 || !!document.querySelector('[aria-label="Files to send"], [data-unsent]')
             """) { [weak self] held, _ in
-            guard let self, held as? Bool == false, self.ready, self.view === view else { return }
+            guard let self, self.view === view else { return }
+            guard held as? Bool == false, self.ready else { return otherwise() }
             go()
         }
     }
@@ -1247,6 +1290,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     /// page that does not answer.
     func typedNotSent(_ tell: @escaping (Int) -> Void) {
         guard ready, let view else { return tell(0) }
+        if win?.attachedSheet != nil { return tell(1) }  // (a file is being chosen)
         var told = false
         func once(_ mark: Int) { if !told { told = true; tell(mark) } }
         view.evaluateJavaScript("""
@@ -1297,10 +1341,14 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         drawing = true
         looks += 1
         let mine = (loads, looks)
-        if !whole {
+        let waiting = waitingForFrames == loads
+        if !whole && !waiting {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(drawingLimit)) { [weak self] in
-                guard let self, (self.loads, self.looks) == mine, !self.drawn, self.put == nil else { return }
+                guard let self, self.loads == mine.0, !self.drawn, self.put == nil else { return }
                 (self.recovery as? Cover)?.offerReload?()
+                self.view?.evaluateJavaScript("document.querySelector(':not([hidden]) > .vx-opening') ? 'opening mark' : document.body?.innerText.trim() ? null : 'no text'") { result, _ in
+                    if let why = result as? String { note("window: waiting for the page (\(why))") }
+                }
             }
         }
         let there = { [weak self] in
@@ -1332,15 +1380,23 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
                     if (whole) setTimeout(() => done(document.hidden), 1000)  // (her face and the lines fade in)
                     else if (document.hidden) done()
                     else if (seen) setTimeout(done, Math.min(400, Math.max(0, from + limit - performance.now())))  // (her face fades in under it, within the limit)
-                    else requestAnimationFrame(() => requestAnimationFrame(done))
+                    else {
+                        const timer = waiting ? 0 : setTimeout(() => done('no frame'), 1000)
+                        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); done() }))
+                    }
                 }
                 look()
             })
             """, arguments: ["limit": whole ? Int(unseenLimit * 1000) : drawingLimit, "whole": whole, "words": words ?? 1,
                              "seen": asSeen != nil, "face": asSeen?.said.face == true,
-                             "joining": joiningLimit * 1000], in: nil, in: .page) { [weak self] in
-            guard case .success(let hidden) = $0 else { return }
-            if let self, (self.loads, self.looks) == mine { self.answered = mine.0 }
+                             "joining": joiningLimit * 1000, "waiting": waiting], in: nil, in: .page) { [weak self] in
+            guard case .success(let hidden) = $0, let self, (self.loads, self.looks) == mine else { return }
+            self.answered = mine.0
+            if hidden as? String == "no frame" {
+                note("window: waiting for the page (no frame)")
+                self.waitingForFrames = mine.0
+                return self.whenDrawn()
+            }
             if whole { note("window: her page is drawn, for the other copy's to give way (hidden: \(hidden ?? "-"))") }
             there()
         }
@@ -1348,7 +1404,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     private var asSeen: LastSeen?  // (for this opening)
     private var changesAtLoad: String?  // (what was forgotten since may still stand in this page)
     private var typed = (lines: [String](), left: "")  // (on that picture, until her page has it)
-    private var looks = 0
+    private var looks = 0, waitingForFrames: Int?
     private var dark: Bool { win?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua }
     private func lastSeen(for url: URL) -> LastSeen? {
         guard !separate, !ahead, !unseen, ["", "/"].contains(url.path), url.fragment == nil, let size = view?.bounds.size,
@@ -1430,9 +1486,16 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
             typed = ([], "")
             return
         }
-        guard let line = sheet.lines.first else { return melts(sheet) }
-        sheet.goes = true
         let mine = loads
+        guard let line = sheet.lines.first else {
+            // (a word an input method is still at ends in the box it began in, for 10 s: her page would get its letters, and the method a new word)
+            guard sheet.waited < 100, (sheet.box?.currentEditor() as? NSTextView)?.hasMarkedText() == true else { return melts(sheet) }
+            sheet.waited += 1
+            return DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak sheet] in
+                if let self, let sheet, self.loads == mine, self.recovery === sheet { self.wakes() }
+            }
+        }
+        sheet.goes = true
         view?.callAsyncJavaScript(Self.puts + """
             const own = box?.value
             if (!box) return false
@@ -1528,6 +1591,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     private final class Cover: NSView, NSTextFieldDelegate {
         var opens: Date?  // (since when it covers an opening)
         var offerReload: (() -> Void)?
+        weak var hint: NSTextField?
         private(set) var seen: NSBitmapImageRep?, box: NSTextField?, pressed = "", buttons = [LastSeen.Button]()
         /// Her mode or microphone as pressed last, whatever else is pressed there behind it; to be off or on; and whether it was
         /// pressed off there at all.
@@ -1537,7 +1601,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         /// This app keeps what is said (OpeningWords): her mode and microphone, lit in the picture, then show as on, as they are.
         var hears = false { didSet { itsEars.forEach { $0.isHidden = hears } } }
         var earsPressed: ((Bool) -> Void)?  // (her mode or microphone pressed on the picture while this app keeps what is said; to be off)
-        var lines = [String](), kept = "", leaves = false, goes = false  // (goes: the first line is on its way to her)
+        var lines = [String](), kept = "", leaves = false, waited = 0, goes = false  // (goes: the first line is on its way to her)
         private var sent = false  // (a line sent stays in the box, chosen, until the next one is begun)
         private var text: String { box.map { $0.currentEditor()?.string ?? $0.stringValue } ?? kept }
         var left: String { sent ? "" : text }
@@ -1679,6 +1743,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         guard text == opening else { return }
         // Opening is said only once it has taken two seconds, as her page says its own (call/ui/styles/shell.css), or ten while
         // she starts behind it.
+        sheet.hint = label
         sheet.opens = since
         sheet.offerReload = { [weak self, weak sheet] in  // (keep the same box and all its waiting lines)
             guard let self, let sheet else { return }
@@ -1746,6 +1811,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) { failed(error) }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === view { stopNoteInput() }
         if matches(webView.url) { target = webView.url }
         keepsTyped()
         if put != nil { win?.close(); return }
@@ -1776,8 +1842,11 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
             return
         }
         if action.navigationType == .linkActivated && trusted(action.sourceFrame)
-            && ["https","http","mailto","tel","tg"].contains(url.scheme ?? "") {  // (a link in her reply: your browser, as before)
-            NSWorkspace.shared.open(url)
+            && (["https","http","mailto","tel","tg"].contains(url.scheme ?? "")
+                || ["Accessibility", "ScreenCapture"].contains(where: {
+                    url.absoluteString == "x-apple.systempreferences:com.apple.preference.security?Privacy_" + $0
+                })) {  // (a link in her reply: your browser, as before)
+            if !SetupBrowser.openExtension(url) { NSWorkspace.shared.open(url) }
         }
         decisionHandler(.cancel)
     }
@@ -1885,31 +1954,185 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         panel.canChooseDirectories = false
         panel.beginSheetModal(for: win) { completionHandler($0 == .OK ? panel.urls : nil) }
     }
+    // The idle queue owns memory only. Start and stop run serially on the
+    // main actor, after the active press and page have been checked.
+    // The video device's transport identifies a software feed. A source name
+    // or the number of lenses on a real camera tells us nothing about that.
+    private func physicalCameras() -> [String]? {
+        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return nil }
+        let cameras = AVCaptureDevice.DiscoverySession(deviceTypes: [.builtInWideAngleCamera, .continuityCamera, .external],
+                                                       mediaType: .video, position: .unspecified).devices.filter { $0.isConnected }
+        return cameras.filter { UInt32(bitPattern: $0.transportType) != kAudioDeviceTransportTypeVirtual }.map(\.localizedName)
+    }
+    private var noteSource: NoteSamples?
+    private var filmInput = false
+    private var noteReady: NoteSamples?
+    private var sounding: String?
+    private var pendingNote: String?
+    private var interruptedNote: (id: String, tail: String)?
+    private var requestedSound: (@MainActor @Sendable (Any?, String?) -> Void)?
+    private var noteWatch: Timer?
+    private var firstNotePacket = false
+
+    @discardableResult private func stopNoteInput(preserve: Bool = false) -> Any {
+        pendingNote = nil
+        noteWatch?.invalidate()
+        noteWatch = nil
+        let finished = noteSource?.stop() == true
+        let tail = noteSource?.take(final: true)?.0.base64EncodedString() ?? ""
+        if preserve, let sounding { interruptedNote = (sounding, tail) }
+        noteSource = nil
+        filmInput = false
+        sounding = nil
+        requestedSound?(false, nil)
+        requestedSound = nil
+        if finished { return tail }
+        return ["partial": tail]
+    }
+    private func giveSound() {
+        guard let reply = requestedSound, let (bytes, first) = noteSource?.take() else { return }
+        requestedSound = nil
+        if firstNotePacket, let first { reply([bytes.base64EncodedString(), first], nil) }
+        else { reply(bytes.base64EncodedString(), nil) }
+        firstNotePacket = false
+    }
+    private func noteInput(_ message: WKScriptMessage, _ reply: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        guard let pair = message.body as? [String], pair.count == 2,
+              let view, message.webView === view, message.frameInfo.webView === view,
+              hersLoaded, let url = view.url, url.path.isEmpty || url.path == "/", let listener
+        else { return reply(false, nil) }
+        let id = pair[0], ask = pair[1]
+        if ask == "permission" || ask == "videoPermission" {
+            switch microphoneNow() {
+            case "allowed":
+                let camera = ask == "videoPermission" && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+                return reply(camera ? "camera" : "granted", nil)
+            case "ask": return reply("prompt", nil)
+            default: return reply("denied", nil)
+            }
+        }
+        guard !id.isEmpty else { return reply(false, nil) }
+        if ask == "stop" {
+            if pendingNote == id { pendingNote = nil }
+            if interruptedNote?.id == id {
+                let tail = interruptedNote?.tail ?? ""
+                interruptedNote = nil
+                return reply(["partial": tail], nil)
+            }
+            if id == sounding { return reply(stopNoteInput(), nil) }
+            return reply(false, nil)
+        }
+        if id == sounding {
+            if ask == "cameras", filmInput, noteCapture, trusted(message.frameInfo), WorkspaceListener.current(url) == listener {
+                return reply(physicalCameras(), nil)
+            }
+            guard ask == "read", requestedSound == nil else { return reply(false, nil) }
+            noteWatch?.fireDate = Date().addingTimeInterval(4)
+            requestedSound = reply
+            return giveSound()
+        }
+        let video = ask == "video"
+        guard ask == "start" || video, noteCapture, pendingNote == nil, noteSource == nil, inFront, win?.isKeyWindow == true,
+              !turningOff, put == nil, openingWords == nil, view.microphoneCaptureState == .none,
+              view.cameraCaptureState == .none, WorkspaceListener.current(url) == listener
+        else { return reply(false, nil) }
+        guard microphoneNow() == "allowed" else { return reply(microphoneNow() == "ask" ? "ask" : "denied", nil) }
+        let generation = noteGeneration
+        pendingNote = id
+        let read = """
+            !document.hidden && !window.vivCallActive && location.pathname === '/' &&
+                document.documentElement.dataset.vivNote === '\(video ? "video" : "voice")' && document.documentElement.dataset.vivNoteId
+            """
+        view.evaluateJavaScript(read) { [self] value, _ in
+            guard self.pendingNote == id else { return reply(false, nil) }
+            self.pendingNote = nil
+            guard value as? String == id, self.view === view, self.noteCapture, self.noteGeneration == generation,
+                  self.trusted(message.frameInfo), self.listener == listener, self.inFront, self.win?.isKeyWindow == true,
+                  view.url == url, WorkspaceListener.current(url) == listener, microphoneNow() == "allowed",
+                  self.openingWords == nil, self.noteSource == nil, view.microphoneCaptureState == .none,
+                  !self.turningOff, self.put == nil else { return reply(false, nil) }
+            let reader = self.noteReady?.current == true ? self.noteReady! : NoteSamples()
+            self.noteReady = nil
+            guard reader.current || reader.prepare(), reader.start() else { return reply(false, nil) }
+            self.interruptedNote = nil
+            self.noteSource = reader
+            self.sounding = id
+            self.filmInput = video
+            self.firstNotePacket = true
+            reader.notify = { [weak self, weak reader] in
+                if self?.noteSource === reader { self?.giveSound() }
+            }
+            self.noteWatch = Timer.scheduledTimer(withTimeInterval: 4, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { if self?.sounding == id { self?.stopNoteInput(preserve: true) } }
+            }
+            reply(true, nil)
+        }
+    }
     private var loadingListener: WorkspaceListener?
     private var listener: WorkspaceListener?
     private var listenerExit: DispatchSourceProcess?
     private var hersLoaded = false  // (this document came from her own page's server, whichever start of it serves now)
     private var noteCapture = false
+    private var noteLocked = false
     private var noteGeneration = 0
+    // Send to the final IndexedDB commit or receipt. No recording or bytes cross this bridge.
+    private var noteWriting = false
+    private var afterNote: [() -> Void] = []
+    private var noteDeadline: DispatchWorkItem?
+    func waitForNote(_ then: @escaping () -> Void) -> Bool {
+        guard noteWriting else { return false }
+        afterNote.append(then)
+        if noteDeadline == nil {
+            let check = DispatchWorkItem { [weak self] in self?.endNoteWait() }
+            noteDeadline = check
+            DispatchQueue.main.asyncAfter(deadline: .now() + 4, execute: check)
+        }
+        return true
+    }
+    private func endNoteWait() {
+        noteWriting = false
+        noteDeadline?.cancel()
+        noteDeadline = nil
+        let waiting = afterNote
+        afterNote.removeAll()
+        for then in waiting { then() }
+    }
     // Capture permission may be cached. This marker can only cause capture to stop, never grant it.
     private func markNote(_ message: WKScriptMessage, active: Bool) {
         guard let view, message.webView === view, message.frameInfo.webView === view, hersLoaded,
               let url = view.url, !active || url.path.isEmpty || url.path == "/",
               let listener, WorkspaceListener.current(url) == listener else { return }
+        switch message.body as? String {
+        case "note writing":
+            noteWriting = true
+            return
+        case "note secure", "note refused":
+            endNoteWait()
+            return
+        case "note locked":
+            if noteCapture && win?.isKeyWindow == true { noteLocked = true }
+            return
+        default: break
+        }
         if active && !noteCapture && view.microphoneCaptureState != .none { return }
         noteGeneration += 1
         noteCapture = active
+        noteLocked = false
+        if !active { stopNoteInput() }
     }
     // The microphone has one choice, macOS's own, asked once at setup (or at the first unmute if setup did not ask).
     // Only her own page gets it: its main frame, its host and port, loaded from the listener vx started. That listener
     // may be a later start of it (phone calling switched in Settings, a repaired crash): the same page asks again.
 
     private func endMicrophonePage() {
+        endNoteWait()
         loadingListener = nil
         listenerExit?.cancel()
         listenerExit = nil
         listener = nil
         stopWindowMicrophone()
+        interruptedNote = nil
+        noteReady = nil
     }
     private func servedBy(_ owner: WorkspaceListener) {
         listener = owner
@@ -1923,14 +2146,25 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     }
     private var cut: Date?  // (when this app itself stopped a microphone that was on, until the page has said so)
     private func stopWindowMicrophone() {
+        stopNoteInput(preserve: noteCapture && hersLoaded)
         endPress()
         if !noteCapture, let view, view.microphoneCaptureState != .none { cut = Date() }
         noteGeneration += 1
         noteCapture = false
+        noteLocked = false
         view?.setMicrophoneCaptureState(.none, completionHandler: nil)
         view?.setCameraCaptureState(.none, completionHandler: nil)
     }
     func windowDidResignKey(_ notification: Notification) {
+        // The system camera menu takes the key window. A hands-free take remains
+        // theirs until Send, Cancel, a real interruption or the window closing.
+        if noteCapture && noteLocked { return }
+        pauseNote()
+    }
+    @objc private func hidingNote(_ notification: Notification) {
+        if noteCapture { pauseNote() }
+    }
+    private func pauseNote() {
         // Queue the last write before revoking capture. A call can continue.
         guard let view else { return }
         view.evaluateJavaScript("window.dispatchEvent(new Event('viv:pause-note'))")
@@ -1963,11 +2197,20 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
               WorkspaceListener.current(url) == owner else { return }
         hersLoaded = true
         servedBy(owner)
+        primeNoteInput()
+    }
+    private func primeNoteInput() {
+        // Configure the first capture without running it. No permission sheet,
+        // device listener or sample until a press on this very page.
+        if noteReady == nil, inFront, microphoneNow() == "allowed", openingWords == nil {
+            let ready = NoteSamples()
+            if ready.prepare() { noteReady = ready }
+        }
     }
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor site: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        guard type == .microphone || type == .cameraAndMicrophone,
+        guard type == .microphone || type == .cameraAndMicrophone || type == .camera,
               webView === view, frame.webView === webView, trusted(frame),
               site.host == origin?.host, site.port == origin?.port, site.protocol == "http",
               hersLoaded, let url = webView.url, url.path.isEmpty || url.path == "/",
@@ -1990,10 +2233,15 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
                       webView.url == url, WorkspaceListener.current(url) == owner else { return decisionHandler(.deny) }
                 if id.isEmpty {
                     guard type == .microphone, !self.noteCapture else { return decisionHandler(.deny) }
+                } else if type == .camera {
+                    guard self.filmInput, self.sounding == id, self.noteCapture, !self.turningOff, self.put == nil,
+                          self.inFront, self.win?.isKeyWindow == true, self.openingWords == nil,
+                          webView.microphoneCaptureState == .none, webView.cameraCaptureState != .muted,
+                          microphoneNow() == "allowed" else { return decisionHandler(.deny) }
                 } else {
                     guard self.inFront, self.win?.isKeyWindow == true, !self.turningOff, self.put == nil,
-                          self.openingWords == nil, webView.microphoneCaptureState == .none,
-                          webView.cameraCaptureState == .none, !microphoneTaken() else { return decisionHandler(.deny) }
+                          self.openingWords == nil, self.noteSource == nil, webView.microphoneCaptureState == .none,
+                          webView.cameraCaptureState == .none else { return decisionHandler(.deny) }
                 }
                 switch microphoneNow() {
                 case "allowed": break
@@ -2005,7 +2253,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
                     return
                 default: return decisionHandler(.deny)
                 }
-                if type == .cameraAndMicrophone {
+                if type == .cameraAndMicrophone || type == .camera {
                     switch AVCaptureDevice.authorizationStatus(for: .video) {
                     case .authorized: break
                     case .notDetermined:
@@ -2036,6 +2284,7 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
         stopSaves()
         view?.configuration.userContentController.removeScriptMessageHandler(forName:"appearance")
         view?.configuration.userContentController.removeScriptMessageHandler(forName: "vivPress", contentWorld: .page)
+        view?.configuration.userContentController.removeScriptMessageHandler(forName: "vivNoteInput", contentWorld: .page)
         view?.navigationDelegate = nil
         view?.uiDelegate = nil
         view?.stopLoading()
@@ -2065,6 +2314,9 @@ final class MacWorkspace: NSObject, NSWindowDelegate, WKNavigationDelegate, WKUI
     }
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         guard sender === win, !turningOff else { return true }
+        if waitForNote({ [weak sender] in
+            DispatchQueue.main.async { sender?.performClose(nil) }
+        }) { return false }
         if !elsewhere { keepsTalking(false) }  // (closed by the person: Talk is off in it)
         guard put == nil else { return false }
         let fills = sender.styleMask.contains(.fullScreen)  // (closed there it would stay behind, empty: only a recording keeps it)
@@ -2661,7 +2913,8 @@ func replaceUnfinishedSetup(at folder: URL, with payload: URL, source: String,
                                  "7f2f973c29f069fba7f8f489787f330e3ad75810f7628b24cebd526d4f9d75fe packaged",  // release 166
                                  "511534afa4b51aea2bd199f97e980d1a8a635f6660c4d5c283e28569cb4bf8f5 packaged",  // release 168
                                  "0fce0bd6edd2db25d4001348fcc3f9a008cb8054d447b67c42ad09af5e2f36e9 packaged",  // release 173
-                                 "3f4b829c45109b2ffde0ccb0fb60ce7861be784d40fd95f7dbf270e1f268649b packaged"  // release 174
+                                 "3f4b829c45109b2ffde0ccb0fb60ce7861be784d40fd95f7dbf270e1f268649b packaged",  // release 174
+                                 "6f5e44e3e933249e572056cbc21e761ca4bd60a373690952f0420963b5922a50 packaged"  // release 175
                              ]) throws {
     let fm = FileManager.default
     let parent = folder.deletingLastPathComponent()
@@ -2842,6 +3095,9 @@ func vxCommand(_ args: [String], dev: Bool = instance == "dev", parts: InstanceP
     return (parts.vx, args, parts.folder)
 }
 
+// A resumed setup keeps its original pending record. Refresh its sign-in once per launch.
+let setupOpened = Date().timeIntervalSince1970
+
 func vx(_ args: [String], input: String? = nil, started: ((Process) -> Void)? = nil) -> (said: String, code: Int32, allowed: Bool) {
     guard let command = vxCommand(args) else { return ("", 127, true) }
     let run = Process()
@@ -2852,7 +3108,10 @@ func vx(_ args: [String], input: String? = nil, started: ((Process) -> Void)? = 
     let out = Pipe(), into = Pipe()
     run.standardOutput = out
     run.standardError = args.first == "status" || args.first == "keep" ? out : FileHandle.nullDevice
-    run.standardInput = input == nil ? FileHandle.nullDevice : into
+    let checking = args == ["setup-accounts", "check"]
+    if args.first == "setup-accounts" { run.environment?["VX_SETUP_OPENED"] = String(setupOpened) }
+    if checking { run.environment?["VX_SETUP_WINDOW"] = "1" }
+    run.standardInput = checking || input != nil ? into : FileHandle.nullDevice
     do { try run.run() } catch { return ("", 127, false) }
     started?(run)
     if let input {
@@ -2902,7 +3161,7 @@ func startHer(place: String? = nil, setupInput: Pipe? = nil, useSavedKey: Bool =
     let began = ProcessInfo.processInfo.systemUptime
     func ended(_ code: Int32) {  // (for "Save a report": how long it took, and how this Mac was when it failed)
         fact(logs, "end", [("code", "\(code)"), ("s", String(format: "%.0f", ProcessInfo.processInfo.systemUptime - began))])
-        if code != 0 { fact(logs, "mac", MacNow().values) }
+        if code != 0 { fact(logs, "mac", MacNow().values) } else { DispatchQueue.global(qos: .utility).async { rememberMac(reportFrom()) } }
     }
     let out = Pipe()
     run.standardOutput = out
@@ -3013,18 +3272,13 @@ func plain(_ said: String) -> String {
 
 /// One line of what the app did, in plain words, in logs/app.log (what it opened, started, said; never anything of his).
 func note(_ what: String) {
-    do {
     let line = "\(ISO8601DateFormatter().string(from: Date())) \(what)\n"
-    let file = URL(fileURLWithPath: "\(logs)/app.log")
-    if let handle = try? FileHandle(forWritingTo: file) {
-        let size = handle.seekToEndOfFile()
-        handle.write(line.data(using: .utf8)!)
-        try? handle.close()
-        if size > 1_000_000 { rename(file.path, file.path + ".1") }  // (one older copy, never more)
-    } else {
-        try? line.write(to: file, atomically: true, encoding: .utf8)
-    }
-    }
+    let path = "\(logs)/app.log"
+    let file = open(path, O_WRONLY | O_APPEND | O_CREAT, 0o600)
+    guard file >= 0 else { return }
+    defer { close(file) }
+    _ = line.withCString { write(file, $0, strlen($0)) }
+    if lseek(file, 0, SEEK_END) > 1_000_000 { rename(path, path + ".1") }
 }
 
 func freeGB() -> Int {
@@ -3041,43 +3295,57 @@ func freeGB() -> Int {
 import IOKit.ps
 import SystemConfiguration
 
-/// One piece of a line in the report. It is made only of text that stands in this file, a number, a time, yes or no, a version's
-/// digits, or a word that is on a list here. Whatever else a log holds has no way in: a log's own text is no StaticString.
+/// Use diagnostic fields for model names, routes and error classes. Never pass conversation or error text.
 struct Piece {
     typealias List = [(StaticString, StaticString)]
     let said: String
     private init(_ said: String) { self.said = said }
 
     static func text(_ ours: StaticString) -> Piece { Piece("\(ours)") }
+    static func label(_ prefix: StaticString, _ value: Any?) -> Piece {
+        Piece(reportField(value as? String).map { "\(prefix)\($0)" } ?? "")
+    }
+    static func provider(_ raw: String?) -> Piece {
+        Piece(Known.providers.first { "\($0.0)" == raw }.map { "\($0.1)" } ?? reportField(raw) ?? "-")
+    }
+    static func blockingFilter(_ name: String?) -> Piece {
+        let known: [StaticString] = ["Bitdefender", "ESET", "Netskope", "Zscaler"]
+        let filter = known.first { "\($0)" == name } ?? "not known"
+        return .all(.text(". Blocking filter: "), .text(filter))
+    }
     static func all(_ pieces: Piece...) -> Piece { Piece(pieces.map(\.said).joined()) }
     static func number(_ n: Double?, _ digits: Int = 0) -> Piece {
-        guard let n, n.isFinite, abs(n) < 10_000_000 else { return Piece("?") }
+        guard let n, n.isFinite, abs(n) < 10_000_000 else { return Piece("not readable, because the value is missing or invalid") }
         return Piece(String(format: "%.\(digits)f", n))
     }
-    static func yes(_ on: Bool?) -> Piece { Piece(on.map { $0 ? "yes" : "no" } ?? "not known") }
-    static func time(_ t: Double, day: Bool = false) -> Piece {
+    static func yes(_ on: Bool?) -> Piece { Piece(on.map { $0 ? "yes" : "no" } ?? unavailable) }
+    private static let clocks = ["d MMM HH:mm:ss", "d MMM yyyy, HH:mm:ss"].map { format in
         let clock = DateFormatter()
         clock.locale = Locale(identifier: "en_US_POSIX")
-        clock.dateFormat = day ? "d MMM yyyy, HH:mm:ss" : "d MMM HH:mm:ss"
-        return Piece(clock.string(from: Date(timeIntervalSince1970: t)))
+        clock.timeZone = .autoupdatingCurrent
+        clock.dateFormat = format
+        return clock
+    }
+    static func time(_ t: Double, day: Bool = false) -> Piece {
+        Piece(clocks[day ? 1 : 0].string(from: Date(timeIntervalSince1970: t)))
     }
     /// The words this list has for what a log says, or "other". Nothing said at all is "-".
     static func word(_ raw: String?, _ list: List) -> Piece {
         guard let raw, !raw.isEmpty else { return Piece("-") }
         return Piece(list.first { "\($0.0)" == raw }.map { "\($0.1)" } ?? "other")
     }
-    /// A server's no with its number, and what the usual ones mean.
-    static func http(_ n: Double?) -> Piece {
+    /// A local verdict may carry the app’s translation of a provider failure.
+    static func appStatus(_ n: Double?) -> Piece {
         guard let n, n >= 100, n < 600 else { return Piece("") }
         let means = Known.noes.first { "\($0.0)" == String(Int(n)) }
-        return .all(.text(", HTTP "), .number(n), means.map { .all(.text(", "), .text($0.1)) } ?? .text(""))
+        return .all(.text(", app status "), .number(n), means.map { .all(.text(", "), .text($0.1)) } ?? .text(""))
     }
     enum Shape: String {
         case version = #"^[0-9]{1,4}(\.[0-9]{1,5}){0,3}$"#, macBuild = #"^[0-9]{2}[A-Z][0-9]{1,5}[a-z]?$"#
         case model = #"^[A-Z][A-Za-z]{2,12}[0-9]{1,3},[0-9]{1,3}$"#, stamp = #"^[0-9a-f]{8}$"#
     }
     static func shaped(_ raw: String?, _ shape: Shape) -> Piece {
-        Piece(raw.flatMap { $0.range(of: shape.rawValue, options: .regularExpression) != nil ? $0 : nil } ?? "?")
+        Piece(raw.flatMap { $0.range(of: shape.rawValue, options: .regularExpression) != nil ? $0 : nil } ?? "not readable, because the format is missing or invalid")
     }
 }
 
@@ -3104,7 +3372,7 @@ enum Known {
         ("keys_and_folders", "keys and folders"), ("choice_of_mind_again", "chooses the AI again"), ("Grok_s_program", "Grok's program"),
         ("her_page", "page"), ("waits_for_her_page", "waits for the page"), ("waits_for_her_agent", "waits for the conversation"),
         ("her_page_s_first_answer", "page's first answer"), ("waits_for_her_mind", "waits for the AI"), ("asks_her_mind", "asks the AI"),
-        ("Ready", "ready"), ("the_Workers__settings", "Workers' settings"), ("the_Workers__engine", "Workers' engine"),
+        ("Chat", "chat is ready"), ("Ready", "ready"), ("the_Workers__settings", "Workers' settings"), ("the_Workers__engine", "Workers' engine"),
         ("the_Workers__engine_up", "Workers' engine is up"), ("the_Workers__engine_not_up", "Workers' engine is not up"),
         ("the_Workers__files", "Workers' files"), ("the_Workers__files_whole", "Workers' files are whole"),
         ("the_Workers__files_unpacked", "Workers' files are unpacked"), ("setup_done", "setup is done"),
@@ -3133,6 +3401,7 @@ enum Known {
         ("api.x.ai", "api.x.ai"), ("auth.x.ai", "auth.x.ai"), ("accounts.x.ai", "x.ai"), ("x.ai", "x.ai"), ("api.grok.com", "grok.com"),
         ("api.telegram.org", "telegram.org"), ("viventium.ai", "viventium.ai"), ("www.viventium.ai", "viventium.ai")]
     static let providers: Piece.List = [
+        ("whisper_local", "Whisper"), ("mac_local", "Parakeet"), ("mlx_local", "Chatterbox"), ("openrouter_plan", "OpenRouter"),
         ("claude", "Claude"), ("codex", "ChatGPT's program"), ("grok", "Grok"), ("chatgpt_mind", "ChatGPT"), ("grok_mind", "Grok"),
         ("chatgpt_plan", "ChatGPT"), ("xai_plan", "Grok"), ("claude_plan", "Claude"), ("anthropic", "Claude (key)"), ("openai", "OpenAI (key)"),
         ("xai", "xAI (key)"), ("ollama", "this Mac's model"), ("local", "this Mac"), ("OPENAI_API_KEY", "OpenAI (key)"),
@@ -3149,7 +3418,7 @@ enum Known {
         ("begun", "begun"), ("connected", "connected"), ("signed_in", "connected"), ("not_connected", "not connected"), ("off", "off here"), ("busy", "another one is open"),
         ("keychain_locked", "macOS kept the passwords locked"), ("keychain_save", "macOS did not save it"), ("unavailable", "no answer"),
         ("provider_error", "a fault at the provider, HTTP"), ("too_many", "too many tries, HTTP"), ("not_accepted", "not accepted, HTTP"),
-        ("unreachable", "no connection"),
+        ("unreachable", "no connection"), ("proxy_sign_in", "the proxy requires sign-in"),
         ("certificate_failed", "no connection, certificate not accepted"), ("callback_failed", "the browser's answer had no way back"),
         ("failed", "failed"), ("browser_failed", "the browser did not open"), ("cancelled", "cancelled"), ("denied", "said no in the browser"),
         ("expired", "not finished in time"), ("timed_out", "not finished in time"), ("signed_out", "signed out"),
@@ -3169,6 +3438,14 @@ enum Known {
         ("scope_invalid", "what it allows could not be read"), ("credentials_incomplete", "the sign-in that came was not whole"),
         ("identity_scope_missing", "it did not allow the identity"), ("registration_unknown", "its registration is unknown here"),
         ("not_saved", "it could not be saved"), ("local_error", "a fault on this Mac"), ("other", "another fault")]
+    static let refusalReasons: Piece.List = [
+        ("no_extra_usage", "no extra usage"), ("model_not_in_plan", "model not in this plan"), ("organisation", "organisation"),
+        ("request", "request"), ("program_too_old", "program too old"), ("unknown", "unknown"),
+        ("spent", "extra usage exhausted"), ("third_party_usage", "needs extra usage"), ("weekly", "weekly limit"), ("session", "session limit"),
+        ("effort", "thinking level declined"), ("context", "conversation too long"), ("history", "unreadable history")]
+    static let planKinds: Piece.List = [
+        ("max5", "Max 5x"), ("max20", "Max 20x"), ("max", "Max"), ("pro", "Pro"), ("free", "Free"), ("plus", "Plus"), ("team", "Team"), ("business", "Business"),
+        ("enterprise", "Enterprise"), ("edu", "Edu"), ("go", "Go"), ("unknown", "unknown")]
     static let states: Piece.List = [
         ("up", "answers"), ("limited", "at its limit"), ("sign_in", "sign-in needed"), ("refused", "refused"), ("down", "does not answer")]
     static let kinds: Piece.List = [
@@ -3199,6 +3476,7 @@ enum Known {
     static let faults: Piece.List = [
         ("ClaudePlan", "the AI"), ("_OnlineMind", "the AI"), ("_OpenAIBackup", "the AI"), ("_XaiKey", "the AI"), ("_ChatGPTPlan", "the AI"), ("LLM", "the AI"),
         ("_KeySTT", "the hearing"), ("Hearing", "the hearing"), ("STT", "the hearing"), ("_StreamedTTS", "the voice"), ("_LocalTTS", "the voice"),
+        ("_LocalSTT", "the hearing"), ("Direct", "the hearing"), ("hearing change", "a change of the hearing"),
         ("_AlloyTTS", "the voice"), ("_LightSpeech", "the voice"), ("Voice", "the voice"), ("TTS", "the voice"), ("StreamAdapter", "the voice"),
         ("FallbackAdapter", "the AI or the voice, and what stands behind it"), ("voice parts", "the voice's start"), ("voice change", "a change of the voice"),
         ("mind change", "a change of the AI"), ("mind_silent", "the word that the AI is silent"), ("hearing_silent", "the word that the hearing is gone"),
@@ -3240,6 +3518,39 @@ struct ReportFrom {
     var mac = MacNow()
     var version: String?, build: String?
     var now = Date()
+    /// macOS and this app, as they are compared with an earlier start.
+    var system: [String] {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        return ["macOS: \(os.majorVersion).\(os.minorVersion).\(os.patchVersion)", "Viventium AI: \(version ?? "unknown") (\(build ?? "unknown"))"]
+    }
+}
+
+/// Bound only the diagnostic files. Conversation history and the update journal are independent.
+func expireNotes(_ logs: String, now: Date = Date()) {
+    for name in ["facts.log", "app.log", "updates.jsonl", "first-start.log"] {
+        let path = "\(logs)/\(name)", older = path + ".1"
+        var info = stat()
+        func expire() {
+            guard lstat(older, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return }
+            let cutoff = now.addingTimeInterval(-14 * 86400)
+            if Double(info.st_mtimespec.tv_sec) < cutoff.timeIntervalSince1970 { unlink(older); return }
+            // The rotated copy can straddle the cutoff. note writes sortable UTC dates.
+            let url = URL(fileURLWithPath: older)
+            guard name == "app.log", let data = try? Data(contentsOf: url, options: .mappedIfSafe) else { return }
+            let date = ISO8601DateFormatter().string(from: cutoff).utf8
+            var kept = data[...]
+            while kept.prefix(20).lexicographicallyPrecedes(date), let end = kept.firstIndex(of: 10) {
+                kept = kept[(end + 1)...]
+            }
+            if kept.isEmpty { unlink(older) }
+            else if kept.count != data.count { try? kept.write(to: url, options: .atomic) }
+        }
+        expire()
+        // Never replace a previous file that still has recent entries.
+        if lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+           now.timeIntervalSince1970 - Double(info.st_birthtimespec.tv_sec) > 7 * 86400,
+           renamex_np(path, older, UInt32(RENAME_EXCL)) == 0 { expire() }
+    }
 }
 
 /// One line of logs/facts.log: `seconds kind name=value ...`, numbers and single words of ours (vx fact, core/facts.py, the page's own).
@@ -3264,9 +3575,10 @@ func noteOwnSignIn(_ logs: String, _ who: String, code: Int, closed: Bool, after
     fact(logs, "signin", [("who", who), ("by", "setup"), ("how", how)] + (how == "failed" ? [("n", "\(code)")] : []) + [("s", String(format: "%.1f", seconds))])
 }
 
-/// How this Mac is now. Read from macOS in place: no program is run and nothing goes over the network.
+/// How this Mac is now. Read from macOS in place: nothing goes over the network.
 struct MacNow {
     var system = ""  // (in front of macOS's own folders: a test's)
+    var most = 3.0  // seconds each reading of it may take
     var network = CFNetworkCopySystemProxySettings()?.takeRetainedValue() as? [String: Any] ?? [:]
     private func number(_ name: String) -> Double? {
         var small: Int32 = 0, large: Int64 = 0, size = 0
@@ -3300,24 +3612,40 @@ struct MacNow {
         let first = ["IPv4", "IPv6"].lazy.compactMap { (SCDynamicStoreCopyValue(nil, "State:/Network/Global/\($0)" as CFString) as? [String: Any])?["PrimaryInterface"] as? String }.first
         return (first != nil, ["utun", "ipsec", "ppp", "tun", "tap"].contains { first?.hasPrefix($0) == true })
     }
-    var proxies: (set: Bool, automatic: Bool) {
+    var proxies: (set: Bool, automatic: Bool, types: [String]) {
         let on = { (key: String) in (network[key] as? Int ?? 0) != 0 }
-        return (on("HTTPEnable") || on("HTTPSEnable") || on("SOCKSEnable"), on("ProxyAutoConfigEnable") || on("ProxyAutoDiscoveryEnable"))
+        let manual = ["HTTP", "HTTPS", "SOCKS"].filter { on($0 + "Enable") }
+        let automatic = ["ProxyAutoConfig", "ProxyAutoDiscovery"].filter { on($0 + "Enable") }
+        return (!manual.isEmpty, !automatic.isEmpty, manual + automatic)
     }
-    /// How many programs filter this Mac's network or guard it, as antivirus programs and VPNs do. How many, never which.
-    var filters: (network: Int, guards: Int)? {
-        guard let data = FileManager.default.contents(atPath: system + "/Library/SystemExtensions/db.plist"),
-              let all = (try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])?["extensions"] as? [[String: Any]] else { return nil }
-        let on = all.filter { ($0["state"] as? String)?.hasPrefix("activated_enabled") == true }.map { $0["categories"] as? [String] ?? [] }
-        return (on.filter { $0.contains { $0.hasSuffix(".network_extension") } }.count, on.filter { $0.contains { $0.hasSuffix(".endpoint_security") } }.count)
+    /// The app an extension belongs to, by name, without its folder.
+    func owner(_ item: [String: Any]) -> String {
+        if let path = (item["container"] as? [String: Any])?["bundlePath"] as? String, path.hasSuffix(".app"),
+           let name = reportField(String((path as NSString).lastPathComponent.dropLast(4))) { return name }
+        let id = item["identifier"] as? String
+        return product(id ?? "") ?? reportField(id) ?? unavailable
+    }
+    /// The apps owning enabled extensions.
+    var filters: (network: [String], guards: [String])? {
+        guard let all = guards else { return nil }
+        let on = all.filter { ($0["state"] as? String)?.hasPrefix("activated_enabled") == true }
+        func names(_ kind: String) -> [String] {
+            on.filter { ($0["categories"] as? [String])?.contains("com.apple.system_extension." + kind) == true }.map(owner)
+        }
+        return (names("network_extension"), names("endpoint_security"))
     }
     /// For logs/facts.log, at a start's end: what was beside it.
     var values: [(String, String)] {
         let yes = { (on: Bool) in on ? "yes" : "no" }
+        let filters = filters
+        func names(_ list: [String]) -> String {
+            Set(list).sorted().joined(separator: ", ").addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
+        }
         return [("load", String(format: "%.1f", load ?? -1)), ("memory", pressure ?? "-"), ("heat", heat), ("saving", yes(saving)),
                 ("battery", battery.map(yes) ?? "-"), ("free", String(format: "%.0f", free ?? -1)), ("net", yes(way.net)), ("vpn", yes(way.vpn)),
-                ("proxy", yes(proxies.set)), ("automatic", yes(proxies.automatic)), ("filters", filters.map { String($0.network) } ?? "-"),
-                ("guards", filters.map { String($0.guards) } ?? "-")]
+                ("proxy", yes(proxies.set)), ("automatic", yes(proxies.automatic)), ("filters", filters.map { String($0.network.count) } ?? "-"),
+                ("guards", filters.map { String($0.guards.count) } ?? "-"), ("filterNames", names(filters?.network ?? [])),
+                ("guardNames", names(filters?.guards ?? []))]
     }
 
     func lines(_ add: (Piece...) -> Void) {
@@ -3330,9 +3658,647 @@ struct MacNow {
             .text(", Homebrew: "), .yes(here("/opt/homebrew/bin/brew")))
         add(.text("Load "), .number(load, 1), .text(", memory "), .word(pressure, Known.pressures), .text(", heat "), .word(heat, Known.heats),
             .text(", low power mode: "), .yes(saving), .text(", on battery: "), .yes(battery), .text(", free space "), .number(free), .text(" GB"))
+        let filters = filters
         add(.text("Network: "), .yes(way.net), .text(", through a VPN: "), .yes(way.vpn), .text(", proxy: "), .yes(proxies.set),
-            .text(", automatic proxy: "), .yes(proxies.automatic), .text(", programs that filter the network: "), .number(filters.map { Double($0.network) }),
-            .text(", programs that guard this Mac: "), .number(filters.map { Double($0.guards) }))
+            .text(", automatic proxy: "), .yes(proxies.automatic), .text(", programs that filter the network: "), .number(filters.map { Double($0.network.count) }),
+            .text(", programs that guard this Mac: "), .number(filters.map { Double($0.guards.count) }))
+    }
+}
+
+import AVFoundation
+
+enum ReportBrowser {
+    static let chrome = "com.google.Chrome", edge = "com.microsoft.edgemac"
+    static let claude = "fcoeoabgfenejglbffodgkkbkcdhcgfn", chat = "hehggadaopoacecdllhhajmbjkdcmajg", edgeChat = "odlomjlbamekndcpllcnffbgeohgkmjh"
+    static let browsers = [(chrome, "Google/Chrome"), (edge, "Microsoft Edge"), ("com.brave.Browser", "BraveSoftware/Brave-Browser"),
+                           ("com.vivaldi.Vivaldi", "Vivaldi"), ("com.operasoftware.Opera", "com.operasoftware.Opera"),
+                           ("company.thebrowser.Browser", "Arc/User Data"), ("org.chromium.Chromium", "Chromium")]
+
+}
+/// Read a bounded object, never a URL, history entry, profile label or path from it.
+private func reportObject(_ path: String, plist: Bool = false, limit: Int = 4_194_304) -> [String:Any]? {
+    reportData(path, plist: plist, limit: limit) as? [String:Any]
+}
+private func reportData(_ path: String, plist: Bool = false, limit: Int = 4_194_304) -> Any? {
+    guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+    defer { try? file.close() }
+    guard let data = try? file.read(upToCount: limit + 1), data.count <= limit else { return nil }
+    if plist { return try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String:Any] }
+    return try? JSONSerialization.jsonObject(with: data)
+}
+
+private func versionText(_ value: Any?) -> String {
+    let value = (value as? [String: Any])?["CFBundleShortVersionString"] ?? value  // (as macOS keeps an extension's)
+    return reportField(value as? String) ?? (value as? NSNumber)?.stringValue ?? unavailable
+}
+
+private let productIDs = [
+    "com.bitdefender": "Bitdefender", "com.eset": "ESET", "com.sophos": "Sophos", "com.crowdstrike": "CrowdStrike Falcon",
+    "com.microsoft.wdav": "Microsoft Defender", "com.symantec": "Symantec", "com.malwarebytes": "Malwarebytes",
+    "com.avast": "Avast", "com.avg": "AVG", "com.kaspersky": "Kaspersky", "com.mcafee": "McAfee",
+    "com.sentinelone": "SentinelOne", "com.objective-see.lulu": "LuLu", "at.obdev.littlesnitch": "Little Snitch",
+    "com.zscaler": "Zscaler", "com.netskope": "Netskope", "com.cisco.anyconnect": "Cisco AnyConnect",
+    "com.paloaltonetworks": "GlobalProtect", "com.nordvpn": "NordVPN", "com.wireguard": "WireGuard",
+    "com.protonvpn": "Proton VPN", "net.mullvad": "Mullvad VPN", "io.tailscale": "Tailscale",
+    "com.cloudflare": "Cloudflare WARP", "com.adguard": "AdGuard", "com.fortinet": "FortiClient",
+    "com.openai.chat": "ChatGPT", "com.openai.codex": "Codex", "com.anthropic.claudefordesktop": "Claude",
+    "ai.viventium": "Viventium AI", "com.ollama.ollama": "Ollama", "com.lmstudio": "LM Studio", "com.todesktop.230313mzl4w4u92": "Cursor"]
+private func product(_ id: String) -> String? {
+    let lower = id.lowercased()
+    return productIDs.first { lower == $0.key || lower.hasPrefix($0.key + ".") }?.value
+}
+
+import AudioToolbox
+import EventKit
+import Network
+
+/// One reading of this Mac, by name: its lines, or why there are none.
+struct MacReading {
+    let name: String, moves: Bool, read: () throws -> [String]
+    init(_ name: String, moves: Bool = false, _ read: @escaping () throws -> [String]) { (self.name, self.moves, self.read) = (name, moves, read) }
+}
+struct NoReading: Error {
+    let why: String
+    init(_ why: String) { self.why = why }
+}
+/// All readings at once, each on its own thread: a disk, a program or a service of macOS that hangs costs its own line, never the report.
+/// They begin now; what comes back waits for them, no longer than the limit after their beginning.
+func looked(_ looks: [MacReading], within most: Double, calm: Bool = false) -> () -> [(name: String, lines: [String])] {
+    final class Found { let lock = NSLock(); var lines = [Int: [String]]() }
+    let found = Found(), all = DispatchGroup(), end = DispatchTime.now() + most
+    for (n, look) in looks.enumerated() {
+        all.enter()
+        let one = Thread {
+            var lines: [String]
+            do { lines = try look.read() } catch { lines = ["\(look.name): could not read: \((error as? NoReading)?.why ?? "the answer has another form")"] }
+            found.lock.withLock { found.lines[n] = lines }
+            all.leave()
+        }
+        one.qualityOfService = calm ? .utility : .userInitiated
+        one.start()
+    }
+    return {
+        _ = all.wait(timeout: end)
+        return found.lock.withLock { looks.enumerated().map { ($1.name, found.lines[$0] ?? ["\($1.name): could not read: no answer in \(Int(most)) s"]) } }
+    }
+}
+
+/// How this Mac was at the last start that worked: the report's own lines, in one small file that the next such start replaces.
+/// Behind the start and at the lowest call on the Mac: nobody waits for it, so each reading may take longer than in a report.
+func rememberMac(_ from: ReportFrom) {
+    var mac = from.mac
+    mac.most = 30
+    let looks = looked(mac.looks(from.root).filter { !$0.moves }, within: mac.most, calm: true)() + [("System", from.system)]
+    let kept: [String: Any] = ["t": from.now.timeIntervalSince1970, "looks": Dictionary(uniqueKeysWithValues: looks.map { ($0.0, $0.1) })]
+    guard let data = try? JSONSerialization.data(withJSONObject: kept) else { return }
+    let path = "\(from.logs)/mac-at-start.json"
+    guard (try? data.write(to: URL(fileURLWithPath: path), options: .atomic)) != nil else { return }
+    chmod(path, 0o600)
+}
+/// What is other now than at that start: what went and what came, never what stayed. A reading that failed then or now says nothing.
+private func changed(_ from: ReportFrom, _ now: [(name: String, lines: [String])]) -> [String] {
+    let head = "CHANGED SINCE THE LAST START THAT WORKED", kept = reportObject("\(from.logs)/mac-at-start.json")
+    guard let at = kept?["t"] as? Double, let looks = kept?["looks"] as? [String: [String]] else { return [head, "Not readable, because no start that worked is kept yet.", ""] }
+    /// Each line as what it is about, and what it says of it.
+    func heads(_ lines: [String], _ name: String) -> [String: [String]] {
+        var all = [String: [String]]()
+        for line in lines.compactMap(reportLine) {
+            let colon = line.range(of: ": ")
+            all[colon.map { String(line[..<$0.lowerBound]) } ?? name, default: []].append(colon.map { String(line[$0.upperBound...]) } ?? line.trimmingCharacters(in: .whitespaces))
+        }
+        return all
+    }
+    var said = [String]()
+    for (name, lines) in now + [("System", from.system)] {
+        guard let then = looks[name], !(then + lines).contains(where: { $0.contains(": could not read: ") }) else { continue }
+        let old = heads(then, name), new = heads(lines, name)
+        for about in Set(old.keys).union(new.keys).sorted() {
+            // (a line that stands alone is compared by the single things it lists)
+            let alone = old[about, default: []].count < 2 && new[about, default: []].count < 2
+            let things = { (one: [String: [String]]) in Set(one[about, default: []].flatMap { alone ? $0.components(separatedBy: ", ") : [$0] }) }
+            let was = things(old), now = things(new)
+            let (gone, came) = (was.subtracting(now).sorted().prefix(20).joined(separator: ", "), now.subtracting(was).sorted().prefix(20).joined(separator: ", "))
+            if !gone.isEmpty || !came.isEmpty { said.append("\(about): " + (gone.isEmpty ? "new " + came : came.isEmpty ? "gone " + gone : "was \(gone), now \(came)")) }
+        }
+    }
+    return [head + ", " + Piece.time(at, day: true).said] + (said.isEmpty ? ["Nothing that is read here."] : Array(said.prefix(100))) + [""]
+}
+private func reportLine(_ line: String) -> String? {
+    line.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil ? String(line.prefix(4000)) : nil
+}
+
+private extension MacNow {
+    var guards: [[String:Any]]? {
+        reportObject(system + "/Library/SystemExtensions/db.plist", plist: true)?["extensions"] as? [[String:Any]]
+    }
+    func settings() -> [String] {
+        var lines = [String]()
+        if !proxies.types.isEmpty { lines.append("Proxy settings on: " + proxies.types.joined(separator: ", ")) }
+        let chip = digits(word("machdep.cpu.brand_string"), "Apple (?:M|A)[0-9]{1,2}(?: Max| Pro| Ultra)?") ?? unavailable
+        lines.append("Chip \(chip)")
+        let permissions = ["not asked", "restricted", "denied", "allowed"]
+        for (name, media) in [("Microphone", AVMediaType.audio), ("Camera", AVMediaType.video)] {
+            let status = AVCaptureDevice.authorizationStatus(for: media).rawValue
+            lines.append("\(name): \(permissions.indices.contains(status) ? permissions[status] : unavailable)")
+        }
+        lines.append("Accessibility: \(AXIsProcessTrusted() ? "allowed" : "not allowed")")
+        if system.isEmpty {
+            let locale = Locale.current, zone = TimeZone.current
+            let language = digits(locale.language.languageCode?.identifier, "[a-z]{2,3}") ?? unavailable
+            let region = digits(locale.region?.identifier, "[A-Z]{2}") ?? unavailable
+            lines.append("Language \(language), region \(region), time zone \(TimeZone.knownTimeZoneIdentifiers.contains(zone.identifier) ? zone.identifier : "UTC offset \(zone.secondsFromGMT()) seconds")")
+        }
+        return lines
+    }
+    func policies() -> [String] {
+        var lines = [String]()
+        let managed = system + "/Library/Managed Preferences/"
+        let profiles = system + "/var/db/ConfigurationProfiles/Settings/"
+        lines.append("Company management: " + (FileManager.default.fileExists(atPath: profiles + ".cloudConfigHasActivationRecord") ? "enrollment record present" : "not readable, because no enrollment record is visible"))
+        for (name, id) in [("DNS", "com.apple.dnsSettings.managed"), ("Certificates", "com.apple.security.root"), ("Private Relay", "com.apple.applicationaccess")] {
+            let policy = reportObject(managed + id + ".plist", plist: true)
+            let relay = policy?["allowCloudPrivateRelay"] as? Bool
+            lines.append("\(name): " + (relay == false ? "disabled by policy" : policy != nil && name != "Private Relay" ? "managed policy present" : "not readable, because no active policy is visible"))
+        }
+        return lines
+    }
+    func extensions() -> [String] {
+        var lines = [String]()
+        if let list = guards {
+            for item in list.prefix(128) {
+                let kinds = item["categories"] as? [String] ?? []
+                let role = kinds.contains(where: { $0.hasSuffix(".network_extension") }) ? "Network filter or VPN"
+                    : kinds.contains(where: { $0.hasSuffix(".endpoint_security") }) ? "System guard" : "Other system extension"
+                let active = (item["state"] as? String).map { $0.hasPrefix("activated_enabled") ? "active" : "not active" } ?? unavailable
+                lines.append("\(role): \(owner(item)) \(versionText(item["bundleVersion"] ?? item["version"])), \(active)")
+            }
+        } else { lines.append("Network and guard products not readable, because macOS did not supply the extension list.") }
+        return lines
+    }
+    func daemons() -> [String] {
+        var lines = [String]()
+        let daemons = system + "/Library/LaunchDaemons/"
+        if let files = try? FileManager.default.contentsOfDirectory(atPath: daemons) {
+            var labels = Set<String>()
+            for file in files where file.hasSuffix(".plist") {
+                if let label = reportField(reportObject(daemons + file, plist: true)?["Label"] as? String),
+                   !label.lowercased().hasPrefix("com.apple."), !label.contains("/") { labels.insert(label) }
+            }
+            if !labels.isEmpty { lines.append("Background programs: " + labels.sorted().prefix(40).joined(separator: ", ")) }
+        }
+        return lines
+    }
+    func apps() -> [String] {
+        var lines = [String]()
+        let active = system.isEmpty ? Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier)) : []
+        let apps = system + "/Applications/"
+        for entry in (try? FileManager.default.contentsOfDirectory(atPath: apps)) ?? [] where entry.hasSuffix(".app") {
+            guard let bundle = Bundle(path: apps + entry), let id = bundle.bundleIdentifier, let name = product(id) else { continue }
+            lines.append("\(name) \(versionText(bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString"))), \(active.contains(id) ? "running" : "not running")")
+        }
+        return lines
+    }
+    func browsers() -> [String] {
+        var lines = [String]()
+        let library = home + "/Library/"
+        let preferred = system.isEmpty ? NSWorkspace.shared.urlForApplication(toOpen: URL(string: "https://example.invalid")!).flatMap { Bundle(url: $0)?.bundleIdentifier } : nil
+        let browsers = ReportBrowser.browsers + [("com.apple.Safari", "Safari"), ("org.mozilla.firefox", "Firefox")]
+        let names = ["Chrome", "Edge", "Brave", "Vivaldi", "Opera", "Arc", "Chromium", "Safari", "Firefox"]
+        lines.append("Default browser: " + (browsers.firstIndex { $0.0 == preferred }.map { names[$0] } ?? reportField(preferred) ?? unavailable))
+        for (index, browser) in browsers.enumerated() {
+            let (id, path) = browser
+            let root = library + "Application Support/" + path
+            let url = system.isEmpty ? NSWorkspace.shared.urlForApplication(withBundleIdentifier: id) : nil
+            let profiles = path == "Safari" ? nil : try? FileManager.default.contentsOfDirectory(atPath: root)
+            guard url != nil || profiles != nil else { continue }
+            let bundle = url.flatMap { Bundle(url: $0) }
+            lines.append("\(names[index]) \(versionText(bundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString")))")
+            var extensions = [String]()
+            if path == "Safari" {
+                lines.append("Extensions not readable.")
+                continue
+            } else {
+                for profile in [""] + (profiles ?? []).filter({ $0 == "Default" || $0.hasPrefix("Profile ") || path == "Firefox" && $0 == "Profiles" }) {
+                    let dir = root + "/" + profile + "/"
+                    if path == "Firefox" {
+                        for folder in (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? [] {
+                            let items = reportObject(dir + folder + "/extensions.json")?["addons"] as? [[String:Any]] ?? []
+                            for row in items where row["type"] as? String == "extension" {
+                                extensions.append(extensionLine(row["id"] as? String, row["version"], row["active"] as? Bool))
+                            }
+                        }
+                        continue
+                    }
+                    var seen = Set<String>()
+                    for file in ["Secure Preferences", "Preferences"] {
+                        let data = reportObject(dir + file, limit: 16_777_216)?["extensions"] as? [String:Any]
+                        for (key, value) in data?["settings"] as? [String:Any] ?? [:] {
+                            guard let row = value as? [String:Any], seen.insert(key).inserted else { continue }
+                            let manifest = row["manifest"] as? [String:Any]
+                            let disabled = row["disable_reasons"] as? [Int]
+                            let on = (row["state"] as? Int).map { $0 == 1 && disabled?.isEmpty != false } ?? disabled?.isEmpty
+                            extensions.append(extensionLine(key, manifest?["version"], on))
+                        }
+                    }
+                }
+            }
+            if extensions.isEmpty { lines.append("Extensions not readable, because no installed entries were available.") }
+            lines += extensions.sorted().prefix(250)
+        }
+        lines.append("Extension connection and sign-in not readable, because installation does not establish either.")
+        return lines
+    }
+    /// Where a person's own files are (a test's folder stands for all of this Mac).
+    var home: String { system.isEmpty ? NSHomeDirectory() : system }
+
+    /// When this Mac started and slept, what it moved to the disk for want of memory, its battery, its disk.
+    func power() throws -> [String] {
+        func moment(_ name: String) -> String {
+            var at = timeval(), size = MemoryLayout<timeval>.size
+            guard sysctlbyname(name, &at, &size, nil, 0) == 0 else { return "not readable" }
+            return at.tv_sec == 0 ? "none since then" : Piece.time(Double(at.tv_sec), day: true).said
+        }
+        var swap = xsw_usage(), size = MemoryLayout<xsw_usage>.size, load = [0.0, 0.0, 0.0], disk = statfs()
+        guard sysctlbyname("vm.swapusage", &swap, &size, nil, 0) == 0, getloadavg(&load, 3) == 3, statfs(NSHomeDirectory(), &disk) == 0 else { throw NoReading("macOS gave no answer") }
+        var battery = "none"
+        if let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(), let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef],
+           let one = list.lazy.compactMap({ IOPSGetPowerSourceDescription(info, $0)?.takeUnretainedValue() as? [String: Any] }).first(where: { $0[kIOPSTypeKey] as? String == kIOPSInternalBatteryType }),
+           let left = one[kIOPSCurrentCapacityKey] as? Int { battery = "\(left) %, charging: \(said(one[kIOPSIsChargingKey] as? Bool == true))" }
+        let kind = withUnsafePointer(to: &disk.f_fstypename) { $0.withMemoryRebound(to: CChar.self, capacity: 16) { String(cString: $0) } }
+        let format = Piece.word(kind, [("apfs", "APFS"), ("hfs", "Mac OS Extended")]).said
+        let volume = try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey, .volumeIsInternalKey])
+        let path = NSHomeDirectory()
+        let place = !path.hasPrefix("/Users/") ? "in another place" : path.range(of: "^/Users/[A-Za-z0-9._-]+$", options: .regularExpression) == nil ? "with spaces or other letters" : "usual"
+        var groups = [Int32](repeating: -1, count: 256), count = Int32(256)
+        getgrouplist(NSUserName(), Int32(getgid()), &groups, &count)
+        return ["This Mac started \(moment("kern.boottime")), last sleep \(moment("kern.sleeptime")), last wake \(moment("kern.waketime"))",
+                String(format: "Memory moved to the disk %.1f of %.1f GB, load in 1, 5 and 15 minutes %.1f, %.1f, %.1f", Double(swap.xsu_used) / 1_073_741_824, Double(swap.xsu_total) / 1_073_741_824, load[0], load[1], load[2]),
+                "Battery: \(battery)",
+                "Home folder: path \(place), disk \(format), inside this Mac: \(said(volume?.volumeIsInternal == true)), "
+                    + "capital letters count: \(said(volume?.volumeSupportsCaseSensitiveNames == true)), size \(disk.f_blocks * UInt64(disk.f_bsize) / 1_000_000_000) GB",
+                "This person may change the Mac (administrator): \(said(groups.prefix(Int(max(0, count))).contains(80)))"]
+    }
+    private func said(_ on: Bool) -> String { on ? "yes" : "no" }
+
+    /// The screens by kind and size, and what changes how everything on them looks.
+    func screens() throws -> [String] {
+        var ids = [CGDirectDisplayID](repeating: 0, count: 16), count: UInt32 = 0
+        guard CGGetActiveDisplayList(16, &ids, &count) == .success else { throw NoReading("macOS gave no answer") }
+        let look = NSWorkspace.shared
+        return ["Screens: \(count)"] + ids.prefix(Int(count)).map { id in
+            let mode = CGDisplayCopyDisplayMode(id), wide = max(mode?.width ?? 0, 1)
+            return "  Screen \(CGDisplayIsBuiltin(id) != 0 ? "built in" : "outside"), \(mode?.width ?? 0) x \(mode?.height ?? 0) points, density \((mode?.pixelWidth ?? 0) / wide)"
+                + ", \(Int(mode?.refreshRate ?? 0)) Hz" + (CGDisplayIsMain(id) != 0 ? ", the main one" : "") + (CGDisplayIsInMirrorSet(id) != 0 ? ", mirrored" : "")
+        } + ["Look of the screen: dark \(said(UserDefaults.standard.string(forKey: "AppleInterfaceStyle") == "Dark")), less motion \(said(look.accessibilityDisplayShouldReduceMotion)), "
+            + "less see-through \(said(look.accessibilityDisplayShouldReduceTransparency)), more contrast \(said(look.accessibilityDisplayShouldIncreaseContrast)), VoiceOver \(said(look.isVoiceOverEnabled))"]
+    }
+
+    /// The sound devices by kind alone: macOS's own list has their names, which people give them.
+    func sound() throws -> [String] {
+        let list = try JSONSerialization.jsonObject(with: macSays("/usr/sbin/system_profiler", ["SPAudioDataType", "-json", "-detailLevel", "mini"])) as? [String: Any]
+        guard let groups = list?["SPAudioDataType"] as? [[String: Any]] else { throw NoReading("the answer has another form") }
+        let all = groups.flatMap { $0["_items"] as? [[String: Any]] ?? [] }
+        func kind(_ one: [String: Any]) -> String {
+            let raw = (one["coreaudio_device_transport"] as? String ?? "").replacingOccurrences(of: "coreaudio_device_type_", with: "")
+            return Piece.word(raw.isEmpty ? "other" : raw,
+                       [("builtin", "built in"), ("bluetooth", "Bluetooth"), ("bluetoothle", "Bluetooth"), ("usb", "USB"), ("hdmi", "HDMI"), ("displayport", "DisplayPort"), ("airplay", "AirPlay"),
+                        ("thunderbolt", "Thunderbolt"), ("virtual", "made by a program"), ("aggregate", "several as one"), ("continuitycapturewired", "iPhone"), ("continuitycapturewireless", "iPhone")]).said
+        }
+        func chosen(_ key: String) -> String {
+            guard let one = all.first(where: { $0["coreaudio_default_audio_\(key)_device"] as? String == "spaudio_yes" }) else { return "none chosen" }
+            let headphones = key == "output" && (one["coreaudio_output_source"] as? String)?.contains("Headphones") == true
+            return kind(one) + (headphones ? " headphones" : "") + ", \((one["coreaudio_device_srate"] as? NSNumber)?.intValue ?? 0) Hz"
+        }
+        let kinds = Dictionary(grouping: all, by: kind).mapValues(\.count).sorted { $0.key < $1.key }
+        return ["Sound out: " + chosen("output"), "Sound in: " + chosen("input"), "Sound devices: " + (kinds.isEmpty ? "none" : kinds.map { "\($0.value) \($0.key)" }.joined(separator: ", "))]
+    }
+    /// How loud the chosen output is: a Mac that is turned down looks like a voice that does not come.
+    func loudness() throws -> [String] {
+        func value<T>(_ id: AudioObjectID, _ what: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope, _ start: T) -> T? {
+            var at = AudioObjectPropertyAddress(mSelector: what, mScope: scope, mElement: kAudioObjectPropertyElementMain), got = start, size = UInt32(MemoryLayout<T>.size)
+            return withUnsafeMutablePointer(to: &got) { AudioObjectGetPropertyData(id, &at, 0, nil, &size, $0) } == 0 ? got : nil
+        }
+        guard let out = value(AudioObjectID(kAudioObjectSystemObject), kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, AudioObjectID(0)), out != 0 else { throw NoReading("no sound output is chosen") }
+        let loud = value(out, kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioObjectPropertyScopeOutput, Float32(0)), mute = value(out, kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, UInt32(0))
+        return ["Loudness: \(loud.map { "\(Int($0 * 100)) %" } ?? "set on the device itself"), turned off: \(said(mute == 1))"]
+    }
+
+    /// The way to the internet by kind, and who looks up our servers' names. No name of a network and no address.
+    func route() throws -> [String] {
+        let monitor = NWPathMonitor(), came = DispatchSemaphore(value: 0)
+        var path: NWPath?
+        monitor.pathUpdateHandler = { if path == nil { path = $0; came.signal() } }
+        monitor.start(queue: DispatchQueue(label: "report.way"))
+        defer { monitor.cancel() }
+        came.wait()
+        guard let path else { throw NoReading("macOS gave no answer") }
+        let kinds = ([(.wifi, "Wi-Fi"), (.wiredEthernet, "cable"), (.cellular, "mobile"), (.other, "VPN or another kind")] as [(NWInterface.InterfaceType, String)]).filter { path.usesInterfaceType($0.0) }.map(\.1)
+        return ["Way out: \(kinds.isEmpty ? "none" : kinds.joined(separator: " and ")), reaches the internet: \(said(path.status == .satisfied)), IPv4 \(said(path.supportsIPv4)), "
+            + "IPv6 \(said(path.supportsIPv6)), metered: \(said(path.isExpensive)), Low Data Mode: \(said(path.isConstrained))"]
+    }
+    func lookups() throws -> [String] {
+        let servers = (SCDynamicStoreCopyValue(nil, "State:/Network/Global/DNS" as CFString) as? [String: Any])?["ServerAddresses"] as? [String] ?? []
+        let known = [("127.", "a program on this Mac"), ("::1", "a program on this Mac"), ("8.8.", "Google"), ("2001:4860:", "Google"), ("1.1.1.", "Cloudflare"), ("1.0.0.", "Cloudflare"),
+                     ("2606:4700:", "Cloudflare"), ("9.9.9.", "Quad9"), ("149.112.112.", "Quad9"), ("208.67.", "OpenDNS"), ("94.140.", "AdGuard"), ("45.90.", "NextDNS"), ("76.76.", "Control D")]
+        func who(_ address: String) -> String {
+            if let one = known.first(where: { address.hasPrefix($0.0) }) { return one.1 }
+            let part = address.split(separator: ".").compactMap { Int($0) }
+            if part.count == 4 {
+                if part[0] == 100, (64...127).contains(part[1]) { return "a VPN" }
+                return part[0] == 10 || part[0] == 192 && part[1] == 168 || part[0] == 172 && (16...31).contains(part[1]) || part[0] == 169 ? "the router or a company" : "another public one"
+            }
+            return ["fe80", "fc", "fd"].contains { address.lowercased().hasPrefix($0) } ? "the router or a company" : "another public one"
+        }
+        let found = Set(servers.map(who)).sorted()
+        let lines = ["Server names are looked up by: " + (found.isEmpty ? "none" : found.joined(separator: ", "))]
+        let head = "Our servers named in this Mac's hosts file: "
+        guard let data = FileManager.default.contents(atPath: system + "/etc/hosts") else { return lines + [head + "could not read: the file is not there"] }
+        let words = Set(String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline).flatMap { $0.prefix { $0 != "#" }.split(whereSeparator: \.isWhitespace).dropFirst() }.map(String.init))
+        let named = Known.servers.map { "\($0.0)" }.filter(words.contains)
+        return lines + [head + (named.isEmpty ? "none" : named.joined(separator: ", "))]
+    }
+    func firewall() throws -> [String] {
+        let said = String(decoding: try macSays("/usr/libexec/ApplicationFirewall/socketfilterfw", ["--getglobalstate"]), as: UTF8.self)
+        guard let state = [("State = 0", "off"), ("State = 1", "on"), ("State = 2", "on, everything from outside is blocked")].first(where: { said.contains($0.0) }) else { throw NoReading("the answer has another form") }
+        return ["macOS firewall: " + state.1]
+    }
+    /// Asked of macOS without a question to the person.
+    func further() -> [String] {
+        let calendar = ["not asked", "restricted", "denied", "allowed", "only writing"], status = EKEventStore.authorizationStatus(for: .event).rawValue
+        return ["Screen recording: \(CGPreflightScreenCaptureAccess() ? "allowed" : "not allowed")", "Calendar in macOS: \(calendar.indices.contains(status) ? calendar[status] : unavailable)"]
+    }
+
+    /// Every copy of this app macOS knows of, where it is by kind and whether it runs.
+    func copies() -> [String] {
+        let id = "ai.viventium.light", running = system.isEmpty ? Set(NSWorkspace.shared.runningApplications.compactMap { $0.bundleURL?.path }) : []
+        let folder = system + "/Applications/"
+        let paths = system.isEmpty ? Set(NSWorkspace.shared.urlsForApplications(withBundleIdentifier: id).map(\.path))
+            : Set(((try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? []).filter { $0.hasSuffix(".app") }.map { folder + $0 }.filter { Bundle(path: $0)?.bundleIdentifier == id })
+        // (the one that runs first, then those in Applications: these explain a fault)
+        func rank(_ path: String) -> String { (running.contains(path) ? "0" : "1") + (path.hasPrefix(folder) ? "0" : "1") + path }
+        let lines = paths.sorted { rank($0) < rank($1) }.map { path -> String in
+            let place = path.hasPrefix(folder) || path.hasPrefix(home + "/Applications/") ? "Applications" : path.hasPrefix("/Volumes/") ? "a disk image or another disk"
+                : path.contains("/AppTranslocation/") ? "a place macOS moved it to" : path.contains("/.Trash/") ? "the Trash" : "another folder"
+            // (one that lies elsewhere and does not run is not opened: macOS might ask the person for that folder)
+            guard place == "Applications" || running.contains(path) else { return "  Copy in \(place), version not read, not running" }
+            let info = reportObject(path + "/Contents/Info.plist", plist: true)
+            let number = { (key: String) in digits(info?[key] as? String, #"[0-9]+(\.[0-9]+){0,3}"#) ?? "unknown" }
+            return "  Copy \(number("CFBundleShortVersionString")) (\(number("CFBundleVersion"))) in \(place), \(running.contains(path) ? "running" : "not running")"
+        }
+        return ["Copies of Viventium AI: \(lines.count)"] + lines.prefix(10)
+    }
+    /// Who holds the ports Viventium AI needs. Only this person's own programs can be seen.
+    func ports(_ root: String) -> [String] {
+        let ours: [UInt16: String] = [3400: "page", 7880: "calls", 8869: "clock's bell", 8930: "hearing", 8940: "voice", 11435: "this Mac's model", 11436: "this Mac's small model", 11437: "memory's model"]
+        var pids = [pid_t](repeating: 0, count: 16_384), files = [proc_fdinfo](repeating: proc_fdinfo(), count: 4096), held = [UInt16: String]()
+        let place = URL(fileURLWithPath: root).resolvingSymlinksInPath().path
+        let count = Int(proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.stride)))
+        for pid in pids.prefix(max(0, count)) where pid > 1 {
+            let size = Int(proc_pidinfo(pid, PROC_PIDLISTFDS, 0, &files, Int32(files.count * MemoryLayout<proc_fdinfo>.stride)))
+            for file in files.prefix(max(0, size) / MemoryLayout<proc_fdinfo>.stride) where file.proc_fdtype == UInt32(PROX_FDTYPE_SOCKET) {
+                var info = socket_fdinfo()
+                let whole = Int32(MemoryLayout<socket_fdinfo>.size)
+                guard proc_pidfdinfo(pid, file.proc_fd, PROC_PIDFDSOCKETINFO, &info, whole) == whole, info.psi.soi_kind == Int32(SOCKINFO_TCP), info.psi.soi_proto.pri_tcp.tcpsi_state == TSI_S_LISTEN else { continue }
+                let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: info.psi.soi_proto.pri_tcp.tcpsi_ini.insi_lport))
+                guard ours[port] != nil, held[port] == nil else { continue }
+                var name = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN)), inside = proc_vnodepathinfo()
+                proc_pidpath(pid, &name, UInt32(name.count))
+                proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &inside, Int32(MemoryLayout<proc_vnodepathinfo>.size))
+                let program = String(cString: name), at = withUnsafePointer(to: &inside.pvi_cdir.vip_path) { $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXPATHLEN)) { String(cString: $0) } }
+                let word = Piece.word((program as NSString).lastPathComponent, [("com.docker.backend", "Docker"), ("ollama", "Ollama"), ("node", "node"), ("livekit-server", "livekit-server"),
+                    ("Python", "Python"), ("python3", "Python"), ("python3.12", "Python"), ("LM Studio", "LM Studio"), ("ssh", "ssh")]).said
+                held[port] = [program, at].contains { $0.hasPrefix(place + "/") || $0 == place } ? "this copy of Viventium AI"
+                    : [program, at].contains { $0.lowercased().contains("viventium") } ? "another copy of Viventium AI" : word == "other" ? "another program" : word
+            }
+        }
+        return ours.sorted { $0.key < $1.key }.map { "Port \($0.key) (\($0.value)): \(held[$0.key] ?? "free, or held by another user of this Mac")" }
+    }
+    /// Which copies of the three accounts' programs are here, by the kind of their place and their version. None is run for it.
+    func programs(_ root: String) -> [String] {
+        let pins = reportObject("\(root)/core/downloads.json")?["harnesses"] as? [String: [String: Any]] ?? [:], number = #"[0-9]+(\.[0-9]+){1,3}"#
+        let places = [("/.local/bin/", "the person's"), ("/.npm-global/bin/", "npm's"), ("/.bun/bin/", "Bun's"), ("/opt/homebrew/bin/", "Homebrew's"), ("/usr/local/bin/", "one in /usr/local")]
+        return [("claude", "Claude Code"), ("codex", "Codex"), ("grok", "Grok Build")].map { name, title in
+            let grok = name == "grok", mine = grok ? "\(root)/tools/grok-build/grok" : "\(root)/tools/harnesses/\(name)"
+            let pin = grok ? reportObject("\(root)/tools/grok-build-pin.json")?["version"] : pins[name]?["version"]
+            var found = FileManager.default.fileExists(atPath: mine) ? ["its own \(digits(pin as? String, number) ?? "of unknown version")"] : []
+            for (place, whose) in places {
+                let path = (place.hasPrefix("/.") ? home : system) + place + name
+                guard FileManager.default.fileExists(atPath: path) else { continue }
+                let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+                let version = real.contains("/ChatGPT.app/") ? "in the ChatGPT app" : real.split(separator: "/").reversed().lazy.compactMap { digits(String($0), number) }.first ?? "of unknown version"
+                found.append("\(whose) \(version)")
+            }
+            return "\(title): " + (found.isEmpty ? "not here" : found.joined(separator: ", "))
+        }
+    }
+    /// How our own programs ended by a fault, from macOS's own records: kinds and times. Another program's record is not opened, or not told.
+    func crashes() -> [String] {
+        let own: Piece.List = [("Viventium AI", "app"), ("menubar", "app"), ("livekit-server", "calls"), ("python3.12", "Python"), ("python3.13", "Python"), ("Python", "Python"), ("node", "node"), ("llama-server", "this Mac's model"),
+                               ("ollama", "this Mac's model"), ("claude", "Claude's program"), ("codex", "ChatGPT's program"), ("grok", "Grok's program")]
+        let since = Date().addingTimeInterval(-14 * 86400)
+        var files = [(at: Date, path: String, name: String)]()
+        for folder in Set([home, system].map { $0 + "/Library/Logs/DiagnosticReports" }) {
+            for name in (try? FileManager.default.contentsOfDirectory(atPath: folder)) ?? [] {
+                guard name.hasPrefix("JetsamEvent-") || name.hasPrefix("panic-") || name.hasPrefix("Viventium AI_20")
+                    || own.contains(where: { name.hasPrefix("\($0.0)-20") && name.hasSuffix(".ips") }) else { continue }
+                if let at = (try? FileManager.default.attributesOfItem(atPath: folder + "/" + name))?[.modificationDate] as? Date, at > since { files.append((at, folder + "/" + name, name)) }
+            }
+        }
+        files.sort { $0.at > $1.at }
+        let short = files.filter { $0.name.hasPrefix("JetsamEvent-") }, panics = files.filter { $0.name.hasPrefix("panic-") }, noted = files.filter { $0.name.hasPrefix("Viventium AI_20") }
+        let ended = files.filter { $0.name.hasSuffix(".ips") && !$0.name.hasPrefix("JetsamEvent-") && !$0.name.hasPrefix("panic-") }
+        var lines = [String](), broken = 0
+        for file in ended.prefix(40) {
+            guard let data = FileManager.default.contents(atPath: file.path), let end = data.firstIndex(of: 10),
+                  let one = try? JSONSerialization.jsonObject(with: data[(end + 1)...]) as? [String: Any] else { broken += 1; continue }
+            guard ["coalitionName", "codeSigningID"].contains(where: { (one[$0] as? String)?.hasPrefix("ai.viventium") == true }) else { continue }
+            let fault = one["exception"] as? [String: Any], ending = one["termination"] as? [String: Any]
+            func word(_ value: Any?, _ list: String) -> String { let said = allowed(value as? String, list); return said == unavailable ? "another cause" : said }
+            let images = one["usedImages"] as? [[String: Any]] ?? [], threads = one["threads"] as? [[String: Any]] ?? [], thread = one["faultingThread"] as? Int ?? -1
+            let frames = threads.indices.contains(thread) ? threads[thread]["frames"] as? [[String: Any]] ?? [] : []
+            let names = frames.compactMap { ($0["imageIndex"] as? Int).flatMap { images.indices.contains($0) ? images[$0]["name"] as? String : nil } }.filter { !$0.hasPrefix("libsystem_") && $0 != "libc++abi.dylib" }
+            let place = allowed(names.first, "AppKit AttributeGraph SwiftUI WebKit WebCore JavaScriptCore Metal MetalPerformanceShaders CoreAudio AudioToolbox AVFAudio AVFCapture CoreML Accelerate Foundation CoreFoundation QuartzCore SkyLight libobjc.A.dylib libdispatch.dylib libswiftCore.dylib dyld")
+            lines.append("  Crash: \(Piece.word(own.first { file.name.hasPrefix("\($0.0)-20") }.map { "\($0.0)" }, own).said) at \(Piece.time(file.at.timeIntervalSince1970).said), "
+                + "\(word(fault?["type"], "EXC_CRASH EXC_BAD_ACCESS EXC_BREAKPOINT EXC_RESOURCE EXC_GUARD EXC_BAD_INSTRUCTION EXC_ARITHMETIC")), \(word(fault?["signal"], "SIGSEGV SIGABRT SIGKILL SIGBUS SIGTRAP SIGILL SIGFPE SIGTERM SIGQUIT SIGSYS")), "
+                + "ended by \(word(ending?["namespace"], "SIGNAL DYLD CODESIGNING JETSAM RUNNINGBOARD TCC LIBSYSTEM OBJC GUARD SPRINGBOARD")) \((ending?["code"] as? NSNumber)?.intValue ?? 0), in \(place == unavailable ? "its own code" : place)")
+        }
+        let crashed = lines.count
+        func sum(_ list: [(at: Date, path: String, name: String)]) -> String { "\(list.count) times" + (list.first.map { ", last \(Piece.time($0.at.timeIntervalSince1970).said)" } ?? "") }
+        lines += noted.prefix(20).map { file in
+            let kind = file.name.split(separator: ".").dropFirst().first.map(String.init)
+            return "  macOS noted the app at \(Piece.time(file.at.timeIntervalSince1970).said): "
+                + Piece.word(kind, [("hang", "stood still"), ("spin", "stood still"), ("cpu_resource", "much processor time"), ("diskwrites_resource", "much writing to the disk"), ("wakeups_resource", "woke the Mac often")]).said
+        }
+        return ["Crashes of our own programs in 14 days: \(crashed), crash files that could not be read: \(broken)"] + lines
+            + ["This Mac ran out of memory in 14 days (JetsamEvent): \(sum(short))", "This Mac itself crashed in 14 days: \(sum(panics))"]
+    }
+
+    /// Every reading, in the report's order. Read in a pressed report alone, and so not compared with an earlier start (`moves`), is what changes by
+    /// itself every minute, what may lie where macOS asks the person first (browsers, copies), and the sound, which starts system_profiler.
+    func looks(_ root: String) -> [MacReading] {
+        [MacReading("Chip, permissions and language", settings), MacReading("Company policies", policies), MacReading("System extensions", extensions), MacReading("Background programs", daemons), MacReading("Programs", apps),
+         MacReading("Browsers", moves: true, browsers), MacReading("This Mac", moves: true) {
+            var said = [String]()
+            lines { (pieces: Piece...) in said.append(pieces.map(\.said).joined()) }
+            return said
+         }, MacReading("Power, memory and disk", moves: true, power), MacReading("Screens", screens), MacReading("Sound", moves: true, sound), MacReading("Loudness", moves: true, loudness), MacReading("Way out", route), MacReading("Server names", lookups),
+         MacReading("macOS firewall", firewall), MacReading("Screen recording and calendar", further), MacReading("Copies of Viventium AI", moves: true, copies), MacReading("Ports", moves: true) { ports(root) },
+         MacReading("AI programs", { programs(root) }), MacReading("Crashes", moves: true, crashes)]
+    }
+    /// What one of macOS's own programs says. It is ended when its time is over.
+    private func macSays(_ program: String, _ words: [String]) throws -> Data {
+        let run = Process(), out = Pipe()
+        run.executableURL = URL(fileURLWithPath: system + program)
+        run.arguments = words
+        (run.standardInput, run.standardOutput, run.standardError) = (FileHandle.nullDevice, out, FileHandle.nullDevice)
+        guard (try? run.run()) != nil else { throw NoReading("macOS's own program for it did not start") }
+        DispatchQueue.global().asyncAfter(deadline: .now() + most) { if run.isRunning { kill(run.processIdentifier, SIGKILL) } }
+        let said = out.fileHandleForReading.readDataToEndOfFile()
+        run.waitUntilExit()
+        guard run.terminationStatus == 0 else { throw NoReading("macOS's own program ended with a fault") }
+        return said
+    }
+    var extensionNames: [String:String] {
+        [ReportBrowser.claude:"Claude", ReportBrowser.chat:"ChatGPT", ReportBrowser.edgeChat:"ChatGPT",
+         "cjpalhdlnbpafiamejdnhcphjbkeiagm":"uBlock Origin", "uBlock0@raymondhill.net":"uBlock Origin",
+         "ddkjiahejlhfcafbddmgiahcphecmpfh":"uBlock Origin Lite", "gighmmpiobklfepjocnamgkkbiglidom":"AdBlock",
+         "cfhdojbkjhnklbpkdaibdccddilifddb":"Adblock Plus", "nngceckbapebfimnlniiiahkandclblb":"Bitwarden",
+         "aeblfdkhhhdcdjpifhhbdiojplfjncoa":"1Password", "ghbmnnjooekpmoecnnnilnnbdlolhkhi":"Google Docs Offline"]
+    }
+    func extensionLine(_ id: String?, _ version: Any?, _ on: Bool?) -> String {
+        let name = extensionNames[id ?? ""]
+        let first = name == "Claude" || name == "ChatGPT"
+        return "  \(first ? "AI extension" : "Extension") \(name ?? reportField(id) ?? unavailable) \(versionText(version)), \(on.map { $0 ? "on" : "off" } ?? unavailable)"
+    }
+}
+
+/// Only fields the native programs can supply. A damaged record has no free-text escape hatch.
+private let unavailable = "not readable, because the source did not report it"
+private func allowed(_ value: String?, _ list: String) -> String {
+    guard let value, list.split(separator: " ").contains(Substring(value)) else { return unavailable }
+    return value
+}
+private func digits(_ raw: String?, _ pattern: String) -> String? {
+    guard let raw, raw.utf8.count <= 64, raw.range(of: "^(?:\(pattern))\\z", options: .regularExpression) != nil else { return nil }
+    return raw
+}
+private func stampTime(_ raw: String?) -> String {
+    guard let raw, let time = Double(raw), time > 1_600_000_000, time < 10_000_000_000 else { return unavailable }
+    return Piece.time(time, day: true).said
+}
+private let quotes = [
+    "usage_credits": "This request needs usage credits", "monthly_spend_limit": "You've hit your monthly spend limit",
+    "third_party_usage": "Third-party apps use extra usage", "long_context_beta": "Long context is unavailable on this plan",
+    "api": "API Error", "weekly": "You've hit your weekly limit", "session": "You've hit your session limit",
+    "spent": "You're out of extra usage.", "opus": "Claude Opus is not available with the Claude Pro plan.",
+    "disabled": "This organization has been disabled.", "effort": "Invalid effort level",
+    "budget": "max_tokens must be greater than thinking.budget_tokens", "context": "Prompt is too long",
+    "orphan": "orphaned tool_result in conversation history", "duplicate": "duplicate tool_use ID in conversation history",
+    "parallel": "due to tool use concurrency issues", "history": "Failed to decrypt web search result content"]
+private let codes = "invalid_request invalid_request_error authentication_failed authentication_error billing_error rate_limit rate_limit_error overloaded_error api_error unknown permission_error not_found_error server_error rateLimitExceeded usageLimitExceeded unauthorized sessionBudgetExceeded model_unavailable effort_unavailable input_too_large personal-team-blocked:spending-limit insufficient_quota rate_limit_exceeded invalid_api_key extra_usage_not_enabled extra_usage_unavailable extra_usage_exhausted model_not_found model_not_available modelNotFound organizationSpendLimitExceeded inferenceHookDenied organization_disabled badRequest contextWindowExceeded context_length_exceeded request_too_large unsupported_parameter client_version_too_old unsupported_client_version claude_code_version_too_old"
+
+private func reportField(_ value: String?) -> String? {
+    guard let value, !value.isEmpty, value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else { return nil }
+    return String(value.unicodeScalars.prefix(120))
+}
+
+private func detailLine(_ kind: String, _ f: [String:String], answer: String?) -> String {
+    func field(_ key: String) -> String { reportField(f[key]?.removingPercentEncoding ?? f[key]) ?? unavailable }
+    func value(_ key: String, _ list: String) -> String { allowed(f[key], list) }
+    func number(_ key: String) -> String { digits(f[key], #"[0-9]{1,8}(?:\.[0-9]{1,4})?"#) ?? unavailable }
+    var missing = [String]()
+    func part(_ label: String, _ text: String, _ prefix: String? = nil, _ suffix: String = "") -> String {
+        guard text != unavailable else { missing.append(label); return "" }
+        return (prefix ?? ", \(label) ") + text + suffix
+    }
+    func finish(_ line: String) -> String { line + (missing.isEmpty ? "" : ", not reported: " + missing.joined(separator: ", ")) }
+    let who = Piece.provider(f["who"]).said
+    let account = field("account")
+    let step = value("step", "setup chat jobs job hearing voice manager Workers backup")
+    let effort = "none minimal low medium high xhigh max auto off"
+    var models: String {
+        var line = part("asked", field("model")) + part("effort", value("effort", effort)) + part("given", field("actual"))
+        if f["thinking"] != nil || f["actual"] != nil { line += part("given effort", value("thinking", effort), ", effort ") }
+        return line
+    }
+    let plan = Known.planKinds.first { "\($0.0)" == f["plan_kind"] }.map { "\($0.1)" } ?? field("plan_kind")
+    let program = ["claude_plan":"Claude Code", "claude":"Claude Code", "codex":"Codex", "grok":"Grok Build"][f["who"] ?? ""] ?? who
+    let version = field("program_version")
+    var order: String { f["position"] == nil ? "" : part("position", number("position")) }
+    var person: String { who + part("account", account, " (", ")") }
+    var base: String {
+        var line = person + (kind == "access" ? "" : order) + part("plan", plan == "unknown" ? unavailable : plan)
+        line += ", program " + program + part("version", version == "unknown" ? unavailable : version, " ") + part("copy", field("source"))
+        let dated = [("plan_kind","plan"), ("program_version","version"), ("source","copy")].compactMap { key, label in
+            f[key + "_at"].map { ($0 == "earlier" ? "more than two days ago" : stampTime($0), label) }
+        }
+        for (time, fields) in Dictionary(grouping: dated, by: { $0.0 }).sorted(by: { $0.key < $1.key }) {
+            line += ", " + fields.map { $0.1 }.joined(separator: "/") + " last seen " + time
+        }
+        return line
+    }
+    switch kind {
+    case "program": return finish(base + models)
+    case "choice":
+        if f["position"] == nil { return finish("Observed during \(step), \(who)" + models) }
+        return finish("\(step), \(who)" + models + part("chosen by", value("by", "hand app")) + order)
+    case "window":
+        let span = value("span", "primary secondary five_hour seven_day seven_day_opus seven_day_sonnet seven_day_cowork overage monthly")
+        let status = "allowed allowed_warning rejected disabled exhausted"
+        let extra = f["extra"] == "monthly" ? "monthly spending limit reached" : value("extra", status)
+        let slot = f["position"] == nil ? "" : part("position", number("position"), " #")
+        let minutes = f["minutes"] == nil ? "" : part("minutes", number("minutes"), " (", " min)")
+        var line = who + part("account", account, " (", slot + ")") + part("window", span, ", ") + minutes
+        line += part("status", value("status", status), " ") + part("used %", number("used")) + part("resets", stampTime(f["reset"]))
+        return finish(line + part("extra usage", extra) + part("extra reset", stampTime(f["extrareset"])))
+    case "check":
+        let reason = Known.refusalReasons.first { "\($0.0)" == f["outcome"] }.map { "\($0.1)" }
+        let result = reason ?? value("outcome", "answered chat jobs disabled approval connection vpn filter company certificate browser desktop screen accessibility start off permission_denied runtime_dependency_missing runtime_not_answering "
+            + "provider_rate_limited provider_quota_exhausted provider_payment_required provider_auth_missing provider_unauthorized provider_connected_account_reconnect_required provider_forbidden provider_request_rejected")
+        let source = result == "permission_denied" ? ", blocker unknown" :
+            result == "chat" && f["who"] == "claude-code" ? ", destination unknown, because the program did not report it" : ""
+        var line = "Setup tested " + person + part("step", step, " ") + order + part("model", field("model"), ", ")
+        line += part("duration", number("ms"), " in ", " ms") + part("result", result, ": ")
+        return finish(line + source)
+    case "access":
+        let own = value("owner", "personal company")
+        let line = base + part("owner", own, ", ") + part("signed in", value("on", "yes no")) + part("enabled", value("use", "yes no"))
+        return finish(line + part("method", field("method")) + part("position", number("position")))
+    case "port":
+        let program = f["product"] == "Viventium" ? "Viventium AI" : value("product", "Docker Ollama LMStudio node Python python3 livekit-server")
+        return "Port \(number("port")) taken by \(program)"
+    case "clock":
+        let seconds = digits(f["seconds"], "-?[0-9]{1,8}")
+        return "Clock compared with \(Piece.word(f["at"], Known.servers).said): " + (seconds == "0" ? "within a minute" : "difference in seconds \(seconds ?? unavailable)")
+    case "power": return "Mac \(value("event", "sleep wake"))"
+    case "reach":
+        let host = Known.servers.first { "\($0.0)" == f["at"] }.map { "\($0.0)" } ?? unavailable
+        if f["phase"] == "route" {
+            return "\(host), VPN route " + Piece.word(f["outcome"], [("reject", "rejected"), ("blackhole", "discarded traffic")]).said
+        }
+        let phase = f["phase"] == "recheck" ? "TLS recheck, " : f["phase"] == "original" ? "original request, " : ""
+        let issuer = value("issuer", "Bitdefender ESET Zscaler Netskope Google Amazon DigiCert Cloudflare GlobalSign LetsEncrypt")
+        var line = phase + host + part("outcome", value("outcome", "reached connection dns_failed timed_out cut unreachable certificate_failed certificate company filter vpn proxy_failed secure_line http other"), ", ")
+        line += part("duration", number("ms"), ", ", " ms") + ", certificate issuer " + (issuer == unavailable ? "not readable" : issuer)
+        line += Piece.label(", error ", f["error"]).said + (f["phase"] == "original" && f["outcome"] != "reached" ? Piece.blockingFilter(f["blocker"]).said : "")
+        return finish(line)
+    default:
+        let quote = quotes[f["quote"] ?? ""]
+        let reason = quote ?? Piece.word(f["refusal_reason"], Known.refusalReasons).said
+        let http = digits(f["http"], #"[1-5][0-9]{2}"#) ?? "not readable, because no number was supplied"
+        let app = digits(f["app"], #"[1-5][0-9]{2}"#) ?? "none recorded"
+        let sentence = f["words"]?.removingPercentEncoding.map { "\"\($0)\"" } ?? "see Accounts in Settings"
+        let words = f["quote"] == "unlisted" ? ", unlisted reason, \(sentence)" : ""
+        let request = digits(f["request"], "req_[a-zA-Z0-9]{16,48}") ?? unavailable
+        var line = part("step", step, "", ", ") + base
+        if f["extra"] != nil { line += part("extra usage", value("extra", "on off exhausted rejected monthly unknown")) }
+        line += models + ", did not answer" + (["-", "unknown"].contains(reason) ? "" : ": \(reason)")
+        line += ", provider HTTP \(http), app status \(app)" + part("kind", value("kind", codes)) + part("code", value("code", codes))
+        line += words + part("request", request) + part("input tokens", number("tokens")) + part("duration", number("ms"), ", ", " ms")
+        let outcome = answer.map { step == "jobs" ? $0 : $0 == "none recorded"
+            ? "no answer recorded, final answer none recorded" : "continued to an answer, final answer \($0)" }
+        line += part("final answer", outcome ?? unavailable, ", then ")
+        return finish(line + Piece.blockingFilter(f["blocker"]).said)
     }
 }
 
@@ -3341,15 +4307,19 @@ func reportText(_ from: ReportFrom) -> String {
     var top = [String](), happened = [(at: Double, said: String)]()
     func add(_ pieces: Piece...) { top.append(pieces.map(\.said).joined()) }
     func at(_ t: Double, _ pieces: Piece...) { happened.append((t, pieces.map(\.said).joined())) }
-    func read(_ path: String) -> String? { FileManager.default.contents(atPath: path).map { String(decoding: $0.prefix(65_536), as: UTF8.self) } }
+    func read(_ path: String) -> String? {
+        guard let file = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? file.close() }
+        return (try? file.read(upToCount: 65_536)).map { String(decoding: $0, as: UTF8.self) }
+    }
     func first(_ path: String) -> String? { read(path)?.split(whereSeparator: \.isNewline).first.map(String.init) }
     /// The end of a log, however long it is.
-    func tail(_ name: String, _ most: UInt64 = 1_000_000) -> [Substring] {
+    func tail(_ name: String, _ most: UInt64 = 1_000_000) -> [String] {
         guard let file = FileHandle(forReadingAtPath: "\(from.logs)/\(name)") else { return [] }
         defer { try? file.close() }
         let size = (try? file.seekToEnd()) ?? 0
         try? file.seek(toOffset: size > most ? size - most : 0)
-        let lines = String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self).split(whereSeparator: \.isNewline)
+        let lines = String(decoding: (try? file.readToEnd()) ?? Data(), as: UTF8.self).components(separatedBy: .newlines)
         return size > most ? Array(lines.dropFirst()) : lines
     }
     func rows(_ name: String) -> [[String: Any]] {
@@ -3365,13 +4335,17 @@ func reportText(_ from: ReportFrom) -> String {
         return n.boolValue
     }
 
-    add(.text("VIVENTIUM AI REPORT, "), .time(from.now.timeIntervalSince1970, day: true))
+    let offset = TimeZone.autoupdatingCurrent.secondsFromGMT(for: from.now) / 60
+    add(.text("VIVENTIUM AI REPORT, "), .time(from.now.timeIntervalSince1970, day: true),
+        .text(" UTC"), .label("", String(format: "%@%02d:%02d", offset < 0 ? "-" : "+", abs(offset) / 60, abs(offset) % 60)))
     add(.text("What Viventium AI noted about itself: what failed, how long things took, and when you talked in the last two days."))
-    add(.text("It holds nothing you said or wrote, no names, no files and no keys."))
+    add(.text("It lists exact model names, programs, browser extensions and how this Mac is set up. It excludes your chat messages, files and keys."))
     add(.text("It was not sent anywhere. Send it to whoever helps you, if you like."))
     add()
     add(.text("THIS MAC"))
-    from.mac.lines { (pieces: Piece...) in top.append(pieces.map(\.said).joined()) }
+    // The Mac and the logs are independent. Join them before measuring the space left in the file.
+    let macAt = top.count
+    let mac = looked(from.mac.looks(from.root), within: from.mac.most)
     add()
 
     add(.text("VIVENTIUM AI"))
@@ -3389,10 +4363,19 @@ func reportText(_ from: ReportFrom) -> String {
     add(.text("Its Python: "), .word(kind, [("own", "its own"), ("org", "from python.org"), ("brew", "from Homebrew"), ("else", "another one")]),
         .text(" "), .shaped(python["version_info"] ?? python["version"], .version))
     let stop = (first("\(from.logs)/blocked") ?? "").split(separator: " ").map(String.init)
-    add(.text("The last start stopped because of: "), .word(stop.first, Known.stops), .text(" "), stop.count > 1 && Double(stop[1]) != nil ? .number(Double(stop[1])) : .text(""))
+    if !stop.isEmpty {
+        add(.text("The last start stopped because of: "), .word(stop.first, Known.stops), .text(" "), stop.count > 1 && Double(stop[1]) != nil ? .number(Double(stop[1])) : .text(""))
+    }
     let mind = (first("\(from.logs)/mind-answer") ?? "").split(separator: " ").map(String.init)
-    add(.text("The AI at startup: "), .word(mind.first, Known.outcomes), .http(mind.count > 1 ? Double(mind[1]) : nil))
+    add(.text("The AI at startup: "), mind.isEmpty ? .text("not readable, because there is no startup result") : .word(mind.first, Known.outcomes), .appStatus(mind.count > 1 ? Double(mind[1]) : nil))
+    if let reason = first("\(from.logs)/workers-problem") {
+        add(.text("Jobs: "), .word(reason, [("offline", "no internet"), ("stalled", "download stopped"), ("timeout", "download not moving"), ("refused", "server refused"),
+            ("certificate", "certificate"), ("disk", "disk"), ("start", "program could not start")]))
+    } else if first("\(from.logs)/workers-down") != nil {
+        add(.text("Jobs: program could not start"))
+    }
     // (each part's own record, logs/launched/PID: its name on the first line)
+    var running = Set<String>()
     for name in ((try? FileManager.default.contentsOfDirectory(atPath: "\(from.logs)/launched")) ?? []).sorted() {
         guard let pid = Int32(name), pid > 1, kill(pid, 0) == 0 else { continue }
         var used = rusage_info_v2()
@@ -3400,44 +4383,162 @@ func reportText(_ from: ReportFrom) -> String {
         var base = mach_timebase_info_data_t()
         mach_timebase_info(&base)
         let seconds = Double(used.ri_user_time + used.ri_system_time) * Double(base.numer) / Double(base.denom) / 1e9
-        add(.text("Runs: "), .word(first("\(from.logs)/launched/\(name)"), Known.parts), .text(", memory "), .number(Double(used.ri_phys_footprint) / 1_048_576),
+        let part = Piece.word(first("\(from.logs)/launched/\(name)"), Known.parts)
+        running.insert(part.said)
+        add(.text("Runs: "), part, .text(", memory "), .number(Double(used.ri_phys_footprint) / 1_048_576),
             .text(" MB, processor time "), .number(seconds, 1), .text(" s"))
     }
     add()
 
-    let talked = from.now.timeIntervalSince1970 - 172_800  // (when they talked: of the last two days alone, and the sentence beside the press says so)
+    for part in ["page", "calls", "conversation", "Workers"] where !running.contains(part) {
+        top.append("\(part): no running part recorded")
+    }
+    let permissions = reportObject("\(from.state)/core/acquaint/permissions.json") ?? [:]
+    let folders = permissions["folders"] as? [String:Any] ?? [:]
+    for item in ["calendar", "Desktop", "Downloads", "Documents"] {
+        let source = item == "calendar" ? permissions : folders
+        let value = source[item] as? String ?? yes(source, item).map { $0 ? "granted" : "denied" }
+        let label = item == "Desktop" ? "Files on the Mac screen" : item
+        top.append("\(label): \(value == "not now" ? "not now" : allowed(value, "granted denied restricted"))")
+    }
+    let missing = "not readable, because the record is absent, too large or damaged"
+    add(.text("SETTINGS"))
+    if let settings = reportObject("\(from.state)/settings.json") {
+        func origin(_ key: String) -> String {
+            if settings[key] == nil { return "default" }
+            if ["palette", "gif_replies", "telegram_voice", "presence"].contains(key) { return "saved by hand" }
+            return "saved, who changed it is not readable, because no origin was recorded"
+        }
+        for (key, options, fallback) in [("palette","ginger sand mono","sand"), ("presence","soulface dots","soulface"), ("call_mode","talk listen wing","talk"), ("appearance","light dark system","")] {
+            let value = settings[key] == nil ? fallback : settings[key] as? String
+            let shown = allowed(value, options)
+            top.append(shown == unavailable ? "\(key): not reported" : "\(key) \(shown), \(origin(key))")
+        }
+        for key in ["acquaint","days_ahead","telegram_voice","gif_replies"] {
+            let fallback = ["telegram_voice":true, "gif_replies":false][key]
+            let value = settings[key] == nil ? fallback : yes(settings, key)
+            top.append(value.map { "\(key) \($0 ? "on" : "off"), \(origin(key))" } ?? "\(key): not reported")
+        }
+    } else { top.append(missing) }
+    add(.text("JOBS AND QUEUES"))
+    let talked = from.now.timeIntervalSince1970 - 172_800
+    let jobs = reportObject("\(from.state)/core/jobs.json", limit: 8_388_608)
+    if let jobs {
+        top.append("jobs: \(jobs.count)")
+        let latest = jobs.values.compactMap { $0 as? [String:Any] }.sorted { (number($0,"t") ?? 0) > (number($1,"t") ?? 0) }
+        for job in latest.prefix(100) {
+            let state = allowed(job["state"] as? String, "pending received accepted queued started active running blocked failed waiting completed stopped cancelled done interrupted paused starting submitted admitted stopping needs_input accounts_out room_out backup_on_hold stop_unconfirmed joined")
+            let start = number(job, "admitted_at") ?? number(job, "t")
+            let done = state == "completed" || state == "done"
+            let terminal = done || ["failed", "cancelled", "stopped", "interrupted"].contains(state)
+            let end = state == "stopped" ? number(job, "finished") ?? number(job, "stop_requested_at")
+                : terminal ? number(job, "result_at") ?? number(job, "finished") : nil
+            var line = "jobs: \(state == unavailable ? "not reported" : state)"
+            var missing = [String]()
+            if let start, start >= talked {
+                if !terminal { line += ", age \(Piece.number(from.now.timeIntervalSince1970 - start).said) s since start" }
+                line += ", started \(Piece.time(start).said)"
+            } else if start == nil { missing.append("start") }
+            else { line += ", started more than two days ago" }
+            if let end { line += end >= talked ? ", ended \(Piece.time(end).said)" : ", ended more than two days ago" }
+            else if terminal { missing.append("end") }
+            if done {
+                let route = ["fallback", "route", "harness"].compactMap { job[$0] as? String }.first { !$0.isEmpty }
+                let name = job["place"] as? String == "local" ? "local" : route?.split(separator: ",").last?.prefix { $0 != "@" }.description
+                if let who = Known.providers.first(where: { "\($0.0)" == name }) { line += ", finished by \(who.1)" }
+                else { missing.append("finishing AI") }
+            }
+            line += Piece.label(", ", job["failure_class"]).said
+            top.append(line + (missing.isEmpty ? "" : ", not reported: " + missing.joined(separator: ", ")))
+        }
+    } else { top.append("jobs: " + missing) }
+    if let queue = reportData("\(from.state)/core/awaiting.json") as? [[String:Any]] {
+        top.append("awaiting: \(queue.count)")
+        for item in queue.prefix(100) {
+            let id = (item["key"] as? String)?.split(separator: " ").first.map(String.init) ?? ""
+            let job = jobs?[id] as? [String:Any] ?? [:]
+            let told = number(item, "told")
+            let when = told ?? number(job, "t")
+            let state = ["Needs you", "Reminder", "Done", "Could not finish"].first { $0 == (item["title"] as? String ?? "") }
+            let age = when.map { Piece.number(from.now.timeIntervalSince1970 - $0).said } ?? unavailable
+            let since = told == nil ? "since job creation" : "since notification"
+            top.append("awaiting: \(state ?? "not reported")" + (age == unavailable ? "" : ", age \(age) s \(since)"))
+        }
+    } else { top.append("awaiting: " + missing) }
     add(.text("ACCOUNTS, AS LAST FOUND"))
     let heading = top.count
-    let accounts = (try? JSONSerialization.jsonObject(with: FileManager.default.contents(atPath: "\(from.state)/core/accounts.json") ?? Data())) as? [String: Any] ?? [:]
+    let accounts = reportObject("\(from.state)/core/accounts.json") ?? [:]
+    func accountParts(_ route: String) -> [String] {
+        route.prefix { $0 != "@" }.split(separator: ":", maxSplits: 1).map(String.init)
+    }
     for (route, found) in accounts.sorted(by: { $0.key < $1.key }) {
-        guard let found = found as? [String: Any], route.contains(":") else { continue }
-        let halves = route.split(separator: ":", maxSplits: 1).map(String.init)
+        guard let found = found as? [String: Any] else { continue }
+        let halves = accountParts(route)
         guard halves.count == 2, Known.kinds.contains(where: { "\($0.0)" == halves[0] }) else { continue }
         let who = halves[0] == "account" ? found["of"] as? String : halves[1]
-        let seen = number(found, "seen") ?? number(found, "answered").flatMap { $0 >= talked ? $0 : nil }
+        let seen = (number(found, "seen") ?? number(found, "answered")).flatMap { $0 >= talked ? $0 : nil }
         add(.word(who, Known.providers), .text(", "), .word(halves[0], Known.kinds), .text(": "), .word(found["state"] as? String ?? "up", Known.states),
             .text(", seen "), seen.map { .time($0) } ?? .text("-"))
     }
     for (route, seen) in (accounts["sign_in_answers"] as? [String: Any] ?? [:]).sorted(by: { $0.key < $1.key }) {
-        let halves = route.split(separator: ":", maxSplits: 1).map(String.init)
+        let halves = accountParts(route)
         guard halves.count == 2, let seen = seen as? Double, seen >= talked else { continue }
-        add(.word(halves[0] == "account" ? "" : halves[1], Known.providers), .text(", "), .word(halves[0], Known.kinds), .text(": answered "), .time(seen))
+        add(.word(halves[0] == "account" ? "" : halves[1], Known.providers), .text(", "), .word(halves[0], Known.kinds), .text(": answered a sign-in or request check at "), .time(seen))
     }
     if top.count == heading { add(.text("none noted")) }
     add()
 
+    let cutoff = from.now.timeIntervalSince1970 - 14 * 86_400
+    let turns = rows("turns.jsonl")
+    var answers = [String:String]()
+    for row in turns where (number(row, "t") ?? 0) >= talked && row["kind"] as? String == "mind_attempt" {
+        guard let id = row["request_id"] as? String, id.count == 32 else { continue }
+        answers[String(id.prefix(12))] = (row["answered_by"] as? [String:Any]).map {
+            Piece.provider($0["provider"] as? String).said + Piece.label(" ", $0["model"]).said
+        } ?? "none recorded"
+    }
+    var reached = Set<String>()
+    var linked = Set<String>()
+    var older = Set<String>()
+    var refusals = [(Double, [String:String])]()
+    var results = [String:[(at:Double, what:String)]]()
+    var failures = [[String:String]:(first:Double, last:Double, count:Int, fields:[String:String], answer:String?)]()
+    var current = [String:(Double,String)]()
+    var totals = [String:Int]()
+    var slots = [String:(String,Int,Int?,String?)]()
+    var owners = [String:String]()
+    var details = [String:[String:(value:String, at:Double)]]()
     // What was noted as it happened (logs/facts.log).
+    var starts = [String:Int]()
     var began: Double?, last = 0.0, first: Double?, stages = Set<String>()
     for line in tail("facts.log.1") + tail("facts.log") {
-        let words = line.split(separator: " ").map(String.init)
-        guard words.count > 1, let clock = Double(words[0]), clock > 1_600_000_000, clock < 9_999_999_999 else { continue }
+        let words = line.split(separator: " ")
+        guard words.count > 1, let clock = Double(words[0]), clock >= cutoff, clock < 9_999_999_999 else { continue }
         let t = words[1] == "open" ? clock : max(clock, clock - last > -2 ? last : clock)  // (vx notes whole seconds, the app tenths: in the order they were written)
         if words[1] != "open" { last = t }  // (written once its window stood, and dated at the app's first line)
         first = min(first ?? clock, clock)
         var has = [String: String]()
         for word in words.dropFirst(2) {
-            let pair = word.split(separator: "=", maxSplits: 1).map(String.init)
-            if pair.count == 2 { has[pair[0]] = pair[1] }
+            if let split = word.firstIndex(of: "=") {
+                has[String(word[..<split])] = String(word[word.index(after: split)...])
+            }
+        }
+        // Replay observations in order. A later sign-in or a different position cannot explain an earlier job.
+        if let provider = has["who"], let position = has["position"] {
+            let slot = (provider == "claude_plan" ? "claude" : provider) + "/" + position
+            if words[1] == "vacated" { details[slot] = nil }
+            if ["program", "access", "refusal"].contains(words[1]), let account = has["account"] {
+                if details[slot]?["account"]?.value != account { details[slot] = ["account": (account, clock)] }
+                for key in ["plan_kind", "program_version", "source"] {
+                    if let value = has[key], value != "unknown", !value.isEmpty {
+                        details[slot]?[key] = (value, clock)
+                    } else if words[1] == "refusal", has["step"] == "jobs",
+                              let saved = details[slot]?[key], saved.at <= clock {
+                        has[key] = saved.value
+                        has[key + "_at"] = saved.at < talked ? "earlier" : String(saved.at)
+                    }
+                }
+            }
         }
         func n(_ key: String, _ digits: Int = 0) -> Piece { .number(has[key].flatMap(Double.init), digits) }
         func number() -> Piece { has["n"] == nil ? .text("") : .all(.text(" ("), n("n"), .text(")")) }
@@ -3460,6 +4561,7 @@ func reportText(_ from: ReportFrom) -> String {
             stages.insert(part)
             if halves.count == 2, ["started", "download"].contains(halves[0]) {
                 let name = String(halves[1].drop { $0 == "_" })
+                if halves[0] == "started" { starts[Piece.word(name, Known.parts).said, default: 0] += 1 }
                 at(t, .text("  +"), .number(since), .text(" s: "), .text(halves[0] == "started" ? "started " : "gets "),
                    .word(name, halves[0] == "started" ? Known.parts : Known.downloads))
             } else { at(t, .text("  +"), .number(since), .text(" s: "), .word(part, Known.steps)) }
@@ -3467,25 +4569,86 @@ func reportText(_ from: ReportFrom) -> String {
             at(t, .text("  STOPPED: "), .word(has["why"], Known.stops),
                has["how"] != nil ? .text("") : has["why"] == "download" && has["n"] != nil ? .all(.text(", it asked for a pause of "), n("n"), .text(" s")) : number(),
                has["at"] == nil ? .text("") : .all(.text(", at "), .word(has["at"], Known.servers)),
-               has["how"] == nil ? .text("") : .all(.text(": "), .word(has["how"], Known.outcomes), .http(has["n"].flatMap(Double.init))))
+               has["how"] == nil ? .text("") : .all(.text(": "), .word(has["how"], Known.outcomes), .appStatus(has["n"].flatMap(Double.init))))
         case "end": at(t, .text("  the start ended after "), n("s"), .text(" s, code "), n("code"))
         case "mac":
             at(t, .text("  this Mac then: load "), n("load", 1), .text(", memory "), .word(has["memory"], Known.pressures), .text(", heat "), .word(has["heat"], Known.heats),
                .text(", low power "), on("saving"), .text(", battery "), on("battery"), .text(", free GB "), n("free"), .text(", network "), on("net"),
-               .text(", VPN "), on("vpn"), .text(", proxy "), on("proxy"), .text(", automatic proxy "), on("automatic"), .text(", filters "), n("filters"), .text(", guards "), n("guards"))
+               .text(", VPN "), on("vpn"), .text(", proxy "), on("proxy"), .text(", automatic proxy "), on("automatic"),
+               .text(", filters "), n("filters"), .label(" ", has["filterNames"]?.removingPercentEncoding),
+               .text(", guards "), n("guards"), .label(" ", has["guardNames"]?.removingPercentEncoding))
         case "heat": at(t, .text("This Mac's heat: "), .word(has["is"], Known.heats))
         case "download":
             at(t, .text("  DOWNLOAD of "), .word(has["part"], Known.downloads), .text(" failed: "), .word(has["why"], Known.causes),
                number(), .text(", at "), .word(has["at"], Known.servers), way)
         case "way":
-            at(t, .text("  NO CONNECTION to "), .word(has["at"], Known.servers), way, .text(": "), .word(has["why"], Known.causes), number())
+            at(t, .text(has["why"] == "http" ? "  REQUEST REFUSED at " : "  NO CONNECTION to "),
+               .word(has["at"], Known.servers), way, .text(": "), .word(has["why"], Known.causes), number(), .label(", error ", has["error"]), .blockingFilter(has["blocker"]))
         case "signin":
             at(t, .text("SIGN-IN to "), .word(has["who"], Known.providers), .text(has["by"] == "settings" ? " in Settings: " : ": "), .word(has["how"], Known.signIns),
                has["step"] == nil ? .text("") : .all(.text(", "), .word(has["step"], Known.signSteps)), number(), has["s"] == nil ? .text("") : .all(.text(", after "), n("s", 1), .text(" s")))
+        case "vacated":
+            guard let who = has["who"], let position = has["position"].flatMap(Int.init) else { continue }
+            let scope = "plan/" + who
+            for (key, slot) in slots where slot.0 == scope && slot.1 == position {
+                current.removeValue(forKey: key)
+            }
+        case "job_blocked":
+            if clock < talked { continue }
+            if let name = digits(has["plugin"], #"[A-Za-z0-9][A-Za-z0-9._-]*"#) {
+                let action: StaticString = has["reason"] == "plugin_version" ? "Updated plugin " : "Job continued without plugin "
+                at(t, .text(action), .label("", name), .label(", reason ", digits(has["reason"], #"plugin_(version|files)"#)))
+                continue
+            }
+            let code = #"[a-z][a-z0-9_]{0,63}"#
+            at(t, .text("Job failed"), .label(", class ", digits(has["failure_class"], code)),
+               .label(", reason ", digits(has["reason"], code)))
+        case "job":
+            guard let end = has["end"].flatMap(Double.init), end >= talked, end < 10_000_000_000,
+                  let state = has["state"], ["completed", "failed", "stopped", "cancelled", "interrupted"].contains(state) else { continue }
+            let who = Known.providers.first { state == "completed" && "\($0.0)" == has["who"] }
+            let what = who.map { "\($0.1) answered" } ?? "the job \(state)"
+            for (field, key) in has where field.hasPrefix("job") { results[key, default: []].append((end, what)) }
+        case "refusal":
+            refusals.append((clock, has))
+        case "check", "program", "choice", "window", "access", "port", "power", "reach", "clock":
+            let type = String(words[1])
+            if type == "reach", let host = has["at"] { reached.insert(host) }
+            let text = detailLine(type, has, answer: nil)
+            if ["check","port","power","reach"].contains(type) {
+                happened.append((t, text))
+            } else {
+                let position = has["position"].flatMap(Int.init)
+                let role = has["step"] ?? ""
+                let who = has["who"] ?? ""
+                let scope = type == "choice" ? "role/" + role : "plan/" + (who == "claude_plan" ? "claude" : who)
+                if let total = has["total"].flatMap(Int.init), total >= 0 { totals[scope] = total }
+                if type == "choice" && position == 0 { continue }
+                var key = [type, who, role, has["span"], has["position"], has["method"], has["minutes"], has["at"]].compactMap { $0 }.joined(separator: "/")
+                if let position {
+                    let slot = "\(scope)/\(position)"
+                    if type == "choice" || type == "access" { key = slot }
+                    if type == "access", let count = has["windows"].flatMap(Int.init) { totals[slot] = count }
+                    let index = type == "window" ? has["index"].flatMap(Int.init) : nil
+                    if let index { key = "\(slot)/\(index)" }
+                    if type == "access" { owners[slot] = has["account"] }
+                    slots[key] = (scope, position, index, has["account"])
+                }
+                current[key] = (has["observed"].flatMap(Double.init).flatMap { $0 >= cutoff && $0 < 10_000_000_000 ? $0 : nil } ?? t, text)
+            }
         case "account":
-            if t < talked && has["is"] == "up" { continue }
-            at(t, .text("Account "), .word(has["who"], Known.providers), .text(" ("), .word(has["as"], Known.kinds), .text("): "), .word(has["is"], Known.states))
+            let state = Piece.all(.text("Account "), .word(has["who"], Known.providers), .text(" ("), .word(has["as"], Known.kinds), .text("): "), .word(has["is"], Known.states))
+            if clock >= talked { at(t, state) }
+            else if has["is"] != "up" { older.insert(state.said) }
         case "look": at(t, .text("Looked for an update: "), .word(has["how"], Known.looks), number())
+        case "take":
+            if clock < talked { continue }
+            at(t, .word(has["media"], [("voice", "voice"), ("video", "video")]), .text(" note, first sound "), n("first"),
+               .text(" ms, "), n("length"), .text(" ms, "),
+               .word(has["end"], [("sent", "sent"), ("kept", "kept"), ("discarded", "discarded")]), .text(" ("),
+               .word(has["why"], [("release", "release"), ("send", "Send"), ("cancel", "cancel"), ("interrupted", "interrupted"),
+                                  ("limit", "length limit"), ("noInput", "no input"), ("short", "too short"), ("waiting", "awaiting receipt"),
+                                  ("failed", "capture failed"), ("retry", "retrying")]), .text(")"))
         case "voice":
             if t < talked { continue }
             at(t, .text("  spoken answer of "), n("s", 1), .text(" s: sound late "), n("lost"), .text(" ms in all, the page stood still "), n("still"),
@@ -3493,11 +4656,56 @@ func reportText(_ from: ReportFrom) -> String {
         default: continue
         }
     }
+    for (part, count) in starts.sorted(by: { $0.key < $1.key }) where count > 1 {
+        top.append("\(part) started \(count) times in this record")
+    }
+    // Drop slots removed from the latest list even when all changes share a timestamp.
+    for (key, (scope, position, index, account)) in slots {
+        let slot = "\(scope)/\(position)"
+        if position > (totals[scope] ?? Int.max) || (index ?? 0) > (totals[slot] ?? Int.max)
+            || (owners[slot] != nil && owners[slot] != account) {
+            current.removeValue(forKey: key)
+        }
+    }
+    add(.text("ACCOUNT DETAILS AND LIMITS, LAST OBSERVED"))
+    if !current.keys.contains(where: { $0.hasPrefix("clock/") }) {
+        add(.text("Clock accuracy not readable, because no recent server time is available."))
+    }
+    if current.isEmpty { add(.text("Not readable, because no account check was recorded.")) }
+    for (t, text) in current.values.sorted(by: { $0.0 > $1.0 }).prefix(100) {
+        top.append((t < talked ? "Earlier" : Piece.time(t).said) + "  " + text)
+    }
+    for (t, has) in refusals {
+        var cause = has.filter { !["link", "job", "request", "tokens", "ms"].contains($0.key) && !$0.key.hasSuffix("_at") }
+        if t < talked && has["step"] != "setup" { older.insert(detailLine("refusal", cause, answer: nil)); continue }
+        if let link = has["link"], let who = has["who"] { linked.insert(link + "/" + who) }
+        // The first result after this refusal belongs to it. A later change can have a different outcome.
+        let result = has["job"].flatMap { results[$0]?.first { $0.at >= t } }
+        cause["answer"] = result?.what ?? answers[has["link"] ?? ""]
+        let old = failures[cause]
+        let answer = result.map { "\($0.what) at \(Piece.time($0.at).said.suffix(8))" } ?? cause["answer"]
+        failures[cause] = (old?.first ?? t, t, (old?.count ?? 0) + 1, has, answer)
+    }
+    if !failures.isEmpty {
+        add(.text("Only provider HTTP below is a confirmed server number. Startup and conversation entries use app status codes."))
+        add(.text("REFUSALS, MOST RECENT FIRST"))
+        for fault in failures.values.sorted(by: { $0.last > $1.last }).prefix(60) {
+            top.append("\(fault.count) \(fault.count == 1 ? "time" : "times"), first \(Piece.time(fault.first).said), last \(Piece.time(fault.last).said)  \(detailLine("refusal", fault.fields, answer: fault.answer))")
+        }
+    }
+    if !older.isEmpty {
+        add(.text("Earlier faults within 14 days, activity times withheld"))
+        top.append(contentsOf: older.sorted().prefix(60))
+    }
+    let unseen = Known.servers.map { "\($0.0)" }.filter { !reached.contains($0) }
+    if !unseen.isEmpty {
+        top.append("Server timings not readable, because no timed request was recorded for " + unseen.joined(separator: ", "))
+    }
     // The very first start's steps: what facts.log has not. The conversation notes its own there alone (call/agent.py FIRST_START), the first
     // hello among them, and a Mac from before facts.log has them all there.
-    for line in tail("first-start.log") {
+    for line in tail("first-start.log.1") + tail("first-start.log") {
         let words = line.split(separator: " ", maxSplits: 2).map(String.init)
-        guard words.count == 3, let t = Double(words[0]), t > 1_600_000_000, t < 9_999_999_999 else { continue }
+        guard words.count == 3, let t = Double(words[0]), t >= cutoff, t < 9_999_999_999 else { continue }
         let part = String(words[2].map { $0.isASCII && ($0.isLetter || $0.isNumber || ":-".contains($0)) ? $0 : "_" })
         if let first, t >= first - 2, stages.contains(part) { continue }
         if t < talked, part.hasPrefix("her_hello") { continue }
@@ -3509,7 +4717,7 @@ func reportText(_ from: ReportFrom) -> String {
     let zoned = ISO8601DateFormatter()
     for line in tail("app.log.1", 200_000) + tail("app.log", 200_000) {
         let halves = line.split(separator: " ", maxSplits: 1).map(String.init)
-        guard halves.count == 2, let t = zoned.date(from: halves[0])?.timeIntervalSince1970 else { continue }
+        guard halves.count == 2, let t = zoned.date(from: halves[0])?.timeIntervalSince1970, t >= cutoff else { continue }
         let has = Dictionary(halves[1].split(separator: " ").map { $0.split(separator: "=", maxSplits: 1).map(String.init) }.filter { $0.count == 2 }
             .map { ($0[0], $0[1]) }, uniquingKeysWith: { first, _ in first })
         if halves[1].hasPrefix("setup starts by=") {
@@ -3535,14 +4743,15 @@ func reportText(_ from: ReportFrom) -> String {
         if t < talked, ["her voice here", "window: the microphone"].contains(where: { "\(known.0)".hasPrefix($0) }) { continue }
         at(t, .text("App: "), .text(known.1))
     }
-    for row in rows("updates.jsonl") {
-        guard let t = number(row, "at") ?? number(row, "started"), t > 1_600_000_000 else { continue }
+    for row in rows("updates.jsonl.1") + rows("updates.jsonl") {
+        guard let t = number(row, "at") ?? number(row, "started"), t >= cutoff, t < 9_999_999_999 else { continue }
         at(t, .text("UPDATE from "), .shaped(row["from"] as? String, .version), .text(" to "), .shaped(row["to"] as? String, .version), .text(": "),
            .word(row["result"] as? String, Known.updates))
     }
     // How long each answer took (logs/turns.jsonl): its numbers, never its words.
     var asked = [String: Double]()
-    for row in rows("turns.jsonl") {
+    var still = [Double]()
+    for row in turns {
         guard let t = number(row, "t"), t > talked, t < 9_999_999_999 else { continue }
         func n(_ key: String, _ digits: Int = 1) -> Piece { .number(number(row, key), digits) }
         let room = row["room"] as? String ?? ""
@@ -3565,15 +4774,25 @@ func reportText(_ from: ReportFrom) -> String {
         case "llm":
             at(t, .text("  the AI: first word "), n("ttft"), .text(" s, whole "), n("duration"), .text(" s, tokens in "), n("prompt", 0), .text(", out "), n("completion", 0))
         case "mind_attempt":
+            if let id = row["request_id"] as? String, id.count == 32,
+               let answer = answers[String(id.prefix(12))], answer != "none recorded" {
+                happened.append((t, "  final answer " + answer))
+            }
             // (in the order they are asked in, brain/queen.py slots; one that nobody asked is no fault, and is not here)
             for (key, what) in [("primary", "chosen AI"), ("sibling", "second AI"), ("sibling2", "third AI"), ("fresh", "chosen AI once more"),
                                 ("backup", "backup AI")] as [(String, StaticString)] {
                 guard let one = row[key] as? [String: Any], let outcome = one["outcome"] as? String, outcome != "not_attempted" else { continue }
+                // This attempt is already counted with the provider's answer. Its local status is not a second HTTP error.
+                if outcome == "provider_error", let id = row["request_id"] as? String, let who = one["provider"] as? String,
+                   linked.contains(String(id.prefix(12)) + "/" + who) { continue }
                 let seconds = { (words: StaticString, key: String) -> Piece in number(one, key).map { .all(.text(words), .number($0, 1), .text(" s")) } ?? .text("") }
-                at(t, .text("  "), .text(what), .text(" "), .word(one["provider"] as? String, Known.providers), .text(": "), .word(outcome, Known.outcomes),
-                   .http(number(one["error"] as? [String: Any] ?? [:], "status")), seconds(", first word ", "first_token_seconds"), seconds(", ended after ", "elapsed_seconds"))
+                let error = one["error"] as? [String: Any] ?? [:]
+                at(t, .text("  "), .text(what), .text(" "), .provider(one["provider"] as? String), .text(": "), .word(outcome, Known.outcomes),
+                   .appStatus(number(error, "status")), seconds(", first word ", "first_token_seconds"), seconds(", ended after ", "elapsed_seconds"),
+                   .label(", model ", one["model"]), .label(", error ", error["class"]))
             }
         case "stood_still":
+            if let s = number(row, "s"), s.isFinite, s >= 0 { still.append(s) }
             at(t, .text("  the conversation stood still "), n("s", 2), .text(" s, of it at work "), n("cpu", 2), .text(" s, this Mac gave it no processor: "), .yes(yes(row, "taken")))
         case "spoken_by": at(t, .text("  the voice: "), .word(row["provider"] as? String, Known.providers), .text(", first sound "), n("ttfb", 2), .text(" s"))
         case "greeting_tts": at(t, .text("  the hello: "), n("audio"), .text(" s of sound, first after "), n("ttfb", 2), .text(" s"))
@@ -3590,20 +4809,26 @@ func reportText(_ from: ReportFrom) -> String {
         }
     }
 
+    top.append("The conversation stood still in two days: \(still.count) times" + (still.isEmpty ? "" :
+        String(format: ", longest %.1f s, together %.1f s", still.max() ?? 0, still.reduce(0, +))))
+
     // The newest is what is asked about: where there is too much, the oldest goes.
     var order = [(at: Double, said: String, times: Int)]()
-    for one in happened.enumerated().sorted(by: { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }).map(\.element) {
+    for one in happened.filter({ $0.at >= cutoff && $0.at < 10_000_000_000 }).enumerated().sorted(by: { ($0.element.at, $0.offset) < ($1.element.at, $1.offset) }).map(\.element) {
         if order.last?.said == one.said { order[order.count - 1].times += 1 } else { order.append((one.at, one.said, 1)) }
     }
+    let now = mac()
+    top.insert(contentsOf: now.flatMap(\.lines) + [""] + changed(from, now).dropLast(), at: macAt)
+    let room = reportMost - max(20_000, top.reduce(300) { $0 + $1.utf8.count + 1 })
     var size = 0, kept = [String]()
     for one in order.reversed() {
         let line = "\(Piece.time(one.at).said)  \(one.said)" + (one.times > 1 ? " (\(one.times) times)" : "")
         size += line.utf8.count + 1
-        guard kept.count < 1500, size < reportMost - 20_000 else { break }
+        guard kept.count < 1500, size < room else { break }
         kept.append(line)
     }
     add(.text("WHAT HAPPENED, OLDEST FIRST ("), .number(Double(kept.count)), .text(" of "), .number(Double(order.count)), .text(")"))
-    return String((top + kept.reversed()).joined(separator: "\n").prefix(reportMost)) + "\n"
+    return String(decoding: (top + kept.reversed()).joined(separator: "\n").utf8.prefix(reportMost - 4), as: UTF8.self) + "\n"
 }
 let reportMost = 200_000  // bytes
 
@@ -3612,10 +4837,19 @@ func saveReport(_ from: ReportFrom, into folders: [String]) -> URL? {
     let clock = DateFormatter()
     clock.locale = Locale(identifier: "en_US_POSIX")
     clock.dateFormat = "yyyy-MM-dd HH.mm.ss"
-    let words = Data(reportText(from).utf8), name = "Viventium AI report \(clock.string(from: from.now)).txt"
+    let words = Data(reportText(from).utf8), name = "Viventium AI report \(clock.string(from: from.now))"
     for folder in folders {
-        let file = URL(fileURLWithPath: folder).appendingPathComponent(name)
-        if (try? words.write(to: file, options: .atomic)) != nil { return file }
+        let directory = URL(fileURLWithPath: folder, isDirectory: true)
+        let part = directory.appendingPathComponent("." + UUID().uuidString + ".part")
+        guard (try? words.write(to: part, options: .withoutOverwriting)) != nil else { continue }
+        // As for downloads, publish the complete file only if the name is still free.
+        for copy in 1... {
+            let suffix = copy == 1 ? "" : " (\(copy))"
+            let file = directory.appendingPathComponent(name + suffix + ".txt")
+            if renamex_np(part.path, file.path, UInt32(RENAME_EXCL)) == 0 { return file }
+            if errno != EEXIST { break }
+        }
+        unlink(part.path)
     }
     return nil
 }
@@ -3680,11 +4914,15 @@ enum Opening {
     }
 }
 
+func reportFrom() -> ReportFrom {
+    let of = { (key: String) in Bundle.main.object(forInfoDictionaryKey: key) as? String }
+    return ReportFrom(root: root, logs: logs, state: dataPath("state"), mac: MacNow(system: dry ? root : ""), version: of("CFBundleShortVersionString"), build: of("CFBundleVersion"))
+}
+
 /// "Save a report", pressed: one small file in Downloads (the home folder where macOS keeps that one closed), shown in Finder. It asks
 /// nothing of its own and sends nothing, and needs neither her core nor Python: it works where a start did not.
 func savesReport() {
-    let of = { (key: String) in Bundle.main.object(forInfoDictionaryKey: key) as? String }
-    let from = ReportFrom(root: root, logs: logs, state: dataPath("state"), version: of("CFBundleShortVersionString"), build: of("CFBundleVersion"))
+    let from = reportFrom()
     if dry { return print("report \(saveReport(from, into: [logs])?.lastPathComponent ?? "not saved")") }
     DispatchQueue.global(qos: .userInitiated).async {
         let file = saveReport(from, into: [home.appendingPathComponent("Downloads").path, home.path, logs])
@@ -4699,6 +5937,82 @@ extension Bar {
 // app, and by itself (call/mac_voice.py says when).
 import AVFoundation
 import CoreAudio
+import AudioToolbox
+
+// Audio packets are appended on the input queue. A final read on the main
+// thread drains that queue, even when its last notification is still pending.
+final class NoteSamples: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "note.samples")
+    private var bytes = Data(), first: Double?
+    private var device: AudioQueueRef?
+    private var running = false
+    #if os(macOS)
+    private var selected: String?
+    var current: Bool { selected != nil && selected == AVCaptureDevice.default(for: .audio)?.uniqueID }
+    #endif
+    var notify: (@MainActor () -> Void)?
+
+    func prepare() -> Bool {
+        var shape = AudioStreamBasicDescription(mSampleRate: 24000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
+        var created: AudioQueueRef?
+        let status = AudioQueueNewInputWithDispatchQueue(&created, &shape, 0, queue) { [weak self] input, buffer, time, _, _ in
+            let size = Int(buffer.pointee.mAudioDataByteSize)
+            if let self, size > 0 {
+                if self.bytes.isEmpty, time.pointee.mFlags.contains(.hostTimeValid) {
+                    let at = AVAudioTime.seconds(forHostTime: time.pointee.mHostTime)
+                    let age = AVAudioTime.seconds(forHostTime: mach_absolute_time()) - at
+                    if age >= 0 && age < 5 { self.first = (Date().timeIntervalSince1970 - age) * 1000 }
+                }
+                self.bytes.append(buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self), count: size)
+                DispatchQueue.main.async { [weak self] in self?.notify?() }
+            }
+            AudioQueueEnqueueBuffer(input, buffer, 0, nil)
+        }
+        guard status == noErr, let input = created else { return false }
+        device = input
+        #if os(macOS)
+        // Pin this take. Unplugging a headset must not silently open a room microphone.
+        guard let uid = AVCaptureDevice.default(for: .audio)?.uniqueID else { stop(); return false }
+        var choice: CFString = uid as CFString
+        let pinned = withUnsafePointer(to: &choice) {
+            AudioQueueSetProperty(input, kAudioQueueProperty_CurrentDevice, $0, UInt32(MemoryLayout<CFString>.size))
+        }
+        guard pinned == noErr else { stop(); return false }
+        selected = uid
+        #endif
+        for _ in 0..<4 {
+            var block: AudioQueueBufferRef?
+            guard AudioQueueAllocateBuffer(input, 960, &block) == noErr, let block,
+                  AudioQueueEnqueueBuffer(input, block, 0, nil) == noErr else { stop(); return false }
+        }
+        return true
+    }
+    func start() -> Bool {
+        guard let device, !running, AudioQueueStart(device, nil) == noErr else { return false }
+        running = true
+        return true
+    }
+    func take(final: Bool = false) -> (Data, Double?)? {
+        queue.sync {
+            guard final || bytes.count >= 1920 else { return nil }
+            defer { bytes = Data(); first = nil }
+            return (bytes, first)
+        }
+    }
+    @discardableResult func stop() -> Bool {
+        notify = nil
+        guard let device else { return false }
+        let stopped = !running || AudioQueueStop(device, true) == noErr
+        let disposed = AudioQueueDispose(device, true) == noErr
+        self.device = nil
+        running = false
+        return stopped && disposed
+    }
+    deinit { if let device { AudioQueueDispose(device, true) } }
+}
+
 
 let microphoneSettings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone")!
 
@@ -5126,8 +6440,145 @@ final class Panel: NSView {
 
 // -- The window: what is happening while she starts or sets up, in a few words --
 
+/// Browser preferences can show installation, never a working connection.
+enum SetupBrowser {
+    static let chrome = ReportBrowser.chrome, edge = ReportBrowser.edge
+    static let claude = ReportBrowser.claude, chat = ReportBrowser.chat, edgeChat = ReportBrowser.edgeChat
+    static let browsers = ReportBrowser.browsers
+
+    static func store(_ product: String, preferred: String, installed: (String) -> Bool) -> (String, String?, URL)? {
+        guard ["openai", "anthropic"].contains(product) else { return nil }
+        let choices = browsers.prefix(product == "openai" ? 5 : browsers.count)
+        guard installed(preferred) else { return nil }
+        let id = preferred, path = choices.first(where: { $0.0 == preferred })?.1
+        let link = product == "anthropic" ? "https://chromewebstore.google.com/detail/claude/\(claude)"
+            : id == edge ? "https://microsoftedge.microsoft.com/addons/detail/\(edgeChat)" : "https://chromewebstore.google.com/detail/chatgpt/\(chat)"
+        return (id, path, URL(string: link)!)
+    }
+
+    enum ExtensionState {
+        case missing, off, unverified, unsupported
+        var guidance: String? {
+            switch self {
+            case .missing: return "Optional. Lets jobs use your browser."
+            case .off: return "Optional. Turn on browser extension."
+            case .unverified: return nil
+            case .unsupported: return "Optional. For jobs in Chrome or Edge."
+            }
+        }
+    }
+
+    static func extensionState(_ product: String, at root: URL) -> ExtensionState? {
+        func read(_ file: URL) throws -> [String:Any] {
+            guard FileManager.default.fileExists(atPath: file.path) else { return [:] }
+            return try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String:Any] ?? [:]
+        }
+        do {
+            let profiles = try read(root.appendingPathComponent("Local State"))["profile"] as? [String:Any]
+            let name = profiles?["last_used"] as? String ?? (profiles?["last_active_profiles"] as? [String])?.first
+            var profile = root
+            if let name {
+                guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+                profile.appendPathComponent(name)
+            } else if FileManager.default.fileExists(atPath: root.appendingPathComponent("Default").path) {
+                profile.appendPathComponent("Default")
+            }
+            var ids = Set(product == "anthropic" ? [claude] : [chat, edgeChat])
+            var state = ExtensionState.missing
+            for file in ["Secure Preferences", "Preferences"] {
+                let extensions = try read(profile.appendingPathComponent(file))["extensions"] as? [String:Any]
+                guard let settings = extensions?["settings"] as? [String:[String:Any]] else { continue }
+                for id in ids {
+                    guard let entry = settings[id] else { continue }
+                    ids.remove(id) // Secure Preferences wins over a stale copy.
+                    let reasons = entry["disable_reasons"]
+                    if (entry["state"] as? Int ?? 1) == 1, (reasons as? Int ?? 0) == 0,
+                       (reasons as? [Any] ?? []).isEmpty, entry["state"] != nil || entry["manifest"] != nil { return .unverified }
+                    state = .off
+                }
+                if ids.isEmpty { break }
+            }
+            return state
+        } catch { return nil }
+    }
+
+    static func eligible(_ rows: [SetupAccount]) -> [String] {
+        guard !rows.contains(where: { $0.signingIn == true }) else { return [] }
+        return rows.filter { ["anthropic", "openai"].contains($0.id) && $0.signedIn == true &&
+            $0.disabled != true && $0.checking != true && $0.setupCheck?.browser == true }.map(\.id)
+    }
+
+    static func claim(_ mark: URL, stillOn: () -> Bool) -> Bool {
+        stillOn() && (try? Data().write(to: mark, options: .withoutOverwriting)) != nil
+    }
+
+    static func offer(_ products: [String], requested: Bool, checked: @escaping (String, ExtensionState) -> Void,
+                      finished: @escaping (Bool) -> Void, stillOn: @escaping (String) -> Bool) {
+        let workspace = NSWorkspace.shared
+        DispatchQueue.global(qos: .utility).async {
+            let folder = URL(fileURLWithPath: logs)
+            for product in products {
+                let mark = folder.appendingPathComponent(".browser-" + product)
+                let offered = FileManager.default.fileExists(atPath: mark.path)
+                guard let (app, path, store) = destination(product) else { continue }
+                let state: ExtensionState
+                if let path {
+                    guard let found = extensionState(product, at: home.appendingPathComponent("Library/Application Support/\(path)")) else { continue }
+                    state = found
+                } else { state = .unsupported }
+                if state == .unverified || (!requested && offered) {
+                    DispatchQueue.main.async { checked(product, state) }
+                    continue
+                }
+                // A model check can take a minute. Re-read switches without launching another check.
+                guard let fresh = setupAccounts(vx(["setup-accounts"]).said.data(using: .utf8)),
+                      eligible(fresh).contains(product) else { continue }
+                DispatchQueue.main.async {
+                    guard requested ? stillOn(product) : claim(mark, stillOn: { stillOn(product) }) else { return finished(false) }
+                    workspace.open([store], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+                        DispatchQueue.main.async {
+                            if error != nil && !requested { try? FileManager.default.removeItem(at: mark) }
+                            else { checked(product, state) }
+                            finished(error == nil)
+                        }
+                    }
+                }
+                return  // One page at a time. The next account's page follows when they come back.
+            }
+            DispatchQueue.main.async { finished(false) }
+        }
+    }
+
+    static func destination(_ product: String) -> (URL, String?, URL)? {
+        let workspace = NSWorkspace.shared
+        guard let preferred = workspace.urlForApplication(toOpen: URL(string: "https://example.invalid")!).flatMap({ Bundle(url: $0)?.bundleIdentifier }) else { return nil }
+        guard let (id, path, link) = store(product, preferred: preferred, installed: { workspace.urlForApplication(withBundleIdentifier: $0) != nil }),
+              let app = workspace.urlForApplication(withBundleIdentifier: id) else { return nil }
+        return (app, path, link)
+    }
+
+    static func openExtension(_ url: URL) -> Bool {
+        guard let product = ["openai", "anthropic"].first(where: {
+            store($0, preferred: chrome, installed: { _ in true })?.2 == url
+        }), let (app, _, link) = destination(product) else { return false }
+        NSWorkspace.shared.open([link], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration()) { _, _ in }
+        return true
+    }
+}
+
 /// One moment of her start: busy or stopped with its one way forward.
 struct SetupAccount: Decodable, Equatable {
+    struct Check: Decodable, Equatable {
+        let what: String
+        let sentence: String
+        let action: String
+        let done: Bool
+        let pending: Bool?
+        let browser: Bool?
+    }
+    var setupCheck: Check?
+    var setupGuide: Bool?
+    var chatIssue: String?
     let id: String
     let product: String
     let mark: String
@@ -5158,7 +6609,7 @@ struct SetupAccount: Decodable, Equatable {
     var via: String?  // The connected plan's underlying tool, when shared with a task row.
     var mind: String?
 
-    var canCancel: Bool { signingIn == true && mind == connect }
+    var canCancel: Bool { signingIn == true && (mind == connect || (connect == "claude" && ownTool)) }
     /// Its own program is not on this Mac yet (a look said so): a Connect pressed meanwhile gets it (getProgram).
     var lacksProgram: Bool { installed == false && use != nil && mind != connect }
     /// Claude Code and Codex: their own tool waits for the browser, with no word and no end of its own.
@@ -5418,11 +6869,16 @@ func setupSwitch(_ account: SetupAccount) -> Bool? {
 /// A row's few words under its name: in the first setup, why it is on where nobody pressed for it (`connect` marks each
 /// press); else its plan ("Max"), or that it is connected where a press here did it, nothing once it is in use otherwise;
 /// else its part, else that it is for longer jobs.
-func setupDetail(_ account: SetupAccount) -> String? {
+func setupDetail(_ account: SetupAccount, showSignedIn: Bool = true) -> String? {
+    if account.stuck { return account.roles ?? "Unavailable" }
+    if account.disabled != true, let issue = account.chatIssue, account.setupCheck?.action != "retry" { return issue }
+    if account.disabled != true, let check = account.setupCheck {
+        if !check.sentence.isEmpty && (showSignedIn || !check.done) { return check.sentence }
+        return !showSignedIn ? nil : account.talks == true ? "Chat uses this plan." : "Signed in"
+    }
     let used = account.signedIn == true && account.use != nil && (!account.isChatPlan || account.carriesMind == true || account.disabled == true)
     let pressed = account.pressedHere
     if used && account.disabled != true && !pressed && !here(".first-ready") { return "Already signed in on this Mac" }
-    if account.stuck { return account.roles ?? "Unavailable" }
     if let plan = account.planName { return plan }
     if account.planNotice != nil { return nil }
     if used { return pressed && account.disabled != true && !here(".first-ready") ? "Connected" : nil }
@@ -5481,7 +6937,7 @@ func words(_ moment: Moment) -> (title: String, detail: String?) {
     case .disk(let need): return ("Not enough space", "Free up \(max(1, need - freeGB())) GB. Viventium AI goes on by itself.")
     case .chip: return ("Viventium AI needs Apple silicon", "This Mac has an Intel processor. A Mac with M1 or later works.")
     case .offline: return ("Viventium AI cannot reach the internet",
-                           "Check the Wi-Fi and its sign-in page, a VPN or a proxy. It goes on by itself once it can.")
+                           "Check your Wi-Fi sign-in, VPN, proxy or network filter while Viventium AI retries.")
     case .downloadWait(let next): return ("Waiting for the download service", "It asked for a pause. Viventium AI goes on by itself at "
                                           + "\(DateFormatter.localizedString(from: next, dateStyle: .none, timeStyle: .short)).")
     case .downloadRetry(let part, _): return (part.isEmpty ? "Finishing setup" : "Getting \(part)", nil)
@@ -5523,7 +6979,7 @@ enum Finger {
 final class ActionButton: NSButton {
     private let run: () -> Void
 
-    init(_ title: String, primary: Bool = false, quiet: Bool = false, symbol: String? = nil, run: @escaping () -> Void) {
+    init(_ title: String, primary: Bool = false, quiet: Bool = false, symbol: String? = nil, compact: Bool = false, run: @escaping () -> Void) {
         self.run = run
         super.init(frame: .zero)
         self.title = title
@@ -5531,7 +6987,7 @@ final class ActionButton: NSButton {
         action = #selector(pressed)
         isBordered = false
         attributedTitle = NSAttributedString(string: title, attributes: [
-            .font: face(13, .medium),
+            .font: face(compact ? 12 : 13, .medium),
             .foregroundColor: primary ? NSColor.black : quiet ? soft : NSColor.white,
         ])
         if let symbol {
@@ -5544,8 +7000,8 @@ final class ActionButton: NSButton {
         layer?.cornerRadius = 14
         layer?.backgroundColor = primary ? NSColor(white: 0.96, alpha: 1).cgColor : nil
         translatesAutoresizingMaskIntoConstraints = false
-        widthAnchor.constraint(equalToConstant: intrinsicContentSize.width + 24).isActive = true
-        heightAnchor.constraint(equalToConstant: 29).isActive = true
+        widthAnchor.constraint(equalToConstant: intrinsicContentSize.width + (compact ? 2 : 24)).isActive = true
+        heightAnchor.constraint(equalToConstant: compact ? 19 : 29).isActive = true
     }
     required init?(coder: NSCoder) { nil }
     @objc private func pressed() { Finger.taken(); run() }
@@ -5614,6 +7070,7 @@ final class Face: NSView {
     var submitKey: ((String, String) -> Void)?
     var getting: (id: String?, says: String) = (nil, "")  // (only that program's row says what stopped it)
     var savingKeys = Set<String>()  // (a key on its way: its row says so in its buttons' place)
+    var extensions = [String:SetupBrowser.ExtensionState]()
     var comingPages: Set<String> = []  // (a Connect whose page is on its way to the browser: setupHeading)
     var ownPage = ""  // (the Workers' sign-in that opened by itself: its plan stands connected, and the button keeps its words)
     var voiceComes = false  // (Done can stand already and the voice row is still to come: its place is kept)
@@ -5718,6 +7175,10 @@ final class Face: NSView {
             var pressed = accounts
             for i in pressed.indices where pending.contains(pressed[i].id) { pressed[i].signingIn = !queued.contains(pressed[i].id) }
             (title, detail) = setupHeading(pressed, looking: searching, local: local, checked: checked, coming: comingPages)
+            if !searching && !local && pending.isEmpty && !pressed.contains(where: { $0.signingIn == true || $0.stuck }),
+               pressed.contains(where: { $0.setupGuide == true || $0.setupCheck != nil }) {
+                detail = connected ? "Viventium AI chooses who handles chat and jobs." : "Connect one plan for chat and jobs."
+            }
             if saysSo {
                 title = setupHasChatAccount(accounts) ? "Your AI accounts" : "Welcome to Viventium AI"
                 detail = openingLine.isEmpty ? "Opening Viventium AI…" : openingLine
@@ -5902,7 +7363,9 @@ final class Face: NSView {
                 actions.append(api)
             }
         }
-        if let jobs {  // (its Workers' own sign-in, before the switch, which stays where every row has it)
+        let retryChat = !pending && !account.stuck && account.disabled != true && account.signingIn != true
+            && !jobsPending && jobs?.signingIn != true && (account.chatIssue != nil || account.setupCheck?.action == "retry")
+        if let jobs, !retryChat {  // (its Workers' own sign-in, before the switch, which stays where every row has it)
             if jobsPending || jobs.signingIn == true {
                 actions = underWay(jobs, pending: jobsPending, queued: jobsQueued) + actions
             } else {
@@ -5911,12 +7374,44 @@ final class Face: NSView {
                 actions.insert(sign, at: 0)
             }
         }
-        for case let button as NSControl in actions { button.ignoresMultiClick = true }
-        let detail = pending || account.signingIn == true ? nil : error
+        if retryChat {
+            let retry = ActionButton("Try again") { [weak self] in self?.act?("check:\(account.id)") }
+            retry.setAccessibilityLabel("Try \(account.product) again")
+            actions.insert(retry, at: 0)
+        }
+        var detail = pending || account.signingIn == true ? nil : error
         // (beside an open sign-in there is no room for more words; nor does a row say "Connected" while its own is ending)
         let filled = plain || pending && account.signedIn == true || (jobsPending || jobs?.signingIn == true) && jobs?.id != ownPage
-        let cell = accountCell(account.product, symbol: "mark:\(account.mark)", detail: detail ?? (filled ? nil : setupDetail(account)),
-                               controls: actions, room: actions.count > 1 ? 136 : 174)
+        var room: CGFloat = actions.count > 1 ? 136 : 174
+        var besideName: ActionButton?
+        if detail == nil && !filled {
+            let note = account.signedIn == true && account.disabled != true && account.setupCheck != nil
+                ? extensions[account.id]?.guidance : nil
+            detail = setupDetail(account, showSignedIn: note == nil)
+            if detail == nil, let note {
+                detail = note
+                room = 214
+                let store = ActionButton("Open store", quiet: true, compact: true) { [weak self] in self?.act?("extension:" + account.id) }
+                store.setAccessibilityLabel("Open store for the \(account.product) browser extension")
+                if actions.count == 1 && actions.first is UseSwitch {
+                    actions.insert(store, at: 0)
+                } else {  // (keep room for a saved key or a subscription beside the note)
+                    besideName = store
+                    if actions.count == 2 && actions.allSatisfy({ $0 is NSStackView }) {
+                        let badges = NSStackView(views: actions)
+                        badges.orientation = .vertical
+                        badges.alignment = .leading
+                        badges.spacing = 2
+                        actions = [badges]
+                    }
+                }
+            }
+        }
+        for case let button as NSButton in actions { button.ignoresMultiClick = true }
+        let plan = account.setupCheck != nil && account.disabled != true ? (account.planName.map { " · " + $0 } ?? "")
+            + (account.talks == true && account.setupCheck?.done == true ? " · Chat" : "") : ""
+        let cell = accountCell(account.product + plan, symbol: "mark:\(account.mark)", detail: detail,
+                               controls: actions, room: room, check: account.setupCheck != nil, besideName: besideName)
         greet(cell, account, pending: pending)
         return cell
     }
@@ -6018,7 +7513,8 @@ final class Face: NSView {
         return row([image, label(title, size: 12, color: .white, wide: 90)], spacing: 5)
     }
 
-    private func accountCell(_ name: String, symbol: String, detail: String?, controls: [NSView], room: CGFloat = 174) -> NSStackView {
+    private func accountCell(_ name: String, symbol: String, detail: String?, controls: [NSView], room: CGFloat = 174, check: Bool = false,
+                             besideName: ActionButton? = nil) -> NSStackView {
         let image = NSImageView(image: glyph(symbol, size: 17) ?? glyph("circle", size: 17) ?? NSImage())
         image.contentTintColor = .white
         image.widthAnchor.constraint(equalToConstant: 26).isActive = true
@@ -6028,9 +7524,14 @@ final class Face: NSView {
         names.spacing = 2
         let nameLabel = label(name, size: 14, weight: .medium, wide: 174)
         nameLabel.alignment = .left
-        names.addArrangedSubview(nameLabel)
+        names.addArrangedSubview(besideName.map { row([nameLabel, $0]) } ?? nameLabel)
         if let detail {
-            let hint = label(detail, size: 11, color: soft, wide: room)  // (beside two buttons it takes a second line)
+            let hint = label(detail, size: 11, color: soft, wide: room)
+            // The cell wraps inside its own margins. Measure at the actual width beside both buttons.
+            if check, let width = hint.constraints.first(where: { $0.firstAttribute == .width })?.constant,
+               let height = hint.constraints.first(where: { $0.firstAttribute == .height }), let field = hint.cell {
+                height.constant = max(height.constant, ceil(field.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: 1000)).height))
+            }
             hint.alignment = .left
             names.addArrangedSubview(hint)
         }
@@ -6314,7 +7815,7 @@ func remindersWaiting(includingDelivery: Bool = false) -> [(key: String, title: 
     let kept = due.isEmpty ? [] : list("schedules")
     return due.compactMap { one in
         guard let id = one["id"] as? String, let at = one["occurrence"] as? String, let item = kept.first(where: { $0["id"] as? String == id }),
-              let what = (item["words"] ?? item["what"]) as? String, !what.isEmpty else { return nil }  // (the line for them, else its own text)
+              let what = (item["work"] as? Bool == true ? item["what"] : item["words"] ?? item["what"]) as? String, !what.isEmpty else { return nil }
         return ("\(id) \(at)", "Reminder", what)
     } + list("awaiting").compactMap { one in
         guard let key = one["key"] as? String, let title = one["title"] as? String, let what = one["what"] as? String else { return nil }
@@ -6810,7 +8311,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var onScreen = false  // (the panel has appeared: shown, not still opening)
     var highlight: String?
     var tourOpened = false
-    var accounts = [SetupAccount]()
+    var accounts = [SetupAccount]() {
+        didSet {
+            if statusInFlight, let row = jobsBehind, !pendingAccounts.contains(row),
+               let was = oldValue.first(where: { $0.id == row }), let now = accounts.first(where: { $0.id == row }),
+               was.disabled != true && now.disabled == true || was.needsLogin != true && now.needsLogin == true
+                || was.signedIn == true && now.signedIn == false && now.checking != true { jobsChanges += 1 }
+        }
+    }
     var pendingAccounts = Set<String>()
     var cancellingAccounts = Set<String>()
     var pageAgain: String?  // (whose sign-in page is opened anew once the one before has ended)
@@ -6895,7 +8403,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// can be connected there first. Whatever the person then does with an account takes it back.
     var accountsDone = false
     var pageComes = false  // (her page is on its way behind this window, which stands until it is drawn: finishOpen)
-    var mindFailed = false  // (her first answer failed in this setup)
+    var failedMinds = Set<String>()  // One refusal per AI until a new choice or a first answer.
+    var mindFailed: Bool { !failedMinds.isEmpty }
+    func firstFailure() -> Bool {
+        let verdict = (try? String(contentsOfFile: "\(logs)/mind-answer", encoding: .utf8)) ?? ""
+        return failedMinds.insert(verdict.components(separatedBy: "\n").dropFirst(3).first ?? "").inserted
+    }
     var mindRefused = false, onSavedKey = false  // (...because her provider refused; and that start was pressed for the saved key)
     var chosenFrom = [String]()  // (what stood in .first-key as that start had chosen: a key typed later is not the one refused)
     /// The row whose saved key was refused: the one that start took, else the first saved where no plan is or was on.
@@ -6917,12 +8430,18 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// Whose sign-in Done waits for while no plan here can chat yet (a saved key alone waits too): one opened in the browser within
     /// three minutes (recent), or a Connect still kept. That account is hers before her page comes, as any other connected on this
     /// step. With one on, an open page holds nobody: it goes on behind her window, and her chat follows it there (chatOpen). Only a
-    /// Connect still kept, which her page would drop, is waited for then too, a minute at most.
+    /// Connect still kept for her chat, which her page would drop, is waited for then too, a minute at most. One for longer jobs
+    /// alone never is: it ends with this window, and Settings offers it again.
     var waitsFor: SetupAccount? { accounts.first { awaited($0.id) } }
     /// Done waits, a minute at most, until a switch pressed there is saved and a look has seen it, and until a voice picked there is
     /// saved: once her page is there, setup's switch and its voice change nothing any more.
     var switchHolds: Bool {
-        accountsStep == .done && (!switched.isEmpty || voiceSaving > 0) && ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost
+        guard accountsStep == .done, ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost else { return false }
+        if !switched.isEmpty || voiceSaving > 0 { return true }
+        // Her AI is off or signed out, and its replacement still needs its first clear look.
+        return accounts.contains { $0.talks == true && ($0.disabled == true || $0.signedIn == false && $0.checking != true) }
+            && !accounts.contains(where: \.onForChat)
+            && accounts.contains { $0.signedIn == true && $0.disabled != true && $0.checking == true }
     }
     /// Its name in the window: that of the row its page stands on (setupJobs).
     var waitsForName: String? {
@@ -6936,7 +8455,11 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func awaited(_ id: String) -> Bool {
         guard accountsStep == .done, !leavesNow, id != ownPage?.id, openApprovals.contains(id) else { return false }
         let on = accounts.contains { $0.onForChat }
-        if queuedAccounts.contains(id) { return !on || ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost }
+        if queuedAccounts.contains(id) {
+            // (as it was when it was pressed, keepPress: another AI can come or go before Done)
+            let jobsOnly = accounts.contains { $0.id == id && $0.connect == "codex" && $0.pressedAt == Date(timeIntervalSince1970: 0) }
+            return !on || !jobsOnly && ProcessInfo.processInfo.systemUptime - leftAt < setupPressMost
+        }
         return !on && recent([id])
     }
     /// Her first setup is not over: her page has never opened by it yet (recordFirstConversation).
@@ -6953,6 +8476,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var approvalBegan = [String: TimeInterval]()  // (when each open sign-in was first seen, here or in another window)
     var approvalLocks = [String: Int32](), approvalRuns = [String: Process]()  // (the sign-ins this window opened)
     var connectedHere = false  // (another account, or a key, was connected in this window since)
+    var jobsChanges = 0, jobsUntil = (wall: Date.distantPast, up: 0.0)
     var jobsBehind: String?  // (the row pressed in this window, until its Workers' sign-in opens or the press ends)
     var ownPage: (id: String, row: String)?  // (that sign-in while it is open, and its plan's row: nobody pressed for it, so it holds nobody who is not at it)
     var startWaits = false  // (an account arrived meanwhile: her start follows once nothing holds it)
@@ -7107,6 +8631,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
 
     /// macOS's notice that this Mac logs out, restarts or shuts down, kept for the quit that follows (sessionEnd).
     func watchPowerOff() {
+        expireNotes(logs)
+        for (notice, kind) in [(NSWorkspace.willSleepNotification, "sleep"), (NSWorkspace.didWakeNotification, "wake")] {
+            NSWorkspace.shared.notificationCenter.addObserver(forName: notice, object: nil, queue: nil) { _ in
+                if kind == "wake" { expireNotes(logs) }
+                fact(logs, "power", [("event", kind)])
+            }
+        }
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.willPowerOffNotification, object: nil,
                                                           queue: nil) { [weak self] _ in
             self?.poweringOff = true
@@ -7435,6 +8966,85 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     var startsEnded = 0  // (how many starts of this app's have said how they stand)
     var prepared: String?  // (the version her page was made ready for: prepare)
 
+    private var checkedPlans = false, checkingPlans = false
+    private var planRows = [SetupAccount]()
+    private var checkedBrowser = Set<String>()
+    private var offeringBrowser = false, waitingForReturn = false
+
+    private var checkInput: Pipe?
+    private var workersWereDown = false
+    private var nextPlanCheck: TimeInterval = 0, checkDelay: TimeInterval = 5
+    private var checksVisible: Bool { firstWindow ? window?.isVisible == true : MainActor.assumeIsolated { MacWorkspace.shared.visible } }
+    private func checkPlans() {
+        guard packaged else { return }
+        guard checksVisible && !turningOff else {
+            try? checkInput?.fileHandleForWriting.close()
+            return
+        }
+        guard !checkingPlans, !approvalInProgress, !pageHolds, !switchHolds, jobsBehind == nil else { return }
+        if firstWindow && NSApp.isActive { offerBrowser() }
+        let down = here("workers-down")
+        if workersWereDown && !down { checkedPlans = false; nextPlanCheck = 0; checkDelay = 5 }
+        workersWereDown = down
+        let pending = firstWindow ? accounts.contains { $0.setupCheck?.pending == true } : !checkedPlans
+        guard up, here(".setup-look") || pending && ProcessInfo.processInfo.systemUptime >= nextPlanCheck else { return }
+        checkingPlans = true
+        DispatchQueue.global(qos: .utility).async {
+            try? FileManager.default.removeItem(atPath: "\(logs)/.setup-look")
+            let result = vx(["setup-accounts", "check"], started: { run in
+                DispatchQueue.main.async {
+                    self.checkInput = run.standardInput as? Pipe
+                    if self.turningOff || !self.checksVisible { try? self.checkInput?.fileHandleForWriting.close() }
+                }
+            })
+            let rows = setupAccounts(result.said.data(using: .utf8))
+            DispatchQueue.main.async {
+                self.checkInput = nil
+                self.checkingPlans = false
+                guard self.checksVisible, let rows else { return }
+                self.planRows = rows
+                let pending = rows.contains { $0.setupCheck?.pending == true || $0.signingIn == true || $0.checking == true }
+                self.checkedPlans = !self.firstWindow && !pending
+                self.nextPlanCheck = pending ? ProcessInfo.processInfo.systemUptime + self.checkDelay : 0
+                self.checkDelay = pending ? min(60, self.checkDelay * 2) : 5
+                if self.firstWindow { self.readAccounts() }
+                else { self.offerBrowser() }
+            }
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        waitingForReturn = false
+        checkedBrowser.removeAll()  // A different browser profile may now be active.
+        if packaged { offerBrowser() }
+    }
+
+    private func offerBrowser(_ request: String? = nil) {
+        guard !offeringBrowser, !waitingForReturn, checksVisible, !turningOff, !approvalInProgress,
+              !pageHolds, !switchHolds, jobsBehind == nil else { return }
+        let rows = firstWindow ? accounts : planRows
+        for row in rows where row.disabled == true || row.signedIn == false {
+            checkedBrowser.remove(row.id)
+            face.extensions[row.id] = nil
+        }
+        let choices = SetupBrowser.eligible(rows).filter { request == nil ? !checkedBrowser.contains($0) : $0 == request }
+        guard !choices.isEmpty else { return }
+        offeringBrowser = true
+        SetupBrowser.offer(choices, requested: request != nil, checked: { [weak self] id, state in
+            guard let self else { return }
+            self.checkedBrowser.insert(id)
+            let changed = self.face.extensions.updateValue(state, forKey: id) != state
+            if changed && self.firstWindow && self.moment == .accounts { self.say(.accounts) }
+        }, finished: { [weak self] opened in
+            self?.offeringBrowser = false
+            self?.waitingForReturn = opened
+        }) { [weak self] id in
+            guard let self else { return false }
+            return self.checksVisible && !self.turningOff && !here(".setup-look") && !self.approvalInProgress && !self.pageHolds && !self.switchHolds && self.jobsBehind == nil
+                && SetupBrowser.eligible(self.firstWindow ? self.accounts : self.planRows).contains(id)
+        }
+    }
+
     func refresh() {
         guard !refreshing else { refreshAgain = true; return }
         refreshing = true
@@ -7463,7 +9073,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             leavesUnattended()
         }
         showMark()
-        if !dry { askAhead() }
+        if !dry { askAhead(); checkPlans() }
         tick()
         prepare()
     }
@@ -7784,6 +9394,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             } else {
                 DispatchQueue.global().async { _ = vx(["subscriptions", id]); DispatchQueue.main.async { self.read() } }
             }
+        case let item where item.hasPrefix("extension:"):
+            offerBrowser(String(item.dropFirst("extension:".count)))
+        case let item where item.hasPrefix("check:"):
+            let id = String(item.dropFirst(6))
+            guard accounts.contains(where: { $0.id == id && $0.disabled != true }),
+                  let plan = ["anthropic": "claude-code", "openai": "chatgpt_mind", "xai": "grok_mind"][id] else { return }
+            change(["retry_plan": plan]) { [weak self] _ in self?.readAccounts() }
         case let item where item.hasPrefix("recheck:"):
             recheckAccount(String(item.dropFirst(8)))
         // Its page was closed or lost. Only the provider's own program knows that page's address, so the open sign-in ends
@@ -7792,13 +9409,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             let id = String(item.dropFirst("page-again:".count))
             guard accounts.contains(where: { $0.id == id && ($0.canCancel || $0.ownTool) }), !queuedAccounts.contains(id)
             else { return }  // (its page is on its way, and opens by itself)
-            act("cancel-signin:\(id)")
+            act("reopen-signin:\(id)")
             if cancellingAccounts.contains(id) { pageAgain = id }
-        case let item where item.hasPrefix("cancel-signin:"):
-            let id = String(item.dropFirst("cancel-signin:".count))
-            if jobsBehind == id { jobsBehind = nil }
+        case let item where item.hasPrefix("cancel-signin:") || item.hasPrefix("expire-signin:") || item.hasPrefix("reopen-signin:"):
+            let id = String(item.drop(while: { $0 != ":" }).dropFirst())
+            // Only the person's Cancel can withdraw a newer request for the same page.
+            if jobsBehind == id || item == "cancel-signin:codex" { jobsBehind = nil }
             if pageAgain == id { pageAgain = nil }
-            if pendingAccounts.contains(id) || queuedAccounts.contains(id) || accounts.contains(where: { $0.id == id && $0.canCancel }) {
+            // Reopening the browser keeps the original press, including a yes arriving across Done.
+            if !item.hasPrefix("reopen-signin:"), pendingAccounts.contains(id) || queuedAccounts.contains(id) || accounts.contains(where: { $0.id == id && $0.canCancel }) {
                 onceHere { try? FileManager.default.removeItem(atPath: "\(logs)/.first-pressed-\(id)") }
             }
             if queuedAccounts.contains(id) {  // (no page is open yet: only the press is taken back)
@@ -7811,13 +9430,15 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 return
             }
             guard cancellingAccounts.insert(id).inserted else { return }
-            if account.ownTool {  // (its own tool waits, started here: ended here, and connect() says the rest)
+            if account.ownTool && (pendingAccounts.contains(id) || !account.canCancel) {  // (its own tool waits, started here: ended here, and connect() says the rest)
                 if let run = approvalRuns[id] { run.terminate() }
                 else if !pendingAccounts.contains(id) { cancellingAccounts.remove(id) }
                 return
             }
             DispatchQueue.global().async {
-                let result = vx(["subscriptions", account.connect, "--cancel"])
+                let result = account.ownTool
+                    ? vx(["settings", "apply"], input: #"{"sign_in_cancel":"claude"}"#)
+                    : vx(["subscriptions", account.connect, "--cancel"])
                 DispatchQueue.main.async {
                     self.cancellingAccounts.remove(id)
                     // The original login owns its approval lock until it finishes.
@@ -7869,8 +9490,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             change(["account": ["id": parts[1], "line": parts[2], "use": on]]) { [weak self] saved in
                 guard let self else { return }
                 self.switched[line]?.left -= 1
-                if !saved && self.switched[line]?.left == 0 { self.switched[line] = nil }
-                if !saved && self.switched[line] != nil { return }  // (pressed again since: that press has its own answer)
+                guard self.switched[line]?.left == 0 else { return }  // A later press has its own answer.
+                if !saved { self.switched[line] = nil }
                 // Compare the saved switch with the last confirmed row, just like an outside change.
                 if saved {
                     if on {
@@ -7878,6 +9499,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                         if let account = self.accounts.first(where: { $0.use == line }) {
                             self.keepPress(account, at: pressed)  // (not when that save ended: another row may be pressed meanwhile)
                             self.chose(account)
+                            if account.connect == "chatgpt_mind" { self.chatFollows(signedIn: true) }
                         }
                     }
                     self.readAccounts()
@@ -8089,6 +9711,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func withdrawQueued(_ id: String? = nil) {
         if id == nil { pageAgain = nil }
         for item in queuedAccounts where id == nil || item == id {
+            if jobsBehind == item { jobsBehind = nil }
             checkDeadlines[item] = nil
             pendingAccounts.remove(item)
             anotherPressed.remove(item)
@@ -8179,6 +9802,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func readAccounts() {
+        if let row = jobsBehind, !pendingAccounts.contains(row), !stillHere { jobsBehind = nil }
         getProgram()
         guard !turningOff, firstWindow || accounts.contains(where: { $0.signingIn == true }), look.recoveryReason.isEmpty else { return }
         if deferredOpen && accountsStep != .open && firstWindow && waitsFor == nil && !switchHolds && !atApproval && canOpenConversation && window?.isVisible == true {
@@ -8194,6 +9818,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         guard !statusInFlight else { return }
         statusInFlight = true
         signedDuringLook = []
+        let changes = jobsChanges
         settles = Set(switched.filter { $0.value.left == 0 }.keys)
         let asks = ["setup-accounts"] + (settingUp ? ["voice"] : []), pressed = voiceSaving == 0 ? voicePresses : nil, moves = chatMoves
         DispatchQueue.global().async {
@@ -8201,6 +9826,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             let look = result.code == 0 ? setupLook(result.said.data(using: .utf8)) : nil
             DispatchQueue.main.async {
                 self.statusInFlight = false
+                if let row = self.jobsBehind, !self.pendingAccounts.contains(row),
+                   changes != self.jobsChanges || Date() >= self.jobsUntil.wall || ProcessInfo.processInfo.systemUptime >= self.jobsUntil.up { self.jobsBehind = nil }
                 guard !self.turningOff, let look else { return }
                 var rows = look.accounts
                 if moves != self.chatMoves { for at in rows.indices { rows[at].talks = rows[at].connect == self.chatNow ? true : nil } }
@@ -8268,6 +9895,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 self.approvalBegan = self.approvalBegan.filter { open.contains($0.key) }
                 for id in open where self.approvalBegan[id] == nil { self.approvalBegan[id] = now }
                 self.openKept()
+                if self.jobsBehind != nil {
+                    // A look begun before the yes can contain patched rows. Ask again before taking the sign-in lock.
+                    if self.signedDuringLook.isEmpty { self.opensJobs() } else { self.readAccounts() }
+                }
                 if self.firstWindow && !self.setupPassDone { self.contextAtSetup() }  // (questions a sign-in page held back)
                 // (the last one that could chat was switched off, or is signed out once her start was refused: the step stays, and Done again goes on without one)
                 if (off || self.mindFailed && self.starter == nil) && self.accountsStep == .done && self.waitsFor == nil && !self.canRunLocal && !setupHasChatAccount(ready)
@@ -8285,7 +9916,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// A Connect pressed early goes on once its program is here and answers, and macOS asks nothing more.
     var anotherPressed = Set<String>()  // (of the presses that wait: those on "Another account")
     func openKept() {
-        guard let first = queuedAccounts.first else { return opensJobs() }
+        guard let first = queuedAccounts.first else { return }
         if accountsDone && !awaited(first) {  // (Done no longer names this wait)
             withdrawQueued()
             return getProgram()
@@ -8321,7 +9952,12 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             jobsBehind = nil
             return
         }
-        guard let jobs = accounts.first(where: { $0.id == row }).flatMap({ setupJobs($0, accounts) }), canOpen(jobs.id),
+        guard let chat = accounts.first(where: { $0.id == row }) else { return }
+        if chat.disabled == true || chat.needsLogin == true || !(chat.outcome ?? "").isEmpty && !chat.onForChat {
+            jobsBehind = nil
+            return
+        }
+        guard let jobs = setupJobs(chat, accounts), canOpen(jobs.id),
               openApprovals.isEmpty, !pageHolds, !holdsPage, editingKey == nil, inFront, !talkedJustNow() else { return }
         jobsBehind = nil
         ownPage = (jobs.id, row)
@@ -8347,7 +9983,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
               !cancellingAccounts.contains(account.id), pendingAccounts.insert(account.id).inserted else { return }
         takesDoneBack()
         if comingPages.isEmpty, cancellingAccounts.isEmpty { backHere = ProcessInfo.processInfo.systemUptime }
-        onceHere { self.keepPress(account) }
+        // Only a press can ask for the second page. Starting a queued sign-in cannot renew it.
+        if account.connect == "chatgpt_mind" { jobsBehind = account.id }
+        onceHere { [pressed = Date()] in self.keepPress(account, at: pressed) }
         if firstWindow { screenShown(moment, checking: false) }  // (macOS's questions first, never over a sign-in page)
         if waits || account.installed != true || account.checking == true || holdsPage {
             queuedAccounts.insert(account.id, at: again ? 0 : queuedAccounts.count)
@@ -8369,6 +10007,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             if approval >= 0 { Darwin.close(approval) }
             if accountsDone { takesDoneBack() }
             pendingAccounts.remove(account.id)
+            if jobsBehind == account.id { jobsBehind = nil }
             accountErrors[account.id] = ownPage?.id == account.id ? nil : "Could not connect. Try again."
             if ownPage?.id == account.id { ownPage = nil }
             if moment == .accounts { say(.accounts) }
@@ -8377,11 +10016,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         let command = ["subscriptions", account.connect] + (another ? ["--another"] : []), began = ProcessInfo.processInfo.systemUptime
         approvalBegan[account.id] = began
         approvalLocks[account.id] = approval
-        // Remember the press now. A late yes cannot bring it back after Cancel, Done or the window closing.
-        if account.connect == "chatgpt_mind", accountsStep == .open { jobsBehind = account.id }
         if account.background {  // (that program knows no end of its own, and an update waits for it: as long as the plan's own page)
             DispatchQueue.main.asyncAfter(deadline: .now() + 300) { [weak self] in
-                if self?.approvalBegan[account.id] == began { self?.act("cancel-signin:\(account.id)") }
+                if self?.approvalBegan[account.id] == began { self?.act("expire-signin:\(account.id)") }
             }
         }
         if firstWindow { comingPages.insert(account.id) }
@@ -8408,18 +10045,21 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 let ended = self.cancellingAccounts.remove(account.id) != nil || soon
                 let again = self.pageAgain == account.id
                 if again { self.pageAgain = nil }
-                noteOwnSignIn(logs, account.connect, code: Int(result.code), closed: ended || again, after: ProcessInfo.processInfo.systemUptime - began)
                 let unasked = self.ownPage?.id == account.id
                 if unasked { self.ownPage = nil }
-                if self.jobsBehind == account.id, ended || result.code != 0 || chatgptState != "connected" || answer?["found"] != nil {
+                noteOwnSignIn(logs, account.connect, code: Int(result.code), closed: ended || again, after: ProcessInfo.processInfo.systemUptime - began)
+                if self.jobsBehind == account.id, self.accountsStep != .open || !self.stillHere || ended || result.code != 0 || chatgptState != "connected" || answer?["found"] != nil {
                     self.jobsBehind = nil
                 }
                 if result.code == 0 && (account.connect != "chatgpt_mind"
                     || chatgptState == "connected" || chatgptState == "limited") {
                     // A rejected registration has to be checked again. Only the new usable row starts setup.
+                    if self.jobsBehind == account.id { self.jobsUntil = (Date().addingTimeInterval(setupPressMost), ProcessInfo.processInfo.systemUptime + setupPressMost) }
+                    self.checkedBrowser.remove(account.id)
                     self.connectedHere = true
                     self.backFromBrowser(account.id)
-                    self.chose(account)
+                    if (!ended || again || account.pressedAt != nil) && !unasked { self.chose(account) }  // (its page asked for once more, and approved meanwhile)
+                    self.signedDuringLook.insert(account.id)
                     if account.needsLogin == true || another {
                         self.chatFollows(signedIn: true)  // (Done may come before that look)
                         return self.readAccounts()
@@ -8434,13 +10074,13 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                         // (that yes is the answer an earlier look could not give: the row is not drawn as it last was, with its Connect)
                         self.accounts[index].checking = nil
                         self.accounts[index].checkDelayed = nil
-                        self.signedDuringLook.insert(account.id)
                     }
-                    self.chatFollows()  // (Done may come before the next look)
+                    // The sign-in for jobs can bring chat beside Grok. Done may precede the next look.
+                    self.chatFollows(signedIn: account.connect == "codex" && !unasked && !ended && !self.forWorkersAlone(account))
                     // (any sign-in, Workers' too: vx's setup-mind alone decides whether it can carry her mind; Claude's
                     // can. If it cannot, the start stops again at this same window.)
                     self.connectionChanged()
-                    self.opensJobs()
+                    if self.jobsBehind != nil && self.openApprovals.isEmpty { self.readAccounts() }
                 } else if again, !self.turningOff, let index = self.accounts.firstIndex(where: { $0.id == account.id }) {
                     self.accounts[index].signingIn = false
                     return self.connect(account.stuck ? account : self.accounts[index], again: true)
@@ -8451,7 +10091,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                         "keychain_locked": "Your Mac’s saved passwords are locked. Try again.", "busy": "Sign-in is already open.",
                         "keychain_save": "Could not save sign-in. Try again.", "provider_error": "ChatGPT has a problem. Try again in a few minutes.",
                         "scope_missing": "Plan access missing.", "unreachable": "\(account.connect == "grok_mind" ? "Grok" : "ChatGPT") did not answer. Check your connection.",
-                        "certificate_failed": "No secure connection to ChatGPT. Check your antivirus, VPN and Mac’s date.",
+                        "certificate_failed": "The secure connection failed, so check your antivirus, VPN or Mac’s date.",
+                        "proxy_sign_in": "Your network proxy needs you to sign in through your browser.",
                         "too_many": "Too many tries at ChatGPT. Try again in a few minutes.",
                         "not_accepted": "ChatGPT did not accept this sign-in. Try again.",
                     ]
@@ -8506,9 +10147,9 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     /// The press on a row, kept across Quit (setupDetail). One for Workers alone has no time to count by (settings _last_plan).
-    func keepPress(_ account: SetupAccount, at time: Date? = nil) {
+    func keepPress(_ account: SetupAccount, at time: Date) {
         let time = forWorkersAlone(account) ? Date(timeIntervalSince1970: 0) : time
-        FileManager.default.createFile(atPath: "\(logs)/.first-pressed-\(account.id)", contents: nil, attributes: time.map { [.modificationDate: $0] })
+        FileManager.default.createFile(atPath: "\(logs)/.first-pressed-\(account.id)", contents: nil, attributes: [.modificationDate: time])
     }
 
     /// Tell setup about the last sign-in even if a plan found earlier has already answered.
@@ -8517,21 +10158,19 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func chose(_ account: SetupAccount, found: Bool = false) {
         let answers = answersAlready(besides: account) != nil || accounts.contains { $0.keySaved == true }  // (or a key she pays for)
         let plan = account.connect == "codex" ? "chatgpt_mind" : account.connect
-        guard firstWindow, !forWorkersAlone(account), account.connect == "codex" || account.needsLogin == true || account.stuck || (account.carriesMind ?? !account.background),
+        guard firstWindow || chatOpen && plan == "chatgpt_mind", !forWorkersAlone(account), account.connect == "codex" || account.needsLogin == true || account.stuck || (account.carriesMind ?? !account.background),
               plan != "grok_mind" || !answers || !accounts.contains(where: { $0.canStartChat && $0.id != account.id && $0.connect != "grok_mind" }) else { return }
-        if !found {
+        if !found, let mine = account.pressedAt, mine > Date(timeIntervalSince1970: 0) {
             // The press counts, not when its browser page was finished: one pressed after it, and on, keeps her chat.
-            if !mindFailed, let mine = account.pressedAt, accounts.contains(where: {
+            if !mindFailed, accounts.contains(where: {
                 $0.canStartChat && $0.id != account.id && $0.connect != "grok_mind" && $0.pressedAt ?? mine > mine }) { return }
             let note = URL(fileURLWithPath: "\(logs)/.first-key")
             let typed = (try? String(contentsOf: note, encoding: .utf8))?.split(separator: "\n").last.map { "\n" + $0 } ?? ""
-            // The last choice still counts after the first answer removes .first-key.
-            if account.pressedAt == nil { keepPress(account) }
             let names = Data((plan + typed).utf8)
             try? names.write(to: note, options: .atomic)  // (under it the key typed here before)
         }
         let failed = mindFailed
-        mindFailed = false  // (this one is meant for her chat now)
+        failedMinds.removeAll()  // (this one is meant for her chat now)
         // (nobody has answered yet: a start alone asks an account for her first answer)
         if accountsStep != .none && failed && starter == nil || onOwnModel(besides: account) { startsOnceMore(found ? "found" : "connected", account.id) }
     }
@@ -8561,7 +10200,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             let stays = mind.isEmpty || accounts.contains { $0.connect == mind && $0.talks == true }
             note("setup: her chat " + (failed.map { "could not be asked about (\($0))" } ?? (stays ? "stays where it is" : "goes on with \(mind)")))
             // (the rows may be older than this word)
-            if !stays {
+            if !stays, !asksNext, followed == rows {
                 (chatNow, chatMoves) = (mind, chatMoves + 1)
                 for at in accounts.indices { accounts[at].talks = accounts[at].connect == mind ? true : nil }
             }
@@ -8581,6 +10220,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func waitsForChat() -> Bool {
         if accounts.contains(where: { $0.talks == true }) { chatFollows(look: true) }  // (else no row says yet whom her start chose just now)
         guard asksChat else { return false }
+        // A completed choice can be saved behind her page while the next account answers.
+        if accounts.contains(where: { $0.talks == true && $0.canStartChat }),
+           let first = (try? String(contentsOfFile: "\(logs)/.first-key", encoding: .utf8))?.split(separator: "\n").first,
+           accounts.contains(where: { $0.connect == first && !$0.canStartChat && $0.disabled != true }) { return false }
         let now = ProcessInfo.processInfo.systemUptime
         if following == nil {
             following = now
@@ -8592,9 +10235,28 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
     /// Her page opens behind that wait, once: that word is there, or its time is over, whichever comes first.
     func pageFollows(over: Bool = false) {
-        guard following ?? 0 > 0, over || !asksChat else { return }
-        following = 0
-        if window?.isVisible == true || pageFirst, canOpenConversation { openConversation() }
+        guard let since = following, since > 0, over || !asksChat else { return }
+        func finish(_ saved: Bool) {
+            guard following == since else { return }
+            following = 0
+            guard window?.isVisible == true || pageFirst, canOpenConversation else { return }
+            if !saved { note("setup: her chat switch was not confirmed") }
+            openConversation()
+        }
+        // A live switch can hang. Save the completed choice through setup before opening her first chat.
+        let none = Date(timeIntervalSince1970: 0)
+        guard over, !chatStands(accounts), let choice = accounts.filter({
+            $0.onForChat && $0.connect != "grok_mind" && ($0.pressedAt ?? none) > none
+        }).max(by: { ($0.pressedAt ?? none) < ($1.pressedAt ?? none) }), choice.talks != true else { return finish(true) }
+        followed = ""  // The earlier switch may still answer.
+        DispatchQueue.main.asyncAfter(deadline: .now() + followMost) { finish(false) }
+        DispatchQueue.global().async {
+            let saved = vx(["settings", "setup-mind", choice.connect]).code == 0
+            DispatchQueue.main.async {
+                if saved { self.joinsWorkers = true }
+                finish(saved)  // openConversation starts the worker check in the background.
+            }
+        }
     }
     /// Her page never opens on an AI that was switched off while another is on. No ask brought her chat to that one in time: a start does.
     func chatIsOff() -> Bool {
@@ -9324,7 +10986,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         starter = startHer(place: place, setupInput: setupInput, useSavedKey: useSavedKey, line: { said in
             last = said
             self.heard(said)
-            guard !ahead, said.hasPrefix("Ready:"), self.firstWindow, self.starting != nil else { return }
+            guard !ahead, said.hasPrefix("Chat:") || said.hasPrefix("Ready:"), self.firstWindow, self.starting != nil else { return }
             ahead = true
             self.behind = self.starter
             self.attended = self.setupInput != nil
@@ -9363,10 +11025,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         // far as the rows can tell yet: her accounts, where the next look begins with the one it finds)
         if code == 0 && firstWindow && !mindFailed && mindSaid == "off" {
             guard accounts.contains(where: \.onForChat) else { return stopped("signin", last: "") }
-            mindFailed = true
+            _ = firstFailure()
             return begin()
         }
-        if code == 0 { startsAnew = false; mindFailed = false }
+        if code == 0 { startsAnew = false; failedMinds.removeAll() }
         leftAtDone()
         // Her window stands open by another door than Done (her Settings, from the menu bar's mark): she gets ready there too, and what
         // stands in it stays. Where Done is still to be pressed, setup's window comes in front of it (not over a sign-in page); the keyboard stays where they type.
@@ -9381,9 +11043,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         // (ChatGPT's first answer is asked only while this window stands. It was closed meanwhile and is open again: every part
         // is up, and one more start asks. That start has the window; without an answer again, it says so.)
         if code == 0 && firstWindow && !attended && mindSaid == "connected" { return begin() }
-        // (another account is ready: setup takes that one now. Once: where it fails too, the window says why)
-        if code != 0 && firstWindow && !mindFailed && why.hasPrefix("mind ") && why.hasSuffix(" other") {
-            mindFailed = true
+        // A refusal belongs to the AI actually asked, even when her chat has moved meanwhile.
+        if code != 0 && firstWindow && why.hasPrefix("mind ") && why.hasSuffix(" other") && firstFailure() {
             return begin()
         }
         if opens(code, why: why) {
@@ -9409,7 +11070,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// its provider (a plan that ran out) does, after first setup: nothing here changes that, her page says why, and
     /// another account is connected in its Settings. (It stood at a window without them, and each open began her again.)
     func opens(_ code: Int32, why: String) -> Bool {
-        canOpenConversation && (code == 0 || !firstWindow && why.hasPrefix("mind refused") && refusedForGood())
+        canOpenConversation && (code == 0 || !firstWindow &&
+            (why.hasPrefix("mind refused") || why.hasPrefix("mind failed") && mindSaid == "failed") && refusedForGood())
     }
 
     /// Whether the start's verdict has its sentence: the refusal is one that another account ends (vx refused_mind).
@@ -9458,7 +11120,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             ("download: claude", 0.23), ("download: codex", 0.23),
             ("download: the model server", 0.27), ("download: Viventium AI's parts", 0.31),
             ("download: the voice", 0.40), ("download: the page", 0.51), ("download: hearing", 0.55),
-            ("download: the brain", 0.59), ("stage: starting", 0.64), ("ui: started", 0.70), ("ui: already running", 0.70), ("workers: ready", 0.78), ("doorbell: ", 0.87), ("Ready:", 1),
+            ("download: the brain", 0.59), ("stage: starting", 0.64), ("ui: started", 0.70), ("ui: already running", 0.70), ("workers: ready", 0.78), ("doorbell: ", 0.87), ("Chat:", 1), ("Ready:", 1),
         ]
         // (her page's server stands long before the rest of her: for the bar it counts where the start comes to it)
         let stage = said.hasPrefix("ui: ") && progress < 0.64 ? nil : stages.first(where: { said.hasPrefix($0.0) })
@@ -9484,7 +11146,10 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     func waitToRetry(in delay: TimeInterval? = nil) {
         if let delay {
             watching = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
-                if case .offline = self?.moment, self?.firstWindow == true { self?.onceOnline() } else { self?.retryStart() }
+                guard let self else { return }
+                if case .offline = self.moment, self.firstWindow, !self.accounts.contains(where: \.onForChat) {
+                    self.onceOnline()
+                } else { self.retryStart() }
             }
         }
         guard !quietForCheck else { return }
@@ -9503,8 +11168,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
         monitor.start(queue: .main)
     }
 
-    /// The first window says that there is no internet: that stands until one of the two servers has answered that vx asks too
-    /// (online). A start begun before would show "Connect your AI" and take it back, every half minute.
+    /// Before an account is connected, keep the window steady while waiting for downloads.
     func onceOnline() {
         let ask = Process()
         ask.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -9591,7 +11255,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             say(.failed(said: "This Mac goes online through a proxy that Viventium AI cannot use yet. Try another network. Setup resumes when you reconnect."))
             waitToRetry()
         case "trust":
-            say(.failed(said: "Could not verify the download service. Check this Mac’s date and time or try another network. Setup resumes when you reconnect."))
+            say(.failed(said: "The secure connection failed, so check your antivirus, VPN or Mac’s date. Setup resumes when you reconnect."))
             waitToRetry()
         case "stalled":
             say(.failed(said: "The download keeps stopping. Try another network. Setup resumes when you reconnect."))
@@ -9603,10 +11267,14 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             say(.recovery(said: parts.dropFirst(2).joined(separator: " ")))
         case "mind":
             if firstWindow {
-                mindFailed = true
+                _ = firstFailure()
                 mindRefused = parts.dropFirst().first == "refused"
                 accountErrors["setup"] = last.isEmpty ? "Viventium AI could not answer." : last
                 say(.accounts)
+                if parts.count >= 3, parts[1] == "failed", let status = Int(parts[2]),
+                   (500...599).contains(status), accounts.contains(where: \.onForChat) {
+                    waitToRetry(in: 30)
+                }
             } else {
                 say(.mind(said: last, again: parts.dropFirst().first == "silent"))
             }
@@ -9730,6 +11398,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     }
 
     func windowWillClose(_ notification: Notification) {
+        try? checkInput?.fileHandleForWriting.close()
         cancelSetupWaits()
     }
 
@@ -9849,6 +11518,8 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     /// asked, so no microphone of this copy stays open (kept on, the keeper's copy brings it back by itself: a restart
     /// is not a hand-over).
     func handOverNow() {
+        guard !turningOff else { return }
+        turningOff = true
         note("handed the mark to the keeper")
         #if canImport(Sparkle)
         silentUpdates.dueAgain()
@@ -9859,7 +11530,7 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
             while run.isRunning && Date() < until { usleep(100_000) }
             cutVoice(run, why: "still on \(voiceGrace) s after the hand-over asked it to end")
         }
-        exit(0)
+        MainActor.assumeIsolated { MacWorkspace.shared.leaveRoom { exit(0) } }
     }
 
     func quit() {  // she rests, and so does this mark, until the app is opened again, ./vx up or login
@@ -9889,15 +11560,28 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
     // The same app owns setup and the running menu bar, including when the Dock or Command-Q quits it, and when macOS
     // quits it to log out, restart or shut down (read here, on the main thread, while its quit event is current).
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        if installingApp || updateGoesIn() || (packaged && requiresManualInstall(at: installed)) { return .terminateNow }
+        if installingApp || updateGoesIn() || (packaged && requiresManualInstall(at: installed)) {
+            guard MacWorkspace.shared.isMade else { return .terminateNow }
+            MacWorkspace.shared.leaveRoom { sender.reply(toApplicationShouldTerminate: true) }
+            return .terminateLater
+        }
         guard !turningOff else { return .terminateLater }
         let ends = sessionEnd(NSAppleEventManager.shared().currentAppleEvent, poweringOff: poweringOff)
+        // Keep the original quit event. All presses share the first deadline.
+        if !MacWorkspace.shared.waitForNote({ [weak self] in self?.finishQuit(ends) }) {
+            finishQuit(ends)
+        }
+        return .terminateLater
+    }
+    @MainActor private func finishQuit(_ ends: String?) {
+        guard !turningOff else { return }
         // (a keeper that came up beside this copy while it still started her, as at a slow start, goes too: else it stays with its
         // pale mark and nothing to do)
         let keeperStays = ends == nil && !keeping && !besideKeeper && !keeperRests && otherCopies().contains(where: \.keeper)
         if besideKeeper && !keeperRests && ends == nil && otherCopies().contains(where: \.keeper) {  // (the keeper turns her off, its mark with her)
             tell(["quits": true])
             handOverNow()
+            return
         }
         turningOff = true
         if keeping && ends == nil { tell(["rests": true]) }
@@ -9931,7 +11615,6 @@ final class Bar: NSObject, NSApplicationDelegate, NSPopoverDelegate, NSWindowDel
                 NSApp.reply(toApplicationShouldTerminate: true)
             }
         }
-        return .terminateLater
     }
 }
 

@@ -220,13 +220,60 @@ def _why(error):
     return "unreachable" if error is None else "certificate_failed"
 
 
+_silent_script = (None, 0.0)
+
+
 def system_proxy(url):
-    """The proxy macOS names for this address now, None without one: its exceptions count, and nothing is taken from the shell.
-    An automatic configuration (PAC) and SOCKS are not read: those people go without one."""
+    """Ask macOS for the routes to this address. Keep the fixed proxy's existing connection fallback."""
+    global _silent_script
     try:
         from urllib.request import getproxies_macosx_sysconf, proxy_bypass_macosx_sysconf
     except ImportError:  # Not macOS
         return None
+    try:
+        import CFNetwork as cf
+    except ImportError:  # During an update the previous sign-in packages can still be in use.
+        settings = {}
+    else:
+        settings = cf.CFNetworkCopySystemProxySettings() or {}
+    if any(settings.get(key) for key in ("ProxyAutoConfigEnable", "ProxyAutoDiscoveryEnable", "SOCKSEnable")):
+        target = cf.CFURLCreateWithString(None, url, None)
+        routes = cf.CFNetworkCopyProxiesForURL(target, settings)
+        if routes and routes[0][cf.kCFProxyTypeKey] == cf.kCFProxyTypeAutoConfigurationURL:
+            # A new script or a change to the network's proxy settings gets a fresh try.
+            script = routes[0][cf.kCFProxyAutoConfigurationURLKey]
+            key = hash((str(script), str(settings)))
+            if key == _silent_script[0] and time.monotonic() < _silent_script[1]:
+                return None
+            answers = []
+            source = cf.CFNetworkExecuteProxyAutoConfigurationURL(
+                script, target,
+                lambda _, result, error: answers.extend(result or []), None)
+            if source:
+                cf.CFRunLoopAddSource(cf.CFRunLoopGetCurrent(), source, "ViventiumProxy")
+                try:
+                    cf.CFRunLoopRunInMode("ViventiumProxy", PROXY_WAIT, True)
+                finally:
+                    cf.CFRunLoopSourceInvalidate(source)
+            if not answers:
+                _silent_script = key, time.monotonic() + 180
+                from core import facts
+                facts.changed("proxy", "automatic", why="proxy_script_no_answer", route="direct")
+                return None
+            routes = answers
+        import httpx
+        proxies = []
+        for route in routes or []:
+            kind = route[cf.kCFProxyTypeKey]
+            if kind == cf.kCFProxyTypeNone:
+                proxies.append(None)
+            elif kind in (cf.kCFProxyTypeHTTP, cf.kCFProxyTypeHTTPS, cf.kCFProxyTypeSOCKS):
+                scheme = "socks5" if kind == cf.kCFProxyTypeSOCKS else "http"
+                proxies.append(str(httpx.URL(scheme=scheme, host=str(route[cf.kCFProxyHostNameKey]),
+                                              port=int(route[cf.kCFProxyPortNumberKey]))))
+        if not proxies:
+            raise Unopened("This Mac’s automatic proxy did not answer.")
+        return None if proxies == [None] else tuple(proxies)
     proxy = getproxies_macosx_sysconf().get("https")
     if not proxy or proxy_bypass_macosx_sysconf(urlsplit(url).hostname):
         return None
@@ -274,6 +321,10 @@ def ways(named, wait, turn=False):
     at most, and without it, its own whole time. The one that gave none last time comes second (went), and a second is only for a
     request that got no connection. A turn ends by itself after `wait` (10, 15 or 30 s): both ways are through before that, so the second
     is asked and both causes are known, and in 12 s at most, for they wait for her first word."""
+    if isinstance(named, tuple):  # Only the routes macOS returned, in its order.
+        for route in named:
+            yield route, min(PROXY_WAIT, wait) if len(named) > 1 else wait
+        return
     if not named:  # (nothing is read, written or deleted)
         yield None, wait
         return
@@ -291,8 +342,10 @@ class Tunnel:
     certificate have one limit together: each gets what is left. While the proxy owes that answer (`asked`) nothing of the request
     has left; once the request itself starts, this way gave a connection."""
     asked = False
+    blocker = None
 
-    def __init__(self, named, way, opens):
+    def __init__(self, named, way, opens, url):
+        self.url = url
         self.named, self.way, self.until = named, way, time.monotonic() + opens
 
     def told(self, name, info):
@@ -304,7 +357,13 @@ class Tunnel:
             self.reads, self.times["read"] = self.times.get("read"), left
         elif self.asked and name == "http11.receive_response_headers.complete":
             self.asked, self.times["read"] = False, self.reads
-        elif starts:
+            # On a refused CONNECT the client discards the proxy's headers.
+            _, status, _, headers = info["return_value"]
+            if status in (403, 451):
+                import httpx
+                from core import facts
+                self.blocker = facts.denied(self.url, status, httpx.Headers(headers))
+        elif starts and not isinstance(self.named, tuple):
             went(self.named, not self.way)
 
 
@@ -316,19 +375,25 @@ def _ask(url, send, turn=False):
     from core import facts
     named, tried = system_proxy(url), []
     for proxy, opens in ways(named, WAIT, turn):
-        tunnel = Tunnel(named, proxy, opens)
+        started = time.perf_counter()
+        tunnel = Tunnel(named, proxy, opens, url)
         hooks = {"request": [lambda request: request.extensions.update(trace=tunnel.told)]} if named else None
         try:
             with httpx.Client(timeout=httpx.Timeout(WAIT, connect=opens), follow_redirects=False, trust_env=False, proxy=proxy,
                               event_hooks=hooks) as client:
-                return send(client)
+                result = send(client)
+                facts.reached(url, started, headers=getattr(result, "headers", None))
+                facts.denied(url, result.status_code, result.headers)
+                return result
         except httpx.TransportError as error:
+            facts.reached(url, started, error=error)
             tried.append((bool(proxy), *facts.why(error)))
             if not (tunnel.asked or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))):
                 error.ways = tried
                 raise
     unopened = Unopened("OpenAI sign-in could not be reached",
-                        reason="certificate_failed" if any(why == "certificate_failed" for _, why, _ in tried) else "unreachable")
+                        reason="proxy_sign_in" if (True, "proxy_failed", 407) in tried else
+                        "certificate_failed" if any(why == "certificate_failed" for _, why, _ in tried) else "unreachable")
     unopened.ways = tried
     raise unopened
 
@@ -658,6 +723,18 @@ class Connection:
             elif state in ("signed_out", "account_changed"):
                 selected.update(state=state, session=uuid.uuid4().hex)
 
+    def retry(self):
+        """Their press of Try again: the limit kept with the sign-in in use no longer holds the next question back. That
+        question asks the plan itself, and a limit it still has is kept again. Nothing else kept here changes."""
+        with self._locked() as data:
+            if not data.get("active"):
+                if (data.get("codex") or {}).get("state") == "limited":
+                    for key in ("state", "until", "reset"):
+                        data["codex"].pop(key, None)
+            elif (kept := self._get(data["active"])).get("subject"):
+                for name in ("limits", "unnamed_limits", "usage_limits"):
+                    (data.get(name) or {}).pop(self._owner(kept), None)
+
     def codex_kept(self):
         return self._read().get("codex")
 
@@ -718,6 +795,7 @@ class Connection:
                 selected.update(state="signed_out", session=uuid.uuid4().hex)
                 return True
             identity = found.get("identity") or ""
+            before = selected.copy()
             if self._same(found, selected):
                 if (found.get("plan") == selected.get("plan") and self._codex_status(selected).get("state") == "limited"
                         and (session or (found.get("state") == "connected" and found.get("allowance_read") is not True))):
@@ -734,6 +812,8 @@ class Connection:
             elif found.get("state") == "connected" and found.get("carriesMind") is True:
                 for key in ("state", "until", "reset"):
                     selected.pop(key, None)
+            if selected == before:
+                return False  # Rediscovering the same sign-in is not an answer.
         if found.get("carriesMind") is True:
             from core import accounts
             with suppress(OSError):
@@ -1012,11 +1092,10 @@ class Connection:
         _, kept = self._selected(self._read(), using=grant)
         if kept.get("revision", "") != grant.revision:
             raise NotSignedIn("consent_changed")
-        if kept["access"] != grant.token:
-            raise NotSignedIn("grant_changed")
+        # A concurrent refresh can renew the same session while its first answer is streaming.
         if kept.get("access_refused"):
             raise NotSignedIn("unauthorized")
-        if grant.expires <= time.time():
+        if kept["expires"] <= time.time():
             raise NotSignedIn("session_expired")
         return kept
 
@@ -1112,6 +1191,15 @@ class Connection:
         email = kept.get("email")
         return _who(email if isinstance(email, str) else "", account_id)
 
+    def is_the_macs(self, account) -> bool:
+        """Whether this registration is the person the Mac's Codex is signed in as, in the workspace it is in where the
+        approval names one (what ChatGPT gives for a chat names none). A person who cannot be told: no."""
+        mac, kept = mac_identity() or {}, self._get(account)
+        here, there = mac.get("email", ""), kept.get("email")
+        if not here or not isinstance(there, str) or there.strip().casefold() != here.strip().casefold():
+            return False
+        return self._identity_of(kept) in ("", _who(here, mac.get("account_id", "")))
+
     def follow(self, mac: dict | None) -> str | None:
         """The Mac's Codex sign-in, CHANGED to an account her chat already holds a connected sign-in for: her chat moves to
         it (an act of the person's: the latest wins). The Mac's account last seen is remembered (a hash, never the
@@ -1157,6 +1245,8 @@ class _Attempt:
             try:
                 return ask()
             except cut as error:
+                if error.reason == "proxy_sign_in":
+                    raise
                 if self.connection._read().get("pending") != self.state:
                     raise BrowserError("cancelled", "ChatGPT sign-in was cancelled") from None
                 refused = refused + 1 if error.reason == "certificate_failed" else 0
@@ -1221,6 +1311,11 @@ class _Attempt:
             data.pop("pending", None)
             data.pop("pending_until", None)
             data.pop("pending_launch", None)
+        # Only the active connection with plan access can end the chat account's rest.
+        if self.connection is connection and connection.status()["state"] == "connected":
+            from core import accounts
+            with suppress(OSError):
+                accounts.up(NEEDS)
         return account
 
     def _current(self, data, *, exchanged=False):
@@ -1233,6 +1328,8 @@ def _told(error=None):
     if isinstance(error, (KeychainShut, KeychainSave, Busy)):
         return "The sign-in could not be saved on this Mac. Go back to Viventium AI and try again."
     status = getattr(error, "status", None)
+    if status == 407 or getattr(error, "reason", "") == "proxy_sign_in":
+        return "Your network proxy needs you to sign in. Sign in through your browser, then try again in Viventium AI."
     if status == 429:
         return "ChatGPT had too many sign-in tries just now. Wait a few minutes, then try again in Viventium AI."
     if status and status >= 500:
@@ -1240,7 +1337,12 @@ def _told(error=None):
     if status:
         return "ChatGPT did not accept this sign-in. Go back to Viventium AI and try again."
     if getattr(error, "reason", "") == "certificate_failed":
-        return "No secure connection to ChatGPT. Check your antivirus, VPN and Mac’s date."
+        return "The secure connection failed, so check your antivirus, VPN or Mac’s date."
+    if isinstance(error, Unopened):
+        with suppress(OSError, subprocess.SubprocessError):
+            settings = subprocess.check_output(["/usr/sbin/scutil", "--proxy"], text=True, timeout=1)
+            if re.search(r"^\s*ProxyAuto(Config|Discovery)Enable\s*:\s*1\s*$", settings, re.M):
+                return "ChatGPT did not answer through this Mac’s automatic proxy. Try another network."
     if isinstance(error, Unavailable):
         return "ChatGPT did not answer. Check your internet connection, then try again in Viventium AI."
     if getattr(error, "reason", "") == "denied":
@@ -1300,10 +1402,11 @@ def model_slugs(body, *, hidden=False):
                  and (hidden or row.get("visibility") == "list") and isinstance(row.get("slug"), str))
 
 
-def browser_login(account=None, *, consent_file=None, wait=300, consent=False):
-    """Open the system browser or hand consent to whoever runs an isolated bench."""
+def browser_login(account=None, *, consent_file=None, wait=300, consent=False, then=lambda: None):
+    """Open the system browser or hand consent to whoever runs an isolated bench. then: called once it is approved and kept."""
     if consent_file is None:
         saved = connection.login(account, wait=wait, consent=consent, exclusive=True)
+        then()
         with suppress(OSError, SignInError):
             connection.refresh_catalog()
         return saved
@@ -1321,6 +1424,7 @@ def browser_login(account=None, *, consent_file=None, wait=300, consent=False):
 
     saved = connection.login(account, show=publish, wait=wait, consent=consent,
                              callback_allowed=approved, exclusive=True)
+    then()
     with suppress(OSError, SignInError):
         connection.refresh_catalog()
     return saved
@@ -1342,10 +1446,6 @@ def main():
             account = browser_login(args.account, wait=args.wait, consent=args.consent,
                                     consent_file=args.consent_file)
             state = connection.status()["state"]
-            if state == "connected":
-                from core import accounts
-
-                accounts.up(NEEDS)
             print(json.dumps({"account": account, "state": state}))
         elif args.action == "status":
             print(json.dumps(connection.status()))

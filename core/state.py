@@ -464,6 +464,8 @@ def first_start(part: str, at: float | None = None) -> None:
             return
         file = os.open(logs() / "first-start.log", os.O_WRONLY | os.O_APPEND)
         try:
+            if os.fstat(file).st_size > 262144:
+                return
             os.write(file, f"{at:.1f} {time.strftime('%T', time.localtime(at))} {part}\n".encode())
         finally:
             os.close(file)

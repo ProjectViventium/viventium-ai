@@ -37,9 +37,8 @@ const FOUND: Record<string, string> = {
   down: 'Not answering',
 };
 
-// A subscription its provider refused (core/accounts "refused": most often a payment due): nothing to press here.
-const refusedBy = (name: string) =>
-  `Refused by ${name}, most often a payment due. Viventium AI tries it again by itself.`;
+// A refusal alone does not tell us why.
+const refusedBy = (name: string) => `${name} did not answer. Viventium AI will try again.`;
 
 // How the last sign-in for her chat ended, when it did not.
 const LAST: Record<string, string> = {
@@ -53,6 +52,7 @@ const LAST: Record<string, string> = {
 const CHATGPT_STATE: Record<string, string> = {
   limited: 'Limit reached',
   unavailable: 'Not answering',
+  down: 'Not answering',
   keychain_locked: 'Saved passwords locked',
   refresh_unavailable: 'Sign-in could not refresh',
   session_expired: 'Sign-in expired',
@@ -76,6 +76,8 @@ const OUT = new Set([
   'unauthorized',
   'scope_missing',
 ]);
+const planRetry = (state?: string) =>
+  ['down', 'unavailable', 'refused', 'limited'].includes(state ?? '');
 const NOT_ANSWERING = new Set(['down', 'unavailable', 'refresh_unavailable']);
 // A sign-in that is gone (expired, logged out, revoked, rejected): its row says so on its one line and offers its one
 // Sign in where its switch was. A refused plan or missing access keeps its switch beside Sign in, and so does a plan
@@ -106,7 +108,7 @@ function toSignIn(a: Account): Sub[] {
   if (
     mind &&
     !mind.checking &&
-    (!mind.on || OUT.has(mind.state) || mind.last === 'keychain_locked')
+    (!kept(a, 'mind') || OUT.has(mind.state) || mind.last === 'keychain_locked')
   )
     out.push('mind');
   const own =
@@ -134,6 +136,29 @@ function jobsNext(a: Account, need?: Sub): 'ask' | 'rest' | undefined {
   return a.plan.installed && !a.plan.checking && !does ? 'ask' : 'rest';
 }
 
+// A new plan has no saved account to choose. Keep the chooser for reconnects and another account.
+function firstChat(a: Account) {
+  const { mind, plan } = a;
+  if (
+    a.companion ||
+    a.key.on ||
+    !plan?.use ||
+    plan.on ||
+    plan.removed ||
+    plan.accounts.length ||
+    plan.signing_in
+  )
+    return false;
+  if (mind?.id !== 'chatgpt_mind' || !mind.use || mind.on || mind.pending || mind.checking)
+    return false;
+  return (
+    !mind.reconnect &&
+    !mind.registrations?.length &&
+    !mind.last &&
+    (!mind.state || mind.state === 'signed_out')
+  );
+}
+
 type Closed = { word: string; warn?: boolean; act?: Sub | 'add' | 'replace' };
 
 // The names of her voice's two parts, as the page shows them (a use of a key: Talking, Listening).
@@ -155,7 +180,14 @@ function keyFaultUsed(a: Account, roles: Uses, parts: VoiceParts) {
 // chosen uses count: an old fault on a key nothing uses is said inside the row, never here. Its plan is fine while
 // one of its sign-ins that is on works (once Claude's first sign-in was refused, its second signed in, and the row said
 // Refused): what is wrong with another is said on its own line inside; only when none works is the worst said here.
-function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false): Closed {
+function closedState(
+  a: Account,
+  roles: Uses,
+  parts: VoiceParts,
+  waiting: boolean,
+  answered: boolean,
+  paused?: Sub
+): Closed {
   if (waiting || a.mind?.setup?.url || a.mind?.pending || a.plan?.signing_in || a.key.browser?.url)
     return { word: 'Signing in' };
   if (a.mind?.id === 'chatgpt_mind' && a.mind.checking) return { word: 'Checking' };
@@ -172,15 +204,28 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
     (kept(a, 'plan') && !!a.plan?.use && !a.plan.state) ||
     !!a.plan?.accounts.some((x) => x.status === 'ready' && x.use && !x.state);
   const live = lines
-    .filter((line) => used(line) && a[line]!.use && (line !== 'key' || fault))
-    .map((line) => (line === 'plan' && planWorks ? '' : a[line]!.state));
+    .filter(
+      (line) =>
+        (used(line) || (line !== 'key' && planRetry(a[line]?.state))) &&
+        a[line]!.use &&
+        (line !== 'key' || fault)
+    )
+    .map((line) => {
+      if (line === 'plan' && planWorks) return '';
+      return line === a.declined ? 'declined' : a[line]!.state;
+    });
+  if (live.includes('declined')) return { word: 'Request declined', warn: true };
   if (
     live.includes('limited') ||
     (a.mind?.transport === 'codex' && a.mind.use && a.mind.state === 'limited')
   )
     return { word: a.key.browser ? 'Out of credit' : 'Limit reached', warn: true };
   if (live.includes('refused')) return { word: 'Refused', warn: true };
-  if (live.some((state) => NOT_ANSWERING.has(state))) return { word: 'Not answering', warn: true };
+  if (answered && !paused && lines.some((line) => line !== 'key' && a[line]?.use))
+    return { word: 'Answered last' };
+  if (a.setupCheck?.action === 'retry' || live.some((state) => NOT_ANSWERING.has(state)))
+    return { word: 'Not answering', warn: true };
+  if (paused) return { word: `Off for ${WHICH[paused]}` };
   const added = a.plan?.accounts.filter((x) => x.status === 'ready') ?? [];
   if (
     lines.some((line) => used(line) && !a[line]!.use) ||
@@ -189,13 +234,16 @@ function closedState(a: Account, roles: Uses, parts: VoiceParts, waiting = false
       added.every((x) => !x.use))
   )
     return { word: 'Off' };
+  if (firstChat(a)) return { word: '', act: 'mind' };
   // (one you added for its Workers does the jobs already: nothing to ask for)
   if (jobs === 'ask' && !added.length) return { word: '', act: 'plan' };
   return { word: lines.length + added.length ? 'Connected' : '' };
 }
 
 // A line of a company that is there to use: signed in or kept, and not removed from the page (this Mac's own sign-in).
-function kept(a: Account, line: 'mind' | 'plan' | 'key') {
+// (chat on this Mac's own ChatGPT is 'off', never on, while that is switched off: there as long as that sign-in is)
+function kept(a: Account, line: 'mind' | 'plan' | 'key'): boolean {
+  if (line === 'mind' && a.mind?.state === 'off') return kept(a, 'plan');
   return !!a[line]?.on && !(line === 'plan' && a.plan?.removed);
 }
 
@@ -216,6 +264,15 @@ function connected(a: Account, roles: Uses) {
 // A subscription's plan and how much is left ("Max plan · 5 h: 60% left · ..."); "not known" is said as such.
 function planLine(plan?: string, line?: string) {
   return [plan && `${plan} plan`, line].filter(Boolean).join(' · ');
+}
+
+// The connections an account itself brings to jobs, by its own names.
+function Brings({ names }: { names?: string[] }) {
+  if (!names?.length) return null;
+  const few = names.length > 5 ? [...names.slice(0, 4), `${names.length - 4} more`] : names;
+  return (
+    <small className="vs-hint">Brings {new Intl.ListFormat('en-GB').format(few)} to jobs.</small>
+  );
 }
 
 // Use the first sign-in first. Each row announces its position.
@@ -344,7 +401,17 @@ function Stays({ why, close }: { why: string; close: () => void }) {
 // Another account you added for a company (xPerfect's own sign-in, for her Workers): its sign-in until it is done, then
 // a line like the others (how it is, a switch), removed with its ×. One signed in as the same account as another is said
 // so: it is no backup.
-function AddedLine({ account, added, save }: { account: Account; added: Added; save: Save }) {
+function AddedLine({
+  account,
+  added,
+  onRemove,
+  save,
+}: {
+  account: Account;
+  added: Added;
+  onRemove: () => void;
+  save: Save;
+}) {
   const [code, setCode] = useState('');
   const [removing, setRemoving] = useState(false);
   const [why, setWhy] = useState(''); // (why it stays, once its switch or its × was pressed)
@@ -372,11 +439,12 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
       ? `Same account as ${added.same}, so it is no backup.`
       : !added.use
         ? 'Off'
-        : added.state
-          ? added.state === 'refused'
-            ? refusedBy(account.product || account.name)
-            : (FOUND[added.state] ?? 'Not answering')
-          : planLine(added.plan_name, added.line) || 'Signed in';
+        : added.advice ||
+          (added.state
+            ? added.state === 'refused'
+              ? refusedBy(account.product || account.name)
+              : (FOUND[added.state] ?? 'Not answering')
+            : planLine(added.plan_name, added.line) || 'Signed in');
   return (
     <>
       <div className="vs-co-line" data-route={`added-${added.id}`}>
@@ -387,8 +455,22 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
               {said}
             </small>
           )}
+          {ready && added.use && !added.same && <Brings names={added.brings} />}
         </span>
         <span className="vs-co-acts">
+          {ready &&
+            added.use &&
+            planRetry(added.state) &&
+            account.plan?.id === 'claude' &&
+            !account.companion && (
+              <button
+                type="button"
+                className="vs-act"
+                onClick={() => save({ retry_plan: `claude-code@${added.id}` })}
+              >
+                Try again
+              </button>
+            )}
           {ready ? (
             added.use && added.state === 'sign_in' && signIn
           ) : added.setup?.url ? (
@@ -428,8 +510,9 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
           label={label}
           said={`Remove ${label}? Its sign-in here is deleted.`}
           cancel={() => setRemoving(false)}
-          remove={() =>
+          remove={() => {
             // (gone from the page at once; put back with the reason if it could not be removed)
+            onRemove();
             save({ remove_account: { id: account.id, account: added.id } }, (s) => ({
               ...s,
               accounts: s.accounts.map((a) =>
@@ -443,8 +526,8 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
                       },
                     }
               ),
-            }))
-          }
+            }));
+          }}
         />
       )}
       <Expand open={!ready && !!added.setup?.input}>
@@ -477,19 +560,23 @@ function AddedLine({ account, added, save }: { account: Account; added: Added; s
 // lines: Plan (its sign-ins, one switch for both), the other accounts added for it, and its API key (Pay per use).
 function Company({
   account,
+  answered,
   roles,
   parts,
   speaks,
   open,
   onOpen,
+  onRemove,
   save,
 }: {
   account: Account;
+  answered: boolean;
   roles: Uses;
   parts: VoiceParts;
   speaks: boolean; // (her voice or hearing waits for the Workers' sign-in here too)
   open: boolean;
   onOpen: (open: boolean) => void;
+  onRemove: () => void; // (its open row no longer keeps it on the page)
   save: Save;
 }) {
   const keyInput = useRef<HTMLInputElement>(null);
@@ -504,20 +591,29 @@ function Company({
   const [registration, setRegistration] = useState('');
   // Turned off, Light stops using it (her Workers, her chat, her voice); the log-in and the Keychain item stay.
   const [review, setReview] = useState<'sub' | 'key'>();
+  const [removingOwn, setRemovingOwn] = useState(false);
   const [why, setWhy] = useState(''); // (why this Mac's own stays, once its switch or its × was pressed)
   const { mind, plan, key, companion } = account;
   const chatgpt = mind?.id === 'chatgpt_mind' ? mind : undefined;
   const name = account.product || account.name;
   const keyName = KEY_NAME[account.id] ?? account.name;
   const lines = (['plan', 'mind'] as const).filter((line) => kept(account, line));
-  const stays = (kept(account, 'plan') && plan?.stays) || '';
+  // Keep a single switch when both uses agree. Otherwise give the paused use its own target.
+  const paused =
+    lines.length === 2 && mind && plan && mind.use !== plan.use
+      ? plan.use
+        ? 'mind'
+        : 'plan'
+      : undefined;
+  const active = paused && (paused === 'mind' ? 'plan' : 'mind');
+  const stays = (paused !== 'plan' && kept(account, 'plan') && plan?.stays) || '';
   const subOn = lines.length > 0;
   const subUse = lines.some((line) => account[line]!.use);
-  const subRoles = [...new Set([...roles.mind, ...roles.plan])];
+  const subRoles = active ? roles[active] : [...new Set([...roles.mind, ...roles.plan])];
   const missing = toSignIn(account);
   const next = nextSignIn(account, roles);
   const waiting = !!asked && asked === plan?.id && !plan.on;
-  const closed = closedState(account, roles, parts, waiting);
+  const closed = closedState(account, roles, parts, waiting, answered, paused);
   const jobs = closed.act === 'plan' && jobsNext(account, next) === 'ask';
   const set = (line: 'plan' | 'key' | 'mind', on: boolean) =>
     save({ account: { id: account.id, line, use: on } }, (s) => ({
@@ -541,7 +637,7 @@ function Company({
     setReview(undefined);
     if (what === 'key') return set('key', on);
     // (its Workers' sign-in first: the one that can be refused, when it is her Workers' last way to run)
-    for (const line of lines) if (!(await set(line, on))) return;
+    for (const line of lines) if (line !== paused && !(await set(line, on))) return;
   };
   const keep = async (typed: string) => {
     if (keeping) return;
@@ -568,7 +664,7 @@ function Company({
     if (!(await save({ sign_in: id }))) {
       setFailed(true);
       setAsked(undefined);
-    } else if (id === mind?.id) {
+    } else if (id === mind?.id || id === 'claude' || id === 'codex') {
       setAsked(undefined);
     }
   };
@@ -585,9 +681,79 @@ function Company({
     );
     setConnecting(true);
   };
-  // One Sign in for a subscription, whichever is missing (chat's, then the Workers'): the same button goes on to the
-  // next once the first is there; never a second browser sign-in without a click.
-  const start = (which: Sub) => {
+  // Only this press can open the second page. Closing the row or acting by hand spends it.
+  const [follow, setFollow] = useState(false);
+  const approved = useRef(0);
+  useEffect(() => {
+    if (!follow) return;
+    const look = () => window.dispatchEvent(new Event('vs-look'));
+    window.addEventListener('focus', look);
+    return () => window.removeEventListener('focus', look);
+  }, [follow]);
+  useEffect(() => {
+    if (!follow) return;
+    if (
+      !open ||
+      removingOwn ||
+      review ||
+      keyOpen ||
+      connecting ||
+      !chatgpt?.use ||
+      !plan?.use ||
+      plan.removed ||
+      plan.on ||
+      plan.signing_in ||
+      plan.accounts.length ||
+      chatgpt.last ||
+      chatgpt.transport === 'codex' ||
+      plan.install?.state === 'failed'
+    )
+      return setFollow(false);
+    if (asked === chatgpt.id || chatgpt.pending || chatgpt.checking) return;
+    const row = document.getElementById('account-' + account.id)?.getBoundingClientRect();
+    if (
+      !chatgpt.on ||
+      chatgpt.state !== 'connected' ||
+      document.visibilityState === 'hidden' ||
+      !row ||
+      row.bottom <= 0 ||
+      row.top >= window.innerHeight ||
+      document.activeElement?.matches('input,textarea,[contenteditable=true]')
+    )
+      return setFollow(false);
+    approved.current ||= Date.now();
+    if (Date.now() - approved.current >= 60000) return setFollow(false);
+    if (jobsNext(account, next) !== 'ask' || !document.hasFocus()) return;
+    setFollow(false);
+    opened.current = Date.now();
+    setAsked(plan.id);
+    void save({ sign_in: plan.id, sign_in_for: chatgpt.id }).finally(() => setAsked(undefined));
+  }, [
+    follow,
+    open,
+    removingOwn,
+    review,
+    keyOpen,
+    connecting,
+    asked,
+    account,
+    chatgpt,
+    plan,
+    next,
+    save,
+  ]);
+  const start = async (which: Sub) => {
+    if (asked && asked === account[which]?.id) return;
+    if (which === 'mind' && firstChat(account)) {
+      setFollow(true);
+      opened.current = Date.now();
+      approved.current = 0;
+      setAsked(mind?.id);
+      if (!(await save({ chatgpt: { action: 'connect' } }))) setFollow(false);
+      setAsked(undefined);
+      return;
+    }
+    setFollow(false);
     if (which === 'mind') return chatgpt ? change() : connect(mind!.id);
     if (plan?.installed) connect(plan.id);
   };
@@ -633,16 +799,18 @@ function Company({
           minute: '2-digit',
         })
       : '';
-  const problem = failed
-    ? 'Could not connect'
-    : chatgpt
-      ? reset
-        ? 'Limit reached · resets ' + reset
-        : CHATGPT_STATE[chatgpt.state]
-      : (mind?.on && mind.state && (FOUND[mind.state] ?? 'Not answering')) ||
-        (plan?.on &&
-          plan.state &&
-          (plan.state === 'refused' ? refusedBy(name) : (FOUND[plan.state] ?? 'Not answering')));
+  const problem =
+    account.advice ||
+    (failed
+      ? 'Could not connect'
+      : chatgpt
+        ? reset
+          ? 'Limit reached · resets ' + reset
+          : CHATGPT_STATE[chatgpt.state]
+        : (mind?.on && mind.state && (FOUND[mind.state] ?? 'Not answering')) ||
+          (plan?.on &&
+            plan.state &&
+            (plan.state === 'refused' ? refusedBy(name) : (FOUND[plan.state] ?? 'Not answering'))));
   const address =
     chatgpt?.email ||
     (mind?.on && (mind.email || mind.name)) ||
@@ -696,6 +864,14 @@ function Company({
       Finish in browser
     </button>
   );
+  const check = account.setupCheck;
+  const again = check?.action === 'retry';
+  const retry =
+    mind?.on && mind.use && (planRetry(mind.state) || again)
+      ? mind.id
+      : plan?.id === 'claude' && plan.on && plan.use && (planRetry(plan.state) || again)
+        ? 'claude-code'
+        : '';
   const planActs = companion ? (
     next && !mind?.pending && !plan?.signing_in && <OnMac />
   ) : mind?.setup?.url ? (
@@ -718,16 +894,35 @@ function Company({
       <button
         className="vs-co-link"
         type="button"
-        onClick={() => save({ chatgpt: { action: 'cancel' } })}
+        onClick={() => {
+          setFollow(false);
+          void save({ chatgpt: { action: 'cancel' } });
+        }}
       >
         Cancel
       </button>
       {finish(() => save({ chatgpt: { action: 'again' } }))}
     </>
   ) : plan && next === 'plan' && (waiting || plan.signing_in) ? (
-    finish(() => connect(plan.id))
+    <>
+      {plan.id === 'claude' && (
+        <button
+          className="vs-co-link"
+          type="button"
+          onClick={() => save({ sign_in_cancel: plan.id })}
+        >
+          Cancel
+        </button>
+      )}
+      {finish(() => connect(plan.id))}
+    </>
   ) : (
     <>
+      {retry && (
+        <button type="button" className="vs-act" onClick={() => save({ retry_plan: retry })}>
+          Try again
+        </button>
+      )}
       {chatgpt?.state === 'limited' && chatgpt.usage && (
         <a className="vs-co-link" target="_blank" rel="noreferrer" href={chatgpt.usage}>
           ChatGPT Usage
@@ -756,7 +951,9 @@ function Company({
         : 'Pay per use';
   const reviewRoles = review === 'key' ? roles.key : subRoles;
   const reviewTarget =
-    roles.targets[review === 'sub' ? (roles.mind.length ? 'mind' : 'plan') : (review ?? 'key')];
+    roles.targets[
+      review === 'sub' ? (active ?? (roles.mind.length ? 'mind' : 'plan')) : (review ?? 'key')
+    ];
   // The order of this subscription's sign-ins ("" this Mac's own, else an added account's id), held here while they drag
   // (the page looks every two seconds) and kept on the server when they let go, or at each key press.
   const ownListed = !!plan && !plan.removed;
@@ -820,7 +1017,6 @@ function Company({
     setFocusing(id);
     keepOrder(now);
   };
-  const [removingOwn, setRemovingOwn] = useState(false);
   const signing =
     !!next && GONE.has(account[next]?.state ?? '') && !mind?.setup?.url && !chatgpt?.pending;
   const lineOf = signing ? problem || said || ask || second : '';
@@ -851,17 +1047,31 @@ function Company({
   // (this Mac's own sign-in of a company with a subscription; none for a key alone)
   const ownLine = (mind || plan) && (
     <>
+      {paused && (
+        <div className="vs-co-line" data-route={account[paused]!.id}>
+          <span className="vs-co-what">Off for {WHICH[paused]}</span>
+          <Switch
+            label={`Use your ${name} subscription for ${WHICH[paused]}`}
+            on={false}
+            onChange={(on) => set(paused, on)}
+          />
+        </div>
+      )}
       <div
         className="vs-co-line"
-        data-route={(next === 'plan' || !mind ? plan! : mind).id}
-        data-also={both ? (next === 'plan' ? mind!.id : plan!.id) : undefined}
+        data-route={active ? account[active]!.id : (next === 'plan' || !mind ? plan! : mind).id}
+        data-also={both && !active ? (next === 'plan' ? mind!.id : plan!.id) : undefined}
       >
         <span className="vs-co-what">
           <span className="vs-name">{chatLabel}</span>
+          {active && <small className="vs-hint">On for {WHICH[active]}</small>}
           {signing && lineOf && (
             <small className={problem || said ? 'vs-warn' : 'vs-hint'}>{lineOf}</small>
           )}
           {!signing && second && <small className="vs-hint">{second}</small>}
+          {!account.advice && check?.sentence && (!check.done || !problem) && (
+            <small className={check.done ? 'vs-hint' : 'vs-warn'}>{check.sentence}</small>
+          )}
           {mind?.setup?.url && (
             <small className="vs-hint">Approve it in your browser with this code.</small>
           )}
@@ -872,11 +1082,12 @@ function Company({
             <small className="vs-hint">{ask}</small>
           )}
           {!signing && off && <small className="vs-hint">{off}</small>}
+          {plan?.on && plan.use && chatLabel === ownLabel && <Brings names={plan.brings} />}
         </span>
         <span className="vs-co-acts">{planActs}</span>
         {subOn && (!signing || chatReady) && (
           <Switch
-            label={`Use your ${name} subscription`}
+            label={`Use your ${name} subscription` + (active ? ` for ${WHICH[active]}` : '')}
             on={subUse}
             onChange={(on) => turn('sub', on)}
           />
@@ -903,6 +1114,7 @@ function Company({
           cancel={() => setRemovingOwn(false)}
           remove={async () => {
             setRemovingOwn(false);
+            onRemove();
             const listed = ownListed && !!plan?.on && !stays && !ownKept; // (Grok's Workers run on that same sign-in)
             // (the whole row goes at the press; a refusal of either puts it back. While its chat sign-in is being ended,
             // signing in again starts a new one, and Add account does not offer yet what is about to go)
@@ -1025,6 +1237,11 @@ function Company({
                         ? `Sign in to ${name} for ${WHICH[closed.act]}`
                         : `Sign in to ${name}`
               }
+              disabled={
+                !!asked &&
+                (closed.act === 'mind' || closed.act === 'plan') &&
+                asked === account[closed.act]?.id
+              }
               onClick={go}
             >
               {closed.act === 'add'
@@ -1070,7 +1287,14 @@ function Company({
                     }}
                   >
                     {id
-                      ? added && <AddedLine account={account} added={added} save={save} />
+                      ? added && (
+                          <AddedLine
+                            account={account}
+                            added={added}
+                            onRemove={onRemove}
+                            save={save}
+                          />
+                        )
                       : ownLine}
                   </Sub>
                 );
@@ -1104,7 +1328,7 @@ function Company({
                 {browser ? `Your credit at ${account.name}` : 'API key'}
               </span>
               <small className={refused || (key.on && key.state) ? 'vs-warn' : 'vs-hint'}>
-                {keyWord}
+                {key.advice || keyWord}
               </small>
             </span>
             <span className="vs-co-acts">
@@ -1287,7 +1511,8 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
     roles: connectionUses(settings, account),
   }));
   const shown = listed.filter(
-    ({ account, roles }) => picked.includes(account.id) || connected(account, roles)
+    ({ account, roles }) =>
+      picked.includes(account.id) || connected(account, roles) || firstChat(account)
   );
   // (a company whose own sign-in was removed is offered back below, not set up again from here)
   const hidden = listed
@@ -1299,7 +1524,7 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
   // back under Add account.
   const openOne = (id: string, now: boolean) => {
     setOpen(now ? id : undefined);
-    setPicked((ids) => (now ? ids.filter((x) => x === id) : ids.filter((x) => x !== id)));
+    setPicked(now ? [id] : []);
   };
   return (
     <Pane title="Accounts" id="accounts">
@@ -1308,6 +1533,16 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
           <Company
             key={account.id}
             account={account}
+            answered={
+              !!account.product &&
+              account.product === settings.last_mind?.provider &&
+              (settings.last_mind.seen ?? 0) >=
+                Math.max(
+                  settings.backup_seen ?? 0,
+                  account.failed_at ?? 0,
+                  account.setupCheck?.failed_at ?? 0
+                )
+            }
             roles={roles}
             parts={parts}
             speaks={[...settings.parts.talk.options, ...settings.parts.listen.options].some(
@@ -1315,6 +1550,7 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
             )}
             open={open === account.id}
             onOpen={(now) => openOne(account.id, now)}
+            onRemove={() => setPicked([])}
             save={save}
           />
         ))}
@@ -1447,7 +1683,8 @@ export function System({ settings, save }: { settings: Settings; save: Save; sav
                     Save a report
                   </button>
                   <span className="vs-sub">
-                    What failed, and when you talked in the last two days. No words, no names.
+                    Includes app and extension names and two days of activity times. Your words stay
+                    out.
                   </span>
                 </div>
               )}

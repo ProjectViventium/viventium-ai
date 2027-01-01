@@ -315,7 +315,7 @@ def ahead(when: dt.datetime, repeat: str = "", zone: str = "", now: dt.datetime 
 
 
 def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str = "", words: str = "",
-        work: bool | None = None) -> dict:
+        work: bool | None = None, asked_under: str = "", path: str = "") -> dict:
     """A moment to keep. A one-off keeps its instant (the offset it was set with); a repeating one is a wall-clock
     time, where this Mac is or in `zone`. to: the channel it was asked for (one of TAKERS), when it names one.
     words: what the person is told when no mind can word it then (`what` may be a note to herself). work: whether
@@ -331,10 +331,25 @@ def add(when: dt.datetime, what: str, repeat: str = "", zone: str = "", to: str 
             "set": dt.datetime.now().isoformat(timespec="seconds"),
             **({"zone": zone} if zone else {}), **({"to": to} if to in TAKERS else {}),
             **({"words": words.strip()} if words.strip() else {}), **({} if work is None else {"work": work})}
+    if path:
+        item["path"] = path
+        if path not in what:  # Earlier builds read only the instruction.
+            item["what"] = f"{what}\n{path}"
+    if asked_under and asks_work(item):
+        item["asked_under"] = asked_under
     with _locked() as items:
         items.append(item)
     _tell_clock("push", item)
     return item
+
+
+def renew(schedule_id: str, asked_under: str) -> None:
+    """Saving a repeat again keeps its next time, words and history under the same id."""
+    with _locked() as items:
+        for item in items:
+            if item["id"] == schedule_id and item["repeat"] and asks_work(item):
+                item["asked_under"] = asked_under
+                return
 
 
 def cancel(schedule_id: str) -> bool:
@@ -383,6 +398,7 @@ def upcoming(routines: bool = False) -> list[dict]:
             continue
         at = _at(item)
         shown = dict(item, at=stamp(at, item.get("zone", "")))
+        shown.pop("asked_under", None)
         if not item["repeat"]:
             shown["when"] = local(at).isoformat(timespec="seconds")
         out.append(shown)

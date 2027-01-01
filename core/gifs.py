@@ -124,7 +124,7 @@ class Replies(Toolset):
     async def search_gifs(self, context: RunContext, queries: list[str]) -> str:
         """Search GifSnap for up to three general phrases, nothing private, and preview the numbered GIFs together."""
         speech = context.speech_handle
-        preview = None
+        preview, posters = None, []
         async with httpx.AsyncClient(trust_env=False) as client:
             pages = await asyncio.gather(*(read(client, SEARCH, 128_000, q.strip()) for q in queries[:3] if q.strip()),
                                          return_exceptions=True)
@@ -137,7 +137,9 @@ class Replies(Toolset):
                                                  for row in rows.values()), return_exceptions=True)
                 preview = await asyncio.to_thread(sheet, rows, posters)
         if not rows or not enabled():
-            raise ToolError("No GIFs found." if pages and all(p == [] for p in pages) else UNAVAILABLE)
+            # (results of which none may be shown are nothing found: only no answer is an outage)
+            answered = enabled() and all(isinstance(p, list) for p in pages) and not any(isinstance(p, Exception) for p in posters)
+            raise ToolError("No GIFs found." if answered else UNAVAILABLE)
         speech.__dict__.setdefault("_gif_choices", {}).update(rows)
         if preview:
             speech.__dict__.setdefault("_gif_sheets", []).append(preview)

@@ -42,6 +42,12 @@
 .vs .vs-toast {
   top: calc(var(--vx-bar, 0px) + 12px);
 }
+@media (max-width: 910px) {
+  /* The bar has two rows here: "Saved" stands in the free middle of the upper one. Under the bar it covered a name. */
+  html:not([data-viv-phone]) .vs .vs-toast:not([data-tone='warn'], [data-tone='busy']) {
+    top: 8px;
+  }
+}
 .vs-desktop .vs-top {
   position: relative;
   isolation: isolate;

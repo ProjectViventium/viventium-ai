@@ -53,10 +53,14 @@ struct Shell: UIViewRepresentable {
           try {
             const face = localStorage.getItem(key) || '';
             const size = localStorage.getItem('viventium.conversation.size') || '';
-            window.webkit.messageHandlers.vivPair.postMessage({face, size});
+            const palette = localStorage.getItem('viventium.palette') || '';
+            window.webkit.messageHandlers.vivPair.postMessage({face, size, palette});
           } catch {}
         };
-        window.addEventListener('storage', e => { if (e.key === key) save(); });
+        // Settings writes in another view. A Mac change paints in this one.
+        // Keep the confirmed value in storage, never a preview on the page.
+        window.addEventListener('storage', e => { if (e.key === key || e.key === 'viventium.palette') save(); });
+        if (root) new MutationObserver(save).observe(root, {attributeFilter: ['data-palette']});
         window.addEventListener('viv:soul-body', save);
         window.addEventListener('pagehide', save);
         document.addEventListener('change', e => {
@@ -224,6 +228,9 @@ struct Shell: UIViewRepresentable {
     static func prepareConversation(_ content: WKUserContentController, paired: Paired) {
         let muted = paired.chatMuted, appearance = paired.appearance
         content.removeAllUserScripts()
+        if let test = TestVoice.page {
+            content.addUserScript(WKUserScript(source: test, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
         // next-themes reads this before first paint. Import an existing choice
         // on upgrade instead of resetting someone's preferred appearance.
         let theme = """
@@ -237,6 +244,8 @@ struct Shell: UIViewRepresentable {
             const body = '\(paired.face?.rawValue ?? "")', scale = '\(paired.scale?.rawValue ?? "")';
             if (body) localStorage.setItem('viventium.soul.body', body);
             if (scale) localStorage.setItem('viventium.conversation.size', scale);
+            const palette = '\(paired.palette?.rawValue ?? "")';
+            if (palette) localStorage.setItem('viventium.palette', palette);
             const theme = '\(appearance?.rawValue ?? "")';
             if (theme) localStorage.setItem('theme', theme);
             else window.webkit.messageHandlers.vivPair.postMessage('theme:' + (localStorage.getItem('theme') || 'system'));
@@ -327,6 +336,7 @@ struct Shell: UIViewRepresentable {
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivCall")
         setup.userContentController.add(WeakHandler(context.coordinator), name: "vivPainted")
         setup.userContentController.addScriptMessageHandler(WeakHandler(context.coordinator), contentWorld: .page, name: "vivPair")
+        setup.userContentController.addScriptMessageHandler(WeakHandler(context.coordinator), contentWorld: .page, name: "vivNoteInput")
         setup.userContentController.add(WeakHandler(context.coordinator), contentWorld: .defaultClient, name: "vivMail")
         paired.stays = paired.alternateHost == nil
             || PeerRoute.atOnce(origin: origin, scanned: paired.scanned, root: paired.root)
@@ -349,8 +359,10 @@ struct Shell: UIViewRepresentable {
                 for document in [last.html, last.before].compactMap({ $0 }) {
                     guard let web, let shell, waiting.round == round, let answer = last.answer(to: url, with: document) else { break }
                     (shell.missing, shell.committed) = (false, false)
+                    if web.url != nil { Self.prepareConversation(web.configuration.userContentController, paired: waiting) }
                     shell.shown = document
                     web.loadSimulatedRequest(first, response: answer, responseData: document)
+                    await Self.whileActive(ticks: 60) { waiting.round == round && !shell.committed }  // (a busy iPhone starts it late)
                     await Self.whileActive(ticks: 40 + Int((TestVoice.pageHeld ?? 0) * 10)) {
                         waiting.round == round && waiting.reaching && !shell.missing
                     }
@@ -405,6 +417,18 @@ struct Shell: UIViewRepresentable {
       let wrap, ready;
       \(keepForMove)
       window.addEventListener('viv:wake', keepWords);
+      // A foreground termination need not pass through scenePhase.inactive. Let the
+      // page keep its own draft after the input settles, once per frame at most.
+      let saving = false;
+      window.addEventListener('input', e => {
+        if (window.vivSavesInput || saving || e.isComposing || !e.target.matches?.('.vx-composer textarea')) return;
+        saving = true;
+        requestAnimationFrame(() => {
+          saving = false;
+          if (window.vivKeeps && window.vivHolds && e.target.isConnected && e.target.value)
+            window.dispatchEvent(new Event('viv:keep', { cancelable: true }));
+        });
+      });
       const sync = () => {
         if (!wrap?.isConnected) wrap = document.querySelector('.vx-compose-wrap');
         const next = location.pathname === '/' && !!wrap &&
@@ -498,6 +522,7 @@ struct Shell: UIViewRepresentable {
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivCall")
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivPainted")
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivPair", contentWorld: .page)
+        web.configuration.userContentController.removeScriptMessageHandler(forName: "vivNoteInput", contentWorld: .page)
         web.configuration.userContentController.removeScriptMessageHandler(forName: "vivMail", contentWorld: .defaultClient)
         web.stopLoading()
     }
@@ -725,7 +750,6 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
     func applySoulScale(_ choice: Paired.Scale) {
         guard current, paired.scale == choice, let web = main, let url = web.url,
               url.path.isEmpty || url.path == "/", Address.origin(url.absoluteString) == paired.current else { return }
-        Shell.prepareConversation(web.configuration.userContentController, paired: paired)
         let script = """
         if (location.pathname !== '/') return;
         try { localStorage.setItem('viventium.conversation.size', size); } catch {}
@@ -747,7 +771,6 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         if paired.takeSettings() { settings = true }
         if paired.soundChanged {
             paired.soundChanged = false
-            Shell.prepareConversation(web.configuration.userContentController, paired: paired)
             let apply = """
             window.vivChatMuted = muted;
             if (window.vivSetChatMuted) { window.vivSetChatMuted(muted); return; }
@@ -810,7 +833,6 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
               let web = main, let url = web.url, url.path.isEmpty || url.path == "/",
               Address.origin(url.absoluteString) == paired.current else { return }
         applied = choice
-        Shell.prepareConversation(web.configuration.userContentController, paired: paired)
         let script = """
         if (location.pathname !== '/') return;
         try { localStorage.setItem('theme', choice); } catch {}
@@ -911,7 +933,10 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
                 guard (try? rests.get()) as? Bool == true else { return over() }
                 // (the words in its box were kept meanwhile: taken once more, as it stands with them)
                 let now = LastLook.holds(look) ? look : self.resting ? LastLook.take(window, dark: self.paired.dark) : nil
-                if let now { LastLook.keep(now, done: over) } else { over() }
+                if let now {
+                    self.paired.pictureHasEmptyBox = self.paired.unsent == "[]"
+                    LastLook.keep(now, done: over)
+                } else { over() }
             }
         }
         let typing = { @MainActor in web.keyboardLayoutGuide.layoutFrame.height > web.safeAreaInsets.bottom + 1 }
@@ -1040,6 +1065,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     private var enrolling = false
     private var keeping: Task<Void, Never>?
+    private var newer = false  // (the Mac gives a newer page than the one shown)
 
     /// The Mac was seen at home again: the page's own streams look for it there now, not at their next turn.
     func lookAgain() { nearby?.lookAgain() }
@@ -1124,13 +1150,14 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         paired.keepPage {
             let new = Data(html.utf8)
             // (a newer page's own later files are here only once it has stood here: until then the one that did is kept too)
-            if $0.html != new, !$0.html.isEmpty, $0.before == nil { $0.before = $0.html }
+            if $0.html != new, !$0.html.isEmpty { (newer, $0.before) = (true, $0.before ?? $0.html) }
             $0.html = new
             if let settings = told["settings"], !settings.isEmpty { $0.settings = Data(settings.utf8) }
             for name in KeptPage.names { if let value = told[name], !value.isEmpty { $0.headers[name] = value } }
         }
-        guard paired.fromKept, nearby != nil, let ways, let now = told[KeptPage.names[0]], !now.isEmpty, now != ways,
-              !paired.calling else { return true }
+        // (the Mac was updated: its new page now, not at the next opening; or it names other ways)
+        let named = told[KeptPage.names[0]] ?? "", moved = paired.fromKept && nearby != nil && ways != nil && !named.isEmpty && named != ways
+        guard newer || moved, !paired.calling else { return true }
         let drafting = await drafting()
         guard current, main === web, web.url == page, paired.current == mac, !paired.calling else { return true }
         if drafting || exporting != nil { return false }  // (never under words or files of theirs: asked again)
@@ -1145,7 +1172,8 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         let look = """
         \(Shell.keepForMove)
         const box = document.querySelector('.vx-composer textarea');
-        const held = () => !!(window.vivCallActive || (window.vivHolds ?? (window.vivDraft || box?.value)));
+        const held = () => !!(window.vivCallActive || (!moving && box && document.activeElement === box && box.value)
+            || (window.vivHolds ?? (window.vivDraft || box?.value)));
         if (!moving || !held() || !box || document.hidden) return held();
         const text = box.value;
         if (!keepWords()) return true;
@@ -1309,6 +1337,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     func webViewWebContentProcessDidTerminate(_ web: WKWebView) {
         if current, web === main {
+            endNote()
             glazeVoices([])
             endExport(cancel: true)
             call.words.page(away: true)
@@ -1386,6 +1415,10 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             paired.enteringChat(from: source, to: url)
         }
         if ["about", "blob", "data"].contains(url.scheme ?? "") || onHisMac(url) {
+            if current, web === main, action.targetFrame?.isMainFrame == true,
+               !action.shouldPerformDownload, onHisMac(url), web.url != nil {
+                Shell.prepareConversation(web.configuration.userContentController, paired: paired)
+            }
             return decisionHandler(action.shouldPerformDownload ? .download : .allow)
         }
         // Only a web link the user tapped can open in Safari. Ignore scripts and other schemes.
@@ -1439,17 +1472,103 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         decisionHandler(attachment || !response.canShowMIMEType ? .download : .allow)
     }
 
-    // Only a note uses WebKit capture. A call always has its own native audio session.
+    private let input = NoteInput()
+
+    // A note only belongs to the paired conversation. Never lend its microphone to
+    // a frame, a settings sheet, a replaced page or a pending call.
+    fileprivate func noteInput(_ message: WKScriptMessage, _ reply: @escaping NoteInput.Answer) {
+        let frame = message.frameInfo
+        guard current, let web = main, message.webView === web, frame.webView === web, frame.isMainFrame,
+              let mac = paired.current, frame.securityOrigin.protocol == "https",
+              frame.securityOrigin.host == mac.host,
+              (frame.securityOrigin.port == 0 ? 443 : frame.securityOrigin.port) == (mac.port ?? 443),
+              let url = web.url, Address.origin(url.absoluteString) == mac, url.path.isEmpty || url.path == "/",
+              let pair = message.body as? [String], pair.count == 2 else { return reply(false, nil) }
+        let id = pair[0], ask = pair[1]
+        if ask == "permission" || ask == "videoPermission" {
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized:
+                let camera = ask == "videoPermission" && AVCaptureDevice.authorizationStatus(for: .video) == .authorized
+                return reply(camera ? "camera" : "granted", nil)
+            case .notDetermined: return reply("prompt", nil)
+            default: return reply("denied", nil)
+            }
+        }
+        guard !id.isEmpty else { return reply(false, nil) }
+        if ask == "stop" {
+            if pendingNote == id { pendingNote = nil }
+            return reply(input.finish(id), nil)
+        }
+        if ask == "read", input.id == id { return input.read(reply) }
+        let video = ask == "video"
+        guard ask == "start" || video, input.id == nil, pendingNote == nil else { return reply(false, nil) }
+        pendingNote = id
+        let round = noteGeneration
+        Task { [self] in
+            defer { if pendingNote == id { pendingNote = nil } }
+            guard await requestedNote(web, mac, round, video ? "video" : "voice") == id,
+                  pendingNote == id, input.id == nil, web.microphoneCaptureState == .none, web.cameraCaptureState == .none
+            else { return reply(false, nil) }
+            switch AVCaptureDevice.authorizationStatus(for: .audio) {
+            case .authorized:
+                let started = await input.start(id) {
+                    self.pendingNote == id && self.current && self.call.rests && !self.paired.calling &&
+                    !self.settings && web.window?.windowScene?.activationState == .foregroundActive
+                }
+                if started { videoNote = video ? id : nil }
+                reply(started, nil)
+            case .notDetermined: reply("ask", nil)
+            default: reply("denied", nil)
+            }
+        }
+    }
+
+    // A call always has its own native audio session.
     private var noteGeneration = 0
+    private var pendingNote: String?
+    private func requestedNote(_ web: WKWebView, _ mac: URL, _ generation: Int, _ kind: String) async -> String? {
+        let read = """
+        !document.hidden && location.pathname === '/' && document.documentElement.dataset.vivNote === '\(kind)'
+            && document.documentElement.dataset.vivNoteId
+        """
+        guard let id = try? await web.evaluateJavaScript(read) as? String, !id.isEmpty,
+              current, web === main, generation == noteGeneration, paired.current == mac,
+              paired.root != nil || paired.scanned != nil,
+              let url = web.url, Address.origin(url.absoluteString) == mac, url.path.isEmpty || url.path == "/",
+              web.window?.windowScene?.activationState == .foregroundActive, web.window?.isKeyWindow == true,
+              web.window?.rootViewController?.presentedViewController == nil, !settings,
+              // A paired composer can record into its local outbox while the room reconnects.
+              stood, !paired.pendingScan, !paired.needsPair, !paired.reaching, paired.problem == nil,
+              !paired.calling, call.rests else { return nil }
+        return id
+    }
+
+    private var idleBeforeNote: Bool?
+    private func recording(_ active: Bool) {
+        let app = UIApplication.shared
+        if active {
+            guard idleBeforeNote == nil, !paired.calling, call.rests, !settings,
+                  input.id != nil || main?.microphoneCaptureState == .active else { return }
+            idleBeforeNote = app.isIdleTimerDisabled
+            app.isIdleTimerDisabled = true
+        } else if let idleBeforeNote {
+            app.isIdleTimerDisabled = idleBeforeNote
+            self.idleBeforeNote = nil
+        }
+    }
+
     private var videoNote: String?
     func pauseActiveNote() {
         // Control Center can leave the scene visible. A permission sheet can do
         // that too, before there is any recording to interrupt.
-        guard let web = main, web.microphoneCaptureState != .none || web.cameraCaptureState != .none else { return }
+        guard let web = main, input.id != nil || web.microphoneCaptureState != .none || web.cameraCaptureState != .none else { return }
         endNote(preserve: true)
     }
     func endNote(preserve: Bool = false) {
+        recording(false)
         noteGeneration += 1
+        pendingNote = nil
+        input.stop(preserve: preserve)
         videoNote = nil
         guard let web = main else { return }
         // Queue the recorder's final write first. Never wait for JavaScript to stop the sensors.
@@ -1469,17 +1588,12 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
         let generation = noteGeneration
         let kind = type == .microphone ? "voice" : "video"
         func requested() async -> String? {
-            let read = """
-            !document.hidden && location.pathname === '/' && document.documentElement.dataset.vivNote === '\(kind)'
-                && document.documentElement.dataset.vivNoteId
-            """
-            guard let id = try? await web.evaluateJavaScript(read) as? String, !id.isEmpty,
-                  current, web === main, generation == noteGeneration, paired.current == mac,
-                  paired.root != nil || paired.scanned != nil,
-                  let url = web.url, Address.origin(url.absoluteString) == mac, url.path.isEmpty || url.path == "/",
-                  web.window?.windowScene?.activationState == .foregroundActive, web.window?.isKeyWindow == true,
-                  web.window?.rootViewController?.presentedViewController == nil, !settings,
-                  paired.chatReady, !paired.reaching, paired.problem == nil, !paired.calling, call.rests else { return nil }
+            guard let id = await requestedNote(web, mac, generation, kind) else { return nil }
+            if let active = input.id {
+                guard switching, id == active, id == videoNote, web.microphoneCaptureState == .none,
+                      web.cameraCaptureState != .muted else { return nil }
+                return id
+            }
             if switching {
                 // Only replace the lens of this take. WebKit can release the old camera first.
                 guard id == videoNote, web.microphoneCaptureState == .active,
@@ -1488,14 +1602,16 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
             } else if web.cameraCaptureState != .none || web.microphoneCaptureState != .none { return nil }
             return id
         }
+        if !switching { await NoteInput.restoring?.value }
         guard let id = await requested() else { return .deny }
-        if switching { return .grant }
-        for device in type == .microphone ? [AVMediaType.audio] : [.audio, .video] {
+        if switching && input.id == nil { return .grant }
+        let devices: [AVMediaType] = switching ? [.video] : type == .microphone ? [.audio] : [.audio, .video]
+        for device in devices {
             if AVCaptureDevice.authorizationStatus(for: device) == .authorized { continue }
             guard AVCaptureDevice.authorizationStatus(for: device) == .notDetermined,
                   await AVCaptureDevice.requestAccess(for: device), await requested() == id else { return .deny }
         }
-        videoNote = type == .cameraAndMicrophone ? id : nil
+        videoNote = type == .microphone ? nil : id
         return .grant
     }
 
@@ -1694,9 +1810,49 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
 
     // -- The page hands its call over --
 
+    /// The page lost the room while the call goes on. Under the call's mark it leaves its own recovery alone (lib/native-call.ts,
+    /// components/app/app.tsx): after more than a few seconds it would say "Reconnecting" for the rest of the call, and a
+    /// line typed meanwhile would wait. So the mark is taken off it until it is back: it says what is so, goes on trying,
+    /// and gets the place it had.
+    private func pageApart() {
+        call.words.page(away: true)
+        guard apart == nil, !alone else { return }
+        apart = Task { [weak self] in
+            repeat {
+                try? await Task.sleep(for: .seconds(1))  // (a short break mends itself, and nothing is lost)
+                guard let self, current, call.words.away, call.phase == .on || call.phase == .joining else { break }
+                guard call.phase == .on else { continue }
+                alone = true
+                mark(false, stays: true)
+            } while self?.alone == false
+            self?.apart = nil
+        }
+    }
+
+    private func pageBack() {
+        call.words.page(away: false)
+        guard alone else { return }
+        alone = false
+        mark(call.phase == .on, stays: paired.stays)
+    }
+
+    private var apart: Task<Void, Never>?
+    private var alone = false
+
+    private func mark(_ active: Bool, stays: Bool) {
+        main?.callAsyncJavaScript("window.vivStays = stays; window.vivCallActive = active; window.dispatchEvent(new CustomEvent('vivCallActive', { detail: active }));",
+                                  arguments: ["active": active, "stays": stays], in: nil, in: .page, completionHandler: nil)
+    }
+
     private func callActive(_ active: Bool) {
         guard current else { return }
-        main?.callAsyncJavaScript("document.documentElement.toggleAttribute('data-viv-active', active); window.vivCallActive = active; window.dispatchEvent(new CustomEvent('vivCallActive', { detail: active }));",
+        // The level meter stops while locked. The call keeps the microphone until End.
+        main?.callAsyncJavaScript("""
+            document.documentElement.toggleAttribute('data-viv-phone-call', active);
+            document.documentElement.toggleAttribute('data-viv-active', active);
+            window.vivCallActive = active;
+            window.dispatchEvent(new CustomEvent('vivCallActive', { detail: active }));
+            """,
                                   arguments: ["active": active], in: nil, in: .page, completionHandler: nil)
     }
 
@@ -1770,18 +1926,18 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
                         keptForScan = saved
                         reply(saved)
                     }
-                    return Shell.prepareConversation(controller, paired: paired)
+                    return
                 }
-                let face = pick["face"].flatMap(Paired.Face.init)
+                let face = pick["face"].flatMap(Paired.Choice.init)
                 let size = pick["size"].flatMap(Paired.Scale.init)
-                if paired.remember(face: face, scale: size) {
-                    Shell.prepareConversation(controller, paired: paired)
-                }
+                let palette = pick["palette"].flatMap(Paired.Choice.init)
+                paired.remember(face: face, scale: size, palette: palette)
             } else if page.path == "/pair", let event = message.body as? String {
                 if event == "retry" { paired.unreachable("connection lost") }
                 if event == "scan" { paired.startScan() }
             } else if page.path == "/" || page.path.isEmpty, let event = message.body as? String {
                 if event == "photoOpen" || event == "photoClosed" { paired.photoOpen = event == "photoOpen" }
+                if event == "noteRecording" || event == "noteEnded" { return recording(event == "noteRecording") }
                 if event == "keptForScan" { return reply(keptForScan) }
                 if let touch = Touch(rawValue: event) { return feedback(touch) }
                 if event.hasPrefix("theme:"), let value = PhoneAppearance(rawValue: String(event.dropFirst(6))) {
@@ -1793,7 +1949,6 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
                 }
                 if event == "muteChat" || event == "unmuteChat" {
                     paired.chatMuted = event == "muteChat"
-                    Shell.prepareConversation(controller, paired: paired)
                 }
                 if event == "missing", committed { missing = true }
                 if event == "noBar" { paired.bar = nil }
@@ -1818,11 +1973,11 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
                     if let choice = paired.appearance { applyAppearance(choice) }
                 }
                 if event.hasPrefix("tap:") { paired.pageKeeps(event.dropFirst(4)) }
-                if event == "apart" { call.words.page(away: true) }
+                if event == "apart" { pageApart() }
                 if event == "unpaired" { paired.needsPair = true }
                 if event == "joined" {
                     deferredLoss = false
-                    call.words.page(away: false)
+                    pageBack()
                     checkNumber += 1
                     paired.joined()
                     Task { [weak self] in await self?.refreshCompanion() }
@@ -1860,6 +2015,7 @@ final class ShellCoordinator: NSObject, WKNavigationDelegate, WKUIDelegate, WKDo
                 // A background web process can vanish while CallKit still owns the ICE connection.
                 self?.callUsesRoute = false
                 if self?.closed != false { nearby?.stop() }
+                self?.pageBack()
                 paired.releasePage()
                 self?.callActive(false)  // A replacement page joins on its own.
             })
@@ -1879,6 +2035,10 @@ final class WeakHandler: NSObject, WKScriptMessageHandler, WKScriptMessageHandle
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage,
                                replyHandler: @escaping @MainActor @Sendable (Any?, String?) -> Void) {
+        if message.name == "vivNoteInput" {
+            guard let target else { return replyHandler(false, nil) }
+            return target.noteInput(message, replyHandler)
+        }
         var saved: Task<Bool, Never>?
         target?.userContentController(controller, didReceive: message) { saved = $0 }
         guard let saved else { return replyHandler(false, nil) }

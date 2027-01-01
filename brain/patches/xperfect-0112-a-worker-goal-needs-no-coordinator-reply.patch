@@ -1,0 +1,56 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -673,7 +673,7 @@
+         }
+         policy_service.admission_snapshot(worker)
+
+-    def create(self, tenant: str, owner: str, config: CoordinatorConfig) -> dict:
++    def create(self, tenant: str, owner: str, config: CoordinatorConfig, worker_goal: Goal | None = None) -> dict:
+         if not tenant or not owner:
+             raise CoordinatorScopeError("Authenticated owner required")
+         if len({route.id for route in config.routes}) != len(config.routes):
+@@ -683,6 +683,9 @@
+         model = self.provider._model(config.model, tenant_id=tenant, owner_id=owner)
+         if config.effort not in model.effort_choices:
+             raise CoordinatorConflict("Unsupported exact model effort")
++        if worker_goal is not None:
++            _refuse_retired_plan(config)
++            config = config.model_copy(update={"wake_on_results": False})
+         identity = f"coordinator-{uuid.uuid4().hex}"
+         created_project_id = ""
+         if not config.scope.project_id:
+@@ -743,6 +746,13 @@
+                     now(),
+                 ),
+             )
++            if worker_goal is not None:
++                # The caller reads the run. Save its source already stopped so even recovery cannot start a turn.
++                conn.execute(
++                    "INSERT INTO coordinator_turns(conversation_id,turn_id,message,blocker,created_at) "
++                    "VALUES(?,?,?,'cancelled',?)", (identity, worker_goal.id, worker_goal.id, now()),
++                )
++                self._accept_goals(conn, identity, worker_goal.id, [worker_goal], config.max_goals)
+             for worker_id in config.owned_worker_ids:
+                 conn.execute("INSERT INTO coordinator_owned_workers (worker_id,conversation_id) VALUES(?,?)", (worker_id, identity))
+         return self.snapshot(tenant, owner, identity)
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+@@ -25,6 +25,7 @@
+
+
+ class ConversationCreateInput(StrictModel):
++    worker_goal: Goal | None = None
+     scope: CoordinatorScope | None = None
+     account_id: str = Field(default="", max_length=512)
+     model_id: str = Field(default="", max_length=1024)
+@@ -200,7 +201,7 @@
+                 "scope": selected.scope.model_copy(update=scope_update),
+             })
+         selected = selected.model_copy(update={"owned_worker_ids": payload.owned_worker_ids if payload else []})
+-        return invoke(coordinator.create, tenant, owner, selected)
++        return invoke(coordinator.create, tenant, owner, selected, payload.worker_goal if payload else None)
+
+     @router.get("/readiness")
+     def readiness(request: Request):

@@ -426,16 +426,21 @@ async def follow(tell, room: str, opened: float, every: float = 1.0, presence=No
         return (_stamp("settings.json"), _stamp(accounts.FILE),
                 _stamp("feelings/feelings.json") if watching else None)
 
-    def found():  # (each account that did not answer, how and when; an ordinary reply writes there too and moves none of it)
-        return {key: (row["state"], row.get("seen")) for key, row in accounts.states().items()
-                if isinstance(row, dict) and row.get("state")}
+    def found():
+        known = accounts.states()
+        ill = {key: (row["state"], row.get("seen")) for key, row in known.items()
+               if isinstance(row, dict) and row.get("state")}
+        # A different plan can answer without changing the refusal. Another reply from it moves nothing.
+        last = known.get("mind_last") or {}
+        who = last.get("provider") if isinstance(last, dict) else None
+        return ill, who if f"{who} plan" in accounts.PLAN_NAMES.values() else None
 
     before = asks(await asyncio.to_thread(state.setting_all))
     watching = presence is not None and before["presence"] == "soulface"
     if presence:
         presence(watching)
     last, kept, felt = await asyncio.to_thread(stamps)
-    ill = await asyncio.to_thread(found)
+    ill, plan = await asyncio.to_thread(found)
     fades = time.monotonic() + 60  # (her levels come back to rest by themselves, with no write: told each minute too)
     while True:
         if ask := await asyncio.to_thread(claim, room, opened):
@@ -443,8 +448,11 @@ async def follow(tell, room: str, opened: float, every: float = 1.0, presence=No
         stamp, account, current = await asyncio.to_thread(stamps)
         told = {}
         if account != kept:
-            kept, was, ill = account, ill, await asyncio.to_thread(found)
-            if ill != was:
+            kept, was, previous = account, ill, plan
+            ill, plan = await asyncio.to_thread(found)
+            if plan != previous:
+                told["answered"] = True
+            if ill != was or plan != previous:
                 told["accounts"] = True
         if stamp != last:
             last = stamp

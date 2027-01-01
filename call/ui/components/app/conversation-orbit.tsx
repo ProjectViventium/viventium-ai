@@ -15,7 +15,17 @@ import {
 import { createPortal } from 'react-dom';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
-import { ChevronDown, ChevronLeft, ChevronRight, Orbit, Scaling } from 'lucide-react';
+import {
+  AppWindow,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  Globe,
+  Monitor,
+  MousePointerClick,
+  Orbit,
+  Scaling,
+} from 'lucide-react';
 import { useSessionContext } from '@livekit/components-react';
 import { save } from '@/app/settings/lib/api';
 import { watchWork } from '@/hooks/use-soul-work';
@@ -66,13 +76,32 @@ const empty = {
   Active: 'Nothing in flight',
 };
 
+const privacy = 'x-apple.systempreferences:com.apple.preference.security?Privacy_';
+const access = {
+  accessibility: [MousePointerClick, 'Accessibility', privacy + 'Accessibility'],
+  screen: [Monitor, 'Screen Recording', privacy + 'ScreenCapture'],
+  browser: [Globe, 'Add extension', 'https://chromewebstore.google.com/detail/'],
+  desktop: [AppWindow, 'Get the app', 'https://chatgpt.com/download/'],
+} as const;
+
 type Card = {
   id: string;
   label?: string;
   title: string;
   detail?: string;
   at?: number;
-  source?: 'memory' | 'scheduling' | 'active';
+  harness?: 'claude-code' | 'codex-cli';
+  source?:
+    | keyof typeof access
+    | 'accounts-claude-code'
+    | 'accounts-grok-build'
+    | 'accounts-codex-cli'
+    | 'memory'
+    | 'scheduling'
+    | 'active'
+    | 'accounts'
+    | 'workers'
+    | 'connect';
 };
 
 // No background timer. Refresh an open place on a change of work or return to the app.
@@ -227,17 +256,67 @@ function FaceTap({
   );
 }
 
-function Destinations({ report, options }: { report: Report; options: () => void }) {
-  const [open, setOpen] = useState<Topic>();
+function Destinations({
+  report,
+  options,
+  compact,
+}: {
+  report: Report;
+  options: () => void;
+  compact: boolean;
+}) {
+  const [selected, setOpen] = useState<Topic>();
   const [item, select] = useState<string>();
-  const items = useItems(open, open === 'Life' ? 0 : (report?.workload ?? 0));
-  const detail = items?.find((entry) => entry.id === item);
+  // The saved Work item survives a missed cue, a reconnect or a closed panel.
+  const items = useItems(
+    selected ?? (onThisMac() ? 'Work' : undefined),
+    selected === 'Life' ? 0 : (report?.workload ?? 0)
+  );
+  const [dismissed, dismiss] = useState<string[]>([]);
+  function request(entry: Card) {
+    return 'viv.access.' + entry.id + '.' + entry.source;
+  }
+  const pending =
+    !selected &&
+    items?.find((entry) => {
+      if (!entry.harness || dismissed.includes(request(entry))) return false;
+      try {
+        return !sessionStorage.getItem(request(entry));
+      } catch {
+        return true;
+      }
+    });
+  const open = selected ?? (pending ? 'Work' : undefined);
+  const detail = pending || items?.find((entry) => entry.id === item);
   const panel = useId();
   const backButton = useRef<HTMLButtonElement>(null);
   const current = useRef<HTMLButtonElement | null>(null);
   const active = useRef<HTMLButtonElement>(null);
-  const source = { memory: topics.Life[1], scheduling: topics.Life[0], active: topics.Active[0] };
-  const [name, href] = source[detail?.source ?? 'active'];
+  const source = {
+    memory: topics.Life[1],
+    scheduling: topics.Life[0],
+    active: topics.Active[0],
+    accounts: ['Accounts', '/settings#account-openai'],
+    'accounts-claude-code': ['Accounts', '/settings#account-anthropic'],
+    'accounts-codex-cli': ['Accounts', '/settings#account-openai'],
+    'accounts-grok-build': ['Accounts', '/settings#account-xai'],
+    workers: topics.Work[0],
+    connect: ['Accounts', '/settings#accounts'],
+  };
+  const key = detail?.source;
+  const step = key && Object.hasOwn(access, key) ? access[key as keyof typeof access] : undefined;
+  const [name, href] = source[key as keyof typeof source] ?? source.active;
+  const isClaude = detail?.harness === 'claude-code';
+  const target =
+    key === 'browser'
+      ? step?.[2] +
+        (isClaude
+          ? 'claude/fcoeoabgfenejglbffodgkkbkcdhcgfn'
+          : 'chatgpt/hehggadaopoacecdllhhajmbjkdcmajg')
+      : key === 'desktop' && isClaude
+        ? 'https://claude.ai/download'
+        : step?.[2];
+  const Picture = step?.[0];
   function inspect(entry: Card) {
     if (entry.source === 'active') {
       current.current = active.current;
@@ -246,18 +325,48 @@ function Destinations({ report, options }: { report: Report; options: () => void
     } else select(entry.id);
   }
   function go(topic?: Topic) {
+    if (detail?.harness) {
+      const key = request(detail);
+      dismiss((previous) => [...previous, key]);
+      try {
+        sessionStorage.setItem(key, '1');
+      } catch {
+        /* Keep this window's choice. */
+      }
+    }
     select(undefined);
     setOpen(topic);
   }
   function back() {
-    if (detail) select(undefined);
+    if (detail && !pending) select(undefined);
     else go();
-    current.current?.focus();
+    if (!pending) current.current?.focus();
   }
-  useEffect(() => backButton.current?.focus({ preventScroll: true }), [item]);
+  useEffect(() => {
+    if (item) backButton.current?.focus({ preventScroll: true });
+  }, [item, detail]);
+  // If the stage shrinks past the shortcuts, a hidden panel must not own the selection.
+  const shortcuts = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const node = shortcuts.current;
+    if (!selected || !node) return;
+    function closeHidden() {
+      if (!node?.getClientRects().length) {
+        select(undefined);
+        setOpen(undefined);
+      }
+    }
+    const observer = new ResizeObserver(closeHidden);
+    observer.observe(node);
+    closeHidden();
+    return () => observer.disconnect();
+  }, [selected]);
+  const owed = items?.some((entry) => entry.harness);
+  if (compact && !open && !owed) return null;
   return (
     <nav
       className="vx-orbit"
+      data-access={!!step}
       aria-label="Explore Viventium AI"
       onKeyDown={(event) => {
         if (open && event.key === 'Escape') {
@@ -266,7 +375,7 @@ function Destinations({ report, options }: { report: Report; options: () => void
         }
       }}
     >
-      {report && (
+      {report && !compact && (
         <FaceTap
           className="vx-soul-touch"
           aria-label={
@@ -286,30 +395,40 @@ function Destinations({ report, options }: { report: Report; options: () => void
           }}
         />
       )}
-      {(Object.keys(topics) as Topic[]).map((topic) => (
-        <button
-          type="button"
-          key={topic}
-          data-topic={topic}
-          ref={topic === 'Active' ? active : undefined}
-          aria-describedby={panel + topic}
-          aria-expanded={open === topic}
-          aria-controls={open === topic ? panel : undefined}
-          onClick={(event) => {
-            current.current = event.currentTarget;
-            go(open === topic ? undefined : topic);
-          }}
-        >
-          <i aria-hidden />
-          {shown(topic)}
-          <span className="vx-dot-hint" id={panel + topic} aria-hidden>
-            {hint[topic]}
-          </span>
-          {topic === 'Active' && !!report?.workload && <WorkerCount count={report.workload} />}
-        </button>
-      ))}
+      {(Object.keys(topics) as Topic[])
+        .filter((topic) => !compact || (topic === 'Work' && !step))
+        .map((topic) => (
+          <button
+            type="button"
+            key={topic}
+            data-topic={topic}
+            data-owed={topic === 'Work' && owed}
+            ref={topic === 'Active' ? active : undefined}
+            aria-describedby={panel + topic}
+            aria-expanded={open === topic}
+            aria-controls={open === topic ? panel : undefined}
+            onClick={(event) => {
+              current.current = event.currentTarget;
+              go(open === topic ? undefined : topic);
+            }}
+          >
+            <i aria-hidden />
+            {shown(topic)}
+            <span className="vx-dot-hint" id={panel + topic} aria-hidden>
+              {hint[topic]}
+            </span>
+            {topic === 'Active' && !!report?.workload && <WorkerCount count={report.workload} />}
+          </button>
+        ))}
       {open && (
-        <div className="vx-topics" key={open} id={panel} role="group" aria-label={shown(open)}>
+        <div
+          ref={shortcuts}
+          className="vx-topics"
+          key={open}
+          id={panel}
+          role="group"
+          aria-label={shown(open)}
+        >
           {detail ? (
             <div className="vx-topic-detail">
               <button
@@ -321,6 +440,7 @@ function Destinations({ report, options }: { report: Report; options: () => void
                 <ChevronLeft size={17} />
               </button>
               <div tabIndex={0}>
+                {Picture && <Picture size={26} aria-hidden />}
                 <strong>{detail.label}</strong>{' '}
                 {detail.at && (
                   <time>
@@ -330,13 +450,25 @@ function Destinations({ report, options }: { report: Report; options: () => void
                     })}
                   </time>
                 )}
-                <p>{detail.title}</p>
+                {!step && <p>{detail.title}</p>}
                 {detail.detail && <p>{detail.detail}</p>}
               </div>
-              <Link href={href} prefetch={false} onClick={() => go()}>
-                {name}
-                <ChevronRight aria-hidden size={13} />
-              </Link>
+              {step ? (
+                <a
+                  href={target}
+                  target={target?.startsWith('https:') ? '_blank' : undefined}
+                  rel="noreferrer"
+                  onClick={() => go()}
+                >
+                  {step[1]}
+                  <ChevronRight aria-hidden size={13} />
+                </a>
+              ) : (
+                <Link href={href} prefetch={false} onClick={() => go()}>
+                  {name}
+                  <ChevronRight aria-hidden size={13} />
+                </Link>
+              )}
             </div>
           ) : (
             <>
@@ -460,7 +592,7 @@ export function ConversationOrbit({
             onContextMenu={(event) => event.preventDefault()}
           />
         )}
-        {hasSettings && !compact && <Destinations report={report} options={show} />}
+        {hasSettings && <Destinations compact={compact} report={report} options={show} />}
         {!compact && <Status activity={report?.activity} />}
         {compact && !!report?.workload && (
           <span className="vx-active-work">

@@ -346,6 +346,8 @@ struct FirstLook: View {
     private static var place: some View { Color.clear.frame(width: 44, height: 44).contentShape(Rectangle()) }
 
     var body: some View {
+        let draft = paired.lastPage?.draft
+        let showBox = seen || draft != nil
         VStack(spacing: 0) {
             HStack(spacing: 4) {
                 Button(action: paired.tapSettings) {
@@ -369,24 +371,30 @@ struct FirstLook: View {
             Spacer(minLength: 0)
             HStack(spacing: 2) {
                 Button(action: paired.tapClip) {
-                    PageIcon.clip.shown.opacity(seen ? 1 : 0)
+                    PageIcon.clip.shown.opacity(showBox ? 1 : 0)
                 }
                 .accessibilityLabel("Attach files")
                 Button(action: paired.tapBox) {
-                    Text("What’s on your mind?").font(Look.type(16, grows: false)).foregroundStyle(Look.chatSoft)
-                        .lineLimit(1).padding(.leading, 6).opacity(seen ? 1 : 0)
+                    Text(verbatim: draft ?? "What’s on your mind?").font(Look.type(16, grows: false))
+                        .foregroundStyle(draft == nil ? Look.chatSoft : Look.chatInk)
+                        .lineLimit(1).padding(.leading, 6).opacity(showBox ? 1 : 0)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading).contentShape(Rectangle())
                 }
                 // A press on a picture must never start a recording or raise the keyboard.
                 Group {
                     PageIcon.smile.shown
-                    PageIcon.microphone.shown
+                    if draft == nil { PageIcon.microphone.shown }
+                    else {
+                        Image(systemName: "arrow.up").foregroundStyle(Look.chatGround)
+                            .frame(width: 44, height: 44).background(Look.chatInk, in: Circle())
+                    }
                 }
-                .opacity(seen ? 1 : 0).accessibilityHidden(true)
+                .opacity(showBox ? 1 : 0).accessibilityHidden(true)
             }
             .padding(.horizontal, 5).frame(height: 48)
-            .modifier(BarGlass(round: 24, seen: seen))
+            .modifier(BarGlass(round: 24, seen: showBox))
             .padding(.horizontal, 9).padding(.bottom, 9)
+            .background { if draft != nil { Look.chatGround.ignoresSafeArea() } }
         }
         .buttonStyle(PagePress())
         .foregroundStyle(Look.chatInk)

@@ -1,9 +1,11 @@
 """Responses events for the selected ChatGPT plan, direct or through the provider's signed-in app."""
 import asyncio
 import json
+import re
 import time
 import uuid
 from contextlib import aclosing, asynccontextmanager, suppress
+from contextvars import Context
 
 import httpx2 as httpx
 import openai
@@ -65,13 +67,13 @@ def _bearer(grant):
     return {"Authorization": f"Bearer {grant.token}"}
 
 
-def _health(status):
+def _health(status, blocker=None):
     with suppress(OSError):
         if status is None:
             if accounts.states().get(accounts.route(sign_in.NEEDS), {}).get("state"):
                 accounts.up(sign_in.NEEDS, seen=time.time())
         else:
-            accounts.down(sign_in.NEEDS, accounts.failure_of(status, subscription=True), seen=time.time())
+            accounts.down(sign_in.NEEDS, accounts.failure_of(status, subscription=True), seen=time.time(), reason=blocker or "")
 
 
 def _auth_error(error):
@@ -152,14 +154,19 @@ async def _checked(operation, watcher):
             await asyncio.gather(pending, return_exceptions=True)
 
 
-def _error(status, code="", identifier=None, body=None):
+def _error(status, code="", identifier=None, body=None, *, http=False):
     # Retain documented codes and the live HTTP status. Provider text may echo inputs or credentials.
     structured = {"error": {"code": code}} if code in STREAM_STATUS else {"detail": "ChatGPT plan request failed"}
     if isinstance(body, dict) and isinstance(body.get("error"), dict):
         structured = {"error": structured.get("error", {})}
     identifier = identifier if identifier and identifier.isascii() and len(identifier) <= 128 else None
     state = {401: "unauthorized", 403: "refused", 429: "limited"}.get(status, "unavailable")
-    return _plan_error(state, status, request_id=identifier, body=structured)
+    failure = _plan_error(state, status, request_id=identifier, body=structured)
+    failure.refusal = accounts.refusal(body, code=code)
+    from core import facts
+    failure.native_report = facts.response({}, {"api_error_status": status if http else None, "request_id": identifier,
+                                                 "error": body.get("error", body) if isinstance(body, dict) else {"code": code}})[1]
+    return failure
 
 
 async def _pause(grant, headers=None, code=None):
@@ -171,14 +178,14 @@ async def _pause(grant, headers=None, code=None):
         await asyncio.to_thread(sign_in.connection.pause, grant, seconds, usage=code == sign_in.USAGE_CODE)
 
 
-async def _stopped(admission, grant, status, headers=None, code=None):
+async def _stopped(admission, grant, status, headers=None, code=None, blocker=None):
     """A failure of the plan: paused while limited, and its health kept. Not for the first look at their notes: it is asked
     beside her first hello, and what is said to it is no word on her chat."""
     if admission is not None and admission.purpose == auth.Purpose.FIRST_LOOK:
         return
     if status == 429:
         await _pause(grant, headers, code)
-    await asyncio.to_thread(_health, status)
+    await asyncio.to_thread(_health, status, blocker)
 
 
 class _Stream:
@@ -222,6 +229,7 @@ class _Stream:
 
     async def events(self):
         calls = []
+        previous, spaced = None, True
         stream = aiter(self.stream)
         while True:
             try:
@@ -248,6 +256,8 @@ class _Stream:
                 for call in calls:
                     yield call
                 yield event
+                if not calls and previous is None:
+                    return
                 if self.grant is not None:
                     with suppress(sign_in.SignInError):
                         await asyncio.to_thread(sign_in.connection.answered, self.grant)
@@ -261,8 +271,167 @@ class _Stream:
                     type="response.output_text.delta", delta=event.delta, item_id=event.item_id,
                     output_index=event.output_index, content_index=event.content_index,
                     sequence_number=event.sequence_number, logprobs=[])
+            if event.type == "response.output_text.delta" and event.delta:
+                # One reply can contain several messages. Keep each message's fragments verbatim.
+                part = getattr(event, "item_id", None), getattr(event, "content_index", 0)
+                if previous != part and not spaced and not event.delta[0].isspace():
+                    event = event.model_copy(update={"delta": " " + event.delta})
+                previous, spaced = part, event.delta[-1].isspace()
             yield event
         raise _plan_error("stream_ended", 503)
+
+
+def _local():
+    from settings.install import memory_gb, tool_path
+    tool = tool_path("codex", for_chat=True)
+    with suppress(OSError, ValueError):
+        return tool, 3 if memory_gb() > 8 else 1
+    return tool, 1
+
+
+def _request_key(mind, tools):
+    from core import codex_plan
+    from livekit.agents.llm import ToolContext
+    schemas = ToolContext(tools).parse_function_tools("openai.responses", strict=True,
+                                                      provider_tool_type=mind._provider_tool_type)
+    return mind._opts.model, mind._opts.reasoning["effort"], json.dumps(codex_plan._tools(schemas)[0])
+
+
+async def stand_ready(mind, tools):
+    """Only the empty program for the account already admitted for this turn."""
+    from brain.queen import _off_now
+    from core import codex_plan
+    approval = auth.current.get()
+    if not approval or approval.transport != "codex" or await _off_now(sign_in.NEEDS):
+        return
+    await asyncio.to_thread(auth.require, approval, (auth.Purpose.TURN,))
+    key = await asyncio.to_thread(_request_key, mind, tools)
+    tool, limit = await asyncio.to_thread(_local)
+    codex_plan.prepare(tool, approval.session, limit, key)
+
+
+def warm(queen, *, used=False):
+    """Prepare only the tools for the next message. Never collect instructions or conversation items."""
+    from brain import fastmind
+    from brain.queen import MIND, _ChatGPTPlan, _off_now, _rests
+    from core import codex_plan
+    from livekit.agents.llm import ToolContext
+
+    if previous := getattr(queen, "_empty_start", None):
+        if used and not previous.done():
+            return
+        previous.cancel()
+    try:
+        mind = fastmind._answers_first(fastmind._minds(queen))
+    except (AttributeError, IndexError, RuntimeError):
+        return
+    if getattr(queen, "_empty_mind", None) != id(mind):
+        queen._empty_mind, queen._empty_key = id(mind), None
+        codex_plan.discard()
+    if not isinstance(mind, _ChatGPTPlan) or MIND["aside"] or MIND["by"] and MIND["by"][0] != "chatgpt_plan":
+        return
+
+    async def opening():
+        try:
+            available = ToolContext(queen._get_activity_or_raise().tools).flatten()
+            # The tools that request may carry (llm_node): a typed one, and during a call also a draft of spoken words, or
+            # a reply to them without one, whichever comes first. A start without its list is thrown away.
+            outs = [("no_reply", "look_into")]
+            if getattr(queen, "channel", "typed") == "call":
+                outs = [(), ("look_into",), *outs]
+            keys = [await asyncio.to_thread(_request_key, mind, [t for t in queen._can_use(available) if t.id not in out])
+                    for out in outs]
+            if not used and queen._empty_key == keys:  # Only renewed use can revive an expired start with the same tools.
+                return
+            if await _off_now(sign_in.NEEDS) or await asyncio.to_thread(_rests, "chatgpt_plan"):
+                return
+            selected = await asyncio.to_thread(sign_in.connection.codex)
+            if not selected or selected.get("state", "connected") != "connected":
+                return
+            tool, limit = await asyncio.to_thread(_local)
+            if fastmind._answers_first(fastmind._minds(queen)) is mind:
+                codex_plan.prepare(tool, selected["session"], limit, keys[0], tuple(k[2] for k in keys[1:]))
+                queen._empty_key = keys
+        except Exception:  # A first message can always start normally.
+            pass
+
+    queen._empty_start = asyncio.create_task(opening(), context=Context())
+
+
+def _selected(model):
+    """The program confirmed the model for this attempt. The saved choice stays where it is."""
+    from brain.queen import _MIND_ATTEMPT
+    attempt = _MIND_ATTEMPT.get()
+    if attempt is not None and isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", model):
+        attempt["model"] = model
+
+
+async def _fresh_beside(ask, wait, handed, ready, on):
+    """A request that shows no sign, or no further one, for `handed` seconds is ended where another AI is ready: that one
+    answers. Where none is, one the program took and shows nothing of for `wait` seconds, or `handed` after its last sign,
+    is asked once afresh, beside it: some never bring a word, others their whole answer after 50 s. The first with a word
+    or a call answers, the other is ended."""
+    from core import codex_plan
+    parts, begun, live, taken, clock = asyncio.Queue(), [], set(), set(), asyncio.get_running_loop().time
+    look = again = None
+
+    async def run(request):
+        me, end = asyncio.current_task(), StopAsyncIteration()
+        try:
+            async with aclosing(request):
+                async for part in request:
+                    parts.put_nowait((me, part))
+        except Exception as error:  # noqa: BLE001 (raised below, once nobody else can answer)
+            end = error
+        parts.put_nowait((me, end))
+
+    def begin(spent):
+        nonlocal look
+        look = clock() + handed
+        begun.append(asyncio.create_task(run(ask(spent))))
+        live.add(begun[-1])
+    begin(0)
+    try:
+        while True:
+            try:
+                async with asyncio.timeout_at(min((t for t in (look, again) if t), default=None)):
+                    source, part = await parts.get()
+            except TimeoutError:
+                if look and clock() >= look:
+                    look = clock() if await ready() else None  # (a sign that came meanwhile is read first)
+                    if look and parts.empty():
+                        on()
+                        raise codex_plan.CodexPlanError("timeout") from None
+                    continue
+                again = None
+                begin(wait)
+                continue
+            if source not in live:
+                continue
+            if isinstance(part, StopAsyncIteration):
+                return
+            if isinstance(part, Exception):
+                live.remove(source)
+                if not live:
+                    raise part
+            elif part is not None:
+                for other in live - {source}:
+                    other.cancel()
+                live, look, again = {source}, None, None
+                yield part
+            elif source in taken:  # (it shows a sign: its answer has its time)
+                look = clock() + handed
+                again = look if len(begun) == 1 else None
+            else:
+                taken.add(source)
+                if len(begun) == 1:
+                    again = clock() + wait
+                    yield None
+    finally:
+        for task in begun:
+            if not task.cancelling():  # (one ended already is still putting its program away: a second end would stop that)
+                task.cancel()
+        await asyncio.gather(*begun, return_exceptions=True)
 
 
 class _CodexEvents:
@@ -281,7 +450,6 @@ class _CodexEvents:
     async def __aiter__(self):
         from openai.types import responses
         from core import codex_plan
-        from settings.install import tool_path
 
         values = self.values
         choice = values.get("tool_choice", "auto")
@@ -298,19 +466,64 @@ class _CodexEvents:
         wait = values.get("timeout")
         wait = getattr(wait, "read", wait)
         model = values["model"]
-        request = codex_plan.stream(await asyncio.to_thread(tool_path, "codex", for_chat=True), model, effort,
-                                    identity=self.approval.account, instructions=values.get("instructions") or "",
-                                    messages=values["input"], tools=tools, draft=draft,
-                                    before_send=lambda: _still(None, self.approval), plan=self.approval.plan,
-                                    tier=offered.fast_tier("chatgpt_plan", model),
-                                    timeout=wait if isinstance(wait, (int, float)) and wait > 0 else 60)
+        # This program may buffer the whole answer. Only its turn/start receipt proves acceptance.
+        from brain.queen import (_MIND_ATTEMPT, _STEP, _WAITING, _answers_behind, _step_waits_past, QUEEN_BACKUP_WAIT,
+                                 QUEEN_IDLE_WAIT, QUEEN_STEP_WAIT, ACCEPTED_WAIT, PROGRAM_START_WAIT)
+        attempt, step = _MIND_ATTEMPT.get(), _STEP.get()
+        program = step and self.approval.purpose == auth.Purpose.TURN
+        accepted = False
+
+        def allow(seconds):
+            # The program times its own reads. Leave room for the chain to catch its failure.
+            if program and step.get("extend") and not step["worded"] and step["wait"]:
+                now = asyncio.get_running_loop().time()
+                step["end"] = now + max(QUEEN_STEP_WAIT, seconds + step["idle"])
+                step["wait"].reschedule(now + seconds + step["idle"])
+
+        if program:
+            wait = PROGRAM_START_WAIT
+            allow(wait)
+        if attempt is not None:
+            attempt["provider_started"] = False
+            attempt["program_start"] = bool(program)
+
+        tool, limit = await asyncio.to_thread(_local)
+
+        def ask(spent=0):
+            return codex_plan.stream(tool, model, effort, session=self.approval.session, limit=limit,
+                                     selected=_selected, accepted_wait=QUEEN_STEP_WAIT - spent if step else 0,
+                                     progress_wait=ACCEPTED_WAIT if program else 0,
+                                     identity=self.approval.account, instructions=values.get("instructions") or "",
+                                     messages=values["input"], tools=tools, draft=draft,
+                                     before_send=lambda: _still(None, self.approval), plan=self.approval.plan,
+                                     tier=offered.fast_tier("chatgpt_plan", model),
+                                     timeout=wait if isinstance(wait, (int, float)) and wait > 0 else 60)
+
+        async def ready():  # (one asked alone, with nobody waiting, goes to no other)
+            if attempt is None or attempt.get("silent"):  # (handed on once for this message, and the next one failed: its whole wait)
+                return False
+            return (not (mark := _WAITING.get()) or bool(mark.get("fresh"))) and await _answers_behind("chatgpt_plan")
+
+        def on():  # (marked as queen._until_taken marks one it hands on)
+            attempt.update(silent=True, wait_seconds=QUEEN_BACKUP_WAIT)
+        request = _fresh_beside(ask, QUEEN_IDLE_WAIT, QUEEN_BACKUP_WAIT, ready, on) if step else ask()
         identifier = uuid.uuid4().hex
         response = responses.Response.model_construct(id=identifier, model=model, output=[], usage=None)
-        yield responses.ResponseCreatedEvent(type="response.created", response=response, sequence_number=0)
         seq, called = 0, False
         try:
             async with aclosing(request):
                 async for part in request:
+                    if part is None:
+                        accepted = True
+                        if attempt is not None:
+                            attempt["program_start"] = False
+                            attempt["provider_started"] = True
+                        if program and step.get("extend"):
+                            allow(ACCEPTED_WAIT)
+                        else:
+                            _step_waits_past(QUEEN_STEP_WAIT)
+                        yield responses.ResponseCreatedEvent(type="response.created", response=response, sequence_number=0)
+                        continue
                     seq += 1
                     if isinstance(part, codex_plan.Draft):
                         if not draft or len(tools) != 1 or tools[0].get("type") != "function":
@@ -320,7 +533,7 @@ class _CodexEvents:
                         if required:
                             continue
                         yield responses.ResponseTextDeltaEvent(
-                            type="response.output_text.delta", delta=part.delta, item_id=identifier, output_index=0,
+                            type="response.output_text.delta", delta=part.delta, item_id=part.item_id or identifier, output_index=0,
                             content_index=0, sequence_number=seq, logprobs=[])
                     elif isinstance(part, codex_plan.Tool):
                         called = True
@@ -338,6 +551,14 @@ class _CodexEvents:
             if required and not called:
                 raise _plan_error("stream_ended", 422)
         except codex_plan.CodexPlanError as error:
+            allow(0)
+            # Only a completed turn with no output can choose silence during a pause.
+            if error.state == "empty" and not required and (_WAITING.get() or {}).get("paused"):
+                yield responses.ResponseCompletedEvent(type="response.completed", response=response, sequence_number=seq + 1)
+                return
+            if program and error.state == "timeout":
+                from livekit.agents import APITimeoutError
+                raise APITimeoutError(retryable=not accepted) from None
             state = {"empty": "stream_ended", "effort_unavailable": "model_unavailable",
                      "not_subscription": "signed_out", "permission_denied": "refused"}.get(error.state, error.state)
             status = {"limited": 429, "timeout": 504, "model_unavailable": 404, "signed_out": 401,
@@ -347,7 +568,11 @@ class _CodexEvents:
                 if state == "account_changed":  # (theirs too, if it can carry her chat: the next turn is on it)
                     sign_in.connection.codex_again()
             await asyncio.to_thread(_health, status)
-            raise _plan_error(state if state in sign_in.STOP_WORDS else "unavailable", status) from None
+            failure = _plan_error(state if state in sign_in.STOP_WORDS else "unavailable", status)
+            failure.refusal = accounts.refusal(code=getattr(error, "code", "") or error.state,
+                                               version=getattr(error, "version", ""), plan=self.approval.plan)
+            failure.native_report = {"kind": getattr(error, "code", None)}
+            raise failure from None
         yield responses.ResponseCompletedEvent(type="response.completed", response=response, sequence_number=seq + 1)
 
 
@@ -360,24 +585,35 @@ class _Ways(httpx.AsyncBaseTransport):
 
     async def handle_async_request(self, request):
         given, tried = request.extensions, []
+        blocker = None
         named = await asyncio.to_thread(sign_in.system_proxy, str(request.url))
         times = given.get("timeout") or {}
         for proxy, opens in sign_in.ways(named, times.get("connect") or sign_in.WAIT, turn=True):
             if proxy not in self.open:
                 self.open[proxy] = httpx.AsyncHTTPTransport(trust_env=False, proxy=proxy)
-            tunnel = sign_in.Tunnel(named, proxy, opens)
+            tunnel = sign_in.Tunnel(named, proxy, opens, str(request.url))
 
             async def told(name, info, tunnel=tunnel):
                 tunnel.told(name, info)
             request.extensions = {**given, "timeout": {**times, "connect": opens}, **({"trace": told} if named else {})}
             try:
-                return await self.open[proxy].handle_async_request(request)
+                reply = await self.open[proxy].handle_async_request(request)
+                if product := facts.denied(str(request.url), reply.status_code, reply.headers):
+                    reply.extensions["blocker"] = product
+                return reply
             except httpx.TransportError as error:
+                blocker = tunnel.blocker or blocker
                 tried.append((bool(proxy), *facts.why(error)))
                 failed = error
                 if not (tunnel.asked or isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError))):
                     raise
+        # The SDK hides transport exceptions. Give this setup check only the failed route, never the request.
+        if (check := facts.setup_connection.get()) is not None:
+            from urllib.parse import urlsplit
+            if request.url.host == urlsplit(sign_in.API).hostname:
+                check.update(host=request.url.host, reason=tried[-1][1], direct=not any(proxy for proxy, _, _ in tried))
         failed.ways = tried
+        failed.blocker = blocker
         raise failed
 
     async def aclose(self):
@@ -417,6 +653,7 @@ def client(*, purpose=None):
                 names = await _models(http, grant, request.get("timeout"))
                 if request["model"] not in names:
                     request = _own_first(request, await asyncio.to_thread(sign_in.connection.instead_of, request["model"], names), names)
+                    _selected(request["model"])
                 await _still(grant, admission)
                 if await _off_now(sign_in.NEEDS):
                     raise _plan_error("off", 401)
@@ -427,13 +664,19 @@ def client(*, purpose=None):
             except openai.APIStatusError as error:
                 if error.status_code == 401 and attempt == 0:
                     continue
-                await _stopped(admission, grant, error.status_code, error.response.headers, error.code)
-                shaped = _error(error.status_code, error.code, error.request_id, error.body)
+                blocker = error.response.extensions.get("blocker")
+                await _stopped(admission, grant, error.status_code, error.response.headers, error.code, blocker)
+                shaped = _error(error.status_code, error.code, error.request_id, error.body, http=True)
+                shaped.native_report["blocker"] = blocker
                 raise _scrubbed(shaped, grant.token) from None
             except (httpx.HTTPError, openai.APIConnectionError) as error:
                 sign_in.both_down(sign_in.API, error)
                 late = isinstance(error, (httpx.TimeoutException, openai.APITimeoutError))
-                raise _plan_error(*(("timeout", 504) if late else ("unavailable", 503))) from None
+                failure = _plan_error(*(("timeout", 504) if late else ("unavailable", 503)))
+                if blocker := getattr(error if isinstance(error, httpx.HTTPError) else error.__cause__, "blocker", None):
+                    await _stopped(admission, grant, failure.status_code, blocker=blocker)
+                    failure.native_report = {"blocker": blocker}
+                raise failure from None
             else:
                 functions = {tool["name"] for space in request["tools"] for tool in space["tools"]}
                 return _Stream(result, grant, functions, admission, helper=purpose == auth.Purpose.HELPERS)

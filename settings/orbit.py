@@ -7,7 +7,8 @@ from core import jobs, life, schedules
 STATES = {"starting": "Starting", "admitted": "Accepted", "queued": "Queued", "running": "In progress",
           "stopping": "Stopping", "unreachable": "Status unknown", "needs_input": "Needs you",
           "failed": "Failed", "stopped": "Stopped", "cancelled": "Cancelled", "completed": "Result",
-          jobs.STOP_UNCONFIRMED: "Stop unconfirmed", jobs.BACKUP_ON_HOLD: "Backup on hold"}
+          jobs.STOP_UNCONFIRMED: "Stop unconfirmed", jobs.BACKUP_ON_HOLD: "Backup on hold",
+          jobs.ACCOUNTS_OUT: "Waiting"}
 
 
 def _work(active: bool) -> list[dict]:
@@ -24,9 +25,13 @@ def _work(active: bool) -> list[dict]:
             continue
         approval = any(a.get("expires_at", 0) > now for a in (job.get("approvals") or {}).values())
         label = "Approval" if approval else STATES.get(state)
-        if not label or not job.get("request"):
+        if not label or not (job.get("request") or job.get("instruction")):
             continue
-        current = not (approval or finished) and jobs.working(job)
+        step = ("", "")
+        if not (approval or finished) and job.get("requirement") and state in ("running", "admitted", jobs.ACCOUNTS_OUT):
+            from core.doctor import setup_step
+            step = setup_step(job)
+        current = not (approval or finished or step[0]) and jobs.working(job)
         if current:
             count += 1
         if current != active:
@@ -35,6 +40,17 @@ def _work(active: bool) -> list[dict]:
             label = STATES[jobs.STOP_UNCONFIRMED]
         needs = approval or state in ("needs_input", "failed", "unreachable", "stopping", *jobs.PROVISIONAL_RESULTS)
         detail = job.get("question") if state == "needs_input" else None
+        source = ""
+        if step[0]:
+            label = "Needs you"
+            detail, source = step
+        elif not approval and (state == "unreachable" and jobs.unstarted(job)
+                             or state == jobs.ACCOUNTS_OUT and not job.get("conversation_id")):
+            from core.doctor import job_step
+            label = "Waiting"
+            detail, source = job_step(job)
+        elif state == jobs.ACCOUNTS_OUT and not approval:
+            detail = "Your job will start when an AI is available."
         if state == "completed" and not approval:
             # A Worker may describe a link without publishing a file. Use the current chat receipt.
             receipt = job.get("telling") or {}
@@ -46,13 +62,25 @@ def _work(active: bool) -> list[dict]:
             else:
                 label = "Text result"
             detail = job.get("output")  # Never expose the internal result envelope or Worker brief.
+        if job.get("moved_from") or job.get("fallback"):
+            names = {"claude-code": "Claude", "codex-cli": "ChatGPT", "grok-build": "Grok", "local": "this Mac"}
+            before = names.get((job.get("moved_from") or job.get("route") or "").partition("@")[0])
+            after = names.get(((job.get("fallback") or "").split(",")[-1] or job.get("harness") or "").partition("@")[0])
+            if before and after and before != after:
+                detail = f"This job moved to {after} because {before} was unavailable." + (f" {detail}" if detail else "")
         at = job.get("result_at") or finished or job["t"]
-        title = job["request"]
+        title = job.get("request") or "A job you asked for"  # (its words were forgotten, the job was not)
         card = {"id": job["job_id"], "label": label, "title": title[:500] + ("…" if len(title) > 500 else ""), "at": at}
+        if source:
+            card["source"] = source
+        if step[0]:
+            card["harness"] = ((job.get("fallback") or "").split(",")[-1] or job["harness"]).partition("@")[0]
         if detail:
             card["detail"] = detail[:2000] + ("…" if len(detail) > 2000 else "")
-        items.append((not needs, -at, card))
-    cards = [card for _, _, card in sorted(items, key=lambda item: item[:2])[:6]]
+        priority = 0 if approval or "source" in card else 1 if needs else 2
+        items.append((priority, -at, card))
+    cards = [card for index, (priority, _, card) in enumerate(sorted(items, key=lambda item: item[:2]))
+             if index < 6 or priority == 0]
     if count and not active:
         cards.insert(1, {"id": "@active", "source": "active", "title": f"{count} in flight"})
     return cards

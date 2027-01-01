@@ -1,0 +1,142 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/native_plugin_assets.py b/runtime_phase1/src/workers_projects_runtime/native_plugin_assets.py
+--- a/runtime_phase1/src/workers_projects_runtime/native_plugin_assets.py
++++ b/runtime_phase1/src/workers_projects_runtime/native_plugin_assets.py
+@@ -12,6 +12,7 @@
+ import shutil
+ import stat
+ import tempfile
++import time
+ import tomllib
+ from functools import cmp_to_key, lru_cache
+ from pathlib import Path
+@@ -139,7 +140,8 @@
+         raise NativeAssetError("The selected native package has no manifest")
+     _checked_chain(package, manifest.parent)
+     _checked(manifest)
+-    if json.loads(manifest.read_text()).get('name') != name:
++    metadata = json.loads(manifest.read_text())
++    if not isinstance(metadata, dict) or metadata.get('name') != name:
+         raise NativeAssetError("Native package identity does not match its manifest")
+     return package, version
+
+@@ -202,6 +204,19 @@
+         if not current.exists() and not current.is_symlink():
+             current.mkdir(mode=0o700)
+         _checked(current, directory=True, private=True)
++
++
++def plugin_note(identity: str, reason: str):
++    """The app's report gets only the selected plugin name and a code, never a path or exception."""
++    logs = os.environ.get("VX_LOGS")
++    if not logs or not _ID.fullmatch(identity):
++        return
++    try:
++        fd = os.open(Path(logs) / "facts.log", os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
++        with os.fdopen(fd, "a") as out:
++            out.write(f"{time.time():.1f} job_blocked reason={reason} plugin={identity.split('@')[0][:64]}\n")
++    except OSError:
++        pass
+
+
+ def project_selected(config: dict, account: Path, *, owner_home: Path, cache: Path):
+@@ -224,12 +239,18 @@
+         name, market = identity.split('@')
+         target_base = account / 'plugins/cache' / market / name
+         _ensure_private_path(account, target_base.parent)
++        stale = []
+         if target_base.exists() or target_base.is_symlink():
+             _checked(target_base, directory=True, private=True)
+-            current = active_version(target_base)
+-            # A local or newer cached version can override the exact admitted one.
+-            if (current and _compare(current, version) > 0) or (current == 'local' and version != 'local'):
+-                raise NativeAssetError("A different native plugin version would override the selected version")
++            if active_version(target_base) != version:
++                for other in target_base.iterdir():
++                    if other.name == version or (source.parent / other.name).is_dir():
++                        continue
++                    # Only retire our private packages. Leave unknown entries alone.
++                    if other.is_dir() and _VERSION.fullmatch(other.name):
++                        _checked(other, directory=True, private=True)
++                        _package(account / 'plugins/cache', identity, other.name)
++                        stale.append(other)
+         source_files = _inventory(source)
+         target = target_base / version
+         if target.exists() or target.is_symlink():
+@@ -262,6 +283,15 @@
+                     os.rename(package.parent, target_base)
+             finally:
+                 shutil.rmtree(stage)
++        # The account lease lasts through the run. Publish and verify the replacement before
++        # moving old versions out of discovery, one complete directory at a time.
++        if stale:
++            if active_version(source.parent) != version:
++                raise NativeAssetError("Native plugin selection changed during projection")
++            with tempfile.TemporaryDirectory(dir=target_base.parent) as retired:
++                for old in stale:
++                    os.rename(old, Path(retired) / old.name)
++            plugin_note(identity, "plugin_version")
+         if active_version(target_base) != version:
+             raise NativeAssetError("The account would load a different native plugin version")
+         projected.append({'plugin': identity, 'version': version})
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -17140,12 +17140,12 @@
+         account_home = Path(str(env.get("CODEX_HOME") or ""))
+         if account_home == source.parent:
+             return
+-        if not source.is_file():
+-            raise RuntimeErrorBase("The selected account's private worker configuration is unavailable or unsafe.")
+         profile = "xperfect-" + hashlib.sha256(str(worker["worker_id"]).encode()).hexdigest()[:24]
+         target = account_home / (profile + ".config.toml")
+         try:
+             from .native_warm_pool import _native_state_lock
++            if not source.is_file() or account_home == self._source_host_codex_home().resolve():
++                raise ValueError("No private worker configuration")
+             with _native_state_lock(source.parent, timeout=2.0):
+                 for directory in (source.parent, account_home):
+                     metadata = directory.lstat()
+@@ -17169,13 +17169,27 @@
+                 text = source.read_text()
+                 config = tomllib.loads(text)
+                 if not _native_tools_disabled(self._bootstrap_bundle_for_worker(worker)):
+-                    from .native_plugin_assets import project_selected
+-                    project_selected(config, account_home,
+-                        owner_home=self._source_host_codex_home(), cache=self._host_codex_plugin_cache_root())
++                    from .native_plugin_assets import plugin_note, project_selected, selected_plugins
++                    skipped = []
++                    for identity in sorted(selected_plugins(config)):
++                        try:
++                            project_selected({"plugins": {identity: config["plugins"][identity]}}, account_home,
++                                owner_home=self._source_host_codex_home(), cache=self._host_codex_plugin_cache_root())
++                        except (OSError, ValueError):
++                            skipped.append(identity)
++                            plugin_note(identity, "plugin_files")
++                    if skipped:
++                        text = _apply_codex_plugin_denylist(text, tuple(skipped))
+                 if not target.exists() or target.read_text() != text:
+                     _atomic_write_private_text(target, text)
+         except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+-            raise RuntimeErrorBase("The selected account's private worker configuration is unavailable or unsafe.") from exc
++            error = RuntimeErrorBase("Viventium AI couldn't prepare this account's folder for the job.")
++            error.failure_class = "provider_auth_projection_unavailable"
++            error.failure_classification = FailureClassification(
++                failure_class=error.failure_class, structured=True, retryable=False, user_message=str(error),
++                recommended_recovery="Check this account in Settings or choose another AI.",
++                diagnostic_summary=f"class={error.failure_class}; reason=account_folder")
++            raise error from exc
+         # Native exec owns the profile; the selected account still owns login,
+         # refresh and saved session history. No credential or history is copied.
+         command[2:2] = ["--profile", profile]
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator.py b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator.py
+@@ -275,7 +275,7 @@
+     }
+ )
+ _SAFE_FOREGROUND_FAILURE_CODES = frozenset({
+-    "native_input_expired", "model_configuration_required", "provider_auth_missing",
++    "native_input_expired", "model_configuration_required", "provider_auth_missing", "provider_auth_projection_unavailable",
+     "provider_connected_account_reconnect_required", "provider_unauthorized",
+     # An account's own typed limits and refusal: the caller can move the conversation to another account.
+     "provider_rate_limited", "provider_quota_exhausted", "provider_forbidden", "provider_response_failed",

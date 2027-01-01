@@ -251,6 +251,18 @@ def _language(text: str | None) -> tuple[str, float]:
         _send(pool, b"drain", gives=None)
 
 
+def language_of(text: str) -> str:
+    """The language of the actual words when the recognizer supplied none."""
+    try:
+        if text:
+            language, sure = _language(text)
+            if sure >= 0.95 or len(text.split()) >= 5 and sure >= 0.8:
+                return language.partition("-")[0]
+        return ""
+    except (OSError, AttributeError):
+        return ""
+
+
 def english(text: str, before: bool | None = None) -> bool:
     """Whether this sentence is hers to speak: the model has English alone, and macOS's voice knows the person's language.
 
@@ -268,7 +280,7 @@ def english(text: str, before: bool | None = None) -> bool:
         small = [word for word in re.findall(r"[^\W\d_][\w'’-]*", text) if word[0].islower()]
         if len(small) > 1:
             language, sure = _language(" ".join(small))
-            if language not in ("", "en") and sure >= 0.95:
+            if language not in ("", "en") and (sure >= 0.95 or len(small) >= 5 and sure >= 0.8):
                 return False
         if before:
             return True

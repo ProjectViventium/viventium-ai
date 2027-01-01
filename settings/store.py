@@ -46,8 +46,21 @@ def private_open(path: Path, mode: str = "w"):
 
 
 def private_write(path: Path, text: str) -> None:
-    with private_open(path) as handle:
-        handle.write(text)
+    """Publish a complete private snapshot. A reader already holding the old one can finish it. (A folder may be a link,
+    to another disk; the file itself never.)"""
+    path = Path(path)
+    if path.is_symlink():
+        raise PermissionError(f"Refusing to write through a link: {path}")
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = tempfile.NamedTemporaryFile("w", dir=path.parent, suffix=".tmp", delete=False)
+    try:
+        with tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(text)
+        os.replace(tmp.name, path)
+    except BaseException:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
 
 
 def read(path: Path) -> str:

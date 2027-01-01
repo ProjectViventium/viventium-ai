@@ -40,6 +40,7 @@ def shown(item: dict) -> dict:
     return {"t": item["t"], "role": item["role"],
             "text": "" if item.get("files") and text == attachments.reference_text(item["files"]) else text,
             **chat_notes.shown(item),
+            **({"sentAt": item["sent_ms"]} if type(item.get("sent_ms")) is int else {}),
             **({"edit": item["edit"]} if item.get("edit") else {}),
             # (said aloud, not typed beside a microphone that was on: that has the page's number)
             **({"spoken": True} if spoken else {}),
@@ -112,7 +113,7 @@ def forgotten() -> dict:
     if life.revision() == (0, 0) and not life.ledger_file().exists():
         return {"items": [], "rows": []}  # (nothing ever was: the record is not read for it)
     changes = life.in_force()
-    rows = sorted(n for n, its in changes.by_row.items() if any(change["kind"] == "forget" for change in its))
+    rows = sorted(changes.forgotten)
     return {"items": sorted({str(changes.record[n - 1].get("item") or "") for n in rows} - {""}), "rows": rows}
 
 

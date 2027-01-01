@@ -6,7 +6,6 @@ import { type LocalAudioTrack, type Room, RpcError } from 'livekit-client';
 import { Monitor } from 'lucide-react';
 import {
   type ReceivedMessage,
-  useAgent,
   useIsSpeaking,
   useLocalParticipant,
   useSessionContext,
@@ -38,17 +37,19 @@ import { useHearing } from '@/components/app/mind-line';
 import { LiveAudio } from '@/components/app/note-actions';
 import { usePresence } from '@/components/app/presence';
 import { Tip } from '@/components/ui/tooltip';
-import { LINES, LOST_DARK, useHearingLate } from '@/hooks/use-hearing-late';
+import { LINES, LINE_GONE, LOST_DARK, useHearingLate } from '@/hooks/use-hearing-late';
 import { useJoining } from '@/hooks/use-joining';
+import { useLate } from '@/hooks/use-late';
 import { useMoves } from '@/hooks/use-moves';
 import { useSaid } from '@/hooks/use-said';
 import { usePaused, useSaying, useThought } from '@/hooks/use-thought';
+import { useRoomAgent } from '@/hooks/useAgentErrors';
 import { HELLO_BUSY } from '@/lib/first-hello';
 import { KEEPS } from '@/lib/first-words';
 import { MICROPHONE_FAILED } from '@/lib/live';
 import { TOO_LATE, nativePair } from '@/lib/native-call';
 import { amongst, elsewhere, offeredOnce, saidOnce, shownInHistory } from '@/lib/offered-once';
-import { isSpoken, isWhole, oneBubble } from '@/lib/one-bubble';
+import { isSpoken, isWhole, oneBubble, underQuestions } from '@/lib/one-bubble';
 import { atNow } from '@/lib/outbox';
 import { boxGlass, phoneGlass } from '@/lib/phone-glass';
 import { watchPhoneThread } from '@/lib/phone-thread';
@@ -235,7 +236,7 @@ export function AgentSessionView_01({
   const session = useSessionContext();
   // (one conversation: its transcript is always open, never a toggle to find)
   const isChatOpen = true;
-  const agent = useAgent();
+  const agent = useRoomAgent();
   const presence = usePresence();
   // LiveKit keeps isConnected true during signaling and media recovery.
   // A paired phone can continue typing, but must wait for both before sending or dialing.
@@ -312,16 +313,21 @@ export function AgentSessionView_01({
   const saying = useSaying(lines, agent.state === 'speaking' || paused);
   const shown = useMemo(
     () =>
-      amongst(
-        oneBubble(
-          saidOnce(
-            offeredOnce(
-              earlier?.length ? [...earlier, ...lines.filter((line) => !held.has(line.id))] : lines
-            ),
-            saying
-          )
-        ),
-        oneBubble(saidOnce(offeredOnce(beside ?? [])))
+      // (last: amongst puts every line where its time says, and an answer can come after a later question)
+      underQuestions(
+        amongst(
+          oneBubble(
+            saidOnce(
+              offeredOnce(
+                earlier?.length
+                  ? [...earlier, ...lines.filter((line) => !held.has(line.id))]
+                  : lines
+              ),
+              saying
+            )
+          ),
+          oneBubble(saidOnce(offeredOnce(beside ?? [])))
+        )
       ),
     [earlier, held, lines, beside, saying]
   );
@@ -439,13 +445,16 @@ export function AgentSessionView_01({
   // (no sound graph opens or closes while she is to be heard: lib/sound-graph.ts)
   const herTrack = agent.microphoneTrack?.publication?.track;
   useEffect(() => followHer(herTrack), [herTrack]);
+  // (LiveKit makes the line again. The signal's alone is back in 2 s, and what is said goes on being heard meanwhile)
+  const deaf = useLate(talking && session.connectionState !== 'connected', 4_000);
   const notice =
     (micBusy && 'Your microphone is in use by another app. Close it there.') ||
     micProblem ||
+    (deaf && (ready || quiet) && LINE_GONE) || // (else the line above says how she is reached)
     (supportsAudioInput && ready ? hearing || late : '') ||
     (supportsAudioInput ? (LINES[waits] ?? '') : '');
   const unheard = useRef(false);
-  unheard.current = !!waits;
+  unheard.current = !!waits && waits !== 'none'; // (then nothing was said)
   useEffect(() => {
     // (she knows nothing of it: Talk stays open for the next try, call/agent.py)
     if (waits === 'lost' && hers)

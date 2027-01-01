@@ -90,6 +90,7 @@ enum TestVoice {
     static let pageHeld: Double? = nil
     static let backdrop: String? = nil
     static let show: String? = nil
+    static let page: String? = nil
 
     // A missing test recording must never turn a silent trial into a live call.
     static let quiet = false

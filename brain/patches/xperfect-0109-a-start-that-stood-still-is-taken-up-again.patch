@@ -1,0 +1,659 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+index f34b67c..d7afcce 100644
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -3203,6 +3203,22 @@ class ProfiledWorkerRuntime:
+             if callable(setter):
+                 setter(observer)
+ 
++    def set_run_start_wanted(self, wanted) -> None:
++        for runtime in (
++            self.openclaw,
++            self.codex,
++            self.claude,
++            self.host_openclaw,
++            self.host_codex,
++            self.host_claude,
++            self.grok,
++            self.host_grok,
++            self.host_direct_openai, self.host_direct_anthropic, self.host_direct_xai,
++        ):
++            setter = getattr(runtime, "set_run_start_wanted", None)
++            if callable(setter):
++                setter(wanted)
++
+     def set_native_event_observer(self, observer) -> None:
+         for runtime in (
+             self.codex,
+@@ -3921,6 +3937,7 @@ class BaseCliWorkerRuntime:
+         self._live_telemetry_cache: dict[tuple[str, str], dict[str, object]] = {}
+         self._host_process_observer = None
+         self._run_start_observer = None
++        self._run_start_wanted = None
+         self._native_event_observer = None
+         self._provider_liveness_observer = None
+         self._pending_native_authority_receipts: dict[
+@@ -7140,6 +7157,10 @@ class BaseCliWorkerRuntime:
+     def set_run_start_observer(self, observer) -> None:
+         self._run_start_observer = observer
+ 
++    def set_run_start_wanted(self, wanted) -> None:
++        """``wanted(worker_id)`` names who waits for a start: "stop", "work" or nobody."""
++        self._run_start_wanted = wanted
++
+     def _mark_rejected_run_start_unconfirmed(
+         self,
+         worker_id: str,
+@@ -11754,7 +11775,11 @@ raise SystemExit(exit_code)
+         process: subprocess.Popen[str],
+         *,
+         run_root: Path,
++        worker_id: str = "",
+     ) -> None:
++        def waiting() -> str:
++            return self._run_start_wanted(worker_id) if callable(self._run_start_wanted) else ""
++
+         def abort_unready(message: str) -> None:
+             try:
+                 os.killpg(process.pid, signal.SIGTERM)
+@@ -11767,11 +11792,20 @@ raise SystemExit(exit_code)
+                     os.killpg(process.pid, signal.SIGKILL)
+                 except OSError:
+                     pass
+-            raise RuntimeErrorBase(message)
++                try:
++                    process.wait(timeout=2)
++                except subprocess.TimeoutExpired:
++                    raise RuntimeErrorBase(message)
++            if waiting() == "stop":
++                raise RuntimeErrorBase(message)
++            # It ended without its start permit, so its program never ran: the run is taken up again.
++            raise RunStartupRejectedError(message, termination_confirmed=True)
+ 
+         ready_path = run_root / "supervisor-ready"
+-        deadline = time.monotonic() + 5
+-        while time.monotonic() < deadline:
++        # As long as the supervisor itself waits for its permit: on a busy Mac it is slow, not dead.
++        # Whatever waits for the worker behind this start, a Stop above all, waits no longer than 5 seconds for it.
++        begun = time.monotonic()
++        while (waited := time.monotonic() - begun) < 30 and (waited < 5 or not waiting()):
+             try:
+                 ready_pid = int(ready_path.read_text().strip())
+             except (OSError, ValueError):
+@@ -11783,7 +11817,7 @@ raise SystemExit(exit_code)
+                 raise RuntimeErrorBase(
+                     f"Host-native process supervisor exited before launch handshake (code {return_code})"
+                 )
+-            time.sleep(0.01)
++            time.sleep(0.01 if waited < 5 else 0.1)
+         abort_unready("Host-native process supervisor did not become ready")
+ 
+     def _release_durable_host_process(self, active_session: dict[str, object]) -> None:
+@@ -15406,7 +15440,9 @@ raise SystemExit(exit_code)
+                     **({"process_group": 0} if os.environ.get("WPR_SERVICE_SESSION") else {"start_new_session": True}),
+                 )
+                 self._register_process(str(worker["worker_id"]), process)
+-                self._wait_for_durable_host_supervisor(process, run_root=run_root)
++                self._wait_for_durable_host_supervisor(
++                    process, run_root=run_root, worker_id=str(worker["worker_id"])
++                )
+                 self._write_active_session(
+                     str(worker["worker_id"]),
+                     {
+@@ -15719,7 +15755,9 @@ raise SystemExit(exit_code)
+                 )
+                 self._register_process(worker["worker_id"], process)
+                 process_pid = process.pid
+-                self._wait_for_durable_host_supervisor(process, run_root=run_root)
++                self._wait_for_durable_host_supervisor(
++                    process, run_root=run_root, worker_id=str(worker["worker_id"])
++                )
+                 self._write_active_session(
+                     worker["worker_id"],
+                     {
+diff --git a/runtime_phase1/src/workers_projects_runtime/service.py b/runtime_phase1/src/workers_projects_runtime/service.py
+index d7d7aaa..871aa80 100644
+--- a/runtime_phase1/src/workers_projects_runtime/service.py
++++ b/runtime_phase1/src/workers_projects_runtime/service.py
+@@ -1957,6 +1957,8 @@ class WorkersProjectsService:
+         self._deliverable_promotions: set[str] = set()
+         self._pending_run_starts_lock = Lock()
+         self._pending_run_starts: dict[str, dict[str, object]] = {}
++        self._lifecycle_waits: dict[str, list[str]] = {}
++        self._stops_unheard: set[str] = set()
+         self._run_local_bundles_lock = Condition()
+         self._run_local_bundles: dict[str, dict] = {}
+         # run_id -> owners (processor generations) currently waiting to consume
+@@ -1975,6 +1977,9 @@ class WorkersProjectsService:
+         self._run_start_observer_supported = callable(start_observer_setter)
+         if callable(start_observer_setter):
+             start_observer_setter(self._observe_run_start)
++        start_wanted_setter = getattr(self.runtime, "set_run_start_wanted", None)
++        if callable(start_wanted_setter):
++            start_wanted_setter(self._run_start_wanted)
+         native_observer_setter = getattr(self.runtime, "set_native_event_observer", None)
+         if callable(native_observer_setter):
+             native_observer_setter(self._observe_native_event)
+@@ -12951,7 +12956,7 @@ class WorkersProjectsService:
+             if not pending_same_steer:
+                 return existing
+ 
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="pause"):
+             worker = self.require_worker(worker_id)
+             self._ensure_execution_allowed(worker)
+             admission = worker.get("_allowed_ai_admission")
+@@ -13140,7 +13145,7 @@ class WorkersProjectsService:
+         # The public caller performs owner authorization; this fence binds every
+         # native control to the current durable run and attempt.
+         lock = (nullcontext() if action is None
+-                else self._worker_compute_release_lock(worker_id))
++                else self._worker_compute_release_lock(worker_id, wants="stop" if action == "cancel" else "work", run_id=run_id))
+         with lock:
+             worker = self.require_worker(worker_id)
+             if action is not None:
+@@ -13308,7 +13313,7 @@ class WorkersProjectsService:
+             worker_id
+         ):
+             return self._pause_worker_without_run(worker_id)
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="pause"):
+             worker = self.require_worker(worker_id)
+             active_run = (
+                 self.require_run(run_id)
+@@ -13533,7 +13538,7 @@ class WorkersProjectsService:
+         return updated or worker
+ 
+     def _interrupt_worker_parallel(self, worker_id: str, run_id: str | None = None) -> dict:
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="stop", run_id=str(run_id or "")):
+             worker = self.require_worker(worker_id)
+             active_run = self.store.get_active_run(worker_id)
+             if run_id and (
+@@ -13799,8 +13804,8 @@ class WorkersProjectsService:
+                 error_text="Cancelled by provider client",
+             )
+             if not cancelled:
+-                run = self.store.get_run(run_id) or run
+-                state = str(run.get("state") or "")
++                # Its start began in this moment: cancel it from the state it is in now.
++                return self.cancel_run(worker_id, run_id)
+ 
+         if state == "running":
+             active_run = self.store.get_active_run(worker_id)
+@@ -13910,7 +13915,7 @@ class WorkersProjectsService:
+         """
+ 
+         run_id = str(active_run["run_id"])
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="stop", run_id=run_id):
+             worker = self.require_worker(worker_id)
+             # Stop may have waited for a launch holding this flock; act only on
+             # the run as it is now.
+@@ -16186,25 +16191,26 @@ class WorkersProjectsService:
+                     retry_error = RuntimeErrorBase(
+                         "GlassHive safely stopped a startup attempt that lost durable ownership."
+                     )
+-                    self._requeue_retryable_run(
+-                        self.store.get_worker(worker_id) or worker,
+-                        self.store.get_run(str(run["run_id"])) or run,
+-                        retry_error,
+-                        failure_fields={
+-                            "failure_class": "service_startup_fenced",
+-                            "failure_retryable": 1,
+-                            "failure_structured": 1,
+-                            "failure_user_message": (
+-                                "GlassHive safely recovered an interrupted worker startup and will retry."
+-                            ),
+-                            "failure_recommended_recovery": (
+-                                "No action is required unless this work remains queued."
+-                            ),
+-                            "failure_diagnostic_summary": (
+-                                "The provider startup was stopped before its durable identity was accepted."
+-                            ),
+-                        },
+-                    )
++                    with self._start_taken_up_again(worker_id, str(run["run_id"])):
++                        self._requeue_retryable_run(
++                            self.store.get_worker(worker_id) or worker,
++                            self.store.get_run(str(run["run_id"])) or run,
++                            retry_error,
++                            failure_fields={
++                                "failure_class": "service_startup_fenced",
++                                "failure_retryable": 1,
++                                "failure_structured": 1,
++                                "failure_user_message": (
++                                    "GlassHive safely recovered an interrupted worker startup and will retry."
++                                ),
++                                "failure_recommended_recovery": (
++                                    "No action is required unless this work remains queued."
++                                ),
++                                "failure_diagnostic_summary": (
++                                    "The provider startup was stopped before its durable identity was accepted."
++                                ),
++                            },
++                        )
+                     return
+                 except WorkerPausedError as exc:
+                     if not self._processor_is_current(worker_id, generation):
+@@ -17253,25 +17259,26 @@ class WorkersProjectsService:
+                     retry_error = RuntimeErrorBase(
+                         "GlassHive safely stopped a startup attempt that lost durable ownership."
+                     )
+-                    self._requeue_retryable_run(
+-                        self.store.get_worker(worker_id) or worker,
+-                        self.store.get_run(str(run["run_id"])) or run,
+-                        retry_error,
+-                        failure_fields={
+-                            "failure_class": "service_startup_fenced",
+-                            "failure_retryable": 1,
+-                            "failure_structured": 1,
+-                            "failure_user_message": (
+-                                "GlassHive safely recovered an interrupted worker startup and will retry."
+-                            ),
+-                            "failure_recommended_recovery": (
+-                                "No action is required unless this work remains queued."
+-                            ),
+-                            "failure_diagnostic_summary": (
+-                                "The provider startup was stopped before its durable identity was accepted."
+-                            ),
+-                        },
+-                    )
++                    with self._start_taken_up_again(worker_id, str(run["run_id"])):
++                        self._requeue_retryable_run(
++                            self.store.get_worker(worker_id) or worker,
++                            self.store.get_run(str(run["run_id"])) or run,
++                            retry_error,
++                            failure_fields={
++                                "failure_class": "service_startup_fenced",
++                                "failure_retryable": 1,
++                                "failure_structured": 1,
++                                "failure_user_message": (
++                                    "GlassHive safely recovered an interrupted worker startup and will retry."
++                                ),
++                                "failure_recommended_recovery": (
++                                    "No action is required unless this work remains queued."
++                                ),
++                                "failure_diagnostic_summary": (
++                                    "The provider startup was stopped before its durable identity was accepted."
++                                ),
++                            },
++                        )
+                     return
+                 except WorkerPausedError as exc:
+                     if not self._processor_is_current(worker_id, generation):
+@@ -18826,12 +18833,61 @@ class WorkersProjectsService:
+                 time.sleep(0.01)
+ 
+     @contextmanager
+-    def _worker_compute_release_lock(self, worker_id: str):
+-        guard = self._acquire_worker_lifecycle_guard(worker_id)
++    def _worker_compute_release_lock(self, worker_id: str, *, wants: str = "work", run_id: str = ""):
++        if wants == "stop":  # A Stop is noted as the run it ends.
++            wants = run_id = str(run_id or (self.store.get_active_run(worker_id) or {}).get("run_id") or "")
++        with self._pending_run_starts_lock:
++            self._lifecycle_waits.setdefault(worker_id, []).append(wants)
++        try:
++            try:
++                guard = self._acquire_worker_lifecycle_guard(worker_id)
++            except RuntimeErrorBase:
++                if wants == run_id:
++                    # It gave up waiting for a slow start. That start is still not taken up again.
++                    with self._pending_run_starts_lock:
++                        self._stops_unheard.add(run_id)
++                raise
++            try:
++                yield
++            finally:
++                guard.release()
++        finally:
++            with self._pending_run_starts_lock:
++                waits = self._lifecycle_waits[worker_id]
++                waits.remove(wants)
++                if not waits:
++                    del self._lifecycle_waits[worker_id]
++
++    @contextmanager
++    def _start_taken_up_again(self, worker_id: str, run_id: str):
++        """A Stop that comes in this moment is through before, or finds the run queued."""
++        try:
++            guard = self._acquire_worker_lifecycle_guard(worker_id)
++        except RuntimeErrorBase:
++            guard = None  # Held for long: the run is not lost for that.
+         try:
+             yield
+         finally:
+-            guard.release()
++            if guard:
++                guard.release()
++        with self._pending_run_starts_lock:
++            stopped = run_id in self._stops_unheard or (
++                not guard and run_id in self._lifecycle_waits.get(worker_id, ()))
++        if stopped:
++            self.cancel_run(worker_id, run_id)
++
++    def _run_start_wanted(self, worker_id: str) -> str:
++        """Who waits for a start of this worker to be over: "stop", "work" or nobody."""
++
++        # (closing a worker cancels its run without waiting for the start)
++        run = self.store.get_active_run(worker_id)
++        if self._shutdown_event.is_set() or not run:
++            return "stop"
++        with self._pending_run_starts_lock:
++            waits = self._lifecycle_waits.get(worker_id, ())
++            if run["run_id"] in self._stops_unheard or run["run_id"] in waits or "pause" in waits:
++                return "stop"
++            return "work" if waits else ""
+ 
+     def _runtime_compute_container_id(self, worker: dict) -> str:
+         resolver = getattr(self.runtime, "compute_identity", None)
+@@ -22384,6 +22440,12 @@ class WorkersProjectsService:
+                     return "released"
+                 return "unchanged"
+ 
++            if str(
++                lease.get("executor_id") or ""
++            ) == self._executor_id and self._local_processor_owns(worker_id):
++                # This process's own run is making this start or taking it back: it settles it.
++                return "unchanged"
++
+             # This is deliberately a fresh durable-session read under the same
+             # cross-process lifecycle flock used by launch and compute release.
+             current_identity = (
+@@ -23435,7 +23497,7 @@ class WorkersProjectsService:
+                 worker_state="ready", runtime_fields=runtime_fields,
+                 error_text="Stopped by operator", release_lease=True,
+             )
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="stop", run_id=run_id):
+             current = self.store.get_worker(worker_id)
+             target = self.store.get_run(run_id)
+             existing_token = str(
+@@ -23873,7 +23935,7 @@ class WorkersProjectsService:
+         """Terminate a whole worker only while the exact durable claim owns it."""
+ 
+         worker_id = str(worker.get("worker_id") or "")
+-        with self._worker_compute_release_lock(worker_id):
++        with self._worker_compute_release_lock(worker_id, wants="stop"):
+             claim: dict[str, object] | None = None
+             current: dict = {}
+             target_run_id = ""
+diff --git a/runtime_phase1/tests/test_native_control_live_lock.py b/runtime_phase1/tests/test_native_control_live_lock.py
+index d36fea3..f2845a6 100644
+--- a/runtime_phase1/tests/test_native_control_live_lock.py
++++ b/runtime_phase1/tests/test_native_control_live_lock.py
+@@ -1,6 +1,7 @@
+ """Read snapshots do not serialize on a lifecycle guard; writes keep its normal wait."""
+ from concurrent.futures import ThreadPoolExecutor, TimeoutError
+ from pathlib import Path
++from threading import Lock
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -13,6 +14,7 @@ from workers_projects_runtime.service import WorkersProjectsService
+ 
+ def service(tmp_path):
+     s=object.__new__(WorkersProjectsService)
++    s._pending_run_starts_lock,s._lifecycle_waits,s._stops_unheard=Lock(),{},set()
+     s.store=SimpleNamespace(db_path=str(tmp_path/'runtime.db'),get_active_run=lambda _:{'run_id':'run','active_attempt_id':'attempt','state':'running'})
+     s.require_worker=lambda _:{'worker_id':'worker','profile':'synthetic-native'}
+     s._runtime_worker_for_run=lambda worker,run:worker
+diff --git a/runtime_phase1/tests/test_native_control_snapshot.py b/runtime_phase1/tests/test_native_control_snapshot.py
+index 37f0942..2cd8d4b 100644
+--- a/runtime_phase1/tests/test_native_control_snapshot.py
++++ b/runtime_phase1/tests/test_native_control_snapshot.py
+@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
+ import os
+ from pathlib import Path
+ import subprocess
+-from threading import Barrier, Event
++from threading import Barrier, Event, Lock
+ from types import SimpleNamespace
+ 
+ import pytest
+@@ -17,6 +17,7 @@ from workers_projects_runtime.openclaw_runtime import RuntimeErrorBase
+ 
+ def service(tmp_path,runtime):
+     s=object.__new__(WorkersProjectsService)
++    s._pending_run_starts_lock,s._lifecycle_waits,s._stops_unheard=Lock(),{},set()
+     active={'run_id':'run','active_attempt_id':'attempt','state':'running'}
+     s.store=SimpleNamespace(db_path=str(tmp_path/'runtime.db'),get_active_run=lambda _:dict(active))
+     s.require_worker=lambda _:{'worker_id':'worker','profile':'synthetic-native'}
+diff --git a/runtime_phase1/tests/test_unconfirmed_run_start.py b/runtime_phase1/tests/test_unconfirmed_run_start.py
+index 2391062..5b0152b 100644
+--- a/runtime_phase1/tests/test_unconfirmed_run_start.py
++++ b/runtime_phase1/tests/test_unconfirmed_run_start.py
+@@ -236,6 +236,233 @@ def test_a_look_at_the_worker_while_its_run_ends_takes_nothing_from_that_run(sta
+     assert not runtime._host_active_slots() and not runtime._host_worker_lanes() and not runtime._host_slot_tokens()
+ 
+ 
++def keeper(started, monkeypatch, change):
++    """The next launch's supervisor, changed by the test; every later one is the real one."""
++    build, done = started.runtime._durable_host_process_command, []
++    def command(*args, **how):
++        made = build(*args, **how)
++        if done:
++            return made
++        done.append(1)
++        return change(made)
++    monkeypatch.setattr(started.runtime, '_durable_host_process_command', command)
++
++
++def stands_still(started, monkeypatch, looked_first):
++    """This process stands still while its supervisor is getting ready, until the supervisor has given up waiting for its
++    permit and the lease has run out. ``looked_first``: the pass over the leases comes before the run's own thread."""
++    def short(command):
++        wrapper = runtime_module.Path(command[1])
++        text = wrapper.read_text()
++        assert text.count('time.monotonic() + 30') == 1
++        wrapper.write_text(text.replace('time.monotonic() + 30', 'time.monotonic() + 0.2'))
++        return command
++    keeper(started, monkeypatch, short)
++    wait, revoke, done, looked = started.runtime._wait_for_durable_host_supervisor, started.service._revoke_run_local_capability_grant, [], []
++    class Clock:
++        def __init__(self):
++            self.asked = 0
++        def __getattr__(self, name):
++            return getattr(time, name)
++        def monotonic(self):
++            self.asked += 1
++            return time.monotonic() + (35 if self.asked > 1 else 0)
++    def waits(process, **where):
++        if done:
++            return wait(process, **where)
++        done.append(1)
++        assert process.wait(timeout=10) == 75
++        with started.store._connect() as conn:
++            conn.execute("UPDATE host_run_leases SET expires_at = '2020-01-01T00:00:00+00:00' WHERE status = 'active'")
++        with monkeypatch.context() as at:
++            at.setattr(runtime_module, 'time', Clock())
++            return wait(process, **where)
++    def revoked(*args, **how):
++        if looked_first and done and not looked:
++            looked.append(1)
++            started.service._heartbeat_host_run_leases_once()
++        return revoke(*args, **how)
++    monkeypatch.setattr(started.runtime, '_wait_for_durable_host_supervisor', waits)
++    monkeypatch.setattr(started.service, '_revoke_run_local_capability_grant', revoked)
++
++
++def test_a_supervisor_that_is_slow_to_get_ready_is_waited_for_and_so_is_the_next_message(started, monkeypatch):
++    keeper(started, monkeypatch, lambda command: ['/bin/sh', '-c', 'sleep 7; exec "$@"', 'sh', *command])
++    first = started.run()
++    time.sleep(1)
++    second = started.run()
++    assert started.until('completed', 20)['acted'] == 2
++    for run in (first, second):
++        assert {**started.now(run), 'acted': 1} == ONCE
++    assert started.store.get_run(first)['ended_at'] <= started.store.get_run(second)['started_at']
++
++
++@pytest.mark.parametrize('looked_first', [False, True])
++def test_a_run_whose_start_stood_still_is_taken_up_again_and_holds_up_no_other(started, monkeypatch, looked_first):
++    stands_still(started, monkeypatch, looked_first)
++    first, second = started.run(), started.run()
++    end = time.monotonic() + 15
++    while time.monotonic() < end and {started.now(run)['state'] for run in (first, second)} != {'completed'}:
++        started.service._heartbeat_host_run_leases_once()
++        time.sleep(0.1)
++    assert started.now(first) == {**TAKEN_UP_AGAIN, 'acted': 2}
++    assert started.now(second) == {**ONCE, 'acted': 2}
++
++
++NEVER_READY = ['/bin/sh', '-c', 'sleep 1000', 'sh']
++
++
++STOPS = {
++    'stop': lambda service, worker, run: service.stop_run(worker, run),
++    'cancel': lambda service, worker, run: service.cancel_run(worker, run),
++    'close': lambda service, worker, run: service.terminate_worker(worker),  # (cancels the run at once, then asks again)
++    'native cancel': lambda service, worker, run: service.native_worker_control(
++        worker, run_id=run, attempt_id=service.store.get_run(run)['active_attempt_id'], action='cancel', payload={}),
++}
++
++
++@pytest.mark.parametrize('stop', STOPS)
++@pytest.mark.parametrize('while_it', ['is prepared', 'gets ready'])
++def test_a_stop_ends_a_slow_start_and_the_run_is_not_taken_up_again(started, monkeypatch, while_it, stop):
++    ready, build, begun = started.runtime.ensure_worker_ready, started.runtime._durable_host_process_command, []
++    def prepared(worker):
++        begun.append(1)
++        time.sleep(1 if len(begun) == 1 else 0)
++        return ready(worker)
++    def built(*args, **how):
++        begun.append(1)
++        return build(*args, **how)
++    if while_it == 'is prepared':
++        monkeypatch.setattr(started.runtime, 'ensure_worker_ready', prepared)
++    else:
++        monkeypatch.setattr(started.runtime, '_durable_host_process_command', built)
++    keeper(started, monkeypatch, lambda command: [*NEVER_READY, *command])
++    run = started.run()
++    while not begun:
++        time.sleep(0.01)
++    time.sleep(0.3)
++    pressed = time.monotonic()
++    while True:
++        try:
++            STOPS[stop](started.service, started.worker['worker_id'], run)
++        except (service_module.RuntimeErrorBase, ValueError):
++            if stop == 'close':
++                assert time.monotonic() - pressed < 15
++                time.sleep(0.5)
++                continue
++        break  # (otherwise the start gave itself up in the same moment)
++    assert time.monotonic() - pressed < 15
++    time.sleep(4)
++    now = started.now(run)
++    assert now['state'] in {'cancelled', 'failed'} and now['acted'] == 0 and len(now['starts']) == 1
++
++
++def test_what_waits_behind_a_slow_start_gets_its_turn_and_the_run_is_taken_up_again(started, monkeypatch):
++    keeper(started, monkeypatch, lambda command: [*NEVER_READY, *command])
++    started.run()
++    time.sleep(0.5)
++    began = time.monotonic()
++    with started.service._worker_compute_release_lock(started.worker['worker_id']):
++        assert time.monotonic() - began < 15
++    assert started.until('completed') == TAKEN_UP_AGAIN
++
++
++def test_a_cancel_that_meets_a_run_in_the_moment_it_begins_cancels_it(started, monkeypatch):
++    store, cancelling, claimed = started.store, threading.Event(), threading.Event()
++    claim, admit, finalize = store.claim_next_queued_run, store.admit_claimed_run, store.finalize_run_if_state
++    def claims(*args, **how):
++        cancelling.wait(5)
++        return claim(*args, **how)
++    def admits(*args, **how):
++        claimed.set()
++        time.sleep(0.3)
++        return admit(*args, **how)
++    def finalizes(run_id, *args, **how):
++        if how.get('expected_state') == 'queued':  # (the cancel has read "queued", and now the run begins)
++            cancelling.set()
++            assert claimed.wait(5)
++        return finalize(run_id, *args, **how)
++    monkeypatch.setattr(store, 'claim_next_queued_run', claims)
++    monkeypatch.setattr(store, 'admit_claimed_run', admits)
++    monkeypatch.setattr(store, 'finalize_run_if_state', finalizes)
++    run = started.run()
++    started.service.cancel_run(started.worker['worker_id'], run)
++    time.sleep(2)
++    assert (started.now(run)['state'], started.now(run)['acted']) == ('cancelled', 0)
++
++
++@pytest.mark.parametrize('held_by', ['work', 'work, and a pause waits', 'a stop'])
++def test_a_start_is_taken_up_again_although_the_worker_is_held_for_long_but_never_over_a_stop(started, monkeypatch, held_by):
++    monkeypatch.setenv('GLASSHIVE_WORKER_LIFECYCLE_LOCK_TIMEOUT_S', '1')
++    service, worker_id, held = started.service, started.worker['worker_id'], []
++    revoke, has_it = service._revoke_run_local_capability_grant, threading.Event()
++    def holds():
++        with service._worker_compute_release_lock(worker_id, **({'wants': 'stop', 'run_id': run} if held_by == 'a stop' else {})):
++            has_it.set()
++            time.sleep(1.3)
++    def pauses():
++        with pytest.raises(service_module.RuntimeErrorBase):
++            service.pause_worker(worker_id)
++    def revoked(*args, **how):  # (the refused start is over, its run is not queued again yet)
++        if not held:
++            held.append(threading.Thread(target=holds))
++            held[0].start()
++            assert has_it.wait(5)
++            if held_by.endswith('waits'):
++                held.append(threading.Thread(target=pauses))
++                held[1].start()
++                time.sleep(0.1)
++        return revoke(*args, **how)
++    monkeypatch.setattr(service, '_revoke_run_local_capability_grant', revoked)
++    started.blank(3)
++    run = started.run()
++    if held_by == 'a stop':
++        assert (started.until('cancelled')['state'], started.now()['acted']) == ('cancelled', 0)
++        time.sleep(1)
++        assert (started.now()['state'], started.now()['acted']) == ('cancelled', 0)
++    else:
++        assert started.until('completed') == TAKEN_UP_AGAIN
++    for thread in held:
++        thread.join(5)
++
++
++@pytest.mark.parametrize('stop', ['stop', 'cancel', 'native cancel'])
++@pytest.mark.parametrize('while_it', ['gets ready', 'is given up'])
++def test_a_stop_that_gave_up_waiting_for_a_slow_start_still_counts(started, monkeypatch, while_it, stop):
++    monkeypatch.setenv('GLASSHIVE_WORKER_LIFECYCLE_LOCK_TIMEOUT_S', '1')
++    service, worker_id, pressed, usage = started.service, started.worker['worker_id'], [], started.service._reconcile_attempt_usage
++    def press():
++        began = time.monotonic()
++        try:
++            STOPS[stop](service, worker_id, run)
++        except service_module.RuntimeErrorBase:
++            pass
++        pressed.append(time.monotonic() - began)
++    def given_up(*args, **how):  # (the start is refused and still holds the worker)
++        if not pressed:
++            press()
++        return usage(*args, **how)
++    if while_it == 'gets ready':
++        keeper(started, monkeypatch, lambda command: [*NEVER_READY, *command])
++        run = started.run()
++        time.sleep(0.5)
++        press()
++        assert started.now()['state'] == 'running'
++    else:
++        monkeypatch.setattr(service, '_reconcile_attempt_usage', given_up)
++        started.blank(3)
++        run = started.run()
++    end = time.monotonic() + 15
++    while time.monotonic() < end and started.now()['state'] not in {'cancelled', 'failed'}:
++        time.sleep(0.05)
++    time.sleep(1)
++    now = started.now()
++    assert now['state'] in {'cancelled', 'failed'} and now['acted'] == 0 and len(now['starts']) == 1
++    assert 0.9 < pressed[0] < 3
++    monkeypatch.setattr(service, '_reconcile_attempt_usage', usage)
++    assert started.run() and started.until('completed') == ONCE  # (the next run is not held up by it)
++
++
+ LOOKS = {
+     'live': lambda runtime, worker, run: runtime.describe_worker(worker),
+     'terminal of the run': lambda runtime, worker, run: runtime.run_terminal_target(worker, run).command[2],

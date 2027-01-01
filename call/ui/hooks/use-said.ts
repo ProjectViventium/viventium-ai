@@ -3,13 +3,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { type Track, TrackEvent } from 'livekit-client';
 import { Said, pitch } from '@/lib/said';
-import { closeGraph, mayOpen, openGraph, quietOn } from '@/lib/sound-graph';
+import { closeGraph, mayOpen, openGraph, quietOn, soundless } from '@/lib/sound-graph';
 import { macWindow } from '@/lib/start-call';
 
 const EVERY = 50; // ms between two looks at the microphone's sound
 
-/** 'late' while a sentence said here has waited a moment too long for its words, 'lost' once nothing came of it, ''
- * otherwise (lib/said.ts). `words`: what changes when words of theirs come. `typed`: the newest line they typed. `over`: when her agent was last through with a sentence, words or none.
+/** 'late' while a sentence said here has waited a moment too long for its words, 'lost' once nothing came of it (lib/said.ts),
+ * 'none' while no sound at all comes from the microphone any more (lib/sound-graph.ts), '' otherwise. `words`: what changes when words of theirs come. `typed`: the newest line they typed. `over`: when her agent was last through with a sentence, words or none.
  * `kept`: she is not here yet, and this page keeps what is said for her. `answers`: 'thinks' once their turn is hers, 'speaks' from
  * her first word on. In the Mac's window the ear is closed from then until neither she nor they are to be heard
  * (lib/sound-graph.ts): it never listened while she spoke, and opening it in the middle of their word would cost a piece of it.
@@ -24,7 +24,7 @@ export function useSaid(
   kept: boolean,
   answers: '' | 'thinks' | 'speaks'
 ) {
-  const [state, setState] = useState<'' | 'late' | 'lost'>('');
+  const [state, setState] = useState<'' | 'late' | 'lost' | 'none'>('');
   const said = useRef<Said>(undefined);
   const speaks = useRef(sheSpeaks);
   speaks.current = sheSpeaks;
@@ -63,7 +63,10 @@ export function useSaid(
       }
     };
     const quiet = macWindow() ? quietOn(track) : undefined;
+    let gone = soundless();
+    let off = 0; // (how long the browser itself has said that nothing comes from it)
     const anew = () => {
+      gone = soundless();
       quiet?.anew();
       if (quiet) close();
       else open();
@@ -77,6 +80,8 @@ export function useSaid(
     let sound = new Float32Array(0);
     const look = setInterval(() => {
       const now = performance.now();
+      const ms = Math.min(now - last, 2 * EVERY);
+      let db = quiet ? quiet.db() : -Infinity;
       if (quiet) {
         if (hers.current) deaf = false;
         const due = hers.current ? !!context : !context && !deaf && mayOpen();
@@ -89,10 +94,18 @@ export function useSaid(
         if (sound.length !== analyser.fftSize) sound = new Float32Array(analyser.fftSize);
         analyser.getFloatTimeDomainData(sound);
         const heardNow = pitch(sound, context.sampleRate);
-        heard.hear(heardNow, Math.min(now - last, 2 * EVERY), now, speaks.current);
+        heard.hear(heardNow, ms, now, speaks.current);
+        if (!quiet && context.state === 'running')
+          db = 20 * Math.log10(Math.max(heardNow[1], 1e-5));
       }
       last = now;
-      setState(heard.late(now, waits.current) ? 'late' : heard.lost(now) ? 'lost' : '');
+      off = track.mediaStreamTrack.muted && !track.isMuted ? off + ms : 0;
+      // (nobody knows while she speaks, for her voice is taken out of it, and all else with it; nor while the menu bar has Talk,
+      // and this one is muted by us)
+      const none = gone(speaks.current || track.isMuted ? -Infinity : db, ms) || off > 3000;
+      setState(
+        heard.late(now, waits.current) ? 'late' : heard.lost(now) ? 'lost' : none ? 'none' : ''
+      );
     }, EVERY);
     return () => {
       clearInterval(look);

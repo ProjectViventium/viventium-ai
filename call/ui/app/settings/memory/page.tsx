@@ -112,12 +112,12 @@ const PAGE = 'memory';
 // The line a change names, as this page showed it: a line edited since is refused, never the one there now.
 const named = (item: { id: string; mark?: string }) => (item.mark ? { [item.id]: item.mark } : {});
 // A place forgotten where the page shows no list of where else it is kept (a look's line, a place offered under a
-// forget): none is asked for (finding one asks her helper to read every place found).
+// forget): only the reminders that hold it are (finding the others asks her helper to read every place found).
 const offered = (item: Item) => ({
   what: item.whole ?? item.text,
   passages: [item.id],
   shown: named(item),
-  still: false,
+  still: 'reminders',
 });
 // A look, never a change: beside the page's saves, so none of them waits for it.
 const ask = async (body: Record<string, unknown>, phone: boolean) => {
@@ -140,8 +140,15 @@ const when = (at: number) =>
   new Date(at * 1000).toLocaleDateString([], { day: 'numeric', month: 'short' });
 // What a change does, said plainly: Viventium's own list changes, your notes do not.
 const KEPT = 'Viventium AI goes by this from now on. Your own notes are not changed.';
-const GONE =
-  "Forgotten here: Viventium AI won't bring it up again. Your notes and backups stay as they are, and a Worker you send can still read your notes.";
+const GONE = 'Forgotten here.';
+
+function Undo({ run }: { run: () => void }) {
+  return (
+    <button type="button" className="vs-missing" data-link="true" onClick={run}>
+      Undo
+    </button>
+  );
+}
 
 type Correct = (next: string, current?: Item) => Promise<Answer>;
 
@@ -170,6 +177,7 @@ function Line({
   forget,
   forgetFrom,
   undo,
+  save,
   state,
   onGone,
   fresh,
@@ -182,6 +190,7 @@ function Line({
   forget?: () => Promise<Answer>;
   forgetFrom?: (item: Item) => Promise<Answer>; // (a summary's line gone: forget a message it may have come from)
   undo: (id: string) => Promise<Answer>;
+  save?: Save; // (once it is forgotten: cancels a reminder that still holds it)
   state?: Memory; // (what the page shows, for a line of it: a forgotten one stays dim until a newer one comes)
   onGone?: (answer: Answer) => void; // (a line of the page's own state leaves it: the page shows it gone, with its undo)
   fresh?: number; // (a new search, independent of edits to its results)
@@ -307,15 +316,8 @@ function Line({
     return (
       <>
         <div className="vsm-line" data-gone="true">
-          <span className="vs-hint">{GONE}</span>
-          <button
-            type="button"
-            className="vs-missing"
-            data-link="true"
-            onClick={() => undone(done.id)}
-          >
-            Undo
-          </button>
+          {!done.warning && <span className="vs-hint">{GONE}</span>}
+          <Undo run={() => undone(done.id)} />
         </div>
         {done.warning && (
           <p className="vs-hint" role="status">
@@ -332,7 +334,16 @@ function Line({
                 source={left.source}
                 forget={() => forgetFrom(left)}
                 undo={undo}
+                save={save}
               />
+            ))}
+          </div>
+        )}
+        {save && !!done.still?.length && (
+          <div className="vsm-still">
+            <span className="vs-hint">Still kept in other words:</span>
+            {done.still.map((left) => (
+              <StillAction key={left.id} item={left} save={save} />
             ))}
           </div>
         )}
@@ -625,6 +636,7 @@ function Look({
                 }
                 forget={() => here({ forget: { ...offered(item) } })}
                 forgetFrom={(left) => here({ forget: { ...offered(left) } })}
+                save={here}
                 undo={(id) =>
                   undo(id).then((a) => {
                     if (a.ok) own.current.add(`${id} undone`);
@@ -741,7 +753,6 @@ function Talk({
 // still bears on it in other words, until it is undone or the page is opened again.
 type Gone = {
   id: string;
-  words: string;
   where: 'line' | 'talk';
   still: Item[];
   from: Item[];
@@ -759,19 +770,10 @@ function Forgotten({
   return (
     <>
       {gone.map((item) => (
-        <div key={item.id} className="vsm-gone">
+        <div key={item.id} className="vsm-gone" data-change={item.id}>
           <div className={item.where === 'talk' ? 'vsx-row vsm-talk' : 'vsm-line'} data-gone="true">
-            <span className="vs-hint">
-              {item.words}: {GONE}
-            </span>
-            <button
-              type="button"
-              className="vs-missing"
-              data-link="true"
-              onClick={() => undo(item.id)}
-            >
-              Undo
-            </button>
+            {!item.warning && <span className="vs-hint">{GONE}</span>}
+            <Undo run={() => undo(item.id)} />
           </div>
           {item.warning && (
             <p className="vs-hint" role="status">
@@ -788,6 +790,7 @@ function Forgotten({
                   source={left.source}
                   forget={() => save({ forget: { ...offered(left) } })}
                   undo={(id) => save({ undo: id })}
+                  save={save}
                 />
               ))}
             </div>
@@ -796,8 +799,8 @@ function Forgotten({
             <div className="vsm-still">
               <span className="vs-hint">Still kept in other words:</span>
               {item.still.map((left) =>
-                left.kind === 'correction' ? (
-                  <StillCorrection key={left.id} item={left} undo={(id) => save({ undo: id })} />
+                left.kind === 'correction' || left.kind === 'reminder' ? (
+                  <StillAction key={left.id} item={left} save={save} />
                 ) : (
                   <Line
                     key={left.id}
@@ -806,6 +809,7 @@ function Forgotten({
                     title={left.path || undefined}
                     forget={() => save({ forget: { ...offered(left) } })}
                     undo={(id) => save({ undo: id })}
+                    save={save}
                   />
                 )
               )}
@@ -819,8 +823,15 @@ function Forgotten({
 
 // A correction Viventium still goes by, in its own words: she is told it in every conversation, so a fact you forgot
 // that it holds is still kept there. Its Undo (the same as in the changes) stops that.
-function StillCorrection({ item, undo }: { item: Item; undo: (id: string) => Promise<Answer> }) {
+function StillAction({ item, save }: { item: Item; save: Save }) {
+  const reminder = item.kind === 'reminder';
   const [undone, setUndone] = useState(false);
+  if (undone && reminder)
+    return (
+      <p className="vs-hint" role="status">
+        Reminder cancelled.
+      </p>
+    );
   return (
     <div className="vsm-line" data-gone={undone || undefined}>
       <div className="vsm-words">
@@ -837,11 +848,15 @@ function StillCorrection({ item, undo }: { item: Item; undo: (id: string) => Pro
           className="vs-missing vsm-forget"
           data-link="true"
           onClick={async () => {
-            const answer = await undo(item.change ?? '');
+            const answer = await save(
+              reminder
+                ? { cancelReminder: { id: item.id, mark: item.mark } }
+                : { undo: item.change }
+            );
             if (answer.ok) setUndone(true);
           }}
         >
-          Undo
+          {reminder ? 'Cancel reminder' : 'Undo'}
         </button>
       )}
     </div>
@@ -852,7 +867,12 @@ function Changed({ change, undo }: { change: Change; undo: (id: string) => Promi
   const words =
     change.kind === 'correct' ? (
       <>
-        Corrected: <q>{change.said}</q>
+        Corrected
+        {change.said && (
+          <>
+            : <q>{change.said}</q>
+          </>
+        )}
         {change.words && (
           <span className="vs-hint">
             {' '}
@@ -860,18 +880,21 @@ function Changed({ change, undo }: { change: Change; undo: (id: string) => Promi
           </span>
         )}
       </>
-    ) : change.title ? (
-      <>
-        Forgot the conversation <q>{change.title}</q>
-      </>
+    ) : change.undone && change.said ? (
+      <q>{change.said}</q>
     ) : (
-      <>
-        Forgot <q>{change.said}</q>
-      </>
+      'Forgotten'
     );
   return (
     <tr data-undone={change.undone || undefined}>
-      <td>{when(change.at)}</td>
+      <td>
+        {when(change.at)}{' '}
+        {new Date(change.at * 1000).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        })}
+      </td>
       <td>
         {words}
         {change.undone && <span className="vs-hint"> · Undone</span>}
@@ -899,18 +922,7 @@ function Changed({ change, undo }: { change: Change; undo: (id: string) => Promi
           </span>
         )}
       </td>
-      <td>
-        {!change.undone && (
-          <button
-            type="button"
-            className="vs-missing"
-            data-link="true"
-            onClick={() => undo(change.id)}
-          >
-            Undo
-          </button>
-        )}
-      </td>
+      <td>{!change.undone && <Undo run={() => undo(change.id)} />}</td>
     </tr>
   );
 }
@@ -1047,17 +1059,19 @@ export default function MemoryPage() {
   const state = kept as Memory | null;
   // (undone already, in the changes below or by a word to her: that is what an Undo asks for)
   const undoes = new Set<unknown>(state?.changes.filter((c) => c.undone).map((c) => c.id));
-  const save: Save = (change, now) =>
-    undoes.has(change.undo)
-      ? Promise.resolve({ ok: true })
-      : (keep as unknown as Save)(change, now);
+  const [forgotten, setForgotten] = useState<Answer['receipt']>();
+  const save: Save = async (change, now) => {
+    if (undoes.has(change.undo)) return { ok: true };
+    const answer = await (keep as unknown as Save)(change, now);
+    if (change.forget && answer.ok) setForgotten(answer.warning ? undefined : answer.receipt);
+    return answer;
+  };
   const undo = (id: string) => save({ undo: id });
   const [gone, setGone] = useState<Gone[]>([]);
-  const forgot = (where: Gone['where'], words: string) => (answer: Answer) =>
+  const forgot = (where: Gone['where']) => (answer: Answer) =>
     setGone((had) => [
       {
         id: answer.receipt?.id ?? '',
-        words,
         where,
         still: answer.receipt?.still ?? [],
         from: answer.receipt?.from ?? [],
@@ -1076,7 +1090,7 @@ export default function MemoryPage() {
       if (still.length || warning || !ok) pushed.current = performance.now();
       setGone((had) =>
         had.map((g) =>
-          g.id === id ? { ...g, still, warning: ok ? (warning ?? g.warning) : NO_LOOK } : g
+          g.id === id ? { ...g, still, warning: g.warning ?? (ok ? warning : NO_LOOK) } : g
         )
       );
     });
@@ -1096,6 +1110,12 @@ export default function MemoryPage() {
     >
       {state && (
         <div className="vsm-all" data-old={old || undefined}>
+          {forgotten && !undoes.has(forgotten.id) && (
+            <p className="vs-hint" role="status">
+              Forgotten. Anything found that still holds it is listed below. Your own notes and
+              backups stay as they are. A Worker you send can still read your notes.
+            </p>
+          )}
           {state.recent && <RecentChats recent={state.recent} save={save} />}
           <Pane
             title="Kept in mind"
@@ -1145,7 +1165,7 @@ export default function MemoryPage() {
                       undo={undo}
                       state={state}
                       onGone={(answer) => {
-                        forgot('line', `“${line.now ?? line.text}”`)(answer);
+                        forgot('line')(answer);
                         others(answer.receipt?.id ?? '', line.text, [line.id]);
                       }}
                     />
@@ -1190,7 +1210,7 @@ export default function MemoryPage() {
                   undo={unforget}
                 />
                 {state.conversations.map((talk) => (
-                  <Talk key={talk.id} talk={talk} save={save} onGone={forgot('talk', talk.title)} />
+                  <Talk key={talk.id} talk={talk} save={save} onGone={forgot('talk')} />
                 ))}
               </div>
             </Pane>

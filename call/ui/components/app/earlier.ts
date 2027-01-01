@@ -39,9 +39,13 @@ if (onThisMac() && window.location.pathname === '/') void fromRecord();
 
 const MOST = 200_000; // characters, the newest lines first
 function keep(said: Said[]) {
+  const phone = nativePair();
+  if (!phone) return;
   let room = MOST;
   const from = said.findLastIndex((line) => (room -= line.text.length) < 0) + 1;
-  nativePair()?.postMessage({ said: JSON.stringify(said.slice(from)) });
+  // A remount in this same document starts from vivLast, without reading the native copy again.
+  window.vivLast = said.slice(from);
+  phone.postMessage({ said: JSON.stringify(window.vivLast) });
 }
 
 // (by their times: a line written late stands behind a newer one)
@@ -162,6 +166,8 @@ const received = (said: Said[], me: LocalParticipant, others?: Set<string>) => {
         edit: item.edit,
         attributes: {
           ...(others?.has(row(item)) && { [ELSEWHERE]: '1' }),
+          ...(item.sentAt && { 'viv.sentAt': String(item.sentAt) }),
+          ...(item.note?.at && { 'viv.noteAt': String(item.note.at) }),
           ...(item.role === 'assistant' &&
             bare(item.text).startsWith('(in the chat) ') && { [PUT_THERE]: '1' }),
           ...(item.role === 'assistant' && item.interrupted === true
@@ -402,6 +408,10 @@ export function useStanding(
         | undefined;
       if (!held) return [];
       const { message: now, note, noteError, preparing, edit } = held;
+      // A live echo may still have the phone’s clock. Keep the host’s send time either way round.
+      const sent = held.attributes?.['viv.sentAt'];
+      if (!one.part && sent && sent !== line.attributes?.['viv.sentAt'])
+        line = { ...line, attributes: { ...line.attributes, 'viv.sentAt': sent } };
       // The live bubble may precede the recording, its transcript, or a saved edit.
       if (!one.part && (note || noteError || preparing || edit !== undefined))
         return [{ ...line, note, noteError, preparing, edit, message: now }];

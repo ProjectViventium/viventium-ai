@@ -1,0 +1,52 @@
+diff --git a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+--- a/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
++++ b/runtime_phase1/src/workers_projects_runtime/coordinator_api.py
+@@ -307,8 +307,32 @@
+         return invoke(coordinator.accept_goals, *principal(request), conversation_id, payload.turn_id, payload.goals)
+
+     @router.get("/conversations/{conversation_id}/goals/{goal_id}/result")
+-    def result(conversation_id: str, goal_id: str, request: Request, offset: int = 0, max_chars: int = 12000, run_id: str = ""):
+-        return invoke(coordinator.read_result, *principal(request), conversation_id, goal_id, offset, max_chars, run_id)
++    def result(conversation_id: str, goal_id: str, request: Request, offset: int = 0, max_chars: int = 12000,
++               run_id: str = "", include_tool_evidence: bool = False):
++        page = invoke(coordinator.read_result, *principal(request), conversation_id, goal_id, offset, max_chars, run_id)
++        if include_tool_evidence and run_id and page["run_id"] == run_id:
++            from hashlib import sha256
++            from .conversation_provider import _native_tool_evidence, _provider_log_worker
++
++            run = coordinator.store.get_run(run_id)
++            collect = getattr(coordinator.service.runtime, "provider_tool_evidence_log", None)
++            if collect and run and run["state"] in ("completed", "failed", "cancelled", "interrupted") and run.get("active_attempt_id"):
++                worker = coordinator.store.get_worker(run["worker_id"])
++                if not worker:
++                    return page
++                try:
++                    profile, stdout = collect(
++                        _provider_log_worker(worker, run), run_id,
++                        instruction_sha256=sha256((run.get("instruction") or "").encode()).hexdigest())
++                    evidence = _native_tool_evidence(profile, stdout)
++                    # A replacement sees what was called, never the arguments or the contents of files read.
++                    page["attempt_id"] = run["active_attempt_id"]
++                    page["tool_calls"] = [{k: call[k] for k in ("id", "name", "status")} for call in evidence["results"]]
++                    if evidence["omitted_results"] or evidence["excluded_log_prefix_bytes"]:
++                        page["incomplete"] = True
++                except (OSError, ValueError, RuntimeErrorBase):
++                    pass
++        return page
+
+     @router.post("/conversations/{conversation_id}/dispatch")
+     def dispatch(conversation_id: str, payload: Dispatch, request: Request):
+diff --git a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+--- a/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
++++ b/runtime_phase1/src/workers_projects_runtime/profile_runtime.py
+@@ -11232,6 +11232,10 @@
+             return run_root / "stdout.log", ""
+         try:
+             owner = json.loads((run_root / "transcript-owner.json").read_text())
++        except FileNotFoundError:
++            # A recovered run can have only its own attempt directory, with no shared launch transcript.
++            recovered = super()._attempt_transcript(worker_id, run_id, clean_attempt_id)
++            return recovered if recovered and recovered[0].is_file() else None
+         except (OSError, ValueError):
+             return None
+         if (not isinstance(owner, dict) or owner.get("attempt_id") != clean_attempt_id
